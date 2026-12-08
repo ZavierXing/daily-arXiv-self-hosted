@@ -29,6 +29,17 @@ class MigrationError(RuntimeError):
     """Raised when schema migration or pre-commit validation fails."""
 
 
+class _MigrationConnection(sqlite3.Connection):
+    """SQLite connection that forbids implicit-COMMIT executescript() inside active transactions."""
+
+    def executescript(self, sql_script: str) -> sqlite3.Cursor:
+        if self.in_transaction:
+            raise MigrationError(
+                "executescript() is forbidden inside an active migration transaction"
+            )
+        return super().executescript(sql_script)
+
+
 @dataclass
 class MigrationReport:
     actions: dict[str, str] = field(default_factory=dict)
@@ -501,6 +512,9 @@ def _validate_and_capture_attempts(
     has_id = "id" in existing_cols
     has_attempt_id = "attempt_id" in existing_cols
     if not has_id and not has_attempt_id:
+        row_cnt = int(c.execute("SELECT COUNT(*) FROM llm_attempts").fetchone()[0])
+        if row_cnt == 0:
+            return {}
         raise MigrationError("llm_attempts has neither id nor attempt_id column")
 
     id_sel = "id" if has_id else "NULL AS id"
@@ -562,18 +576,19 @@ def _rebuild_llm_attempts(
     existing_cols = {r["name"] for r in c.execute('PRAGMA table_info("llm_attempts")').fetchall()}
     has_id = "id" in existing_cols
     has_attempt_id = "attempt_id" in existing_cols
-    _validate_and_capture_attempts(c)
+    att_map = _validate_and_capture_attempts(c)
 
     if has_id and has_attempt_id:
         id_expr = "COALESCE(attempt_id, id)"
     elif has_attempt_id:
         id_expr = "attempt_id"
-    else:
+    elif has_id:
         id_expr = "id"
+    else:
+        id_expr = None
 
     old_seq = _read_sequence(c, "llm_attempts")
-    max_row = c.execute(f"SELECT COALESCE(MAX({id_expr}), 0) AS m FROM llm_attempts").fetchone()
-    old_max_id = int(max_row["m"]) if max_row else 0
+    old_max_id = max(att_map.keys()) if att_map else 0
 
     if "source" in existing_cols:
         src_nulls = c.execute(
@@ -593,42 +608,45 @@ def _rebuild_llm_attempts(
 
     tmp_name = _create_staging_table(c, spec)
 
-    def _col_or(col: str, fallback: str) -> str:
-        return f'COALESCE("{col}", {fallback})' if col in existing_cols else fallback
+    if id_expr is not None:
+        def _col_or(col: str, fallback: str) -> str:
+            return f'COALESCE("{col}", {fallback})' if col in existing_cols else fallback
 
-    job_expr = '"job_id"' if "job_id" in existing_cols else "NULL"
-    source_expr = _col_or("source", f"CASE WHEN ({job_expr}) IS NOT NULL THEN 'consumer' ELSE 'api_review' END")
-    batch_expr = _col_or("batch_id", f"'legacy-' || {id_expr}")
-    arxiv_expr = '"arxiv_id"' if "arxiv_id" in existing_cols else "''"
-    version_expr = _col_or("version", "0")
-    profile_expr = _col_or("analysis_profile", "'legacy_unknown'")
-    run_expr = '"run_id"' if "run_id" in existing_cols else "NULL"
-    worker_expr = '"worker_id"' if "worker_id" in existing_cols else "NULL"
-    lease_tok_expr = '"lease_token"' if "lease_token" in existing_cols else "NULL"
-    started_expr = _col_or("started_at", "0")
-    finished_expr = '"finished_at"' if "finished_at" in existing_cols else "NULL"
-    outcome_expr = '"outcome"' if "outcome" in existing_cols else "NULL"
-    err_expr = '"error_class"' if "error_class" in existing_cols else "NULL"
-    retry_expr = '"retry_at"' if "retry_at" in existing_cols else "NULL"
-    outcome_at_expr = '"outcome_at"' if "outcome_at" in existing_cols else "NULL"
-    consumed_expr = '"consumed_at"' if "consumed_at" in existing_cols else "NULL"
-    resp_expr = '"response_path"' if "response_path" in existing_cols else "NULL"
-
-    c.execute(
-        f"""
-        INSERT INTO "{tmp_name}" (
-            attempt_id, batch_id, source, job_id, arxiv_id, version, analysis_profile,
-            run_id, worker_id, lease_token, started_at, finished_at, outcome,
-            error_class, retry_at, outcome_at, consumed_at, response_path
+        job_expr = '"job_id"' if "job_id" in existing_cols else "NULL"
+        source_expr = _col_or(
+            "source", f"CASE WHEN ({job_expr}) IS NOT NULL THEN 'consumer' ELSE 'api_review' END"
         )
-        SELECT
-            {id_expr}, {batch_expr}, {source_expr}, {job_expr}, {arxiv_expr},
-            {version_expr}, {profile_expr}, {run_expr}, {worker_expr}, {lease_tok_expr},
-            {started_expr}, {finished_expr}, {outcome_expr}, {err_expr},
-            {retry_expr}, {outcome_at_expr}, {consumed_expr}, {resp_expr}
-        FROM llm_attempts
-        """
-    )
+        batch_expr = _col_or("batch_id", f"'legacy-' || {id_expr}")
+        arxiv_expr = '"arxiv_id"' if "arxiv_id" in existing_cols else "''"
+        version_expr = _col_or("version", "0")
+        profile_expr = _col_or("analysis_profile", "'legacy_unknown'")
+        run_expr = '"run_id"' if "run_id" in existing_cols else "NULL"
+        worker_expr = '"worker_id"' if "worker_id" in existing_cols else "NULL"
+        lease_tok_expr = '"lease_token"' if "lease_token" in existing_cols else "NULL"
+        started_expr = _col_or("started_at", "0")
+        finished_expr = '"finished_at"' if "finished_at" in existing_cols else "NULL"
+        outcome_expr = '"outcome"' if "outcome" in existing_cols else "NULL"
+        err_expr = '"error_class"' if "error_class" in existing_cols else "NULL"
+        retry_expr = '"retry_at"' if "retry_at" in existing_cols else "NULL"
+        outcome_at_expr = '"outcome_at"' if "outcome_at" in existing_cols else "NULL"
+        consumed_expr = '"consumed_at"' if "consumed_at" in existing_cols else "NULL"
+        resp_expr = '"response_path"' if "response_path" in existing_cols else "NULL"
+
+        c.execute(
+            f"""
+            INSERT INTO "{tmp_name}" (
+                attempt_id, batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                run_id, worker_id, lease_token, started_at, finished_at, outcome,
+                error_class, retry_at, outcome_at, consumed_at, response_path
+            )
+            SELECT
+                {id_expr}, {batch_expr}, {source_expr}, {job_expr}, {arxiv_expr},
+                {version_expr}, {profile_expr}, {run_expr}, {worker_expr}, {lease_tok_expr},
+                {started_expr}, {finished_expr}, {outcome_expr}, {err_expr},
+                {retry_expr}, {outcome_at_expr}, {consumed_expr}, {resp_expr}
+            FROM llm_attempts
+            """
+        )
 
     _drop_table_indexes(c, "llm_attempts")
     c.execute("DROP TABLE llm_attempts")
@@ -793,6 +811,11 @@ def _count_orphan_job_attempts(c: sqlite3.Connection, existing: set[str]) -> int
         return int(
             c.execute("SELECT COUNT(*) FROM llm_attempts WHERE job_id IS NOT NULL").fetchone()[0]
         )
+    job_cols = {r["name"] for r in c.execute("PRAGMA table_info(analysis_jobs)").fetchall()}
+    if "job_id" not in job_cols:
+        return int(
+            c.execute("SELECT COUNT(*) FROM llm_attempts WHERE job_id IS NOT NULL").fetchone()[0]
+        )
     return int(
         c.execute(
             "SELECT COUNT(*) FROM llm_attempts a "
@@ -896,20 +919,10 @@ def _capture_id_stats(
     attempt_job_map = None
     if "llm_attempts" in existing:
         attempt_job_map = _validate_and_capture_attempts(c)
-        cols = {r["name"] for r in c.execute('PRAGMA table_info("llm_attempts")').fetchall()}
-        if "attempt_id" in cols and "id" in cols:
-            id_expr = "COALESCE(attempt_id, id)"
-        elif "attempt_id" in cols:
-            id_expr = "attempt_id"
-        else:
-            id_expr = "id"
-        row = c.execute(
-            f"SELECT COUNT(*) AS cnt, MIN({id_expr}) AS mn, MAX({id_expr}) AS mx FROM llm_attempts"
-        ).fetchone()
         attempts_stats = (
-            int(row["cnt"]),
-            int(row["mn"]) if row["mn"] is not None else None,
-            int(row["mx"]) if row["mx"] is not None else None,
+            len(attempt_job_map),
+            min(attempt_job_map.keys()) if attempt_job_map else None,
+            max(attempt_job_map.keys()) if attempt_job_map else None,
             _read_sequence(c, "llm_attempts"),
         )
 
@@ -944,7 +957,12 @@ def initialize_database(
                     os.close(fd)
             _enforce_private_permissions(resolved_store_dir, resolved_db_path)
 
-            c = sqlite3.connect(str(resolved_db_path), timeout=15.0, isolation_level=None)
+            c = sqlite3.connect(
+                str(resolved_db_path),
+                timeout=15.0,
+                isolation_level=None,
+                factory=_MigrationConnection,
+            )
             try:
                 c.execute("PRAGMA journal_mode=WAL")
                 configure_connection(c, busy_timeout_ms=15000, foreign_keys=True)
@@ -971,10 +989,10 @@ def initialize_database(
                         report.actions = {spec.name: "UNCHANGED" for spec in TARGET_TABLES}
                         return report
 
-                report.orphan_job_attempts_before = _count_orphan_job_attempts(c, existing)
                 jobs_stats_before, attempts_stats_before, attempt_job_map_before = _capture_id_stats(
                     c, existing
                 )
+                report.orphan_job_attempts_before = _count_orphan_job_attempts(c, existing)
 
                 planned = {
                     spec.name: _plan_table_action(c, ref, spec, existing)

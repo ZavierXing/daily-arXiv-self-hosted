@@ -64,6 +64,30 @@ def _check_lock_order(lock_name: str) -> None:
             )
 
 
+def _publish_private_dir(comp: Path, dir_mode: int) -> None:
+    """Create missing directory comp atomically with dir_mode already applied before exposing comp."""
+    parent = comp.parent
+    tmp_dir = parent / f".dir.{comp.name}.{os.getpid()}.{secrets.token_hex(6)}"
+    tmp_dir.mkdir(mode=dir_mode)
+    try:
+        os.chmod(tmp_dir, dir_mode)
+        if comp.exists():
+            if not comp.is_dir():
+                raise NotADirectoryError(f"Expected directory at {comp}")
+            return
+        try:
+            os.rename(tmp_dir, comp)
+        except OSError:
+            if not comp.is_dir():
+                raise
+    finally:
+        if tmp_dir.exists():
+            try:
+                tmp_dir.rmdir()
+            except OSError:
+                pass
+
+
 def ensure_private_dir_tree(
     target_dir: str | os.PathLike[str],
     *,
@@ -82,15 +106,15 @@ def ensure_private_dir_tree(
         cur = parent
 
     for comp in reversed(missing):
-        try:
-            comp.mkdir(mode=dir_mode)
-        except FileExistsError:
-            pass
-        os.chmod(comp, dir_mode)
+        if comp.exists():
+            if not comp.is_dir():
+                raise NotADirectoryError(f"Expected directory at {comp}")
+            continue
+        _publish_private_dir(comp, dir_mode)
 
     if not resolved.is_dir():
         raise NotADirectoryError(f"Expected directory at {resolved}")
-    if chmod_final_existing and not missing:
+    if chmod_final_existing:
         os.chmod(resolved, dir_mode)
     return resolved
 
@@ -111,22 +135,30 @@ def _open_private_lock_file(p: Path) -> int:
 
         tmp_path = p.parent / f".{p.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
         tmp_fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        keep_fd = False
+        linked = False
         try:
             os.fchmod(tmp_fd, 0o600)
             try:
                 os.link(tmp_path, p)
-                keep_fd = True
-                return tmp_fd
+                linked = True
             except FileExistsError:
                 pass
+            tmp_path.unlink()
+            if linked:
+                fd_to_return = tmp_fd
+                tmp_fd = -1
+                return fd_to_return
         finally:
-            try:
-                tmp_path.unlink()
-            except FileNotFoundError:
-                pass
-            if not keep_fd:
-                os.close(tmp_fd)
+            if not linked:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            if tmp_fd >= 0:
+                try:
+                    os.close(tmp_fd)
+                except OSError:
+                    pass
 
     raise LockAcquisitionError(f"Failed to open or create lock file cleanly: {p}")
 

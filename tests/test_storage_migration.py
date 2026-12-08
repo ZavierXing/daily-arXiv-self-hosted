@@ -785,6 +785,108 @@ def test_migration_rejects_null_duplicate_and_conflicting_attempt_ids(
     finally:
         c7.close()
 
+    # 8. Empty ID-less analysis_jobs + legacy llm_attempts(id, job_id=99) counts 1 orphan & preserves (42, 99)
+    db_emp_job_att = tmp_path / "emp_job_with_att" / "store.sqlite3"
+    db_emp_job_att.parent.mkdir(parents=True)
+    raw8 = sqlite3.connect(str(db_emp_job_att))
+    raw8.executescript(
+        """
+        CREATE TABLE analysis_jobs (
+            arxiv_id TEXT NOT NULL, version INTEGER NOT NULL,
+            analysis_profile TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL
+        );
+        CREATE TABLE llm_attempts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id INTEGER,
+            arxiv_id TEXT NOT NULL, version INTEGER NOT NULL,
+            analysis_profile TEXT NOT NULL, started_at INTEGER NOT NULL
+        );
+        INSERT INTO llm_attempts (id, job_id, arxiv_id, version, analysis_profile, started_at)
+        VALUES (42, 99, '2401.00009', 1, 'p1', 1000);
+        """
+    )
+    raw8.close()
+    rep8 = initialize_database(db_path=db_emp_job_att, store_dir=db_emp_job_att.parent)
+    assert rep8.orphan_job_attempts_before == 1
+    assert rep8.orphan_job_attempts_after == 1
+    c8 = conn(db_path=db_emp_job_att, store_dir=db_emp_job_att.parent)
+    try:
+        att8 = c8.execute("SELECT attempt_id, job_id, source FROM llm_attempts").fetchone()
+        assert (att8["attempt_id"], att8["job_id"], att8["source"]) == (42, 99, "consumer")
+        assert c8.execute("SELECT seq FROM sqlite_sequence WHERE name='llm_attempts'").fetchone()[0] >= 42
+    finally:
+        c8.close()
+
+    # 9. Populated ID-less analysis_jobs + linked attempt rejects with source rowid and preserves rows
+    db_pop_idless = tmp_path / "pop_idless" / "store.sqlite3"
+    db_pop_idless.parent.mkdir(parents=True)
+    raw9 = sqlite3.connect(str(db_pop_idless))
+    raw9.executescript(
+        """
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta VALUES ('target_schema_version', '0');
+        CREATE TABLE analysis_jobs (
+            arxiv_id TEXT NOT NULL, version INTEGER NOT NULL,
+            analysis_profile TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL
+        );
+        INSERT INTO analysis_jobs VALUES ('2401.00001', 1, 'p1', 'PENDING', 1000);
+        CREATE TABLE llm_attempts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id INTEGER,
+            arxiv_id TEXT NOT NULL, version INTEGER NOT NULL,
+            analysis_profile TEXT NOT NULL, started_at INTEGER NOT NULL
+        );
+        INSERT INTO llm_attempts (id, job_id, arxiv_id, version, analysis_profile, started_at)
+        VALUES (42, 99, '2401.00009', 1, 'p1', 1000);
+        """
+    )
+    raw9.close()
+    with pytest.raises(MigrationError, match=r"analysis_jobs has null or non-integer job_id.*rowid=1"):
+        initialize_database(db_path=db_pop_idless, store_dir=db_pop_idless.parent)
+    chk9 = sqlite3.connect(str(db_pop_idless))
+    try:
+        assert chk9.execute("SELECT COUNT(*) FROM analysis_jobs").fetchone()[0] == 1
+        assert chk9.execute("SELECT id, job_id FROM llm_attempts").fetchall() == [(42, 99)]
+        assert chk9.execute("SELECT value FROM schema_meta WHERE key='target_schema_version'").fetchone()[0] == "0"
+    finally:
+        chk9.close()
+
+    # 10. Empty llm_attempts without id/attempt_id rebuilds cleanly; populated rejects
+    db_emp_att = tmp_path / "emp_att_noid" / "store.sqlite3"
+    db_emp_att.parent.mkdir(parents=True)
+    raw10 = sqlite3.connect(str(db_emp_att))
+    raw10.executescript(
+        """
+        CREATE TABLE llm_attempts (
+            arxiv_id TEXT NOT NULL, version INTEGER NOT NULL,
+            analysis_profile TEXT NOT NULL, started_at INTEGER NOT NULL
+        );
+        """
+    )
+    raw10.close()
+    initialize_database(db_path=db_emp_att, store_dir=db_emp_att.parent)
+    c10 = conn(db_path=db_emp_att, store_dir=db_emp_att.parent)
+    try:
+        assert c10.execute("SELECT COUNT(*) FROM llm_attempts").fetchone()[0] == 0
+    finally:
+        c10.close()
+
+    db_pop_att = tmp_path / "pop_att_noid" / "store.sqlite3"
+    db_pop_att.parent.mkdir(parents=True)
+    raw11 = sqlite3.connect(str(db_pop_att))
+    raw11.executescript(
+        """
+        CREATE TABLE llm_attempts (
+            arxiv_id TEXT NOT NULL, version INTEGER NOT NULL,
+            analysis_profile TEXT NOT NULL, started_at INTEGER NOT NULL
+        );
+        INSERT INTO llm_attempts VALUES ('2401.00010', 1, 'p1', 1000);
+        """
+    )
+    raw11.close()
+    with pytest.raises(MigrationError, match="neither id nor attempt_id"):
+        initialize_database(db_path=db_pop_att, store_dir=db_pop_att.parent)
+
 
 def test_migration_staging_name_collision_rolls_back_and_concurrent_lock_race(
     isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -876,9 +978,135 @@ def test_migration_staging_name_collision_rolls_back_and_concurrent_lock_race(
     assert caller2_err == []
     assert triggered
     lock_file = race_store / "schema_migration.lock"
+    assert lock_file.exists()
     assert stat.S_IMODE(lock_file.stat().st_mode) == 0o600
     assert [p.name for p in race_store.glob("*.tmp")] == []
     verify_store_permissions(store_dir=race_store, db_path=race_db)
+
+    # 3. Concurrent nested directory race under umask 0777 pausing before intermediate dir chmod
+    dir_root = tmp_path / "dir_race_0750"
+    dir_root.mkdir(mode=0o750)
+    os.chmod(dir_root, 0o750)
+    ext_root = tmp_path / "ext_race_0750"
+    ext_root.mkdir(mode=0o750)
+    os.chmod(ext_root, 0o750)
+    nest_store_r = dir_root / "new" / "nested"
+    nest_db_r = ext_root / "deep" / "nested" / "store.sqlite3"
+
+    real_chmod = locks_mod.os.chmod
+    dir_caller2_err: list[BaseException] = []
+    dir_caller2_done = threading.Event()
+    dir_paused = False
+
+    def _pause_before_temp_dir_chmod(path, mode):
+        nonlocal dir_paused
+        base = os.path.basename(os.fspath(path))
+        if not dir_paused and base.startswith(".dir.new."):
+            dir_paused = True
+
+            def _run_second_dir() -> None:
+                try:
+                    initialize_database(db_path=nest_db_r, store_dir=nest_store_r)
+                except BaseException as exc:  # pragma: no cover
+                    dir_caller2_err.append(exc)
+                finally:
+                    dir_caller2_done.set()
+
+            t = threading.Thread(target=_run_second_dir)
+            t.start()
+            dir_caller2_done.wait(timeout=10)
+            t.join(timeout=10)
+        real_chmod(path, mode)
+
+    monkeypatch.setattr(locks_mod.os, "chmod", _pause_before_temp_dir_chmod)
+    old_umask = os.umask(0o777)
+    try:
+        initialize_database(db_path=nest_db_r, store_dir=nest_store_r)
+    finally:
+        os.umask(old_umask)
+        monkeypatch.undo()
+
+    assert dir_caller2_err == [] and dir_paused
+    assert stat.S_IMODE(dir_root.stat().st_mode) == 0o750
+    assert stat.S_IMODE(ext_root.stat().st_mode) == 0o750
+    assert stat.S_IMODE((dir_root / "new").stat().st_mode) == 0o700
+    assert stat.S_IMODE((nest_store_r / "schema_migration.lock").stat().st_mode) == 0o600
+    assert not list(dir_root.glob(".dir.*"))
+    verify_store_permissions(store_dir=nest_store_r, db_path=nest_db_r)
+
+    # 4. Temporary lock unlink PermissionError after os.link must close the opened fd cleanly
+    unlink_store = tmp_path / "unlink_perm"
+    unlink_store.mkdir(mode=0o700)
+    opened_fds: list[int] = []
+    closed_fds: list[int] = []
+    real_open = locks_mod.os.open
+    real_close = locks_mod.os.close
+    real_unlink = Path.unlink
+
+    def _track_open(path, flags, mode=0o777):
+        fd = real_open(path, flags, mode)
+        opened_fds.append(fd)
+        return fd
+
+    def _track_close(fd):
+        closed_fds.append(fd)
+        real_close(fd)
+
+    def _fail_tmp_unlink(self, *args, **kwargs):
+        if ".tmp" in self.name:
+            raise PermissionError("simulated unlink failure")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(locks_mod.os, "open", _track_open)
+    monkeypatch.setattr(locks_mod.os, "close", _track_close)
+    monkeypatch.setattr(Path, "unlink", _fail_tmp_unlink)
+    with pytest.raises(PermissionError, match="simulated unlink failure"):
+        locks_mod._open_private_lock_file(unlink_store / "schema_migration.lock")
+    monkeypatch.undo()
+    assert len(opened_fds) == 1 and closed_fds == opened_fds
+
+    # 5. executescript() inside active migration transaction must raise MigrationError and roll back cleanly
+    db_script = tmp_path / "script_guard" / "store.sqlite3"
+    initialize_database(db_path=db_script, store_dir=db_script.parent)
+    raw_s = sqlite3.connect(str(db_script))
+    raw_s.executescript(
+        """
+        DROP INDEX idx_papers_date;
+        UPDATE schema_meta SET value='0' WHERE key='target_schema_version';
+        """
+    )
+    raw_s.close()
+
+    def _bad_script_hook(mig_conn: sqlite3.Connection) -> None:
+        mig_conn.executescript("CREATE TABLE fault_probe(dummy INTEGER);")
+
+    with pytest.raises(MigrationError, match="executescript\\(\\) is forbidden"):
+        initialize_database(
+            db_path=db_script, store_dir=db_script.parent, _test_fail_hook=_bad_script_hook
+        )
+
+    chk_s = sqlite3.connect(str(db_script))
+    try:
+        assert (
+            chk_s.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fault_probe'"
+            ).fetchone()
+            is None
+        )
+        assert (
+            chk_s.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_papers_date'"
+            ).fetchone()
+            is None
+        )
+        assert (
+            chk_s.execute(
+                "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+            ).fetchone()[0]
+            == "0"
+        )
+    finally:
+        chk_s.close()
 
 
 def test_config_validation_guards(
