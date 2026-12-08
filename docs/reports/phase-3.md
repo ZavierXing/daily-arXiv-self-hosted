@@ -14,8 +14,11 @@
 - **Explicit Profile Backfill (`producer/enqueue_profile_backfill.py`)**:
   - Runs preflight via `copy_sqlite_snapshot_verified()` before acquiring `producer.lock` (never `publish.lock`, never `initialize_database()`), failing cleanly on missing/cold or unmigrated/baseline DBs without creating `store.sqlite3` or lock files.
   - Executes `--dry-run` against a read-only temp snapshot under `producer.lock` (zero live writes), paginates `--batch-size` (default `200`) keyset transactions, inserts `PENDING` for unanalyzed `latest_version` rows, resets `FAILED`/`SUPERSEDED` jobs lacking results, and raises `BackfillPartialFailureError` (exit `2` with committed counts and `failed_batch`) on mid-run failure.
-- **Consumer CLI Runner & Durable Cooldowns (`consumer/consumer.py`, `consumer/queue.py`)**:
-  - Validates strict Codex config before claiming (even on an empty queue), wires `_make_default_codex_runner()` into `run_consumer_once()` and `main()`, routes account-level errors through `persist_attempt_outcome()` + `finalize_account_error()` (`compute_schedule_after_outcome()`, `rate_limit_until` 900s-floor exponential fallback, `quota_resume_at` 5h10m cooldown, `auth` -> `PENDING` + exit `3`), and cleans up omitted jobs and runner exceptions.
+- **Consumer CLI Runner, Batch Splitting & Durable Cooldowns (`consumer/consumer.py`, `consumer/queue.py`, `ai/llm.py`)**:
+  - Validates strict Codex config before claiming (even on an empty queue), wires `_make_default_codex_runner()` into `run_consumer_once()` and `main()`, routes account-level errors through `persist_attempt_outcome()` + `finalize_account_error()` (`compute_schedule_after_outcome()`, `rate_limit_until` 900s-floor exponential fallback, `quota_resume_at` 5h10m cooldown, `auth` -> `PENDING` + exit `3`), and cleans up omitted jobs and runner exceptions via `_fail_on_runner_exception()`.
+  - **Transport Phase Distinction & Exponential Backoff (`B22`)**: Classifies pre-send TLS/DNS/connect failures as `network_pre_send` (`account_level=True`, rollback + exponential cooldown via `compute_account_error_retry_at()`) and post-send stream/reset failures (`network_post_send`, `timeout`, `json`) as per-job `RETRY_WAIT` with exponential `compute_exponential_backoff_ms()`.
+  - **Pre-Call SQLite Input Validation (`B23`)**: `_prepare_batch_inputs()` validates `(title, summary)` and `paper_versions` before `hb.renew_once()` and `record_consumer_attempts()`, finalizing invalid rows immediately as `FAILED` (`error_class='invalid_input'`) with zero `llm_attempts` rows while valid neighbors proceed contiguously.
+  - **Batch Splitting, Caps & Unstarted Recovery (`task10`)**: Enforces `MAX_PAPERS_PER_TRIGGER` (`10` default, `30` max) counting unique attempted papers, splits `batch_context_limit` / `batch_output_limit` recursively (up to `MAX_BATCH_SPLIT_DEPTH = 3`), closes split attempts terminally via `close_batch_split_attempts()` without modifying `attempt_count`, re-enters `ConsumerAccountSession` per sub-call with `release_unstarted_sibling_jobs()` on inter-batch cooldowns, and releases expired unstarted `PROCESSING` leases without consuming an attempt in `recover_expired_leases()`.
 
 ## Validation Commands & Outcomes
 
@@ -24,7 +27,7 @@
 # Exit code: 0
 
 .venv/bin/pytest -v tests/test_llm_and_backfill.py
-# Exit code: 0 — 11 passed in 12.97s
+# Exit code: 0 — 14 passed
 ```
 
 ### Automated Test Coverage (`tests/test_llm_and_backfill.py`)
@@ -39,3 +42,6 @@
 9. `test_b18_durable_cooldowns_429_quota_and_second_trigger_zero_claims`: Verifies `429` sets `RETRY_WAIT`, `attempt_count=0`, `>=900s` `rate_limit_until`, `quota_resume_at IS NULL`, and blocks a second trigger with `0` claims/`0` CLI calls; verifies `quota_exhausted` sets `DEFERRED_QUOTA` and `5h10m` `quota_resume_at` with `0` claims/`0` CLI calls on re-trigger.
 10. `test_b19_focus_edit_during_startup_and_between_batches_uses_snapshot`: Verifies editing `research_focus.txt` during startup recovery and between Batch 1 and Batch 2 commits both jobs under the startup snapshot's profile/hash, while a subsequent invocation picks up the new profile.
 11. `test_b20_legacy_cron_scripts_and_api_review_adapter`: Verifies `ai/local_enhance.py --help` and `ai/trend_tagger.py --help` with `PYTHONPATH` unset plus `deploy/api/server.py` `ask()` and `ai/llm_legacy.py` (`generate`/`generate_or_none`) against stub `claude` and `codex` executables.
+12. `test_b22_transport_phase_and_exponential_retry_delays`: Verifies `network_pre_send` rollback + exponential cooldown progression across consecutive failures vs `network_post_send` and `timeout` consuming attempts with exponential `RETRY_WAIT` delays.
+13. `test_b23_mixed_legacy_import_empty_abstract_isolated_without_attempt`: Verifies legacy JSONL import with an empty abstract leaves invalid rows isolated at `FAILED` (`invalid_input`) with zero `llm_attempts` rows while contiguous valid papers in the same trigger commit `SUCCEEDED`.
+14. `test_task10_max_papers_batch_split_cooldown_and_crash_recovery`: Verifies `MAX_PAPERS_PER_TRIGGER` slicing (`7->5+2`, `10`, `30`), recursive `5->2+3` batch splitting and `MAX_BATCH_SPLIT_DEPTH=3` terminal paper failures, `B1 ok + B2 quota` partial preservation, inter-batch cooldown sibling release, and real `SIGKILL` crash recovery releasing unstarted siblings without burning attempts.

@@ -180,19 +180,35 @@ def test_startup_recovery_order_null_leases_and_profile_version_isolation(
                 ) VALUES ('2612.00002', 1, ?, 'PROCESSING', 1, 'w_old', NULL, 3, 100)""",
                 (old_prof,),
             )
-            # 3: PROCESSING + NULL lease on current profile & latest version -> RETRY_WAIT (attempt=1<3)
+            # 3: PROCESSING + NULL lease on current profile & latest version (active attempt) -> RETRY_WAIT (attempt=1<3)
             c.execute(
                 """INSERT INTO analysis_jobs (
                     arxiv_id, version, analysis_profile, status, attempt_count, worker_id, lease_until, lease_token, created_at
                 ) VALUES ('2612.00003', 1, ?, 'PROCESSING', 1, 'w_old', NULL, 4, 100)""",
                 (cur_prof,),
             )
-            # 4: PROCESSING + expired lease with attempt_count >= max_attempts on current latest -> FAILED
+            j3_id = c.execute("SELECT job_id FROM analysis_jobs WHERE arxiv_id='2612.00003'").fetchone()[0]
+            c.execute(
+                """INSERT INTO llm_attempts (
+                    batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                    run_id, worker_id, lease_token, started_at
+                ) VALUES ('b_act3', 'consumer', ?, '2612.00003', 1, ?, 'r_act3', 'w_old', 4, 900)""",
+                (j3_id, cur_prof),
+            )
+            # 4: PROCESSING + expired lease with active attempt & attempt_count >= max_attempts -> FAILED
             c.execute(
                 """INSERT INTO analysis_jobs (
                     arxiv_id, version, analysis_profile, status, attempt_count, max_attempts, worker_id, lease_until, lease_token, created_at
                 ) VALUES ('2612.00005', 1, ?, 'PROCESSING', 3, 3, 'w_old', ?, 5, 100)""",
                 (cur_prof, now_ms - 10),
+            )
+            j5_id = c.execute("SELECT job_id FROM analysis_jobs WHERE arxiv_id='2612.00005'").fetchone()[0]
+            c.execute(
+                """INSERT INTO llm_attempts (
+                    batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                    run_id, worker_id, lease_token, started_at
+                ) VALUES ('b_act5', 'consumer', ?, '2612.00005', 1, ?, 'r_act5', 'w_old', 5, 900)""",
+                (j5_id, cur_prof),
             )
             # 5: Stale profile with VALID active lease (must NOT be preempted!)
             c.execute(
@@ -1177,8 +1193,15 @@ def test_b16_same_group_child_guard_and_spawn_session_process(
             "child4 = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
             "terminate_process_group(child4, pgid=0)\n"
             "assert child4.poll() is not None\n"
+            "# Reaped/exited child with pgid=None must fail closed on ProcessLookupError without killpg(pid)\n"
+            "reaped = subprocess.Popen([sys.executable, '-c', 'pass'], start_new_session=True)\n"
+            "reaped.wait(timeout=5)\n"
+            "hb_reaped = LeaseHeartbeat(db_path=None, store_dir=None, jobs=[job], worker_id='w', lease_seconds=30, heartbeat_seconds=5, safety_margin_seconds=10)\n"
+            "assert hb_reaped.register_process(reaped) is None\n"
+            "hb_reaped._trigger_loss('b16_reaped')\n"
+            "terminate_process_group(reaped)\n"
             "assert killpg_calls == [], f'unexpected os.killpg calls: {killpg_calls}'\n"
-            "print(json.dumps({'survived': True, 'reason': hb.lost_reason, 'child_rc': child.returncode, 'child2_rc': child2.returncode, 'child3_rc': child3.returncode, 'child4_rc': child4.returncode}))\n"
+            "print(json.dumps({'survived': True, 'reason': hb.lost_reason, 'child_rc': child.returncode, 'child2_rc': child2.returncode, 'child3_rc': child3.returncode, 'child4_rc': child4.returncode, 'reaped_rc': reaped.returncode}))\n"
         ),
         encoding="utf-8",
     )
@@ -1195,6 +1218,7 @@ def test_b16_same_group_child_guard_and_spawn_session_process(
     assert payload["reason"] == "b16_test_loss"
     assert payload["child_rc"] is not None and payload["child2_rc"] is not None
     assert payload["child3_rc"] is not None and payload["child4_rc"] is not None
+    assert payload["reaped_rc"] == 0
 
 
 def test_consumer_cli_exclusion_cooldown_session_gate_and_loss_discard(
@@ -1324,7 +1348,7 @@ def test_consumer_cli_exclusion_cooldown_session_gate_and_loss_discard(
     c = conn(db_path=db_path, store_dir=store_dir)
     try:
         with write_tx(c):
-            c.execute("UPDATE analysis_jobs SET status='PENDING', attempt_count=0, worker_id=NULL, lease_until=NULL, last_attempt_run_id=NULL WHERE arxiv_id='2612.60001'")
+            c.execute("UPDATE analysis_jobs SET status='PENDING', attempt_count=0, worker_id=NULL, lease_until=NULL, last_attempt_run_id=NULL, next_retry_at=NULL WHERE arxiv_id='2612.60001'")
             c.execute("DELETE FROM llm_attempts")
     finally:
         c.close()

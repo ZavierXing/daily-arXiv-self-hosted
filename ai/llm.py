@@ -54,6 +54,10 @@ VALID_DECISIONS = frozenset({"INCLUDE", "EXCLUDE", "UNCERTAIN"})
 _MARKER_LINE_RE = re.compile(r"(?m)^[ \t]*@@([A-Za-z0-9_ -]+)@@[ \t]*(.*)$")
 _ITEM_TAG_RE = re.compile(r"\AITEM\s+(-?\d+)\Z")
 _STATUS_IN_JSON_EVENT_RE = re.compile(r"\bstatus(?::|\s)+(\d{3})\b")
+_POST_SEND_TRANSPORT_RE = re.compile(
+    r"stream disconnected|transport error|error decoding response body|unexpected eof|broken pipe|connection reset",
+    re.IGNORECASE,
+)
 
 _stats_lock = threading.Lock()
 _stats: dict[str, int] = {"calls": 0}
@@ -679,6 +683,17 @@ def _classify_json_events(
             error_class="network_pre_send",
             account_level=True,
             pre_send=True,
+            status_code=status_code,
+            error_code=error_code,
+            returncode=returncode,
+        )
+
+    if error_code in ("network_post_send", "stream_disconnected") or _POST_SEND_TRANSPORT_RE.search(err_msg):
+        return CodexError(
+            diag,
+            error_class="network_post_send",
+            account_level=False,
+            pre_send=False,
             status_code=status_code,
             error_code=error_code,
             returncode=returncode,

@@ -132,6 +132,20 @@ def parse_retry_after_ms(raw: str | None, *, now_ms: int) -> int | None:
     return max(int(now_ms), target_ms)
 
 
+def compute_exponential_backoff_ms(
+    attempt_count: int,
+    *,
+    base_seconds: int = 60,
+    max_seconds: int = DEFAULT_RATE_LIMIT_MAX_BACKOFF_SECONDS,
+) -> int:
+    """Compute bounded exponential retry delay in ms: clamp(base * 2^(attempt-1), base, max)."""
+    eff_att = max(1, int(attempt_count))
+    base_s = max(1, int(base_seconds))
+    max_s = max(base_s, int(max_seconds))
+    delay_s = max(base_s, min(max_s, base_s * (2 ** (eff_att - 1))))
+    return delay_s * 1000
+
+
 def compute_account_error_retry_at(
     error_class: str,
     *,
@@ -166,6 +180,14 @@ def compute_account_error_retry_at(
         raw_backoff_s = 60 * (2 ** (eff_att - 1))
         clamped_s = max(min_s, min(max_s, raw_backoff_s))
         return int(now_ms) + clamped_s * 1000
+    if error_class == "network_pre_send":
+        base_s = _parse_duration_seconds(os.environ.get("RETRY_BASE_SECONDS"), 60)
+        max_s = _parse_duration_seconds(
+            os.environ.get("RETRY_MAX_SECONDS"), DEFAULT_RATE_LIMIT_MAX_BACKOFF_SECONDS
+        )
+        return int(now_ms) + compute_exponential_backoff_ms(
+            attempt_count, base_seconds=base_s, max_seconds=max_s
+        )
     return int(now_ms) + DEFAULT_SHORT_ACCOUNT_BACKOFF_SECONDS * 1000
 
 
@@ -270,6 +292,7 @@ def _rollback_fenced_job_in_tx(
                last_error = COALESCE(?, last_error, ?),
                error_class = ?,
                lease_until = NULL,
+               lease_token = lease_token + 1,
                worker_id = NULL,
                next_retry_at = ?
            WHERE job_id = ?
@@ -328,6 +351,94 @@ def persist_attempt_outcome(
     return updated
 
 
+def close_batch_split_attempts(
+    c: sqlite3.Connection,
+    attempt_ids: Sequence[int],
+    *,
+    error_class: str,
+    now_ms: int,
+) -> int:
+    """Close failed batch-split llm_attempts as terminal audit rows without modifying attempt_count."""
+    if not attempt_ids:
+        return 0
+    if error_class not in ("batch_context_limit", "batch_output_limit"):
+        raise ValueError(f"Unsupported batch split error_class {error_class!r}")
+    updated = 0
+    with write_tx(c):
+        for att_id in attempt_ids:
+            cur = c.execute(
+                """UPDATE llm_attempts
+                   SET outcome = ?,
+                       error_class = ?,
+                       finished_at = ?,
+                       outcome_at = ?,
+                       consumed_at = ?
+                   WHERE attempt_id = ?
+                     AND consumed_at IS NULL""",
+                (
+                    error_class,
+                    error_class,
+                    int(now_ms),
+                    int(now_ms),
+                    int(now_ms),
+                    int(att_id),
+                ),
+            )
+            updated += int(cur.rowcount or 0)
+    return updated
+
+
+def release_unstarted_sibling_jobs(
+    c: sqlite3.Connection,
+    jobs: Sequence[ClaimedJob],
+    *,
+    outcome: str,
+    last_error: str,
+    retry_at: int | None,
+) -> int:
+    """Atomically release uncalled PROCESSING jobs (e.g. inter-batch cooldown rejection) with 0 attempts."""
+    if not jobs:
+        return 0
+    new_status, new_next_retry = (
+        ("DEFERRED_QUOTA", int(retry_at) if retry_at is not None else None)
+        if outcome in ("quota_exhausted", "suspected_quota")
+        else (
+            ("PENDING", None)
+            if outcome in ("auth", "codex_busy")
+            else ("RETRY_WAIT", int(retry_at) if retry_at is not None else None)
+        )
+    )
+    released = 0
+    with write_tx(c):
+        for j in jobs:
+            cur = c.execute(
+                """UPDATE analysis_jobs
+                   SET status = ?,
+                       attempt_count = MAX(attempt_count - 1, 0),
+                       last_error = ?,
+                       error_class = ?,
+                       lease_until = NULL,
+                       lease_token = lease_token + 1,
+                       worker_id = NULL,
+                       next_retry_at = ?
+                   WHERE job_id = ?
+                     AND status = 'PROCESSING'
+                     AND worker_id = ?
+                     AND lease_token = ?""",
+                (
+                    new_status,
+                    last_error[:500],
+                    outcome,
+                    new_next_retry,
+                    j.job_id,
+                    j.worker_id,
+                    j.lease_token,
+                ),
+            )
+            released += int(cur.rowcount or 0)
+    return released
+
+
 def finalize_account_error(
     c: sqlite3.Connection,
     *,
@@ -338,12 +449,13 @@ def finalize_account_error(
     retry_at: int,
     now_ms: int,
     schedule_source: str = "consumer",
+    uncalled_siblings: Sequence[ClaimedJob] = (),
 ) -> int:
-    """Atomically roll back fenced jobs, update consumer_state cooldowns, and consume attempts."""
+    """Atomically roll back fenced jobs + uncalled siblings, update cooldowns, and consume attempts."""
     if error_class not in ACCOUNT_RECOVERY_OUTCOMES:
         raise ValueError(f"Unsupported account outcome {error_class!r}")
     with write_tx(c):
-        for j in jobs:
+        for j in (*jobs, *uncalled_siblings):
             _rollback_fenced_job_in_tx(
                 c,
                 job_id=j.job_id,
@@ -516,6 +628,56 @@ def recover_expired_leases(
             (now_ms, current_profile),
         )
         total += int(cur2.rowcount or 0)
+
+        # Unstarted PROCESSING jobs (no open outcome IS NULL row for (job_id, worker_id, lease_token))
+        # never entered session.run(); release without consuming an attempt.
+        st_row = c.execute(
+            "SELECT quota_resume_at, rate_limit_until FROM consumer_state WHERE id = 1"
+        ).fetchone()
+        q_res = st_row["quota_resume_at"] if st_row is not None else None
+        r_lim = st_row["rate_limit_until"] if st_row is not None else None
+        if q_res is not None and int(q_res) > now_ms:
+            unstarted_status = "DEFERRED_QUOTA"
+            unstarted_retry: int | None = int(q_res)
+            unstarted_err = "quota_exhausted"
+        elif r_lim is not None and int(r_lim) > now_ms:
+            unstarted_status = "RETRY_WAIT"
+            unstarted_retry = int(r_lim)
+            unstarted_err = "rate_limited"
+        else:
+            unstarted_status = "PENDING"
+            unstarted_retry = None
+            unstarted_err = "unstarted_lease_released"
+
+        cur_unstarted = c.execute(
+            """UPDATE analysis_jobs
+               SET status = ?,
+                   attempt_count = MAX(attempt_count - 1, 0),
+                   last_error = 'unstarted_lease_released',
+                   error_class = ?,
+                   lease_until = NULL,
+                   lease_token = lease_token + 1,
+                   worker_id = NULL,
+                   next_retry_at = ?
+               WHERE status = 'PROCESSING'
+                 AND (lease_until IS NULL OR lease_until < ?)
+                 AND analysis_profile = ?
+                 AND version = (
+                     SELECT p.latest_version
+                     FROM papers p
+                     WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1
+                     FROM llm_attempts a
+                     WHERE a.job_id = analysis_jobs.job_id
+                       AND a.worker_id IS analysis_jobs.worker_id
+                       AND a.lease_token IS analysis_jobs.lease_token
+                       AND a.outcome IS NULL
+                 )""",
+            (unstarted_status, unstarted_err, unstarted_retry, now_ms, current_profile),
+        )
+        total += int(cur_unstarted.rowcount or 0)
 
         cur3 = c.execute(
             """UPDATE analysis_jobs
@@ -949,7 +1111,7 @@ def fail_job(
         row = c.execute(
             """UPDATE analysis_jobs
                SET status = CASE
-                       WHEN ? IN ('paper_context_limit', 'paper_output_limit') THEN 'FAILED'
+                       WHEN ? IN ('paper_context_limit', 'paper_output_limit', 'invalid_input') THEN 'FAILED'
                        WHEN attempt_count >= max_attempts THEN 'FAILED'
                        ELSE 'RETRY_WAIT'
                    END,
@@ -958,7 +1120,7 @@ def fail_job(
                    lease_until = NULL,
                    worker_id = NULL,
                    next_retry_at = CASE
-                       WHEN ? IN ('paper_context_limit', 'paper_output_limit') THEN NULL
+                       WHEN ? IN ('paper_context_limit', 'paper_output_limit', 'invalid_input') THEN NULL
                        WHEN attempt_count >= max_attempts THEN NULL
                        ELSE ?
                    END

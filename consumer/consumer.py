@@ -10,7 +10,8 @@ import sqlite3
 import sys
 import time
 import uuid
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -31,14 +32,17 @@ from consumer.heartbeat import LeaseHeartbeat
 from consumer.queue import (
     ClaimedJob,
     claim_jobs,
+    close_batch_split_attempts,
     complete_job,
     compute_account_error_retry_at,
+    compute_exponential_backoff_ms,
     fail_job,
     finalize_account_error,
     persist_attempt_outcome,
     prepare_consumer_startup,
     record_consumer_attempts,
     recover_pending_account_outcomes,
+    release_unstarted_sibling_jobs,
 )
 from storage.config import (
     DEFAULT_PROMPT_VERSION,
@@ -51,6 +55,12 @@ from storage.locks import LockAcquisitionError, file_lock
 from storage.migrate import initialize_database
 
 logger = logging.getLogger(__name__)
+
+MAX_BATCH_SPLIT_DEPTH = 3
+_BATCH_SPLIT_CLASSES = frozenset({"batch_context_limit", "batch_output_limit"})
+_IMMEDIATE_PAPER_FAIL_CLASSES = frozenset(
+    {"paper_context_limit", "paper_output_limit", "invalid_input"}
+)
 
 
 def _default_now_ms() -> int:
@@ -91,6 +101,7 @@ class JobSuccessOutput:
     decision: str
     relevance: int | None
     payload_json: str
+    attempt_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -128,11 +139,13 @@ class ConsumerAccountSession:
         store_dir: Path,
         lock_timeout: float | None = 5.0,
         now_ms_fn: Callable[[], int] = _default_now_ms,
+        pending_jobs: Sequence[ClaimedJob] = (),
     ) -> None:
         self._conn = c
         self._store_dir = store_dir
         self._lock_timeout = lock_timeout
         self._now_ms_fn = now_ms_fn
+        self._pending_jobs = tuple(pending_jobs)
         self._lock_cm: Any = None
         self.is_active = False
 
@@ -150,8 +163,24 @@ class ConsumerAccountSession:
                 q_res = state["quota_resume_at"]
                 r_lim = state["rate_limit_until"]
                 if q_res is not None and int(q_res) > now_ms:
+                    if self._pending_jobs:
+                        release_unstarted_sibling_jobs(
+                            self._conn,
+                            self._pending_jobs,
+                            outcome="quota_exhausted",
+                            last_error=f"Codex account quota paused until {q_res}",
+                            retry_at=int(q_res),
+                        )
                     raise QuotaPausedError(int(q_res))
                 if r_lim is not None and int(r_lim) > now_ms:
+                    if self._pending_jobs:
+                        release_unstarted_sibling_jobs(
+                            self._conn,
+                            self._pending_jobs,
+                            outcome="rate_limited",
+                            last_error=f"Codex account rate-limited until {r_lim}",
+                            retry_at=int(r_lim),
+                        )
                     raise RateLimitedError(int(r_lim))
             self.is_active = True
             return self
@@ -225,11 +254,12 @@ def _rollback_batch_on_account_error(
     c: sqlite3.Connection,
     *,
     jobs: Sequence[ClaimedJob],
+    uncalled_siblings: Sequence[ClaimedJob] = (),
     attempt_map: dict[int, int],
     exc: CodexError,
     now_ms: int,
 ) -> int:
-    """Persist account-level outcome, apply cooldowns/schedule, and roll back fenced jobs."""
+    """Persist account-level outcome, apply cooldowns/schedule, and roll back fenced + uncalled jobs."""
     max_att = max((j.attempt_count for j in jobs), default=1)
     retry_at = compute_account_error_retry_at(
         exc.error_class,
@@ -254,8 +284,50 @@ def _rollback_batch_on_account_error(
         retry_at=retry_at,
         now_ms=now_ms,
         schedule_source="consumer",
+        uncalled_siblings=uncalled_siblings,
     )
     return retry_at
+
+
+def _prepare_batch_inputs(
+    c: sqlite3.Connection,
+    jobs: Sequence[ClaimedJob],
+    *,
+    focus_hash: str,
+    prompt_version: str,
+) -> tuple[list[ClaimedJob], list[tuple[ClaimedJob, str]], dict[int, tuple[str, str, str]]]:
+    """Validate SQLite title/summary per paper before recording attempts or launching Codex."""
+    valid_jobs: list[ClaimedJob] = []
+    invalid_items: list[tuple[ClaimedJob, str]] = []
+    prepared_by_job_id: dict[int, tuple[str, str, str]] = {}
+
+    for j in jobs:
+        row = c.execute(
+            "SELECT title, summary FROM paper_versions WHERE arxiv_id = ? AND version = ?",
+            (j.arxiv_id, j.version),
+        ).fetchone()
+        if row is None:
+            invalid_items.append(
+                (j, f"Missing paper_versions row for {j.arxiv_id} v{j.version}")
+            )
+            continue
+        title = str(row["title"] or "").strip()
+        summary = str(row["summary"] or "").strip()
+        if not title or not summary:
+            invalid_items.append(
+                (j, f"Missing required title or summary for {j.arxiv_id} v{j.version}")
+            )
+            continue
+        ih = compute_analysis_input_hash(
+            title=title,
+            summary=summary,
+            research_focus_hash=focus_hash,
+            prompt_version=prompt_version,
+        )
+        valid_jobs.append(j)
+        prepared_by_job_id[j.job_id] = (title, summary, ih)
+
+    return valid_jobs, invalid_items, prepared_by_job_id
 
 
 def _make_default_codex_runner(
@@ -265,6 +337,7 @@ def _make_default_codex_runner(
     focus_text: str,
     focus_hash: str,
     prompt_version: str,
+    prepared_by_job_id: dict[int, tuple[str, str, str]] | None = None,
 ) -> Callable[[Sequence[ClaimedJob], LeaseHeartbeat], Sequence[JobSuccessOutput | JobFailureOutput]]:
     def _runner(
         jobs: Sequence[ClaimedJob], hb: LeaseHeartbeat
@@ -272,28 +345,42 @@ def _make_default_codex_runner(
         paper_inputs: list[dict[str, str]] = []
         input_hashes: dict[int, str] = {}
         for j in jobs:
-            row = c.execute(
-                "SELECT title, summary FROM paper_versions WHERE arxiv_id = ? AND version = ?",
-                (j.arxiv_id, j.version),
-            ).fetchone()
-            if row is None:
-                return [
-                    JobFailureOutput(
-                        job_id=job.job_id,
-                        error_class="unknown",
-                        last_error=f"Missing paper_versions row for {j.arxiv_id} v{j.version}",
-                    )
-                    for job in jobs
-                ]
-            title = str(row["title"])
-            summary = str(row["summary"])
+            cached = prepared_by_job_id.get(j.job_id) if prepared_by_job_id is not None else None
+            if cached is not None:
+                title, summary, ih = cached
+            else:
+                row = c.execute(
+                    "SELECT title, summary FROM paper_versions WHERE arxiv_id = ? AND version = ?",
+                    (j.arxiv_id, j.version),
+                ).fetchone()
+                if row is None:
+                    return [
+                        JobFailureOutput(
+                            job_id=job.job_id,
+                            error_class="invalid_input",
+                            last_error=f"Missing paper_versions row for {j.arxiv_id} v{j.version}",
+                        )
+                        for job in jobs
+                    ]
+                title = str(row["title"] or "").strip()
+                summary = str(row["summary"] or "").strip()
+                if not title or not summary:
+                    return [
+                        JobFailureOutput(
+                            job_id=job.job_id,
+                            error_class="invalid_input",
+                            last_error=f"Missing title or summary for {j.arxiv_id} v{j.version}",
+                        )
+                        for job in jobs
+                    ]
+                ih = compute_analysis_input_hash(
+                    title=title,
+                    summary=summary,
+                    research_focus_hash=focus_hash,
+                    prompt_version=prompt_version,
+                )
             paper_inputs.append({"title": title, "summary": summary})
-            input_hashes[j.job_id] = compute_analysis_input_hash(
-                title=title,
-                summary=summary,
-                research_focus_hash=focus_hash,
-                prompt_version=prompt_version,
-            )
+            input_hashes[j.job_id] = ih
 
         prompt = build_analysis_prompt(paper_inputs, focus_text=focus_text)
         try:
@@ -305,17 +392,16 @@ def _make_default_codex_runner(
             )
             parsed = parse_analysis_markers(raw_text, expected_count=len(jobs))
         except CodexError as exc:
-            if exc.error_class == "heartbeat_lost" or exc.account_level:
+            if (
+                exc.error_class == "heartbeat_lost"
+                or exc.account_level
+                or exc.error_class in _BATCH_SPLIT_CLASSES
+            ):
                 raise
-            mapped_cls = (
-                "unknown"
-                if exc.error_class in ("batch_context_limit", "batch_output_limit")
-                else exc.error_class
-            )
             return [
                 JobFailureOutput(
                     job_id=j.job_id,
-                    error_class=mapped_cls,
+                    error_class=exc.error_class,
                     last_error=str(exc)[:500],
                 )
                 for j in jobs
@@ -343,6 +429,249 @@ def _make_default_codex_runner(
         ]
 
     return _runner
+
+
+def _execute_subcall_in_session(
+    c: sqlite3.Connection,
+    *,
+    sub_jobs: list[ClaimedJob],
+    depth: int,
+    sub_queue: deque[tuple[list[ClaimedJob], int]],
+    active_lease_jobs: Sequence[ClaimedJob],
+    eff_runner: Callable[[Sequence[ClaimedJob], LeaseHeartbeat], Sequence[JobSuccessOutput | JobFailureOutput]],
+    resolved_db_path: Path,
+    resolved_store_dir: Path,
+    effective_worker: str,
+    cfg: ConsumerConfig,
+    report: ConsumerReport,
+    now_ms_fn: Callable[[], int],
+) -> tuple[Sequence[JobSuccessOutput | JobFailureOutput] | None, dict[int, int], LeaseHeartbeat | None, Exception | None, bool]:
+    """Execute one sub-batch call inside an active codex-account.lock session."""
+    hb = LeaseHeartbeat(
+        db_path=resolved_db_path,
+        store_dir=resolved_store_dir,
+        jobs=active_lease_jobs,
+        worker_id=effective_worker,
+        lease_seconds=cfg.job_lease_seconds,
+        heartbeat_seconds=cfg.lease_heartbeat_seconds,
+        safety_margin_seconds=cfg.heartbeat_safety_margin_seconds,
+        busy_retry_seconds=cfg.heartbeat_busy_retry_seconds,
+        now_ms_fn=now_ms_fn,
+    )
+    def _lost_result(
+        att_map: dict[int, int],
+    ) -> tuple[None, dict[int, int], LeaseHeartbeat, None, bool]:
+        report.batches_lost += 1
+        report.status = "heartbeat_lost"
+        return None, att_map, hb, None, True
+
+    if not hb.renew_once() or hb.heartbeat_lost:
+        return _lost_result({})
+
+    batch_id = f"batch-{int(now_ms_fn())}-{uuid.uuid4().hex[:8]}"
+    attempt_map = record_consumer_attempts(
+        c,
+        jobs=sub_jobs,
+        batch_id=batch_id,
+        now_ms_fn=now_ms_fn,
+    )
+    report.batches_run += 1
+
+    with hb:
+        try:
+            raw_outputs = eff_runner(sub_jobs, hb)
+            if hb.heartbeat_lost:
+                return _lost_result(attempt_map)
+            enriched = [
+                replace(item, attempt_id=attempt_map[item.job_id])
+                if isinstance(item, JobSuccessOutput) and item.attempt_id is None and item.job_id in attempt_map
+                else item
+                for item in raw_outputs
+            ]
+            return enriched, attempt_map, hb, None, False
+        except CodexError as exc:
+            if hb.heartbeat_lost or exc.error_class == "heartbeat_lost":
+                return _lost_result(attempt_map)
+            if exc.error_class in _BATCH_SPLIT_CLASSES:
+                att_ids = [attempt_map[j.job_id] for j in sub_jobs if j.job_id in attempt_map]
+                close_batch_split_attempts(
+                    c,
+                    att_ids,
+                    error_class=exc.error_class,
+                    now_ms=int(now_ms_fn()),
+                )
+                if len(sub_jobs) <= 1 or depth >= MAX_BATCH_SPLIT_DEPTH:
+                    paper_cls = (
+                        "paper_context_limit"
+                        if exc.error_class == "batch_context_limit"
+                        else "paper_output_limit"
+                    )
+                    outs = [
+                        JobFailureOutput(
+                            job_id=j.job_id,
+                            error_class=paper_cls,
+                            last_error=str(exc)[:500],
+                        )
+                        for j in sub_jobs
+                    ]
+                    return outs, attempt_map, hb, None, False
+                mid = len(sub_jobs) // 2
+                left = sub_jobs[:mid]
+                right = sub_jobs[mid:]
+                sub_queue.appendleft((right, depth + 1))
+                sub_queue.appendleft((left, depth + 1))
+                return None, attempt_map, hb, None, False
+            if exc.account_level:
+                uncalled = [j for q_sub, _ in sub_queue for j in q_sub]
+                cooldown_until = _rollback_batch_on_account_error(
+                    c,
+                    jobs=sub_jobs,
+                    uncalled_siblings=uncalled,
+                    attempt_map=attempt_map,
+                    exc=exc,
+                    now_ms=int(now_ms_fn()),
+                )
+                sub_queue.clear()
+                report.status = f"account_error_{exc.error_class}"
+                if exc.error_class in (
+                    "quota_exhausted",
+                    "suspected_quota",
+                    "rate_limited",
+                ):
+                    report.cooldown_resume_at = cooldown_until
+                report.errors.append(str(exc))
+                return None, attempt_map, hb, None, True
+            return None, attempt_map, hb, exc, False
+        except Exception as exc:
+            if hb.heartbeat_lost:
+                return _lost_result(attempt_map)
+            return None, attempt_map, hb, exc, False
+
+
+def _finalize_subcall_outputs(
+    c: sqlite3.Connection,
+    *,
+    sub_jobs: Sequence[ClaimedJob],
+    outputs: Sequence[JobSuccessOutput | JobFailureOutput],
+    attempt_map: dict[int, int],
+    cfg: ConsumerConfig,
+    report: ConsumerReport,
+    now_ms_fn: Callable[[], int],
+    hb: LeaseHeartbeat | None,
+) -> bool:
+    """Finalize completed/failed outputs outside codex-account.lock. Returns False if heartbeat lost."""
+    jobs_by_id = {j.job_id: j for j in sub_jobs}
+    handled_job_ids: set[int] = set()
+    for item in outputs:
+        if hb is not None and hb.heartbeat_lost:
+            report.batches_lost += 1
+            report.status = "heartbeat_lost"
+            return False
+        job = jobs_by_id.get(item.job_id)
+        if job is None:
+            continue
+        handled_job_ids.add(job.job_id)
+        if isinstance(item, JobSuccessOutput):
+            att_id = item.attempt_id if item.attempt_id is not None else attempt_map[job.job_id]
+            res = complete_job(
+                c,
+                job,
+                attempt_id=att_id,
+                input_hash=item.input_hash,
+                prompt_version=item.prompt_version,
+                decision=item.decision,
+                relevance=item.relevance,
+                payload_json=item.payload_json,
+                now_ms_fn=now_ms_fn,
+            )
+            if res.committed:
+                report.jobs_succeeded += 1
+            elif res.superseded:
+                report.jobs_superseded += 1
+            else:
+                report.jobs_fenced += 1
+        elif isinstance(item, JobFailureOutput):
+            eff_delay_ms = item.retry_delay_ms
+            if (
+                item.next_retry_at is None
+                and eff_delay_ms is None
+                and item.error_class not in _IMMEDIATE_PAPER_FAIL_CLASSES
+            ):
+                eff_delay_ms = compute_exponential_backoff_ms(
+                    job.attempt_count,
+                    base_seconds=cfg.retry_base_seconds,
+                    max_seconds=cfg.retry_max_seconds,
+                )
+            st = fail_job(
+                c,
+                job,
+                error_class=item.error_class,
+                last_error=item.last_error,
+                next_retry_at=item.next_retry_at,
+                retry_delay_ms=eff_delay_ms,
+                now_ms_fn=now_ms_fn,
+            )
+            if st == "FAILED":
+                report.jobs_failed += 1
+            elif st == "RETRY_WAIT":
+                report.jobs_retried += 1
+            elif st == "SUPERSEDED":
+                report.jobs_superseded += 1
+            else:
+                report.jobs_fenced += 1
+
+    for j in sub_jobs:
+        if j.job_id not in handled_job_ids:
+            eff_delay_ms = compute_exponential_backoff_ms(
+                j.attempt_count,
+                base_seconds=cfg.retry_base_seconds,
+                max_seconds=cfg.retry_max_seconds,
+            )
+            st = fail_job(
+                c,
+                j,
+                error_class="unknown",
+                last_error="Runner omitted job result",
+                retry_delay_ms=eff_delay_ms,
+                now_ms_fn=now_ms_fn,
+            )
+            if st == "FAILED":
+                report.jobs_failed += 1
+            elif st == "RETRY_WAIT":
+                report.jobs_retried += 1
+            elif st == "SUPERSEDED":
+                report.jobs_superseded += 1
+            else:
+                report.jobs_fenced += 1
+    return True
+
+
+def _fail_on_runner_exception(
+    c: sqlite3.Connection,
+    *,
+    jobs: Sequence[ClaimedJob],
+    runner_exc: Exception,
+    cfg: ConsumerConfig,
+    now_ms_fn: Callable[[], int],
+) -> None:
+    """Release or retry remaining jobs with exponential backoff before re-raising."""
+    msg = f"Consumer runner error: {runner_exc}"[:500]
+    for j in jobs:
+        fail_job(
+            c,
+            j,
+            error_class="unknown",
+            last_error=msg,
+            retry_delay_ms=compute_exponential_backoff_ms(
+                j.attempt_count,
+                base_seconds=cfg.retry_base_seconds,
+                max_seconds=cfg.retry_max_seconds,
+            ),
+            now_ms_fn=now_ms_fn,
+        )
+    raise ConsumerRuntimeError(
+        f"Consumer runner raised unexpected error: {runner_exc}"
+    ) from runner_exc
 
 
 def run_consumer_once(
@@ -401,17 +730,6 @@ def run_consumer_once(
                 )
                 report.run_id = startup.run_id
                 remaining = cfg.max_papers_per_trigger
-                eff_runner = (
-                    runner
-                    if runner is not None
-                    else _make_default_codex_runner(
-                        c,
-                        codex_cfg=codex_cfg,
-                        focus_text=snap_focus_text,
-                        focus_hash=snap_focus_hash,
-                        prompt_version=snap_prompt_ver,
-                    )
-                )
 
                 while True:
                     if remaining is not None and remaining <= 0:
@@ -423,10 +741,15 @@ def run_consumer_once(
                     )
 
                     batch_jobs: list[ClaimedJob] = []
+                    invalid_items: list[tuple[ClaimedJob, str]] = []
+                    sub_queue: deque[tuple[list[ClaimedJob], int]] = deque()
+                    call_runner = runner
+                    sub_outputs: Sequence[JobSuccessOutput | JobFailureOutput] | None = None
+                    sub_jobs: list[ClaimedJob] = []
                     attempt_map: dict[int, int] = {}
-                    batch_outputs: Sequence[JobSuccessOutput | JobFailureOutput] | None = None
                     hb: LeaseHeartbeat | None = None
                     runner_exc: Exception | None = None
+                    stop_trigger = False
 
                     try:
                         with ConsumerAccountSession(
@@ -452,65 +775,52 @@ def run_consumer_once(
                                 break
 
                             report.claimed += len(batch_jobs)
+                            if runner is None:
+                                valid_jobs, invalid_items, prepared_map = _prepare_batch_inputs(
+                                    c,
+                                    batch_jobs,
+                                    focus_hash=snap_focus_hash,
+                                    prompt_version=snap_prompt_ver,
+                                )
+                                call_runner = _make_default_codex_runner(
+                                    c,
+                                    codex_cfg=codex_cfg,
+                                    focus_text=snap_focus_text,
+                                    focus_hash=snap_focus_hash,
+                                    prompt_version=snap_prompt_ver,
+                                    prepared_by_job_id=prepared_map,
+                                )
+                            else:
+                                valid_jobs = list(batch_jobs)
+
                             if remaining is not None:
-                                remaining -= len(batch_jobs)
+                                remaining -= len(valid_jobs)
 
-                            batch_id = f"batch-{int(now_ms_fn())}-{uuid.uuid4().hex[:8]}"
-                            attempt_map = record_consumer_attempts(
-                                c,
-                                jobs=batch_jobs,
-                                batch_id=batch_id,
-                                now_ms_fn=now_ms_fn,
-                            )
-
-                            hb = LeaseHeartbeat(
-                                db_path=resolved_db_path,
-                                store_dir=resolved_store_dir,
-                                jobs=batch_jobs,
-                                worker_id=effective_worker,
-                                lease_seconds=cfg.job_lease_seconds,
-                                heartbeat_seconds=cfg.lease_heartbeat_seconds,
-                                safety_margin_seconds=cfg.heartbeat_safety_margin_seconds,
-                                busy_retry_seconds=cfg.heartbeat_busy_retry_seconds,
-                                now_ms_fn=now_ms_fn,
-                            )
-                            if not hb.renew_once() or hb.heartbeat_lost:
-                                report.batches_lost += 1
-                                report.status = "heartbeat_lost"
-                                break
-
-                            report.batches_run += 1
-                            with hb:
-                                try:
-                                    batch_outputs = eff_runner(batch_jobs, hb)
-                                except CodexError as exc:
-                                    if hb.heartbeat_lost:
-                                        batch_outputs = None
-                                    elif exc.account_level:
-                                        cooldown_until = _rollback_batch_on_account_error(
-                                            c,
-                                            jobs=batch_jobs,
-                                            attempt_map=attempt_map,
-                                            exc=exc,
-                                            now_ms=int(now_ms_fn()),
-                                        )
-                                        report.status = f"account_error_{exc.error_class}"
-                                        if exc.error_class in (
-                                            "quota_exhausted",
-                                            "suspected_quota",
-                                            "rate_limited",
-                                        ):
-                                            report.cooldown_resume_at = cooldown_until
-                                        report.errors.append(str(exc))
-                                        batch_outputs = None
-                                        break
-                                    else:
-                                        runner_exc = exc
-                                except Exception as exc:
-                                    if hb.heartbeat_lost:
-                                        batch_outputs = None
-                                    else:
-                                        runner_exc = exc
+                            if valid_jobs:
+                                sub_queue.append((valid_jobs, 0))
+                                sub_jobs, depth = sub_queue.popleft()
+                                active_lease_jobs = list(sub_jobs) + [j for j, _ in invalid_items]
+                                assert call_runner is not None
+                                (
+                                    sub_outputs,
+                                    attempt_map,
+                                    hb,
+                                    runner_exc,
+                                    stop_trigger,
+                                ) = _execute_subcall_in_session(
+                                    c,
+                                    sub_jobs=sub_jobs,
+                                    depth=depth,
+                                    sub_queue=sub_queue,
+                                    active_lease_jobs=active_lease_jobs,
+                                    eff_runner=call_runner,
+                                    resolved_db_path=resolved_db_path,
+                                    resolved_store_dir=resolved_store_dir,
+                                    effective_worker=effective_worker,
+                                    cfg=cfg,
+                                    report=report,
+                                    now_ms_fn=now_ms_fn,
+                                )
                     except QuotaPausedError as exc:
                         report.status = "paused_quota"
                         report.cooldown_resume_at = exc.resume_at
@@ -524,100 +834,133 @@ def run_consumer_once(
                         report.errors.append(str(exc))
                         break
 
-                    if hb is not None and hb.heartbeat_lost:
-                        # Discard the entire affected response without parsing or committing results.
-                        batch_outputs = None
-                        report.batches_lost += 1
-                        report.status = "heartbeat_lost"
-                        break
+                    # Finalize invalid inputs outside codex-account.lock with 0 llm_attempts.
+                    for inv_job, inv_reason in invalid_items:
+                        st = fail_job(
+                            c,
+                            inv_job,
+                            error_class="invalid_input",
+                            last_error=inv_reason[:500],
+                            now_ms_fn=now_ms_fn,
+                        )
+                        if st == "FAILED":
+                            report.jobs_failed += 1
+                        elif st == "SUPERSEDED":
+                            report.jobs_superseded += 1
+                        else:
+                            report.jobs_fenced += 1
 
                     if runner_exc is not None:
-                        for j in batch_jobs:
-                            fail_job(
-                                c,
-                                j,
-                                error_class="unknown",
-                                last_error=f"Consumer runner error: {runner_exc}"[:500],
-                                now_ms_fn=now_ms_fn,
-                            )
-                        raise ConsumerRuntimeError(
-                            f"Consumer runner raised unexpected error: {runner_exc}"
-                        ) from runner_exc
+                        _fail_on_runner_exception(
+                            c,
+                            jobs=sub_jobs + [rem for q_sub, _ in sub_queue for rem in q_sub],
+                            runner_exc=runner_exc,
+                            cfg=cfg,
+                            now_ms_fn=now_ms_fn,
+                        )
 
-                    if batch_outputs is None:
-                        if report.status.startswith("account_error_"):
-                            break
-                        continue
+                    if sub_outputs is not None:
+                        ok_fin = _finalize_subcall_outputs(
+                            c,
+                            sub_jobs=sub_jobs,
+                            outputs=sub_outputs,
+                            attempt_map=attempt_map,
+                            cfg=cfg,
+                            report=report,
+                            now_ms_fn=now_ms_fn,
+                            hb=hb,
+                        )
+                        if not ok_fin:
+                            stop_trigger = True
 
-                    # Finalize outputs strictly outside codex-account.lock
-                    jobs_by_id = {j.job_id: j for j in batch_jobs}
-                    handled_job_ids: set[int] = set()
-                    for item in batch_outputs:
-                        if hb is not None and hb.heartbeat_lost:
-                            report.batches_lost += 1
-                            report.status = "heartbeat_lost"
-                            break
-                        job = jobs_by_id.get(item.job_id)
-                        if job is None:
-                            continue
-                        handled_job_ids.add(job.job_id)
-                        if isinstance(item, JobSuccessOutput):
-                            res = complete_job(
-                                c,
-                                job,
-                                attempt_id=attempt_map[job.job_id],
-                                input_hash=item.input_hash,
-                                prompt_version=item.prompt_version,
-                                decision=item.decision,
-                                relevance=item.relevance,
-                                payload_json=item.payload_json,
-                                now_ms_fn=now_ms_fn,
-                            )
-                            if res.committed:
-                                report.jobs_succeeded += 1
-                            elif res.superseded:
-                                report.jobs_superseded += 1
-                            else:
-                                report.jobs_fenced += 1
-                        elif isinstance(item, JobFailureOutput):
-                            st = fail_job(
-                                c,
-                                job,
-                                error_class=item.error_class,
-                                last_error=item.last_error,
-                                next_retry_at=item.next_retry_at,
-                                retry_delay_ms=item.retry_delay_ms,
-                                now_ms_fn=now_ms_fn,
-                            )
-                            if st == "FAILED":
-                                report.jobs_failed += 1
-                            elif st == "RETRY_WAIT":
-                                report.jobs_retried += 1
-                            elif st == "SUPERSEDED":
-                                report.jobs_superseded += 1
-                            else:
-                                report.jobs_fenced += 1
-
-                    if report.status == "heartbeat_lost":
+                    if stop_trigger:
                         break
 
-                    for j in batch_jobs:
-                        if j.job_id not in handled_job_ids:
-                            st = fail_job(
+                    # Execute any split sub-batches sequentially, re-entering codex-account.lock per call.
+                    while sub_queue and not stop_trigger:
+                        sub_jobs, depth = sub_queue.popleft()
+                        pending_all = list(sub_jobs) + [rem for q_sub, _ in sub_queue for rem in q_sub]
+                        sub_outputs = None
+                        attempt_map = {}
+                        hb = None
+                        runner_exc = None
+                        try:
+                            with ConsumerAccountSession(
                                 c,
-                                j,
-                                error_class="unknown",
-                                last_error="Runner omitted job result",
+                                store_dir=resolved_store_dir,
+                                lock_timeout=account_lock_timeout,
+                                now_ms_fn=now_ms_fn,
+                                pending_jobs=pending_all,
+                            ):
+                                assert call_runner is not None
+                                (
+                                    sub_outputs,
+                                    attempt_map,
+                                    hb,
+                                    runner_exc,
+                                    stop_trigger,
+                                ) = _execute_subcall_in_session(
+                                    c,
+                                    sub_jobs=sub_jobs,
+                                    depth=depth,
+                                    sub_queue=sub_queue,
+                                    active_lease_jobs=pending_all,
+                                    eff_runner=call_runner,
+                                    resolved_db_path=resolved_db_path,
+                                    resolved_store_dir=resolved_store_dir,
+                                    effective_worker=effective_worker,
+                                    cfg=cfg,
+                                    report=report,
+                                    now_ms_fn=now_ms_fn,
+                                )
+                        except QuotaPausedError as exc:
+                            report.status = "paused_quota"
+                            report.cooldown_resume_at = exc.resume_at
+                            stop_trigger = True
+                            break
+                        except RateLimitedError as exc:
+                            report.status = "paused_rate_limit"
+                            report.cooldown_resume_at = exc.resume_at
+                            stop_trigger = True
+                            break
+                        except LockAcquisitionError as exc:
+                            release_unstarted_sibling_jobs(
+                                c,
+                                pending_all,
+                                outcome="codex_busy",
+                                last_error=str(exc)[:500],
+                                retry_at=None,
+                            )
+                            report.status = "codex_busy"
+                            report.errors.append(str(exc))
+                            stop_trigger = True
+                            break
+
+                        if runner_exc is not None:
+                            _fail_on_runner_exception(
+                                c,
+                                jobs=pending_all,
+                                runner_exc=runner_exc,
+                                cfg=cfg,
                                 now_ms_fn=now_ms_fn,
                             )
-                            if st == "FAILED":
-                                report.jobs_failed += 1
-                            elif st == "RETRY_WAIT":
-                                report.jobs_retried += 1
-                            elif st == "SUPERSEDED":
-                                report.jobs_superseded += 1
-                            else:
-                                report.jobs_fenced += 1
+
+                        if sub_outputs is not None:
+                            ok_fin = _finalize_subcall_outputs(
+                                c,
+                                sub_jobs=sub_jobs,
+                                outputs=sub_outputs,
+                                attempt_map=attempt_map,
+                                cfg=cfg,
+                                report=report,
+                                now_ms_fn=now_ms_fn,
+                                hb=hb,
+                            )
+                            if not ok_fin:
+                                stop_trigger = True
+
+                    if stop_trigger:
+                        break
 
                 finish_ms = int(now_ms_fn())
                 with write_tx(c):

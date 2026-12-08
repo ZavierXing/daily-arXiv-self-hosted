@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Sequence
 
 import pytest
 
@@ -25,6 +26,7 @@ from ai.llm import (
     run_codex_exec,
     validate_startup_profile_and_focus,
 )
+from consumer.config import load_consumer_config
 from consumer.consumer import JobSuccessOutput, main as consumer_main, run_consumer_once
 from producer.enqueue_profile_backfill import BackfillError, enqueue_profile_backfill
 from publisher.publisher import format_jsonl_record
@@ -814,7 +816,7 @@ def test_real_codex_cli_loopback_zero_retries_and_missing_credentials(
     for case, exp_posts, exp_cls, exp_acct, exp_presend in (
         ("503", 1, "service_unavailable", True, False),
         ("429", 1, "rate_limited", True, False),
-        ("broken_stream", 1, "unknown", False, False),
+        ("broken_stream", 1, "network_post_send", False, False),
         ("missing_env_cred", 0, "auth", True, True),
         ("missing_openai_auth", 0, "auth", True, True),
     ):
@@ -1343,3 +1345,668 @@ Path(out_path).write_text("CODEX_LEGACY_OK", encoding="utf-8")
     monkeypatch.setenv("LLM_PROVIDER", "codex")
     monkeypatch.setenv("CODEX_BIN", str(stub_codex))
     assert api_server.ask("prompt", tier="deep", timeout=30) == "CODEX_LEGACY_OK"
+
+
+def _seed_paper_row(
+    c: sqlite3.Connection,
+    arxiv_id: str,
+    *,
+    title: str = "Valid Title",
+    summary: str = "Valid Abstract",
+    paper_date: str = "2026-12-08",
+    profile: str,
+    created_at: int = 1000,
+) -> None:
+    with write_tx(c):
+        c.execute(
+            """INSERT INTO papers (
+                arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                first_seen_at, latest_version_first_seen_at, latest_version,
+                categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+            ) VALUES (?, ?, 1000, 1000, 1000, 1000, 1, '["cs.LG"]', 'cs.LG', 'a', 'p', 1000, 1000)""",
+            (arxiv_id, paper_date),
+        )
+        c.execute(
+            """INSERT INTO paper_versions (
+                arxiv_id, version, title, summary, authors_json, content_hash,
+                content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+            ) VALUES (?, 1, ?, ?, '["Author"]', ?, 'arxiv_api', 1000, 1000, 1000)""",
+            (arxiv_id, title, summary, f"ch_{arxiv_id}"),
+        )
+        c.execute(
+            "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) "
+            "VALUES (?, 1, ?, 'PENDING', ?)",
+            (arxiv_id, profile, created_at),
+        )
+
+
+def test_b22_transport_phase_and_exponential_retry_delays(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B22: Distinguish pre-send rollback vs post-send/timeout/json attempt charges with exponential delays."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    prof = get_analysis_profile(isolated_env["focus_file"])
+
+    # 1. Real codex 0.174.0 broken SSE -> network_post_send, attempt_count=1, exponential >=60s retry delay
+    real_codex = Path("/home/ubuntu/.bun/bin/codex")
+    if real_codex.is_file() and os.access(real_codex, os.X_OK):
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            monkeypatch.delenv(k, raising=False)
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+
+        class _BrokenSSE(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                body = b'event: response.created\ndata: {"type":"response.created","response":{"id":"r1"}}\n\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(body) + 500))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _BrokenSSE)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            real_home = _setup_codex_home(
+                tmp_path / "real_sse_home",
+                requires_openai_auth=False,
+                env_key="CODEX_FIXTURE_TOKEN",
+                base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+                write_auth_json=False,
+            )
+            monkeypatch.setenv("LLM_PROVIDER", "codex")
+            monkeypatch.setenv("CODEX_CLI_PATH", str(real_codex))
+            monkeypatch.setenv("CODEX_HOME", str(real_home))
+            monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+            monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+            monkeypatch.setenv("LLM_CALL_TIMEOUT", "15")
+            monkeypatch.setenv("CODEX_FIXTURE_TOKEN", "dummy")
+
+            c = conn(db_path=db_path, store_dir=store_dir)
+            try:
+                _seed_paper_row(c, "2612.93001", profile=prof, created_at=100)
+            finally:
+                c.close()
+
+            t0 = int(time.time() * 1000)
+            rep_sse = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"])
+            assert rep_sse.jobs_retried == 1
+            c = conn(db_path=db_path, store_dir=store_dir)
+            try:
+                j = c.execute(
+                    "SELECT status, attempt_count, error_class, next_retry_at FROM analysis_jobs WHERE arxiv_id='2612.93001'"
+                ).fetchone()
+                assert (j["status"], j["attempt_count"], j["error_class"]) == ("RETRY_WAIT", 1, "network_post_send")
+                assert j["next_retry_at"] >= t0 + 60_000 - 1_000
+            finally:
+                c.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    # 2. Fake CLI for typed pre-send rollback (exponential 60s -> 120s), timeout, and marker parse json delay
+    codex_home = _setup_codex_home(tmp_path / "fake_b22_home")
+    mode_file = tmp_path / "b22_mode.txt"
+    fake_cli = _write_fake_codex(
+        tmp_path / "codex_b22",
+        f"""
+import json, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+if mode == "pre_send":
+    print(json.dumps({{"type": "error", "pre_send": True, "message": "dns lookup failed before send"}}))
+    sys.exit(1)
+elif mode == "timeout":
+    time.sleep(10)
+elif mode == "bad_json":
+    Path(out_path).write_text("UNSTRUCTURED_BROKEN_OUTPUT", encoding="utf-8")
+    print(json.dumps({{"type": "turn.completed"}}))
+    sys.exit(0)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setenv("LLM_CALL_TIMEOUT", "1")
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        _seed_paper_row(c, "2612.93002", profile=prof, created_at=200)
+        _seed_paper_row(c, "2612.93003", profile=prof, created_at=300)
+        with write_tx(c):
+            # Hold 2612.93001 in future RETRY_WAIT and pre-set 2612.93002 attempt_count=1 to verify 2nd exponential tier (120s)
+            c.execute("UPDATE analysis_jobs SET next_retry_at=? WHERE arxiv_id='2612.93001'", (int(time.time() * 1000) + 999_999,))
+            c.execute("UPDATE analysis_jobs SET attempt_count=1 WHERE arxiv_id='2612.93002'")
+            c.execute("UPDATE analysis_jobs SET status='DEFERRED_QUOTA', next_retry_at=? WHERE arxiv_id='2612.93003'", (int(time.time() * 1000) + 999_999,))
+    finally:
+        c.close()
+
+    # pre_send with attempt_count 1->2 rolls back attempt_count back to 1 and schedules 120s backoff!
+    mode_file.write_text("pre_send", encoding="utf-8")
+    t_pre = int(time.time() * 1000)
+    rep_pre = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"])
+    assert rep_pre.status == "account_error_network_pre_send"
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j2 = c.execute(
+            "SELECT status, attempt_count, error_class, next_retry_at FROM analysis_jobs WHERE arxiv_id='2612.93002'"
+        ).fetchone()
+        assert (j2["status"], j2["attempt_count"], j2["error_class"]) == ("RETRY_WAIT", 1, "network_pre_send")
+        assert j2["next_retry_at"] >= t_pre + 120_000 - 1_000
+        with write_tx(c):
+            c.execute("UPDATE analysis_jobs SET next_retry_at=? WHERE arxiv_id='2612.93002'", (int(time.time() * 1000) + 999_999,))
+            c.execute("UPDATE analysis_jobs SET status='PENDING', next_retry_at=NULL WHERE arxiv_id='2612.93003'")
+    finally:
+        c.close()
+
+    # timeout consumes 1 attempt and applies >=60s backoff; bad_json on attempt 2 applies >=120s backoff
+    mode_file.write_text("timeout", encoding="utf-8")
+    t_to = int(time.time() * 1000)
+    rep_to = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"])
+    assert rep_to.jobs_retried == 1
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j3 = c.execute(
+            "SELECT status, attempt_count, error_class, next_retry_at FROM analysis_jobs WHERE arxiv_id='2612.93003'"
+        ).fetchone()
+        assert (j3["status"], j3["attempt_count"], j3["error_class"]) == ("RETRY_WAIT", 1, "timeout")
+        assert j3["next_retry_at"] >= t_to + 60_000 - 2_000
+        with write_tx(c):
+            c.execute("UPDATE analysis_jobs SET next_retry_at=? WHERE arxiv_id='2612.93003'", (int(time.time() * 1000) - 10,))
+    finally:
+        c.close()
+
+    mode_file.write_text("bad_json", encoding="utf-8")
+    t_js = int(time.time() * 1000)
+    rep_js = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"])
+    assert rep_js.jobs_retried == 1
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j3b = c.execute(
+            "SELECT status, attempt_count, error_class, next_retry_at FROM analysis_jobs WHERE arxiv_id='2612.93003'"
+        ).fetchone()
+        assert (j3b["status"], j3b["attempt_count"], j3b["error_class"]) == ("RETRY_WAIT", 2, "json")
+        assert j3b["next_retry_at"] >= t_js + 120_000 - 1_000
+    finally:
+        c.close()
+
+
+def test_b23_mixed_legacy_import_empty_abstract_isolated_without_attempt(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B23: Legacy row lacking summary fails explicitly with 0 llm_attempts while valid neighbor completes."""
+    from storage.legacy_import import import_legacy_jsonl
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+
+    legacy_file = isolated_env["data_dir"] / "2026-12-07_AI_enhanced_English.jsonl"
+    legacy_rows = [
+        {
+            "id": "2612.94001",
+            "title": "Paper Missing Abstract",
+            "summary": "",
+            "authors": ["Alice"],
+            "categories": ["cs.LG"],
+            "primary_category": "cs.LG",
+            "AI": {"tldr": "t", "motivation": "m", "method": "me", "result": "r", "conclusion": "c"},
+            "relevance_score": 7,
+        },
+        {
+            "id": "2612.94002",
+            "title": "Paper With Abstract",
+            "summary": "A concrete abstract with measured 2x speedup.",
+            "authors": ["Bob"],
+            "categories": ["cs.LG"],
+            "primary_category": "cs.LG",
+            "AI": {"tldr": "t", "motivation": "m", "method": "me", "result": "r", "conclusion": "c"},
+            "relevance_score": 8,
+        },
+    ]
+    legacy_file.write_text("\n".join(json.dumps(r) for r in legacy_rows) + "\n", encoding="utf-8")
+    imp = import_legacy_jsonl(data_dir=isolated_env["data_dir"], db_path=db_path, store_dir=store_dir)
+    assert imp.papers_inserted == 2
+
+    # Switch focus -> backfill queues both under current profile
+    isolated_env["focus_file"].write_text("Updated Focus For Backfill\n", encoding="utf-8")
+    bf = enqueue_profile_backfill(
+        db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"]
+    )
+    assert bf.inserted == 2
+
+    codex_home = _setup_codex_home(tmp_path / "codex_home")
+    prompts_file = tmp_path / "b23_prompts.txt"
+    fake_cli = _write_fake_codex(
+        tmp_path / "codex_b23",
+        f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+prompt = sys.stdin.read()
+Path({str(prompts_file)!r}).write_text(prompt, encoding="utf-8")
+assert "Paper Missing Abstract" not in prompt
+assert "Paper With Abstract" in prompt
+assert "ITEM 0" in prompt and "ITEM 1" not in prompt
+Path(out_path).write_text({repr(_make_item_block(0))}, encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    rep = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"])
+    assert rep.status == "completed"
+    assert rep.jobs_failed == 1
+    assert rep.jobs_succeeded == 1
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j_bad = c.execute(
+            "SELECT status, error_class FROM analysis_jobs WHERE arxiv_id='2612.94001'"
+        ).fetchone()
+        assert (j_bad["status"], j_bad["error_class"]) == ("FAILED", "invalid_input")
+        assert c.execute("SELECT COUNT(*) FROM llm_attempts WHERE arxiv_id='2612.94001'").fetchone()[0] == 0
+
+        j_ok = c.execute("SELECT status FROM analysis_jobs WHERE arxiv_id='2612.94002'").fetchone()
+        assert j_ok["status"] == "SUCCEEDED"
+        att_ok = c.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE arxiv_id='2612.94002'").fetchone()
+        assert att_ok["outcome"] == "success" and att_ok["consumed_at"] is not None
+    finally:
+        c.close()
+
+    # All-invalid batch makes 0 CLI launches and leaves 0 llm_attempts
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        prof = get_analysis_profile(isolated_env["focus_file"])
+        _seed_paper_row(c, "2612.94003", title="No Abs", summary="", profile=prof, created_at=2000)
+    finally:
+        c.close()
+    prompts_file.unlink()
+    rep_all_bad = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"])
+    assert rep_all_bad.jobs_failed == 1
+    assert not prompts_file.exists()
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT COUNT(*) FROM llm_attempts WHERE arxiv_id='2612.94003'").fetchone()[0] == 0
+    finally:
+        c.close()
+
+
+def test_task10_max_papers_batch_split_cooldown_and_crash_recovery(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """task10: MAX_PAPERS_PER_TRIGGER (7->5+2), 5->2+3 split to depth 3, inter-batch cooldown, and missing outcome IS NULL recovery."""
+    from consumer.queue import ClaimedJob, recover_expired_leases
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    prof = get_analysis_profile(isolated_env["focus_file"])
+
+    # 1. MAX_PAPERS_PER_TRIGGER=7 (5+2) + recursive split 5 -> 2+3 -> (2 succeeds, 3 splits 1+2)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        for i in range(9):
+            _seed_paper_row(c, f"2612.9500{i}", profile=prof, created_at=1000 + i)
+    finally:
+        c.close()
+
+    call_batches: list[list[str]] = []
+
+    def _split_runner(jobs: Sequence[ClaimedJob], _hb) -> list[JobSuccessOutput]:
+        aids = [j.arxiv_id for j in jobs]
+        call_batches.append(aids)
+        if len(jobs) == 5 and aids[0] == "2612.95000":
+            raise CodexError("too many tokens", error_class="batch_context_limit", account_level=False)
+        if len(jobs) == 3:
+            raise CodexError("output limit", error_class="batch_output_limit", account_level=False)
+        if len(jobs) == 1 and aids[0] == "2612.95002":
+            raise CodexError("single item output limit", error_class="batch_output_limit", account_level=False)
+        return [
+            JobSuccessOutput(
+                job_id=j.job_id,
+                input_hash=f"ih_{j.arxiv_id}",
+                prompt_version="structured-en-v2",
+                decision="INCLUDE",
+                relevance=8,
+                payload_json='{"tldr":"ok"}',
+            )
+            for j in jobs
+        ]
+
+    cfg_7 = load_consumer_config(
+        focus_path=isolated_env["focus_file"],
+        llm_batch_size=5,
+        max_papers_per_trigger=7,
+    )
+    rep_7 = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg_7, runner=_split_runner)
+    assert rep_7.claimed == 7
+    assert rep_7.jobs_succeeded == 6
+    assert rep_7.jobs_failed == 1  # 2612.95002 became paper_output_limit FAILED
+    # Calls: 5 -> split (2, 3) -> 3 split (1, 2) -> next claim (2) = 7 unique papers!
+    assert call_batches == [
+        ["2612.95000", "2612.95001", "2612.95002", "2612.95003", "2612.95004"],
+        ["2612.95000", "2612.95001"],
+        ["2612.95002", "2612.95003", "2612.95004"],
+        ["2612.95002"],
+        ["2612.95003", "2612.95004"],
+        ["2612.95005", "2612.95006"],
+    ]
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        # 2612.95002 failed with paper_output_limit; 95007 & 95008 remained PENDING due to cap=7
+        assert c.execute("SELECT status, error_class FROM analysis_jobs WHERE arxiv_id='2612.95002'").fetchone()[:] == ("FAILED", "paper_output_limit")
+        assert c.execute("SELECT status FROM analysis_jobs WHERE arxiv_id='2612.95007'").fetchone()[0] == "PENDING"
+        # B0 split attempts closed as terminal batch_context_limit; winning B1 attempt closed as success
+        outcomes_0 = [
+            r[0] for r in c.execute("SELECT outcome FROM llm_attempts WHERE arxiv_id='2612.95000' ORDER BY attempt_id").fetchall()
+        ]
+        assert outcomes_0 == ["batch_context_limit", "success"]
+        # Unique batch_ids per actual call
+        batch_ids_2 = [
+            r[0] for r in c.execute("SELECT batch_id FROM llm_attempts WHERE arxiv_id='2612.95003' ORDER BY attempt_id").fetchall()
+        ]
+        assert len(batch_ids_2) == 3 and len(set(batch_ids_2)) == 3
+    finally:
+        c.close()
+
+    # 2. Depth-3 cap conversion (8 -> 4 -> 2 -> 1 at depth 3 -> paper_context_limit FAILED)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("DELETE FROM llm_attempts")
+            c.execute("DELETE FROM analysis_results")
+            c.execute("DELETE FROM analysis_jobs")
+            c.execute("DELETE FROM paper_versions")
+            c.execute("DELETE FROM papers")
+        for i in range(8):
+            _seed_paper_row(c, f"2612.9600{i}", profile=prof, created_at=2000 + i)
+    finally:
+        c.close()
+
+    cfg_10 = load_consumer_config(focus_path=isolated_env["focus_file"], llm_batch_size=8, max_papers_per_trigger=10)
+    rep_depth = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg_10,
+        runner=lambda _j, _hb: (_ for _ in ()).throw(
+            CodexError("still too big", error_class="batch_context_limit", account_level=False)
+        ),
+    )
+    assert rep_depth.jobs_failed == 8
+
+    # 3. B1 succeeds, interleaved API writes rate_limit_until before B2 enters ConsumerAccountSession -> B1 SUCCEEDED, B2 released with 0 attempts!
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("DELETE FROM llm_attempts")
+            c.execute("DELETE FROM analysis_jobs")
+            c.execute("DELETE FROM paper_versions")
+            c.execute("DELETE FROM papers")
+        for i in range(5):
+            _seed_paper_row(c, f"2612.9700{i}", profile=prof, created_at=3000 + i)
+    finally:
+        c.close()
+
+    interleave_calls: list[list[str]] = []
+
+    def _b1_ok_then_api_cooldown(jobs: Sequence[ClaimedJob], _hb) -> list[JobSuccessOutput]:
+        aids = [j.arxiv_id for j in jobs]
+        interleave_calls.append(aids)
+        if len(jobs) == 5:
+            raise CodexError("split me", error_class="batch_context_limit", account_level=False)
+        assert len(jobs) == 2
+        # Simulate API Review acquiring codex-account.lock after B1 finishes and writing rate_limit_until
+        c_api = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            with write_tx(c_api):
+                c_api.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+                c_api.execute(
+                    "UPDATE consumer_state SET rate_limit_until=?, next_run_at=? WHERE id=1",
+                    (int(time.time() * 1000) + 600_000, int(time.time() * 1000) + 600_000),
+                )
+        finally:
+            c_api.close()
+        return [
+            JobSuccessOutput(
+                job_id=j.job_id,
+                input_hash=f"ih_{j.arxiv_id}",
+                prompt_version="structured-en-v2",
+                decision="INCLUDE",
+                relevance=9,
+                payload_json='{"tldr":"b1_ok"}',
+            )
+            for j in jobs
+        ]
+
+    cfg_5 = load_consumer_config(focus_path=isolated_env["focus_file"], llm_batch_size=5, max_papers_per_trigger=30)
+    rep_inter = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg_5, runner=_b1_ok_then_api_cooldown)
+    assert rep_inter.status == "paused_rate_limit"
+    assert rep_inter.jobs_succeeded == 2
+    assert interleave_calls == [
+        ["2612.97000", "2612.97001", "2612.97002", "2612.97003", "2612.97004"],
+        ["2612.97000", "2612.97001"],
+    ]  # B2 NEVER entered runner!
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        for i in (0, 1):
+            assert c.execute("SELECT status FROM analysis_jobs WHERE arxiv_id=?", (f"2612.9700{i}",)).fetchone()[0] == "SUCCEEDED"
+        for i in (2, 3, 4):
+            r = c.execute(
+                "SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (f"2612.9700{i}",)
+            ).fetchone()
+            assert (r["status"], r["attempt_count"]) == ("RETRY_WAIT", 0)
+    finally:
+        c.close()
+
+    # 4. B1 succeeds, B2 hits quota -> B1 stays SUCCEEDED, B2 rolls back without consuming attempt;
+    #    plus missing outcome IS NULL recovery releases unstarted siblings with 0 attempts consumed!
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        now_ms = int(time.time() * 1000)
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET rate_limit_until=?, quota_resume_at=NULL WHERE id=1", (now_ms + 600_000,))
+            # Unstarted sibling 2612.97002 (at attempt_count=3, max_attempts=3, NO outcome IS NULL row!)
+            c.execute(
+                "UPDATE analysis_jobs SET status='PROCESSING', attempt_count=3, max_attempts=3, worker_id='w_sigkill', lease_token=7, lease_until=? "
+                "WHERE arxiv_id='2612.97002'",
+                (now_ms - 10,),
+            )
+            # Active crashed job 2612.97003 (at attempt_count=3, max_attempts=3, WITH outcome IS NULL row!)
+            c.execute(
+                "UPDATE analysis_jobs SET status='PROCESSING', attempt_count=3, max_attempts=3, worker_id='w_sigkill', lease_token=8, lease_until=? "
+                "WHERE arxiv_id='2612.97003'",
+                (now_ms - 10,),
+            )
+            j3_id = c.execute("SELECT job_id FROM analysis_jobs WHERE arxiv_id='2612.97003'").fetchone()[0]
+            c.execute(
+                """INSERT INTO llm_attempts (
+                    batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                    run_id, worker_id, lease_token, started_at
+                ) VALUES ('b_crash', 'consumer', ?, '2612.97003', 1, ?, 'r_sig', 'w_sigkill', 8, 900)""",
+                (j3_id, prof),
+            )
+        recover_expired_leases(c, current_profile=prof, now_ms=now_ms)
+        r_unstarted = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.97002'").fetchone()
+        assert (r_unstarted["status"], r_unstarted["attempt_count"]) == ("RETRY_WAIT", 2)  # NOT FAILED!
+        r_crashed = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.97003'").fetchone()
+        assert (r_crashed["status"], r_crashed["attempt_count"]) == ("FAILED", 3)
+
+        # 5. B1 succeeds and B2 hits quota_exhausted -> B1 stays SUCCEEDED with B1 attempt_id, B2 rolls back DEFERRED_QUOTA (0 attempts)
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET rate_limit_until=NULL, quota_resume_at=NULL, next_run_at=NULL WHERE id=1")
+            c.execute("DELETE FROM llm_attempts")
+            c.execute("DELETE FROM analysis_results")
+            c.execute("DELETE FROM analysis_jobs")
+            c.execute("DELETE FROM paper_versions")
+            c.execute("DELETE FROM papers")
+        for i in range(5):
+            _seed_paper_row(c, f"2612.9800{i}", profile=prof, created_at=4000 + i)
+    finally:
+        c.close()
+
+    def _b1_ok_b2_quota(jobs: Sequence[ClaimedJob], _hb) -> list[JobSuccessOutput]:
+        if len(jobs) == 5:
+            raise CodexError("split 5->2+3", error_class="batch_context_limit", account_level=False)
+        if len(jobs) == 2:
+            return [
+                JobSuccessOutput(
+                    job_id=j.job_id,
+                    input_hash=f"ih_{j.arxiv_id}",
+                    prompt_version="structured-en-v2",
+                    decision="INCLUDE",
+                    relevance=9,
+                    payload_json='{"tldr":"b1_ok"}',
+                )
+                for j in jobs
+            ]
+        raise CodexError("quota exhausted", error_class="quota_exhausted", account_level=True)
+
+    rep_qsplit = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg_5, runner=_b1_ok_b2_quota)
+    assert rep_qsplit.status == "account_error_quota_exhausted"
+    assert rep_qsplit.jobs_succeeded == 2
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        for i in (0, 1):
+            assert c.execute("SELECT status FROM analysis_jobs WHERE arxiv_id=?", (f"2612.9800{i}",)).fetchone()[0] == "SUCCEEDED"
+        for i in (2, 3, 4):
+            r = c.execute(
+                "SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (f"2612.9800{i}",)
+            ).fetchone()
+            assert (r["status"], r["attempt_count"]) == ("DEFERRED_QUOTA", 0)
+
+        # 6. MAX_PAPERS_PER_TRIGGER=10 and 30 caps
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET rate_limit_until=NULL, quota_resume_at=NULL, next_run_at=NULL WHERE id=1")
+            c.execute("DELETE FROM llm_attempts")
+            c.execute("DELETE FROM analysis_results")
+            c.execute("DELETE FROM analysis_jobs")
+            c.execute("DELETE FROM paper_versions")
+            c.execute("DELETE FROM papers")
+        for i in range(35):
+            _seed_paper_row(c, f"2612.{99000 + i:05d}", profile=prof, created_at=5000 + i)
+    finally:
+        c.close()
+
+    def _ok_runner(jobs: Sequence[ClaimedJob], _hb) -> list[JobSuccessOutput]:
+        return [
+            JobSuccessOutput(
+                job_id=j.job_id,
+                input_hash=f"ih_{j.arxiv_id}",
+                prompt_version="structured-en-v2",
+                decision="INCLUDE",
+                relevance=8,
+                payload_json='{"tldr":"ok"}',
+            )
+            for j in jobs
+        ]
+
+    cfg_cap10 = load_consumer_config(focus_path=isolated_env["focus_file"], llm_batch_size=5, max_papers_per_trigger=10)
+    assert run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg_cap10, runner=_ok_runner).claimed == 10
+    # Remaining 25 < 30, so cap 30 claims all 25; test explicit 30 on 32 papers
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("DELETE FROM llm_attempts")
+            c.execute("DELETE FROM analysis_results")
+            c.execute("DELETE FROM analysis_jobs")
+            c.execute("DELETE FROM paper_versions")
+            c.execute("DELETE FROM papers")
+        for i in range(32):
+            _seed_paper_row(c, f"2612.{99100 + i:05d}", profile=prof, created_at=6000 + i)
+    finally:
+        c.close()
+    cfg_cap30 = load_consumer_config(focus_path=isolated_env["focus_file"], llm_batch_size=5, max_papers_per_trigger=30)
+    assert run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg_cap30, runner=_ok_runner).claimed == 30
+
+    # 7. Real SIGKILL before B2's inter-batch cooldown release commits -> next startup recovers B2 with 0 attempts consumed!
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("DELETE FROM llm_attempts")
+            c.execute("DELETE FROM analysis_results")
+            c.execute("DELETE FROM analysis_jobs")
+            c.execute("DELETE FROM paper_versions")
+            c.execute("DELETE FROM papers")
+        for i in range(5):
+            _seed_paper_row(c, f"2612.9950{i}", profile=prof, created_at=7000 + i)
+    finally:
+        c.close()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    sigkill_script = tmp_path / "b2_sigkill_probe.py"
+    sigkill_script.write_text(
+        (
+            "import os, signal, sys, time\n"
+            f"sys.path.insert(0, {str(repo_root)!r})\n"
+            "import consumer.queue as cq\n"
+            "import consumer.consumer as cc\n"
+            "from ai.llm import CodexError\n"
+            "from consumer.config import load_consumer_config\n"
+            "from consumer.consumer import JobSuccessOutput, run_consumer_once\n"
+            "from storage.db import conn, write_tx\n"
+            "def _kill_on_release(*a, **kw):\n"
+            "    os.kill(os.getpid(), signal.SIGKILL)\n"
+            "cc.release_unstarted_sibling_jobs = _kill_on_release\n"
+            "cq.release_unstarted_sibling_jobs = _kill_on_release\n"
+            "def _runner(jobs, _hb):\n"
+            "    if len(jobs) == 5:\n"
+            "        raise CodexError('split', error_class='batch_context_limit', account_level=False)\n"
+            "    c_api = conn(db_path=sys.argv[1], store_dir=sys.argv[2])\n"
+            "    with write_tx(c_api):\n"
+            "        c_api.execute('INSERT OR IGNORE INTO consumer_state (id) VALUES (1)')\n"
+            "        c_api.execute('UPDATE consumer_state SET rate_limit_until=? WHERE id=1', (int(time.time()*1000) + 600_000,))\n"
+            "    c_api.close()\n"
+            "    return [JobSuccessOutput(job_id=j.job_id, input_hash=f'ih_{j.arxiv_id}', prompt_version='structured-en-v2', decision='INCLUDE', relevance=8, payload_json='{\"tldr\":\"ok\"}') for j in jobs]\n"
+            "cfg = load_consumer_config(focus_path=sys.argv[3], llm_batch_size=5, job_lease_seconds=4, lease_heartbeat_seconds=1, heartbeat_safety_margin_seconds=2)\n"
+            "run_consumer_once(db_path=sys.argv[1], store_dir=sys.argv[2], config=cfg, runner=_runner)\n"
+        ),
+        encoding="utf-8",
+    )
+    p_kill = subprocess.run(
+        [sys.executable, str(sigkill_script), str(db_path), str(store_dir), str(isolated_env["focus_file"])],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert p_kill.returncode == -9  # SIGKILLed right before release commit!
+
+    # Wait briefly past the 4s lease, then run next Consumer startup recovery
+    time.sleep(4.2)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        # B1 already committed SUCCEEDED; B2 stayed PROCESSING with 0 open outcome IS NULL rows
+        assert c.execute("SELECT COUNT(*) FROM analysis_jobs WHERE status='SUCCEEDED'").fetchone()[0] == 2
+        assert c.execute("SELECT COUNT(*) FROM analysis_jobs WHERE status='PROCESSING'").fetchone()[0] == 3
+    finally:
+        c.close()
+
+    rep_rec = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg_5, runner=_ok_runner)
+    assert rep_rec.status == "paused_rate_limit"
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        for i in (2, 3, 4):
+            r = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (f"2612.9950{i}",)).fetchone()
+            assert (r["status"], r["attempt_count"]) == ("RETRY_WAIT", 0)
+    finally:
+        c.close()
