@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.parse
@@ -13,7 +14,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from storage.schema import parse_arxiv_id_version
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from storage.schema import parse_arxiv_id_version  # noqa: E402
 
 MIN_DELAY_SECONDS = 3.5
 ATOM_NS = {"a": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
@@ -102,7 +107,12 @@ def observe_ids(
         entries = _parse_atom_entries(raw_xml)
 
         stamp = now_dt.strftime("%Y%m%dT%H%M%SZ")
-        stem = f"obs-{stamp}-b{batch_idx // max(1, batch_size)}"
+        base_stem = f"obs-{stamp}-b{batch_idx // max(1, batch_size)}"
+        stem = base_stem
+        seq = 1
+        while (out_dir / f"{stem}.json").exists() or (out_dir / f"{stem}.atom.xml").exists():
+            stem = f"{base_stem}-{seq}"
+            seq += 1
         xml_path = out_dir / f"{stem}.atom.xml"
         json_path = out_dir / f"{stem}.json"
         xml_path.write_bytes(raw_xml)

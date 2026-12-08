@@ -654,6 +654,13 @@ def run_codex_exec(
             stdout_text, _stderr_text = proc.communicate(input=prompt, timeout=eff_timeout)
         except subprocess.TimeoutExpired as exc:
             terminate_process_group(proc, pgid=pgid)
+            if heartbeat is not None and heartbeat.heartbeat_lost:
+                raise CodexError(
+                    f"Lease lost during Codex execution: {heartbeat.lost_reason}",
+                    error_class="heartbeat_lost",
+                    account_level=False,
+                    pre_send=False,
+                ) from exc
             raise CodexError(
                 f"Codex CLI timed out after {eff_timeout}s",
                 error_class="timeout",
@@ -713,6 +720,12 @@ def run_codex_exec(
                     proc.wait(timeout=1.0)
                 except Exception:
                     pass
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
         try:
             os.unlink(out_path)
         except OSError:
