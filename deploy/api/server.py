@@ -47,8 +47,7 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 # 必须排在 REPO 定义之后 —— 它要用 REPO 拼 sys.path。
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
-sys.path.insert(0, os.path.join(REPO, "ai"))
-import llm          # noqa: E402
+from ai import llm_legacy as llm  # noqa: E402
 from deploy.api import store  # noqa: E402
 
 DATA_DIR    = os.environ.get("REVIEW_DATA_DIR", os.path.join(REPO, "data"))

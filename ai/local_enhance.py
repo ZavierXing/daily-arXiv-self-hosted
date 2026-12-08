@@ -25,7 +25,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import llm
+import llm_legacy as llm
 
 # --------------------------------------------------------------------------- #
 # 配置 (全部可用环境变量覆盖) / Config (override via env)
