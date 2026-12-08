@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import os
+import re
 import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from typing import Callable, Sequence
 
 from storage.db import write_tx
+
+DEFAULT_QUOTA_COOLDOWN_SECONDS = 18600  # 5h10m
+DEFAULT_QUOTA_CONFIRM_RETRY_SECONDS = 60
+DEFAULT_RATE_LIMIT_MIN_BACKOFF_SECONDS = 900
+DEFAULT_RATE_LIMIT_MAX_BACKOFF_SECONDS = 21600
+DEFAULT_SHORT_ACCOUNT_BACKOFF_SECONDS = 60
+_DURATION_TOKEN_RE = re.compile(r"(\d+)\s*([hms]?)", re.IGNORECASE)
 
 ACCOUNT_RECOVERY_OUTCOMES = (
     "quota_exhausted",
@@ -80,6 +90,85 @@ class StartupState:
     released_deferred: int
 
 
+def _parse_duration_seconds(raw: str | None, default_seconds: int) -> int:
+    if raw is None or not raw.strip():
+        return default_seconds
+    txt = raw.strip()
+    if txt.isdigit():
+        return max(1, int(txt))
+    total = 0
+    pos = 0
+    for m in _DURATION_TOKEN_RE.finditer(txt):
+        if m.start() != pos or not m.group(0):
+            return default_seconds
+        pos = m.end()
+        val = int(m.group(1))
+        unit = m.group(2).lower()
+        if unit == "h":
+            total += val * 3600
+        elif unit == "m":
+            total += val * 60
+        else:
+            total += val
+    return max(1, total) if pos == len(txt) and total > 0 else default_seconds
+
+
+def parse_retry_after_ms(raw: str | None, *, now_ms: int) -> int | None:
+    """Parse untruncated Retry-After seconds or HTTP-date into absolute epoch ms."""
+    if raw is None:
+        return None
+    txt = str(raw).strip()
+    if not txt:
+        return None
+    if re.fullmatch(r"\d+", txt):
+        return int(now_ms) + int(txt) * 1000
+    try:
+        dt = parsedate_to_datetime(txt)
+    except (TypeError, ValueError):
+        return None
+    if dt is None:
+        return None
+    target_ms = int(dt.timestamp() * 1000)
+    return max(int(now_ms), target_ms)
+
+
+def compute_account_error_retry_at(
+    error_class: str,
+    *,
+    retry_after_raw: str | None = None,
+    attempt_count: int = 1,
+    now_ms: int,
+) -> int:
+    """Compute account/job retry_at epoch ms according to plan §4.3."""
+    if error_class == "quota_exhausted":
+        cooldown_s = _parse_duration_seconds(
+            os.environ.get("QUOTA_COOLDOWN"), DEFAULT_QUOTA_COOLDOWN_SECONDS
+        )
+        return int(now_ms) + cooldown_s * 1000
+    if error_class == "suspected_quota":
+        confirm_s = _parse_duration_seconds(
+            os.environ.get("QUOTA_CONFIRM_RETRY_DELAY"), DEFAULT_QUOTA_CONFIRM_RETRY_SECONDS
+        )
+        return int(now_ms) + confirm_s * 1000
+    if error_class == "rate_limited":
+        parsed = parse_retry_after_ms(retry_after_raw, now_ms=now_ms)
+        if parsed is not None:
+            return parsed
+        min_s = _parse_duration_seconds(
+            os.environ.get("RATE_LIMIT_MIN_BACKOFF_SECONDS"),
+            DEFAULT_RATE_LIMIT_MIN_BACKOFF_SECONDS,
+        )
+        max_s = _parse_duration_seconds(
+            os.environ.get("RATE_LIMIT_MAX_BACKOFF_SECONDS"),
+            DEFAULT_RATE_LIMIT_MAX_BACKOFF_SECONDS,
+        )
+        eff_att = max(1, int(attempt_count))
+        raw_backoff_s = 60 * (2 ** (eff_att - 1))
+        clamped_s = max(min_s, min(max_s, raw_backoff_s))
+        return int(now_ms) + clamped_s * 1000
+    return int(now_ms) + DEFAULT_SHORT_ACCOUNT_BACKOFF_SECONDS * 1000
+
+
 def compute_schedule_after_outcome(
     *,
     outcome: str,
@@ -105,6 +194,180 @@ def compute_schedule_after_outcome(
     if outcome == "auth":
         return max(base_val, target)
     return target
+
+
+def _job_rollback_target(outcome: str, retry_at: int) -> tuple[str, int | None]:
+    if outcome in ("quota_exhausted", "suspected_quota"):
+        return "DEFERRED_QUOTA", int(retry_at)
+    if outcome == "auth":
+        return "PENDING", None
+    return "RETRY_WAIT", int(retry_at)
+
+
+def _apply_consumer_state_outcome_in_tx(
+    c: sqlite3.Connection,
+    *,
+    outcome: str,
+    retry_at: int,
+    outcome_at: int,
+    now_ms: int,
+    schedule_source: str,
+) -> int:
+    """Apply outcome cooldown and computed next_run_at onto consumer_state inside an active write tx."""
+    c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+    state = c.execute(
+        "SELECT next_run_at, quota_exhausted_at, quota_resume_at, rate_limit_until "
+        "FROM consumer_state WHERE id = 1"
+    ).fetchone()
+    baseline = state["next_run_at"] if state is not None else None
+    cur_q_ex = state["quota_exhausted_at"] if state is not None else None
+    cur_q_res = state["quota_resume_at"] if state is not None else None
+    cur_rate = state["rate_limit_until"] if state is not None else None
+
+    if outcome in ("quota_exhausted", "suspected_quota"):
+        cur_q_ex = int(outcome_at)
+        cur_q_res = int(retry_at)
+    elif outcome == "rate_limited":
+        cur_rate = int(retry_at)
+
+    computed_next = compute_schedule_after_outcome(
+        outcome=outcome,
+        baseline=baseline,
+        retry_at=retry_at,
+        now_ms=now_ms,
+    )
+    c.execute(
+        """UPDATE consumer_state
+           SET quota_exhausted_at = ?,
+               quota_resume_at = ?,
+               rate_limit_until = ?,
+               next_run_at = ?,
+               external_schedule_seq = external_schedule_seq + 1,
+               schedule_source = ?,
+               updated_at = ?
+           WHERE id = 1""",
+        (cur_q_ex, cur_q_res, cur_rate, computed_next, schedule_source, now_ms),
+    )
+    return computed_next
+
+
+def _rollback_fenced_job_in_tx(
+    c: sqlite3.Connection,
+    *,
+    job_id: int,
+    worker_id: str | None,
+    lease_token: int | None,
+    outcome: str,
+    error_class: str,
+    last_error: str | None,
+    retry_at: int,
+) -> int:
+    new_status, new_next_retry = _job_rollback_target(outcome, retry_at)
+    cur = c.execute(
+        """UPDATE analysis_jobs
+           SET status = ?,
+               attempt_count = MAX(attempt_count - 1, 0),
+               last_error = COALESCE(?, last_error, ?),
+               error_class = ?,
+               lease_until = NULL,
+               worker_id = NULL,
+               next_retry_at = ?
+           WHERE job_id = ?
+             AND status = 'PROCESSING'
+             AND worker_id IS ?
+             AND lease_token IS ?""",
+        (
+            new_status,
+            last_error,
+            error_class,
+            error_class,
+            new_next_retry,
+            int(job_id),
+            worker_id,
+            lease_token,
+        ),
+    )
+    return int(cur.rowcount or 0)
+
+
+def persist_attempt_outcome(
+    c: sqlite3.Connection,
+    attempt_ids: Sequence[int],
+    *,
+    error_class: str,
+    retry_at: int,
+    now_ms: int,
+) -> int:
+    """Commit known account/service error outcome on open llm_attempts before finalize_account_error()."""
+    if not attempt_ids:
+        return 0
+    if error_class not in ACCOUNT_RECOVERY_OUTCOMES:
+        raise ValueError(f"Unsupported account outcome {error_class!r}")
+    updated = 0
+    with write_tx(c):
+        for att_id in attempt_ids:
+            cur = c.execute(
+                """UPDATE llm_attempts
+                   SET outcome = ?,
+                       error_class = ?,
+                       retry_at = ?,
+                       finished_at = ?,
+                       outcome_at = ?
+                   WHERE attempt_id = ?
+                     AND consumed_at IS NULL""",
+                (
+                    error_class,
+                    error_class,
+                    int(retry_at),
+                    int(now_ms),
+                    int(now_ms),
+                    int(att_id),
+                ),
+            )
+            updated += int(cur.rowcount or 0)
+    return updated
+
+
+def finalize_account_error(
+    c: sqlite3.Connection,
+    *,
+    error_class: str,
+    last_error: str,
+    jobs: Sequence[ClaimedJob],
+    attempt_ids: Sequence[int],
+    retry_at: int,
+    now_ms: int,
+    schedule_source: str = "consumer",
+) -> int:
+    """Atomically roll back fenced jobs, update consumer_state cooldowns, and consume attempts."""
+    if error_class not in ACCOUNT_RECOVERY_OUTCOMES:
+        raise ValueError(f"Unsupported account outcome {error_class!r}")
+    with write_tx(c):
+        for j in jobs:
+            _rollback_fenced_job_in_tx(
+                c,
+                job_id=j.job_id,
+                worker_id=j.worker_id,
+                lease_token=j.lease_token,
+                outcome=error_class,
+                error_class=error_class,
+                last_error=last_error,
+                retry_at=retry_at,
+            )
+        computed_next = _apply_consumer_state_outcome_in_tx(
+            c,
+            outcome=error_class,
+            retry_at=retry_at,
+            outcome_at=now_ms,
+            now_ms=now_ms,
+            schedule_source=schedule_source,
+        )
+        for att_id in attempt_ids:
+            c.execute(
+                "UPDATE llm_attempts SET consumed_at = ? WHERE attempt_id = ? AND consumed_at IS NULL",
+                (int(now_ms), int(att_id)),
+            )
+    return computed_next
 
 
 def recover_pending_account_outcomes(
@@ -137,16 +400,6 @@ def recover_pending_account_outcomes(
         rows = c.execute(sql, tuple(params)).fetchall()
         if not rows:
             return 0
-        c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
-        state = c.execute(
-            "SELECT last_run_finished_at, next_run_at, quota_exhausted_at, quota_resume_at, rate_limit_until "
-            "FROM consumer_state WHERE id = 1"
-        ).fetchone()
-        baseline = state["next_run_at"] if state is not None else None
-        cur_q_ex = state["quota_exhausted_at"] if state is not None else None
-        cur_q_res = state["quota_resume_at"] if state is not None else None
-        cur_rate = state["rate_limit_until"] if state is not None else None
-
         for row in rows:
             outcome = str(row["outcome"])
             err_cls = str(row["error_class"] or outcome)
@@ -154,65 +407,24 @@ def recover_pending_account_outcomes(
             outcome_at = int(row["outcome_at"]) if row["outcome_at"] is not None else now_ms
 
             if row["source"] == "consumer" and row["job_id"] is not None:
-                if outcome in ("quota_exhausted", "suspected_quota"):
-                    new_status = "DEFERRED_QUOTA"
-                    new_next_retry: int | None = retry_at
-                elif outcome == "auth":
-                    new_status = "PENDING"
-                    new_next_retry = None
-                else:
-                    new_status = "RETRY_WAIT"
-                    new_next_retry = retry_at
-
-                c.execute(
-                    """UPDATE analysis_jobs
-                       SET status = ?,
-                           attempt_count = MAX(attempt_count - 1, 0),
-                           last_error = COALESCE(last_error, ?),
-                           error_class = ?,
-                           lease_until = NULL,
-                           worker_id = NULL,
-                           next_retry_at = ?
-                       WHERE job_id = ?
-                         AND status = 'PROCESSING'
-                         AND worker_id IS ?
-                         AND lease_token IS ?""",
-                    (
-                        new_status,
-                        err_cls,
-                        err_cls,
-                        new_next_retry,
-                        int(row["job_id"]),
-                        row["worker_id"],
-                        row["lease_token"],
-                    ),
+                _rollback_fenced_job_in_tx(
+                    c,
+                    job_id=int(row["job_id"]),
+                    worker_id=row["worker_id"],
+                    lease_token=row["lease_token"],
+                    outcome=outcome,
+                    error_class=err_cls,
+                    last_error=None,
+                    retry_at=retry_at,
                 )
 
-            if outcome in ("quota_exhausted", "suspected_quota"):
-                cur_q_ex = outcome_at
-                cur_q_res = retry_at
-            elif outcome == "rate_limited":
-                cur_rate = retry_at
-
-            computed_next = compute_schedule_after_outcome(
+            _apply_consumer_state_outcome_in_tx(
+                c,
                 outcome=outcome,
-                baseline=baseline,
                 retry_at=retry_at,
+                outcome_at=outcome_at,
                 now_ms=now_ms,
-            )
-            baseline = computed_next
-
-            c.execute(
-                """UPDATE consumer_state
-                   SET quota_exhausted_at = ?,
-                       quota_resume_at = ?,
-                       rate_limit_until = ?,
-                       next_run_at = ?,
-                       external_schedule_seq = external_schedule_seq + 1,
-                       schedule_source = 'account_recovery',
-                       updated_at = ?
-                   WHERE id = 1""",
-                (cur_q_ex, cur_q_res, cur_rate, computed_next, now_ms),
+                schedule_source="account_recovery",
             )
             cur_upd = c.execute(
                 "UPDATE llm_attempts SET consumed_at = ? WHERE attempt_id = ? AND consumed_at IS NULL",

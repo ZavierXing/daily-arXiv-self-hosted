@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
@@ -17,9 +18,8 @@ from typing import TYPE_CHECKING, Any, Sequence
 from consumer.heartbeat import spawn_session_process, terminate_process_group
 from storage.config import (
     ConfigError,
-    compute_research_focus_hash,
-    get_analysis_profile,
-    load_normalized_research_focus,
+    ProfileSnapshot,
+    capture_profile_snapshot,
 )
 from storage.schema import dumps_json_strict
 
@@ -29,6 +29,10 @@ if TYPE_CHECKING:
 DEFAULT_CODEX_MODEL = "gpt-6-luna"
 DEFAULT_CODEX_REASONING_EFFORT = "max"
 DEFAULT_LLM_CALL_TIMEOUT = 1800
+MAX_LLM_CALL_TIMEOUT = 1800
+DEFAULT_CODEX_PROVIDER_ID = "openai_no_retry"
+FORBIDDEN_BUILTIN_PROVIDERS = frozenset({"openai", "oss", "azure"})
+_PROVIDER_ID_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
 
 REQUIRED_PAYLOAD_MARKERS: tuple[str, ...] = (
     "TLDR",
@@ -96,6 +100,9 @@ class CodexConfig:
     model: str
     reasoning_effort: str
     timeout_seconds: int
+    provider_id: str = DEFAULT_CODEX_PROVIDER_ID
+    requires_openai_auth: bool = True
+    env_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -138,8 +145,72 @@ class ParsedPaperAnalysis:
         return dumps_json_strict(self.to_payload_dict())
 
 
+def _validate_codex_home_provider(
+    codex_home: Path, *, provider_id: str, expected_model: str, expected_effort: str
+) -> tuple[bool, str | None]:
+    """Validate custom zero-retry OpenAI provider profile inside CODEX_HOME/config.toml."""
+    cfg_path = codex_home / "config.toml"
+    if not cfg_path.is_file():
+        raise CodexConfigError(
+            f"CODEX_HOME missing config.toml for custom zero-retry provider {provider_id!r}: {cfg_path}"
+        )
+    try:
+        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise CodexConfigError(f"Invalid TOML in {cfg_path}: {exc}") from exc
+
+    top_model = data.get("model")
+    if top_model is not None and str(top_model).strip() != expected_model:
+        raise CodexConfigError(
+            f"{cfg_path} model={top_model!r} does not match required {expected_model!r}"
+        )
+    top_effort = data.get("model_reasoning_effort")
+    if top_effort is not None and str(top_effort).strip().lower() != expected_effort:
+        raise CodexConfigError(
+            f"{cfg_path} model_reasoning_effort={top_effort!r} does not match required {expected_effort!r}"
+        )
+    top_prov = data.get("model_provider")
+    if top_prov is not None and str(top_prov).strip() != provider_id:
+        raise CodexConfigError(
+            f"{cfg_path} model_provider={top_prov!r} does not match required custom provider {provider_id!r}"
+        )
+
+    providers = data.get("model_providers")
+    if not isinstance(providers, dict) or not isinstance(providers.get(provider_id), dict):
+        raise CodexConfigError(
+            f"{cfg_path} must define [model_providers.{provider_id}] with zero retries"
+        )
+    prov_tbl = providers[provider_id]
+
+    wire_api = str(prov_tbl.get("wire_api") or "").strip().lower()
+    if wire_api != "responses":
+        raise CodexConfigError(
+            f"[model_providers.{provider_id}].wire_api must be 'responses', got {prov_tbl.get('wire_api')!r}"
+        )
+
+    for retry_key in ("request_max_retries", "stream_max_retries"):
+        val = prov_tbl.get(retry_key)
+        if isinstance(val, bool) or val != 0:
+            raise CodexConfigError(
+                f"[model_providers.{provider_id}].{retry_key} must be 0, got {val!r}"
+            )
+
+    req_auth = prov_tbl.get("requires_openai_auth")
+    env_key_raw = prov_tbl.get("env_key")
+    env_key = str(env_key_raw).strip() if isinstance(env_key_raw, str) and env_key_raw.strip() else None
+
+    if req_auth is True and env_key is None:
+        return True, None
+    if env_key is not None and req_auth is not True:
+        return False, env_key
+    raise CodexConfigError(
+        f"[model_providers.{provider_id}] must set requires_openai_auth = true "
+        f"(or env_key for local fixtures), got requires_openai_auth={req_auth!r}, env_key={env_key_raw!r}"
+    )
+
+
 def load_codex_config() -> CodexConfig:
-    """Validate strict Codex-only driver environment configuration."""
+    """Validate strict Codex-only driver environment and custom zero-retry provider profile."""
     prov = os.environ.get("LLM_PROVIDER", "codex").strip().lower()
     if prov != "codex":
         raise CodexConfigError(
@@ -149,21 +220,36 @@ def load_codex_config() -> CodexConfig:
     raw_cli = os.environ.get("CODEX_CLI_PATH", "").strip()
     if not raw_cli:
         raise CodexConfigError("CODEX_CLI_PATH must be explicitly pinned")
-    cli_p = Path(raw_cli)
+    cli_input = Path(raw_cli)
+    if not cli_input.is_absolute():
+        raise CodexConfigError(
+            f"CODEX_CLI_PATH must be an absolute path, got {raw_cli!r}"
+        )
+    cli_p = cli_input.resolve()
     if not cli_p.is_file() or not os.access(cli_p, os.X_OK):
         raise CodexConfigError(
             f"CODEX_CLI_PATH does not point to an executable file: {raw_cli!r}"
         )
 
-    codex_home = os.environ.get("CODEX_HOME", "").strip()
-    if not codex_home or not Path(codex_home).is_dir():
+    raw_home = os.environ.get("CODEX_HOME", "").strip()
+    if not raw_home:
+        raise CodexConfigError("CODEX_HOME must be set to an absolute directory")
+    home_input = Path(raw_home)
+    if not home_input.is_absolute():
         raise CodexConfigError(
-            f"CODEX_HOME must point to an existing directory, got {codex_home!r}"
+            f"CODEX_HOME must be an absolute path, got {raw_home!r}"
+        )
+    home_p = home_input.resolve()
+    if not home_p.is_dir():
+        raise CodexConfigError(
+            f"CODEX_HOME does not point to an existing directory: {raw_home!r}"
         )
 
     model = os.environ.get("CODEX_MODEL", DEFAULT_CODEX_MODEL).strip()
-    if not model:
-        raise CodexConfigError("CODEX_MODEL must be non-empty")
+    if model != DEFAULT_CODEX_MODEL:
+        raise CodexConfigError(
+            f"CODEX_MODEL must be {DEFAULT_CODEX_MODEL!r}, got {model!r}"
+        )
 
     effort = os.environ.get(
         "CODEX_REASONING_EFFORT", DEFAULT_CODEX_REASONING_EFFORT
@@ -183,29 +269,46 @@ def load_codex_config() -> CodexConfig:
             raise CodexConfigError(
                 f"Invalid LLM_CALL_TIMEOUT={raw_timeout!r}"
             ) from exc
-        if timeout_s <= 0:
+        if timeout_s <= 0 or timeout_s > MAX_LLM_CALL_TIMEOUT:
             raise CodexConfigError(
-                f"LLM_CALL_TIMEOUT must be > 0, got {timeout_s}"
+                f"LLM_CALL_TIMEOUT must be in 1..{MAX_LLM_CALL_TIMEOUT}, got {timeout_s}"
             )
+
+    provider_id = os.environ.get("CODEX_MODEL_PROVIDER", DEFAULT_CODEX_PROVIDER_ID).strip()
+    if not provider_id or not _PROVIDER_ID_RE.match(provider_id):
+        raise CodexConfigError(f"Invalid CODEX_MODEL_PROVIDER={provider_id!r}")
+    if provider_id.lower() in FORBIDDEN_BUILTIN_PROVIDERS:
+        raise CodexConfigError(
+            f"CODEX_MODEL_PROVIDER={provider_id!r} is forbidden because built-in providers ignore retry overrides; "
+            f"use custom provider profile e.g. {DEFAULT_CODEX_PROVIDER_ID!r}"
+        )
+
+    requires_openai_auth, env_key = _validate_codex_home_provider(
+        home_p,
+        provider_id=provider_id,
+        expected_model=model,
+        expected_effort=effort,
+    )
 
     return CodexConfig(
         provider="codex",
         cli_path=str(cli_p),
-        codex_home=str(Path(codex_home)),
+        codex_home=str(home_p),
         model=model,
         reasoning_effort=effort,
         timeout_seconds=timeout_s,
+        provider_id=provider_id,
+        requires_openai_auth=requires_openai_auth,
+        env_key=env_key,
     )
 
 
 def validate_startup_profile_and_focus(
     focus_path: str | os.PathLike[str] | None = None,
 ) -> tuple[str, str, str]:
-    """Validate ANALYSIS_PROFILE env override and return (profile, focus_text, focus_hash)."""
-    profile = get_analysis_profile(focus_path)
-    focus_text = load_normalized_research_focus(focus_path)
-    focus_hash = compute_research_focus_hash(focus_path)
-    return profile, focus_text, focus_hash
+    """Capture one normalized focus snapshot and return (profile, focus_text, focus_hash)."""
+    snap: ProfileSnapshot = capture_profile_snapshot(focus_path)
+    return snap.analysis_profile, snap.focus_text, snap.focus_hash
 
 
 def compute_analysis_input_hash(
@@ -429,7 +532,8 @@ def _build_explicit_codex_env(cfg: CodexConfig) -> dict[str, str]:
         val = os.environ.get(key)
         if val is not None:
             env[key] = val
-    # Pass any explicit custom provider env var configured for fixture/local runs if present.
+    if cfg.env_key and cfg.env_key in os.environ:
+        env[cfg.env_key] = os.environ[cfg.env_key]
     extra_env_var = os.environ.get("CODEX_PROVIDER_ENV_KEY", "").strip()
     if extra_env_var and extra_env_var in os.environ:
         env[extra_env_var] = os.environ[extra_env_var]
@@ -603,6 +707,19 @@ def run_codex_exec(
     """Invoke pinned Codex CLI exactly once in its own session with zero internal retries."""
     cfg = config if config is not None else load_codex_config()
     eff_timeout = int(timeout) if timeout is not None else cfg.timeout_seconds
+    if eff_timeout <= 0 or eff_timeout > MAX_LLM_CALL_TIMEOUT:
+        raise CodexConfigError(
+            f"Codex driver timeout must be in 1..{MAX_LLM_CALL_TIMEOUT}s, got {eff_timeout}"
+        )
+    if cfg.requires_openai_auth:
+        auth_file = Path(cfg.codex_home) / "auth.json"
+        if not auth_file.is_file() and not os.environ.get("OPENAI_API_KEY", "").strip():
+            raise CodexError(
+                f"Missing OpenAI credentials in CODEX_HOME={cfg.codex_home} (no auth.json or OPENAI_API_KEY)",
+                error_class="auth",
+                account_level=True,
+                pre_send=True,
+            )
     work_dir = str(cwd) if cwd is not None else str(Path(__file__).resolve().parent.parent)
 
     fd, out_path = tempfile.mkstemp(prefix="codex-out-", suffix=".txt")
@@ -624,10 +741,20 @@ def run_codex_exec(
             cfg.model,
             "-c",
             f'model_reasoning_effort="{cfg.reasoning_effort}"',
-            "-o",
-            out_path,
-            "-",
+            "-c",
+            f'model_provider="{cfg.provider_id}"',
+            "-c",
+            f'model_providers.{cfg.provider_id}.wire_api="responses"',
+            "-c",
+            f"model_providers.{cfg.provider_id}.request_max_retries=0",
+            "-c",
+            f"model_providers.{cfg.provider_id}.stream_max_retries=0",
         ]
+        if cfg.requires_openai_auth:
+            args.extend(
+                ["-c", f"model_providers.{cfg.provider_id}.requires_openai_auth=true"]
+            )
+        args.extend(["-o", out_path, "-"])
         env = _build_explicit_codex_env(cfg)
         try:
             proc, pgid = spawn_session_process(

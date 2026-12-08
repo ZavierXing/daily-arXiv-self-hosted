@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -97,6 +98,17 @@ def resolve_research_focus_path(
     raise ConfigError("No research_focus.txt or RESEARCH_FOCUS_PATH configured")
 
 
+@dataclass(frozen=True)
+class ProfileSnapshot:
+    """Immutable startup snapshot of normalized research focus, prompt version, and profile."""
+
+    analysis_profile: str
+    base_profile: str
+    prompt_version: str
+    focus_text: str
+    focus_hash: str
+
+
 def load_normalized_research_focus(
     focus_path: str | os.PathLike[str] | None = None,
 ) -> str:
@@ -115,15 +127,17 @@ def compute_research_focus_hash(
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:32]
 
 
-def get_analysis_profile(
+def capture_profile_snapshot(
     focus_path: str | os.PathLike[str] | None = None,
-) -> str:
+) -> ProfileSnapshot:
+    """Read research focus once, compute hash/profile, and validate ANALYSIS_PROFILE override."""
     base = os.environ.get("BASE_ANALYSIS_PROFILE", DEFAULT_BASE_ANALYSIS_PROFILE).strip()
     prompt_ver = os.environ.get("PROMPT_VERSION", DEFAULT_PROMPT_VERSION).strip()
     if not base or not prompt_ver:
         raise ConfigError("BASE_ANALYSIS_PROFILE and PROMPT_VERSION must be non-empty")
 
-    focus_hash = compute_research_focus_hash(focus_path)
+    focus_text = load_normalized_research_focus(focus_path)
+    focus_hash = hashlib.sha256(focus_text.encode("utf-8")).hexdigest()[:32]
     computed = f"{base}__p{prompt_ver}__f{focus_hash}"
 
     manual = os.environ.get("ANALYSIS_PROFILE", "").strip()
@@ -131,7 +145,19 @@ def get_analysis_profile(
         raise ConfigError(
             f"ANALYSIS_PROFILE override {manual!r} does not match computed {computed!r}"
         )
-    return computed
+    return ProfileSnapshot(
+        analysis_profile=computed,
+        base_profile=base,
+        prompt_version=prompt_ver,
+        focus_text=focus_text,
+        focus_hash=focus_hash,
+    )
+
+
+def get_analysis_profile(
+    focus_path: str | os.PathLike[str] | None = None,
+) -> str:
+    return capture_profile_snapshot(focus_path).analysis_profile
 
 
 def get_publish_legacy_profiles(raw_value: str | None = None) -> list[str]:

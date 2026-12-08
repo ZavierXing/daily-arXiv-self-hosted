@@ -59,11 +59,48 @@ def _write_fake_codex(path: Path, script_body: str) -> Path:
     return path
 
 
+def _setup_codex_home(
+    codex_home: Path,
+    *,
+    provider_id: str = "openai_no_retry",
+    wire_api: str = "responses",
+    request_max_retries: int = 0,
+    stream_max_retries: int = 0,
+    requires_openai_auth: bool = True,
+    env_key: str | None = None,
+    base_url: str | None = None,
+    write_auth_json: bool = True,
+) -> Path:
+    codex_home.mkdir(parents=True, exist_ok=True)
+    lines = [
+        'model = "gpt-6-luna"',
+        'model_reasoning_effort = "max"',
+        f'model_provider = "{provider_id}"',
+        "",
+        f"[model_providers.{provider_id}]",
+        'name = "OpenAI Zero Retry"',
+        f'wire_api = "{wire_api}"',
+        f"request_max_retries = {request_max_retries}",
+        f"stream_max_retries = {stream_max_retries}",
+    ]
+    if base_url is not None:
+        lines.append(f'base_url = "{base_url}"')
+    if requires_openai_auth:
+        lines.append("requires_openai_auth = true")
+    if env_key is not None:
+        lines.append(f'env_key = "{env_key}"')
+    (codex_home / "config.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if write_auth_json:
+        (codex_home / "auth.json").write_text(
+            '{"tokens": {"access_token": "fixture-token"}}', encoding="utf-8"
+        )
+    return codex_home
+
+
 def test_codex_config_validation_and_startup_profile(
     isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    codex_home = tmp_path / "codex_home"
-    codex_home.mkdir()
+    codex_home = _setup_codex_home(tmp_path / "codex_home")
     fake_bin = _write_fake_codex(tmp_path / "codex", "import sys; sys.exit(0)\n")
 
     monkeypatch.setenv("LLM_PROVIDER", "codex")
@@ -78,8 +115,11 @@ def test_codex_config_validation_and_startup_profile(
     assert cfg.model == "gpt-6-luna"
     assert cfg.reasoning_effort == "max"
     assert cfg.timeout_seconds == 1800
+    assert cfg.provider_id == "openai_no_retry"
+    assert Path(cfg.cli_path).is_absolute()
+    assert Path(cfg.codex_home).is_absolute()
 
-    # Rejects non-codex provider, missing CLI, non-exec CLI, missing CODEX_HOME, non-max effort, bad timeout
+    # Rejects non-codex provider, bare/non-exec CLI, relative/missing CODEX_HOME, non-Luna/Max, >1800s timeout, built-in/retry provider
     monkeypatch.setenv("LLM_PROVIDER", "claude")
     with pytest.raises(CodexConfigError, match="LLM_PROVIDER"):
         load_codex_config()
@@ -87,6 +127,10 @@ def test_codex_config_validation_and_startup_profile(
 
     monkeypatch.delenv("CODEX_CLI_PATH", raising=False)
     with pytest.raises(CodexConfigError, match="CODEX_CLI_PATH"):
+        load_codex_config()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CODEX_CLI_PATH", "codex")
+    with pytest.raises(CodexConfigError, match="absolute"):
         load_codex_config()
     non_exec = tmp_path / "non_exec"
     non_exec.write_text("x", encoding="utf-8")
@@ -96,19 +140,40 @@ def test_codex_config_validation_and_startup_profile(
         load_codex_config()
     monkeypatch.setenv("CODEX_CLI_PATH", str(fake_bin))
 
+    monkeypatch.setenv("CODEX_HOME", "codex_home")
+    with pytest.raises(CodexConfigError, match="absolute"):
+        load_codex_config()
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "missing_home"))
     with pytest.raises(CodexConfigError, match="CODEX_HOME"):
         load_codex_config()
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    monkeypatch.setenv("CODEX_MODEL", "gpt-5-mini")
+    with pytest.raises(CodexConfigError, match="CODEX_MODEL"):
+        load_codex_config()
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
 
     monkeypatch.setenv("CODEX_REASONING_EFFORT", "medium")
     with pytest.raises(CodexConfigError, match="CODEX_REASONING_EFFORT"):
         load_codex_config()
     monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
 
-    monkeypatch.setenv("LLM_CALL_TIMEOUT", "0")
-    with pytest.raises(CodexConfigError, match="LLM_CALL_TIMEOUT"):
+    for bad_to in ("0", "1801", "-5"):
+        monkeypatch.setenv("LLM_CALL_TIMEOUT", bad_to)
+        with pytest.raises(CodexConfigError, match="LLM_CALL_TIMEOUT"):
+            load_codex_config()
+    monkeypatch.setenv("LLM_CALL_TIMEOUT", "1800")
+
+    monkeypatch.setenv("CODEX_MODEL_PROVIDER", "openai")
+    with pytest.raises(CodexConfigError, match="forbidden"):
         load_codex_config()
+    monkeypatch.delenv("CODEX_MODEL_PROVIDER", raising=False)
+
+    bad_home = _setup_codex_home(tmp_path / "bad_retries_home", request_max_retries=2)
+    monkeypatch.setenv("CODEX_HOME", str(bad_home))
+    with pytest.raises(CodexConfigError, match="request_max_retries"):
+        load_codex_config()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
     # Profile validation matches computed profile and rejects manual mismatch
     prof, focus_text, focus_hash = validate_startup_profile_and_focus(isolated_env["focus_file"])
@@ -203,8 +268,7 @@ def test_prompt_canonical_hash_and_strict_marker_parser(
 def test_run_codex_exec_zero_retries_no_rc_nonzero_text_and_structured_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    codex_home = tmp_path / "codex_home"
-    codex_home.mkdir()
+    codex_home = _setup_codex_home(tmp_path / "codex_home")
     calls_log = tmp_path / "calls.txt"
     mode_file = tmp_path / "mode.txt"
 
@@ -219,7 +283,12 @@ with open({str(calls_log)!r}, "a", encoding="utf-8") as f:
 
 args = sys.argv[1:]
 assert "--ephemeral" in args and "--json" in args
-assert os.environ.get("CODEX_HOME") == {str(codex_home)!r}
+assert 'model_provider="openai_no_retry"' in args
+assert 'model_providers.openai_no_retry.wire_api="responses"' in args
+assert "model_providers.openai_no_retry.request_max_retries=0" in args
+assert "model_providers.openai_no_retry.stream_max_retries=0" in args
+assert "model_providers.openai_no_retry.requires_openai_auth=true" in args
+assert os.environ.get("CODEX_HOME") == {str(codex_home.resolve())!r}
 assert os.getpgid(os.getpid()) == os.getpid()  # spawned in its own session!
 
 out_path = args[args.index("-o") + 1]
@@ -296,6 +365,20 @@ elif mode == "timeout":
         run_codex_exec("p", timeout=1)
     assert exc_to.value.error_class == "timeout"
     assert time.monotonic() - t0 < 4.0
+
+    # Explicit timeout > 1800 is rejected before spawn
+    with pytest.raises(CodexConfigError, match="1800"):
+        run_codex_exec("p", timeout=1801)
+
+    # Missing auth.json and OPENAI_API_KEY under requires_openai_auth fails pre-send with 0 launches
+    (codex_home / "auth.json").unlink()
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    calls_before = len(calls_log.read_text(encoding="utf-8").splitlines())
+    with pytest.raises(CodexError) as exc_noauth:
+        run_codex_exec("p")
+    assert exc_noauth.value.error_class == "auth"
+    assert exc_noauth.value.pre_send is True
+    assert len(calls_log.read_text(encoding="utf-8").splitlines()) == calls_before
 
 
 def test_profile_backfill_dry_run_date_range_reset_and_lock_isolation(
@@ -550,8 +633,7 @@ def test_consumer_main_end_to_end_via_fake_codex_cli_and_error_guards(
     initialize_database(db_path=db_path, store_dir=store_dir)
     prof = get_analysis_profile(isolated_env["focus_file"])
 
-    codex_home = tmp_path / "codex_home"
-    codex_home.mkdir()
+    codex_home = _setup_codex_home(tmp_path / "codex_home")
     mode_file = tmp_path / "cli_mode.txt"
     mode_file.write_text("ok", encoding="utf-8")
 
@@ -707,3 +789,557 @@ elif mode == "auth":
         assert c.execute("SELECT status FROM analysis_jobs WHERE arxiv_id='2612.90002'").fetchone()[0] == "RETRY_WAIT"
     finally:
         c.close()
+
+
+def test_real_codex_cli_loopback_zero_retries_and_missing_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B17: Verify real installed codex 0.174.0 issues <=1 POST on 503/429/broken-stream and 0 on missing creds."""
+    real_codex = Path("/home/ubuntu/.bun/bin/codex")
+    if not real_codex.is_file() or not os.access(real_codex, os.X_OK):
+        pytest.skip("Real codex CLI not installed at /home/ubuntu/.bun/bin/codex")
+
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(real_codex))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setenv("LLM_CALL_TIMEOUT", "30")
+
+    for case, exp_posts, exp_cls, exp_acct, exp_presend in (
+        ("503", 1, "service_unavailable", True, False),
+        ("429", 1, "rate_limited", True, False),
+        ("broken_stream", 1, "unknown", False, False),
+        ("missing_env_cred", 0, "auth", True, True),
+        ("missing_openai_auth", 0, "auth", True, True),
+    ):
+        posts = [0]
+
+        class _LoopHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                posts[0] += 1
+                if case == "broken_stream":
+                    body = b'event: response.created\ndata: {"type":"response.created","response":{"id":"r1"}}\n\n'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(body) + 500))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.wfile.flush()
+                    return
+                status = 503 if case == "503" else 429
+                body = json.dumps({"error": {"message": f"fixture {case}", "code": f"code_{case}"}}).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _LoopHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            home = _setup_codex_home(
+                tmp_path / f"home_{case}",
+                requires_openai_auth=(case == "missing_openai_auth"),
+                env_key=(None if case == "missing_openai_auth" else "CODEX_FIXTURE_TOKEN"),
+                base_url=f"http://127.0.0.1:{srv.server_port}/v1",
+                write_auth_json=False,
+            )
+            monkeypatch.setenv("CODEX_HOME", str(home))
+            if case in ("missing_env_cred", "missing_openai_auth"):
+                monkeypatch.delenv("CODEX_FIXTURE_TOKEN", raising=False)
+                monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+            else:
+                monkeypatch.setenv("CODEX_FIXTURE_TOKEN", "fixture-dummy")
+
+            with pytest.raises(CodexError) as exc_info:
+                run_codex_exec("Reply OK")
+            assert posts[0] == exp_posts, f"case={case} expected {exp_posts} POSTs, got {posts[0]}"
+            assert exc_info.value.error_class == exp_cls
+            assert exc_info.value.account_level is exp_acct
+            assert exc_info.value.pre_send is exp_presend
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_backfill_cold_baseline_dry_run_partial_failure_and_1000_papers(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify cold/baseline dry-run creates zero files, partial batch failure reports committed counts, and 1000-paper gate."""
+    from producer.enqueue_profile_backfill import BackfillPartialFailureError
+
+    repo_root = Path(__file__).resolve().parent.parent
+
+    # 1. Cold directory --dry-run creates ZERO files and exits 2
+    cold_store = tmp_path / "cold_store"
+    env_cold = os.environ.copy()
+    env_cold["ARXIV_STORE_DIR"] = str(cold_store)
+    env_cold["RESEARCH_FOCUS_PATH"] = str(isolated_env["focus_file"])
+    p_cold = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "producer.enqueue_profile_backfill",
+            "--current-profile",
+            "--dry-run",
+            "--store-dir",
+            str(cold_store),
+        ],
+        cwd=str(repo_root),
+        env=env_cold,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert p_cold.returncode == 2
+    assert not cold_store.exists()
+
+    # 2. Unmigrated baseline DB --dry-run leaves bytes untouched, creates zero lock files, and exits 2
+    base_store = tmp_path / "base_store"
+    base_store.mkdir()
+    base_db = base_store / "store.sqlite3"
+    bc = sqlite3.connect(str(base_db))
+    bc.execute("CREATE TABLE marks (user TEXT, id TEXT, marked_at INTEGER, PRIMARY KEY(user, id))")
+    bc.commit()
+    bc.close()
+    raw_before = base_db.read_bytes()
+
+    p_base = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "producer.enqueue_profile_backfill",
+            "--current-profile",
+            "--dry-run",
+            "--db-path",
+            str(base_db),
+            "--store-dir",
+            str(base_store),
+        ],
+        cwd=str(repo_root),
+        env=env_cold,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert p_base.returncode == 2
+    assert base_db.read_bytes() == raw_before
+    assert sorted(p.name for p in base_store.iterdir()) == ["store.sqlite3"]
+
+    # 3. 1,000-paper retained acceptance + partial-failure recovery on initialized DB
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            for i in range(1000):
+                aid = f"2612.{20000 + i:05d}"
+                c.execute(
+                    """INSERT INTO papers (
+                        arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                        first_seen_at, latest_version_first_seen_at, latest_version,
+                        categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                    ) VALUES (?, '2026-12-08', 1000, 1000, 1000, 1000, 1, '["cs.LG"]', 'cs.LG', 'a', 'p', 1000, 1000)""",
+                    (aid,),
+                )
+                c.execute(
+                    """INSERT INTO paper_versions (
+                        arxiv_id, version, title, summary, authors_json, content_hash,
+                        content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+                    ) VALUES (?, 1, 'T', 'S', '["A"]', ?, 'arxiv_api', 1000, 1000, 1000)""",
+                    (aid, f"h_{i}"),
+                )
+            # Trigger that fails when inserting the 3rd batch (after 400 inserts across batch_size=200)
+            c.execute(
+                """CREATE TRIGGER _fault_batch3 BEFORE INSERT ON analysis_jobs
+                   WHEN NEW.arxiv_id = '2612.20400'
+                   BEGIN
+                       SELECT RAISE(ABORT, 'injected_batch3_fault');
+                   END"""
+            )
+    finally:
+        c.close()
+
+    # Initialized --dry-run runs via read-only snapshot under producer.lock and leaves 0 jobs
+    dry_1k = enqueue_profile_backfill(
+        db_path=db_path,
+        store_dir=store_dir,
+        focus_path=isolated_env["focus_file"],
+        batch_size=200,
+        dry_run=True,
+    )
+    assert dry_1k.scanned == 1000
+    assert dry_1k.would_insert == 1000
+    assert dry_1k.batches == 5
+
+    # Partial failure on batch 3 reports committed 400 inserts across 2 batches and failed_batch=3
+    with pytest.raises(BackfillPartialFailureError) as exc_part:
+        enqueue_profile_backfill(
+            db_path=db_path,
+            store_dir=store_dir,
+            focus_path=isolated_env["focus_file"],
+            batch_size=200,
+            dry_run=False,
+        )
+    assert exc_part.value.batch_index == 3
+    assert exc_part.value.report.inserted == 400
+    assert exc_part.value.report.batches == 2
+    assert exc_part.value.report.failed_batch == 3
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT COUNT(*) FROM analysis_jobs").fetchone()[0] == 400
+        with write_tx(c):
+            c.execute("DROP TRIGGER _fault_batch3")
+    finally:
+        c.close()
+
+    # Retry finishes the remaining 600 cleanly; repeat run inserts/resets 0
+    finish_rep = enqueue_profile_backfill(
+        db_path=db_path,
+        store_dir=store_dir,
+        focus_path=isolated_env["focus_file"],
+        batch_size=200,
+        dry_run=False,
+    )
+    assert finish_rep.scanned == 1000
+    assert finish_rep.inserted == 600
+    assert finish_rep.skipped == 400
+    assert finish_rep.batches == 5
+
+    repeat_rep = enqueue_profile_backfill(
+        db_path=db_path,
+        store_dir=store_dir,
+        focus_path=isolated_env["focus_file"],
+        batch_size=200,
+        dry_run=False,
+    )
+    assert repeat_rep.inserted == 0 and repeat_rep.reset == 0 and repeat_rep.skipped == 1000
+
+
+def test_b18_durable_cooldowns_429_quota_and_second_trigger_zero_claims(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B18: 429 and quota set durable consumer_state cooldowns and block a second trigger from claiming/calling CLI."""
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    prof = get_analysis_profile(isolated_env["focus_file"])
+
+    codex_home = _setup_codex_home(tmp_path / "codex_home")
+    calls_log = tmp_path / "calls.txt"
+    mode_file = tmp_path / "mode.txt"
+    mode_file.write_text("429", encoding="utf-8")
+
+    fake_cli = _write_fake_codex(
+        tmp_path / "codex",
+        f"""
+import json, sys
+from pathlib import Path
+with open({str(calls_log)!r}, "a", encoding="utf-8") as f:
+    f.write("call\\n")
+mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+if mode == "429":
+    print(json.dumps({{"type": "error", "message": "exceeded retry limit, last status: 429 Too Many Requests"}}))
+    sys.exit(1)
+elif mode == "quota":
+    print(json.dumps({{"type": "turn.failed", "error": {{"code": "insufficient_quota", "status": 429, "message": "quota exhausted"}}}}))
+    sys.exit(1)
+""",
+    )
+
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            for idx, aid in enumerate(("2612.91001", "2612.91002"), start=1):
+                c.execute(
+                    """INSERT INTO papers (
+                        arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                        first_seen_at, latest_version_first_seen_at, latest_version,
+                        categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                    ) VALUES (?, '2026-12-08', 1000, 1000, 1000, 1000, 1, '["cs.LG"]', 'cs.LG', 'a', 'p', 1000, 1000)""",
+                    (aid,),
+                )
+                c.execute(
+                    """INSERT INTO paper_versions (
+                        arxiv_id, version, title, summary, authors_json, content_hash,
+                        content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+                    ) VALUES (?, 1, 'T', 'S', '["A"]', ?, 'arxiv_api', 1000, 1000, 1000)""",
+                    (aid, f"ch_{idx}"),
+                )
+            c.execute(
+                "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) "
+                "VALUES ('2612.91001', 1, ?, 'PENDING', 1000)",
+                (prof,),
+            )
+    finally:
+        c.close()
+
+    # Trigger 1: 429 rolls back job to RETRY_WAIT (attempt_count=0) and sets >=900s rate_limit_until
+    t_before = int(time.time() * 1000)
+    rep1 = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"])
+    assert rep1.status == "account_error_rate_limited"
+    assert len(calls_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j1 = c.execute(
+            "SELECT status, attempt_count, next_retry_at FROM analysis_jobs WHERE arxiv_id='2612.91001'"
+        ).fetchone()
+        assert j1["status"] == "RETRY_WAIT"
+        assert j1["attempt_count"] == 0
+        assert j1["next_retry_at"] >= t_before + 900_000
+        st = c.execute("SELECT quota_resume_at, rate_limit_until, next_run_at FROM consumer_state WHERE id=1").fetchone()
+        assert st["quota_resume_at"] is None
+        assert st["rate_limit_until"] == j1["next_retry_at"]
+        assert st["next_run_at"] == st["rate_limit_until"]
+        att = c.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE arxiv_id='2612.91001'").fetchone()
+        assert att["outcome"] == "rate_limited" and att["consumed_at"] is not None
+
+        # Add a fresh eligible PENDING job and run Trigger 2 during cooldown -> 0 claims, 0 CLI launches!
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) "
+                "VALUES ('2612.91002', 1, ?, 'PENDING', 1001)",
+                (prof,),
+            )
+    finally:
+        c.close()
+
+    rep2 = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"])
+    assert rep2.status == "paused_rate_limit"
+    assert rep2.claimed == 0
+    assert len(calls_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    # Clear rate_limit_until and test explicit quota -> DEFERRED_QUOTA + 5h10m quota_resume_at
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET rate_limit_until = NULL, next_run_at = NULL WHERE id=1")
+    finally:
+        c.close()
+
+    mode_file.write_text("quota", encoding="utf-8")
+    t_q = int(time.time() * 1000)
+    rep_q1 = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"])
+    assert rep_q1.status == "account_error_quota_exhausted"
+    assert len(calls_log.read_text(encoding="utf-8").splitlines()) == 2
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j2 = c.execute(
+            "SELECT status, attempt_count, next_retry_at FROM analysis_jobs WHERE arxiv_id='2612.91002'"
+        ).fetchone()
+        assert j2["status"] == "DEFERRED_QUOTA" and j2["attempt_count"] == 0
+        st_q = c.execute("SELECT quota_resume_at FROM consumer_state WHERE id=1").fetchone()
+        assert st_q["quota_resume_at"] >= t_q + 18_600_000 - 5_000
+    finally:
+        c.close()
+
+    rep_q2 = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"])
+    assert rep_q2.status == "paused_quota"
+    assert rep_q2.claimed == 0
+    assert len(calls_log.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_b19_focus_edit_during_startup_and_between_batches_uses_snapshot(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B19: Edits to research_focus.txt during startup or between batches never mix profiles/hashes in one trigger."""
+    import consumer.consumer as cc
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    focus_file = isolated_env["focus_file"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+
+    old_prof, old_focus_text, old_focus_hash = validate_startup_profile_and_focus(focus_file)
+    codex_home = _setup_codex_home(tmp_path / "codex_home")
+    prompts_seen: list[str] = []
+
+    fake_cli = _write_fake_codex(
+        tmp_path / "codex",
+        f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+prompt = sys.stdin.read()
+with open({str(tmp_path / 'prompts.jsonl')!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(prompt) + "\\n")
+# Edit focus BETWEEN Batch 1 and Batch 2!
+Path({str(focus_file)!r}).write_text("EDITED FOCUS BETWEEN BATCHES\\n", encoding="utf-8")
+Path(out_path).write_text({repr(_make_item_block(0))}, encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setenv("LLM_BATCH_SIZE", "1")
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            for idx, aid in enumerate(("2612.92001", "2612.92002"), start=1):
+                c.execute(
+                    """INSERT INTO papers (
+                        arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                        first_seen_at, latest_version_first_seen_at, latest_version,
+                        categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                    ) VALUES (?, '2026-12-08', 1000, 1000, 1000, 1000, 1, '["cs.LG"]', 'cs.LG', 'a', 'p', 1000, 1000)""",
+                    (aid,),
+                )
+                c.execute(
+                    """INSERT INTO paper_versions (
+                        arxiv_id, version, title, summary, authors_json, content_hash,
+                        content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+                    ) VALUES (?, 1, ?, ?, '["A"]', ?, 'arxiv_api', 1000, 1000, 1000)""",
+                    (aid, f"Title {idx}", f"Summary {idx}", f"ch_{idx}"),
+                )
+                c.execute(
+                    "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) "
+                    "VALUES (?, 1, ?, 'PENDING', ?)",
+                    (aid, old_prof, 1000 + idx),
+                )
+    finally:
+        c.close()
+
+    # Also edit focus DURING startup recovery!
+    real_startup = cc.prepare_consumer_startup
+
+    def _startup_with_focus_edit(conn_arg, *, current_profile: str, now_ms: int, **kw):
+        res = real_startup(conn_arg, current_profile=current_profile, now_ms=now_ms, **kw)
+        focus_file.write_text("EDITED FOCUS DURING STARTUP\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(cc, "prepare_consumer_startup", _startup_with_focus_edit)
+    rep = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=focus_file)
+    assert rep.jobs_succeeded == 2
+
+    prompts_seen = [
+        json.loads(line)
+        for line in (tmp_path / "prompts.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(prompts_seen) == 2
+    for pr in prompts_seen:
+        assert old_focus_text in pr
+        assert "EDITED FOCUS" not in pr
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        rows = c.execute(
+            "SELECT arxiv_id, analysis_profile, input_hash FROM analysis_results ORDER BY arxiv_id"
+        ).fetchall()
+        assert len(rows) == 2
+        for idx, r in enumerate(rows, start=1):
+            assert r["analysis_profile"] == old_prof
+            expected_ih = compute_analysis_input_hash(
+                title=f"Title {idx}",
+                summary=f"Summary {idx}",
+                research_focus_hash=old_focus_hash,
+                prompt_version="structured-en-v2",
+            )
+            assert r["input_hash"] == expected_ih
+    finally:
+        c.close()
+
+    # A NEW trigger picks up the edited focus & new profile
+    new_prof, new_focus_text, new_focus_hash = validate_startup_profile_and_focus(focus_file)
+    assert new_prof != old_prof
+    assert "EDITED FOCUS BETWEEN BATCHES" in new_focus_text
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) "
+                "VALUES ('2612.92001', 1, ?, 'PENDING', 2000)",
+                (new_prof,),
+            )
+    finally:
+        c.close()
+    monkeypatch.undo()
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    rep_new = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=focus_file)
+    assert rep_new.jobs_succeeded == 1
+    prompts_after = [
+        json.loads(line)
+        for line in (tmp_path / "prompts.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert "EDITED FOCUS BETWEEN BATCHES" in prompts_after[-1]
+
+
+def test_b20_legacy_cron_scripts_and_api_review_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B20: Legacy cron scripts work without PYTHONPATH and baseline API Review adapter works via ai/llm_legacy.py."""
+    repo_root = Path(__file__).resolve().parent.parent
+    clean_env = os.environ.copy()
+    clean_env.pop("PYTHONPATH", None)
+
+    for script_rel in ("ai/local_enhance.py", "ai/trend_tagger.py"):
+        p_help = subprocess.run(
+            [sys.executable, script_rel, "--help"],
+            cwd=str(repo_root),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert p_help.returncode == 0, f"{script_rel} --help failed: {p_help.stderr}"
+
+    stub_claude = _write_fake_codex(
+        tmp_path / "claude",
+        """
+import json, sys
+print(json.dumps({"is_error": False, "result": "CLAUDE_LEGACY_OK", "total_cost_usd": 0.01}))
+""",
+    )
+    stub_codex = _write_fake_codex(
+        tmp_path / "codex",
+        """
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+Path(out_path).write_text("CODEX_LEGACY_OK", encoding="utf-8")
+""",
+    )
+
+    from ai import llm_legacy
+    from deploy.api import server as api_server
+
+    monkeypatch.setenv("LLM_PROVIDER", "claude")
+    monkeypatch.setenv("CLAUDE_BIN", str(stub_claude))
+    monkeypatch.setenv("LLM_RETRIES", "1")
+    assert api_server.ask("prompt", tier="fast", timeout=30) == "CLAUDE_LEGACY_OK"
+    assert llm_legacy.generate_or_none("prompt", tier="fast", timeout=30) == "CLAUDE_LEGACY_OK"
+
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_BIN", str(stub_codex))
+    assert api_server.ask("prompt", tier="deep", timeout=30) == "CODEX_LEGACY_OK"

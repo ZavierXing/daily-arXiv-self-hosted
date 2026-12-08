@@ -9,8 +9,9 @@ from storage.config import (
     DEFAULT_HEARTBEAT_SAFETY_MARGIN_SECONDS,
     DEFAULT_JOB_LEASE_SECONDS,
     DEFAULT_LEASE_HEARTBEAT_SECONDS,
+    DEFAULT_PROMPT_VERSION,
     ConfigError,
-    get_analysis_profile,
+    capture_profile_snapshot,
     validate_lease_config,
 )
 
@@ -66,6 +67,9 @@ def _parse_optional_positive_int(name: str) -> int | None:
 @dataclass(frozen=True)
 class ConsumerConfig:
     analysis_profile: str
+    focus_text: str = ""
+    focus_hash: str = ""
+    prompt_version: str = DEFAULT_PROMPT_VERSION
     job_lease_seconds: int = DEFAULT_JOB_LEASE_SECONDS
     lease_heartbeat_seconds: int = DEFAULT_LEASE_HEARTBEAT_SECONDS
     heartbeat_safety_margin_seconds: int = DEFAULT_HEARTBEAT_SAFETY_MARGIN_SECONDS
@@ -90,7 +94,7 @@ def load_consumer_config(
 ) -> ConsumerConfig:
     """Load and strictly validate consumer configuration via storage.config helpers."""
     try:
-        profile = get_analysis_profile(focus_path)
+        snap = capture_profile_snapshot(focus_path)
         lease_s, hb_s, margin_s = validate_lease_config(
             job_lease_seconds=job_lease_seconds,
             lease_heartbeat_seconds=lease_heartbeat_seconds,
@@ -141,7 +145,10 @@ def load_consumer_config(
         )
 
     return ConsumerConfig(
-        analysis_profile=profile,
+        analysis_profile=snap.analysis_profile,
+        focus_text=snap.focus_text,
+        focus_hash=snap.focus_hash,
+        prompt_version=snap.prompt_version,
         job_lease_seconds=lease_s,
         lease_heartbeat_seconds=hb_s,
         heartbeat_safety_margin_seconds=margin_s,

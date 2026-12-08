@@ -1164,7 +1164,21 @@ def test_b16_same_group_child_guard_and_spawn_session_process(
             "child2 = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
             "terminate_process_group(child2)\n"
             "assert child2.poll() is not None\n"
-            "print(json.dumps({'survived': True, 'reason': hb.lost_reason, 'child_rc': child.returncode, 'child2_rc': child2.returncode}))\n"
+            "# Explicit pgid=0 or negative pgid must never invoke os.killpg(0, ...)\n"
+            "killpg_calls = []\n"
+            "real_killpg = os.killpg\n"
+            "os.killpg = lambda g, sig: killpg_calls.append((g, sig)) or real_killpg(g, sig)\n"
+            "child3 = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
+            "hb0 = LeaseHeartbeat(db_path=None, store_dir=None, jobs=[job], worker_id='w', lease_seconds=30, heartbeat_seconds=5, safety_margin_seconds=10)\n"
+            "assert hb0.register_process(child3, pgid=0) is None\n"
+            "assert hb0.register_process(child3, pgid=-5) is None\n"
+            "hb0._trigger_loss('b16_zero_pgid')\n"
+            "assert child3.poll() is not None\n"
+            "child4 = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
+            "terminate_process_group(child4, pgid=0)\n"
+            "assert child4.poll() is not None\n"
+            "assert killpg_calls == [], f'unexpected os.killpg calls: {killpg_calls}'\n"
+            "print(json.dumps({'survived': True, 'reason': hb.lost_reason, 'child_rc': child.returncode, 'child2_rc': child2.returncode, 'child3_rc': child3.returncode, 'child4_rc': child4.returncode}))\n"
         ),
         encoding="utf-8",
     )
@@ -1180,6 +1194,7 @@ def test_b16_same_group_child_guard_and_spawn_session_process(
     assert payload["survived"] is True
     assert payload["reason"] == "b16_test_loss"
     assert payload["child_rc"] is not None and payload["child2_rc"] is not None
+    assert payload["child3_rc"] is not None and payload["child4_rc"] is not None
 
 
 def test_consumer_cli_exclusion_cooldown_session_gate_and_loss_discard(
@@ -1192,11 +1207,57 @@ def test_consumer_cli_exclusion_cooldown_session_gate_and_loss_discard(
     prof = load_consumer_config().analysis_profile
     repo_root = Path(__file__).resolve().parent.parent
 
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text('{"tokens": {"access_token": "dummy"}}', encoding="utf-8")
+    (codex_home / "config.toml").write_text(
+        'model = "gpt-6-luna"\n'
+        'model_reasoning_effort = "max"\n'
+        'model_provider = "openai_no_retry"\n\n'
+        '[model_providers.openai_no_retry]\n'
+        'name = "OpenAI Zero Retry"\n'
+        'wire_api = "responses"\n'
+        'requires_openai_auth = true\n'
+        'request_max_retries = 0\n'
+        'stream_max_retries = 0\n',
+        encoding="utf-8",
+    )
+    fake_cli = tmp_path / "fake_codex"
+    fake_cli.write_text("#!" + sys.executable + "\nimport sys; sys.exit(0)\n", encoding="utf-8")
+    os.chmod(fake_cli, 0o755)
+
     env = os.environ.copy()
     env["ARXIV_STORE_DIR"] = str(store_dir)
     env["DATA_DIR"] = str(isolated_env["data_dir"])
     env["ASSETS_DIR"] = str(isolated_env["assets_dir"])
     env["RESEARCH_FOCUS_PATH"] = str(isolated_env["focus_file"])
+    env["LLM_PROVIDER"] = "codex"
+    env["CODEX_CLI_PATH"] = str(fake_cli)
+    env["CODEX_HOME"] = str(codex_home)
+    env["CODEX_MODEL"] = "gpt-6-luna"
+    env["CODEX_REASONING_EFFORT"] = "max"
+    env["LLM_CALL_TIMEOUT"] = "1800"
+
+    # 0. B17: Bad model, deadline (>1800 / <=0), bare executable, or invalid CODEX_HOME rejects before claim even on empty queue
+    for bad_key, bad_val in (
+        ("CODEX_MODEL", "gpt-5-mini"),
+        ("LLM_CALL_TIMEOUT", "1801"),
+        ("LLM_CALL_TIMEOUT", "0"),
+        ("CODEX_CLI_PATH", "codex"),
+        ("CODEX_HOME", "relative_codex_home"),
+        ("CODEX_MODEL_PROVIDER", "openai"),
+    ):
+        bad_env = dict(env)
+        bad_env[bad_key] = bad_val
+        p_bad_cfg = subprocess.run(
+            [sys.executable, "-m", "consumer.consumer", "--once", "--db-path", str(db_path), "--store-dir", str(store_dir)],
+            cwd=str(repo_root),
+            env=bad_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert p_bad_cfg.returncode == 2, f"{bad_key}={bad_val!r} should exit 2, got {p_bad_cfg.returncode}: {p_bad_cfg.stdout}"
 
     # 1. Idle CLI run exits 0 with valid JSON report
     p_idle = subprocess.run(

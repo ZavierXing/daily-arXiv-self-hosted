@@ -32,7 +32,10 @@ from consumer.queue import (
     ClaimedJob,
     claim_jobs,
     complete_job,
+    compute_account_error_retry_at,
     fail_job,
+    finalize_account_error,
+    persist_attempt_outcome,
     prepare_consumer_startup,
     record_consumer_attempts,
     recover_pending_account_outcomes,
@@ -225,65 +228,34 @@ def _rollback_batch_on_account_error(
     attempt_map: dict[int, int],
     exc: CodexError,
     now_ms: int,
-) -> None:
-    """Persist account-level outcome and roll back claimed PROCESSING jobs without consuming attempts."""
-    if exc.error_class == "auth":
-        new_status = "PENDING"
-        next_retry: int | None = None
-    elif exc.error_class in ("quota_exhausted", "suspected_quota"):
-        new_status = "DEFERRED_QUOTA"
-        next_retry = now_ms + 60_000
-    else:
-        new_status = "RETRY_WAIT"
-        next_retry = now_ms + 60_000
-
-    with write_tx(c):
-        for j in jobs:
-            att_id = attempt_map.get(j.job_id)
-            if att_id is not None:
-                c.execute(
-                    """UPDATE llm_attempts
-                       SET outcome = ?,
-                           error_class = ?,
-                           retry_at = ?,
-                           finished_at = ?,
-                           outcome_at = ?,
-                           consumed_at = ?
-                       WHERE attempt_id = ?
-                         AND consumed_at IS NULL""",
-                    (
-                        exc.error_class,
-                        exc.error_class,
-                        next_retry,
-                        now_ms,
-                        now_ms,
-                        now_ms,
-                        att_id,
-                    ),
-                )
-            c.execute(
-                """UPDATE analysis_jobs
-                   SET status = ?,
-                       attempt_count = MAX(attempt_count - 1, 0),
-                       last_error = ?,
-                       error_class = ?,
-                       lease_until = NULL,
-                       worker_id = NULL,
-                       next_retry_at = ?
-                   WHERE job_id = ?
-                     AND status = 'PROCESSING'
-                     AND worker_id = ?
-                     AND lease_token = ?""",
-                (
-                    new_status,
-                    str(exc)[:500],
-                    exc.error_class,
-                    next_retry,
-                    j.job_id,
-                    j.worker_id,
-                    j.lease_token,
-                ),
-            )
+) -> int:
+    """Persist account-level outcome, apply cooldowns/schedule, and roll back fenced jobs."""
+    max_att = max((j.attempt_count for j in jobs), default=1)
+    retry_at = compute_account_error_retry_at(
+        exc.error_class,
+        retry_after_raw=exc.retry_after_raw,
+        attempt_count=max_att,
+        now_ms=now_ms,
+    )
+    att_ids = [attempt_map[j.job_id] for j in jobs if j.job_id in attempt_map]
+    persist_attempt_outcome(
+        c,
+        att_ids,
+        error_class=exc.error_class,
+        retry_at=retry_at,
+        now_ms=now_ms,
+    )
+    finalize_account_error(
+        c,
+        error_class=exc.error_class,
+        last_error=str(exc)[:500],
+        jobs=jobs,
+        attempt_ids=att_ids,
+        retry_at=retry_at,
+        now_ms=now_ms,
+        schedule_source="consumer",
+    )
+    return retry_at
 
 
 def _make_default_codex_runner(
@@ -387,6 +359,25 @@ def run_consumer_once(
 ) -> ConsumerReport:
     """Execute one locked Consumer trigger pass with startup recovery, session gating, and heartbeat."""
     cfg = config if config is not None else load_consumer_config(focus_path=focus_path)
+    codex_cfg: CodexConfig | None = None
+    snap_focus_text = cfg.focus_text
+    snap_focus_hash = cfg.focus_hash
+    snap_prompt_ver = cfg.prompt_version
+    snap_profile = cfg.analysis_profile
+
+    if runner is None:
+        try:
+            codex_cfg = load_codex_config()
+            if not snap_focus_text or not snap_focus_hash:
+                snap_profile, snap_focus_text, snap_focus_hash = validate_startup_profile_and_focus(
+                    focus_path
+                )
+                snap_prompt_ver = os.environ.get(
+                    "PROMPT_VERSION", DEFAULT_PROMPT_VERSION
+                ).strip()
+        except (CodexConfigError, ConfigError) as exc:
+            raise ConsumerConfigError(str(exc)) from exc
+
     resolved_store_dir = get_store_dir(store_dir)
     resolved_db_path = get_db_path(db_path=db_path, store_dir=resolved_store_dir)
     initialize_database(db_path=resolved_db_path, store_dir=resolved_store_dir)
@@ -405,11 +396,22 @@ def run_consumer_once(
             try:
                 startup = prepare_consumer_startup(
                     c,
-                    current_profile=cfg.analysis_profile,
+                    current_profile=snap_profile,
                     now_ms=int(now_ms_fn()),
                 )
                 report.run_id = startup.run_id
                 remaining = cfg.max_papers_per_trigger
+                eff_runner = (
+                    runner
+                    if runner is not None
+                    else _make_default_codex_runner(
+                        c,
+                        codex_cfg=codex_cfg,
+                        focus_text=snap_focus_text,
+                        focus_hash=snap_focus_hash,
+                        prompt_version=snap_prompt_ver,
+                    )
+                )
 
                 while True:
                     if remaining is not None and remaining <= 0:
@@ -436,7 +438,7 @@ def run_consumer_once(
                             batch_jobs = claim_jobs_in_session(
                                 c,
                                 session=session,
-                                current_profile=cfg.analysis_profile,
+                                current_profile=snap_profile,
                                 worker_id=effective_worker,
                                 run_id=startup.run_id,
                                 run_max_job_id=startup.run_max_job_id,
@@ -448,23 +450,6 @@ def run_consumer_once(
                                 if report.batches_run == 0 and report.status == "completed":
                                     report.status = "idle"
                                 break
-
-                            eff_runner = runner
-                            if eff_runner is None:
-                                try:
-                                    codex_cfg = load_codex_config()
-                                    _prof, focus_text, focus_hash = validate_startup_profile_and_focus(focus_path)
-                                    prompt_ver = os.environ.get("PROMPT_VERSION", DEFAULT_PROMPT_VERSION).strip()
-                                except (CodexConfigError, ConfigError) as exc:
-                                    _release_unstarted_claim(c, batch_jobs)
-                                    raise ConsumerConfigError(str(exc)) from exc
-                                eff_runner = _make_default_codex_runner(
-                                    c,
-                                    codex_cfg=codex_cfg,
-                                    focus_text=focus_text,
-                                    focus_hash=focus_hash,
-                                    prompt_version=prompt_ver,
-                                )
 
                             report.claimed += len(batch_jobs)
                             if remaining is not None:
@@ -502,7 +487,7 @@ def run_consumer_once(
                                     if hb.heartbeat_lost:
                                         batch_outputs = None
                                     elif exc.account_level:
-                                        _rollback_batch_on_account_error(
+                                        cooldown_until = _rollback_batch_on_account_error(
                                             c,
                                             jobs=batch_jobs,
                                             attempt_map=attempt_map,
@@ -510,6 +495,12 @@ def run_consumer_once(
                                             now_ms=int(now_ms_fn()),
                                         )
                                         report.status = f"account_error_{exc.error_class}"
+                                        if exc.error_class in (
+                                            "quota_exhausted",
+                                            "suspected_quota",
+                                            "rate_limited",
+                                        ):
+                                            report.cooldown_resume_at = cooldown_until
                                         report.errors.append(str(exc))
                                         batch_outputs = None
                                         break
