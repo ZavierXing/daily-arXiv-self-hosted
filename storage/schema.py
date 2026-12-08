@@ -192,6 +192,7 @@ CREATE TABLE staging_papers (
     primary_category   TEXT NOT NULL,
     categories_json    TEXT NOT NULL,
     source_fetched_at  INTEGER NOT NULL,
+    primary_fetched_at INTEGER,
     PRIMARY KEY (run_id, category, arxiv_id, version)
 )""".strip(),
         indexes_sql=(

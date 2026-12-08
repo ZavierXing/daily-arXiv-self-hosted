@@ -328,6 +328,261 @@ def test_b7_atom_http200_incomplete_and_valid_feeds_via_cli_and_client(
     assert rep_ok.papers_inserted == 250
 
 
+def test_b7_changed_total_post_crossing_reversal_and_invalid_base_id(
+    isolated_env: dict[str, Path], tmp_path: Path
+) -> None:
+    t0 = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    t0_ms = int(t0.timestamp() * 1000)
+
+    # 1. totalResults changing 400 -> 201 across pages fails in BOTH range and sort_fallback
+    for strat in ("range", "sort_fallback"):
+        db_ct = tmp_path / f"ct_{strat}" / "store.sqlite3"
+        initialize_database(db_path=db_ct, store_dir=db_ct.parent)
+        c = conn(db_path=db_ct, store_dir=db_ct.parent)
+        try:
+            with write_tx(c):
+                c.execute("INSERT INTO producer_state VALUES ('cs.LG', ?, ?, ?)", (t0_ms, t0_ms, t0_ms))
+        finally:
+            c.close()
+
+        def _resp_changed_total(url: str) -> tuple[int, bytes]:
+            cat, field_name, _, _, start, ipp = _parse_query_params(url)
+            if field_name == "submittedDate":
+                return 200, _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
+            if start == 0:
+                entries = [
+                    _atom_entry_xml(
+                        f"2612.{40000 + i:05d}v1", f"CT{i}", "S", ["cs.LG"],
+                        t1 - timedelta(hours=2), t1 - timedelta(minutes=i + 1),
+                    )
+                    for i in range(200)
+                ]
+                return 200, _atom_feed_xml(total_results=400, start_index=0, items_per_page=ipp, entries_xml=entries)
+            one = [
+                _atom_entry_xml(
+                    "2612.40200v1", "CT200", "S", ["cs.LG"],
+                    t1 - timedelta(hours=2), t1 - timedelta(minutes=201),
+                )
+            ]
+            return 200, _atom_feed_xml(total_results=201, start_index=200, items_per_page=ipp, entries_xml=one)
+
+        with pytest.raises(CoverageError, match="Inconsistent OpenSearch totalResults"):
+            run_producer(
+                db_path=db_ct, store_dir=db_ct.parent, categories=["cs.LG"], update_strategy=strat,
+                client_factory=lambda _cfg: _make_atom_client(_resp_changed_total, page_size=200)[0],
+                now_fn=lambda: t1,
+            )
+
+        c = conn(db_path=db_ct, store_dir=db_ct.parent)
+        try:
+            assert c.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM analysis_jobs").fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM staging_papers").fetchone()[0] == 200
+            assert c.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.LG'").fetchone()[0] == t0_ms
+            run_st = c.execute("SELECT status FROM producer_runs ORDER BY started_at DESC LIMIT 1").fetchone()[0]
+            assert run_st == "failed"
+        finally:
+            c.close()
+
+    # 2. sort_fallback order reversal AFTER a strict crossing on the same page fails before yielding
+    db_rev = tmp_path / "rev_fallback" / "store.sqlite3"
+    initialize_database(db_path=db_rev, store_dir=db_rev.parent)
+    c = conn(db_path=db_rev, store_dir=db_rev.parent)
+    try:
+        with write_tx(c):
+            c.execute("INSERT INTO producer_state VALUES ('cs.LG', ?, ?, ?)", (t0_ms, t0_ms, t0_ms))
+    finally:
+        c.close()
+
+    # target_lower is t0 - 3d = Dec 2 12:00Z
+    target_lower = t0 - timedelta(days=3)
+
+    def _resp_post_crossing_reversal(url: str) -> tuple[int, bytes]:
+        _, field_name, _, _, start, ipp = _parse_query_params(url)
+        if field_name == "submittedDate":
+            return 200, _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
+        entries = [
+            _atom_entry_xml("2612.41001v1", "Recent", "S", ["cs.LG"], t1 - timedelta(days=1), t1 - timedelta(minutes=10)),
+            _atom_entry_xml("2612.41002v1", "BelowFloor", "S", ["cs.LG"], target_lower - timedelta(days=5), target_lower - timedelta(hours=1)),
+            _atom_entry_xml("2612.41003v1", "ReversalInWindow", "S", ["cs.LG"], t1 - timedelta(days=1), t1 - timedelta(hours=1)),
+        ]
+        return 200, _atom_feed_xml(total_results=3, start_index=0, items_per_page=ipp, entries_xml=entries)
+
+    with pytest.raises(CoverageError, match="Non-descending LastUpdatedDate order"):
+        run_producer(
+            db_path=db_rev, store_dir=db_rev.parent, categories=["cs.LG"], update_strategy="sort_fallback",
+            client_factory=lambda _cfg: _make_atom_client(_resp_post_crossing_reversal)[0],
+            now_fn=lambda: t1,
+        )
+    c = conn(db_path=db_rev, store_dir=db_rev.parent)
+    try:
+        assert c.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM analysis_jobs").fetchone()[0] == 0
+        assert c.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.LG'").fetchone()[0] == t0_ms
+        assert c.execute("SELECT status FROM producer_runs ORDER BY started_at DESC LIMIT 1").fetchone()[0] == "failed"
+    finally:
+        c.close()
+
+    # 3. Invalid base ID with valid v1 suffix (http://arxiv.org/abs/not-an-arxiv-idv1) via loopback CLI -> exit 2
+    db_badid = tmp_path / "bad_id" / "store.sqlite3"
+    initialize_database(db_path=db_badid, store_dir=db_badid.parent)
+    c = conn(db_path=db_badid, store_dir=db_badid.parent)
+    try:
+        with write_tx(c):
+            c.execute("INSERT INTO producer_state VALUES ('cs.LG', ?, ?, ?)", (t0_ms, t0_ms, t0_ms))
+    finally:
+        c.close()
+
+    class _BadIdHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            _, field_name, ws, we, start, ipp = _parse_query_params(self.path)
+            ts_valid = we if we is not None else t1
+            if field_name == "submittedDate":
+                entries = [_atom_entry_xml("not-an-arxiv-idv1", "Bad ID", "S", ["cs.LG"], ts_valid, ts_valid)]
+                body = _atom_feed_xml(total_results=1, start_index=start, items_per_page=ipp, entries_xml=entries)
+            else:
+                body = _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/atom+xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _BadIdHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        repo_root = Path(__file__).resolve().parent.parent
+        cli_script = tmp_path / "run_cli_badid.py"
+        cli_script.write_text(
+            (
+                "import arxiv, sys\n"
+                f"sys.path.insert(0, {str(repo_root)!r})\n"
+                f"arxiv.Client.query_url_format = 'http://127.0.0.1:{srv.server_port}/api/query?{{}}'\n"
+                "from producer.producer import main\n"
+                "raise SystemExit(main(sys.argv[1:]))\n"
+            ),
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            env.pop(k, None)
+        env["NO_PROXY"] = "127.0.0.1,localhost"
+        env["ARXIV_DELAY_SECONDS"] = "3.0"
+        env["CATEGORIES"] = "cs.LG"
+        proc = subprocess.run(
+            [sys.executable, str(cli_script), "--once", "--db-path", str(db_badid), "--store-dir", str(db_badid.parent)],
+            cwd=str(repo_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 2
+        assert "Invalid arXiv base identifier" in proc.stderr
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    c = conn(db_path=db_badid, store_dir=db_badid.parent)
+    try:
+        assert c.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM analysis_jobs").fetchone()[0] == 0
+        assert c.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.LG'").fetchone()[0] == t0_ms
+        assert c.execute("SELECT status FROM producer_runs ORDER BY started_at DESC LIMIT 1").fetchone()[0] == "failed"
+    finally:
+        c.close()
+
+
+def test_b10_cli_once_and_backfill_success_json_exit0(tmp_path: Path) -> None:
+    """Both --once and --backfill-category succeed as CLI invocations with exit 0 and JSON stdout."""
+    now_approx = datetime.now(timezone.utc)
+
+    class _SuccessAtomHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            cat, field_name, _, _, start, ipp = _parse_query_params(self.path)
+            if field_name == "submittedDate":
+                pub = now_approx - timedelta(hours=2)
+                e = _atom_entry_xml("2612.45001v1", f"CLI Valid {cat}", "Summary", [cat], pub, pub)
+                body = _atom_feed_xml(total_results=1, start_index=start, items_per_page=ipp, entries_xml=[e])
+            else:
+                body = _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/atom+xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _SuccessAtomHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        repo_root = Path(__file__).resolve().parent.parent
+        wrapper = tmp_path / "run_cli_main.py"
+        wrapper.write_text(
+            (
+                "import arxiv, runpy, sys\n"
+                f"sys.path.insert(0, {str(repo_root)!r})\n"
+                f"arxiv.Client.query_url_format = 'http://127.0.0.1:{srv.server_port}/api/query?{{}}'\n"
+                "orig_init = arxiv.Client.__init__\n"
+                "def _fast_init(self, *a, **kw):\n"
+                "    kw['delay_seconds'] = 0.0\n"
+                "    return orig_init(self, *a, **kw)\n"
+                "arxiv.Client.__init__ = _fast_init\n"
+                "sys.argv = ['producer.producer'] + sys.argv[1:]\n"
+                "runpy.run_module('producer.producer', run_name='__main__')\n"
+            ),
+            encoding="utf-8",
+        )
+        for label, extra_args in (
+            ("once", ["--once"]),
+            ("backfill", ["--backfill-category", "cs.LG", "--days", "3"]),
+        ):
+            db_cli = tmp_path / f"cli_{label}" / "store.sqlite3"
+            store_cli = db_cli.parent
+            initialize_database(db_path=db_cli, store_dir=store_cli)
+            env = os.environ.copy()
+            for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+                env.pop(k, None)
+            env["NO_PROXY"] = "127.0.0.1,localhost"
+            env["ARXIV_DELAY_SECONDS"] = "3.0"
+            env["CATEGORIES"] = "cs.LG"
+            env["ARXIV_STORE_DIR"] = str(store_cli)
+            env["ARXIV_DB_PATH"] = str(db_cli)
+            proc = subprocess.run(
+                [sys.executable, str(wrapper), *extra_args, "--db-path", str(db_cli), "--store-dir", str(store_cli)],
+                cwd=str(repo_root),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert proc.returncode == 0, f"{label} CLI failed ({proc.returncode}): {proc.stderr}"
+            payload = json.loads(proc.stdout)
+            assert payload["papers_inserted"] == 1
+            assert payload["versions_inserted"] == 1
+            assert payload["jobs_enqueued"] == 1
+
+            c = conn(db_path=db_cli, store_dir=store_cli)
+            try:
+                assert c.execute("SELECT COUNT(*) FROM papers WHERE arxiv_id='2612.45001'").fetchone()[0] == 1
+                assert c.execute("SELECT COUNT(*) FROM analysis_jobs WHERE arxiv_id='2612.45001'").fetchone()[0] == 1
+                wm = c.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.LG'").fetchone()[0]
+                assert wm is not None
+                run_row = c.execute("SELECT status FROM producer_runs WHERE run_id=?", (payload["run_id"],)).fetchone()
+                assert run_row["status"] == "committed"
+            finally:
+                c.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_b8_short_backfill_covers_outage_gap_before_advancing_watermark(
     isolated_env: dict[str, Path],
 ) -> None:
@@ -346,17 +601,19 @@ def test_b8_short_backfill_covers_outage_gap_before_advancing_watermark(
     finally:
         c.close()
 
-    # Papers in the 14-day outage gap (Dec 3 & Dec 6) plus Dec 14
+    # Papers in the 14-day outage gap (Dec 3 & Dec 6) plus an older updated v2 inside outage gap
+    older_pub = dec1 - timedelta(days=30)
     outage_papers = [
         ("2612.00101v1", datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)),
         ("2612.00102v1", datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)),
         ("2612.00103v1", datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)),
     ]
+    outage_v2_upd = datetime(2026, 12, 6, 11, 0, tzinfo=timezone.utc)
     observed_bounds: list[tuple[str, datetime, datetime]] = []
 
     def _outage_resp(url: str) -> tuple[int, bytes]:
         cat, field_name, ws, we, start, ipp = _parse_query_params(url)
-        if field_name is not None:
+        if field_name == "submittedDate":
             observed_bounds.append((field_name, ws, we))
             matched = [
                 _atom_entry_xml(sid, f"T {sid}", "S", [cat], dt, dt)
@@ -364,21 +621,57 @@ def test_b8_short_backfill_covers_outage_gap_before_advancing_watermark(
                 if ws <= dt <= we
             ]
             return 200, _atom_feed_xml(total_results=len(matched), start_index=start, items_per_page=ipp, entries_xml=matched)
+        if field_name == "lastUpdatedDate":
+            observed_bounds.append((field_name, ws, we))
+            entries = (
+                [_atom_entry_xml("2611.00010v2", "Outage v2 Older", "S2", [cat], older_pub, outage_v2_upd)]
+                if ws <= outage_v2_upd <= we
+                else []
+            )
+            return 200, _atom_feed_xml(total_results=len(entries), start_index=start, items_per_page=ipp, entries_xml=entries)
+        older_entry = _atom_entry_xml("2611.00010v2", "Outage v2 Older", "S2", [cat], older_pub, outage_v2_upd)
         floor_marker = _atom_entry_xml("2611.99999v1", "Floor", "S", [cat], dec1 - timedelta(days=5), dec1 - timedelta(days=4))
-        return 200, _atom_feed_xml(total_results=1, start_index=start, items_per_page=ipp, entries_xml=[floor_marker])
+        return 200, _atom_feed_xml(total_results=2, start_index=start, items_per_page=ipp, entries_xml=[older_entry, floor_marker])
 
-    # Run 1-day backfill on Dec 15: must expand back to Dec 1 - 3d = Nov 28, covering Dec 3 & Dec 6!
+    # Run 1-day backfill on Dec 15 (sort_fallback): must cover Dec 3, Dec 6, AND older v2 updated on Dec 6!
     rep = run_producer(
         db_path=db_path,
         store_dir=store_dir,
         categories=["cs.LG"],
         backfill_days=1,
+        update_strategy="sort_fallback",
         client_factory=lambda _cfg: _make_atom_client(_outage_resp)[0],
         now_fn=lambda: dec15,
     )
-    assert rep.papers_inserted == 3
+    assert rep.papers_inserted == 4
     assert observed_bounds[0] == (
         "submittedDate",
+        datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc),
+        dec15,
+    )
+
+    # Verify range strategy ALSO recovers outage submissions & older v2 when seeded with dec1 watermark
+    db_rng = db_path.parent.parent / "b8_range" / "store.sqlite3"
+    initialize_database(db_path=db_rng, store_dir=db_rng.parent)
+    cr = conn(db_path=db_rng, store_dir=db_rng.parent)
+    try:
+        with write_tx(cr):
+            cr.execute("INSERT INTO producer_state VALUES ('cs.LG', ?, ?, ?)", (dec1_ms, dec1_ms, dec1_ms))
+    finally:
+        cr.close()
+    observed_bounds.clear()
+    rep_rng = run_producer(
+        db_path=db_rng,
+        store_dir=db_rng.parent,
+        categories=["cs.LG"],
+        backfill_days=1,
+        update_strategy="range",
+        client_factory=lambda _cfg: _make_atom_client(_outage_resp)[0],
+        now_fn=lambda: dec15,
+    )
+    assert rep_rng.papers_inserted == 4
+    assert observed_bounds[1] == (
+        "lastUpdatedDate",
         datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc),
         dec15,
     )
@@ -477,6 +770,108 @@ def test_b9_repeated_staging_observations_conflict_and_category_union(
     finally:
         c.close()
 
+    # 4. B9 three-observation primary rank separation + exact tie-break + staging TTL cleanup
+    from producer.producer import _flush_staging_batch, _merge_paper_version_group
+
+    u_ms = int(t0.timestamp() * 1000)
+    u_minus_1h = u_ms - 3600 * 1000
+    base_item = {
+        "arxiv_id": "2612.00504",
+        "version": 1,
+        "title": "Rank Title",
+        "summary": "Rank Abs",
+        "authors_json": '["A"]',
+        "content_hash": "rankhash1",
+        "arxiv_published_at": u_minus_1h,
+        "arxiv_updated_at": u_ms,
+        "primary_category": "cs.AI",
+        "categories_json": '["cs.AI"]',
+    }
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        _flush_staging_batch(c, "r_rank", "cs.AI", [dict(base_item)], 100)
+        _flush_staging_batch(
+            c, "r_rank", "cs.LG",
+            [{**base_item, "primary_category": "cs.LG", "categories_json": '["cs.LG"]'}],
+            200,
+        )
+        # Third observation on cs.AI at older update time U-1h with newer fetched_ms=300 MUST NOT raise rank to (U, 300)!
+        _flush_staging_batch(
+            c, "r_rank", "cs.AI",
+            [{**base_item, "arxiv_updated_at": u_minus_1h, "primary_category": "cs.AI", "categories_json": '["cs.AI", "cs.DC"]'}],
+            300,
+        )
+        rows = c.execute(
+            "SELECT * FROM staging_papers WHERE run_id='r_rank' AND arxiv_id='2612.00504' ORDER BY category"
+        ).fetchall()
+        row_ai = [r for r in rows if r["category"] == "cs.AI"][0]
+        assert int(row_ai["arxiv_updated_at"]) == u_ms
+        assert int(row_ai["primary_fetched_at"]) == 100
+        assert int(row_ai["source_fetched_at"]) == 300
+        merged = _merge_paper_version_group(rows)
+        assert merged["primary_category"] == "cs.LG"
+        assert set(json.loads(merged["categories_json"])) == {"cs.LG", "cs.AI", "cs.DC"}
+
+        # Exact cross-category tie (U, 200) vs (U, 200) breaks by ascending source category ('cs.AI' < 'cs.LG')
+        _flush_staging_batch(c, "r_tie", "cs.LG", [{**base_item, "primary_category": "cs.LG", "categories_json": '["cs.LG"]'}], 200)
+        _flush_staging_batch(c, "r_tie", "cs.AI", [dict(base_item)], 200)
+        tie_rows = c.execute("SELECT * FROM staging_papers WHERE run_id='r_tie' ORDER BY category DESC").fetchall()
+        merged_tie = _merge_paper_version_group(tie_rows)
+        assert merged_tie["primary_category"] == "cs.AI"
+        assert json.loads(merged_tie["categories_json"]) == ["cs.AI", "cs.LG"]
+
+        # Staging TTL purge deletes >24h old runs while keeping <24h rows AND rows with recent source_fetched_at despite old primary_fetched_at
+        now_ms = int((t_now + timedelta(hours=26)).timestamp() * 1000)
+        ms_25h_ago = now_ms - 25 * 3600 * 1000
+        ms_23h_ago = now_ms - 23 * 3600 * 1000
+        with write_tx(c):
+            c.execute("DELETE FROM staging_papers")
+            c.execute(
+                """INSERT INTO staging_papers VALUES (
+                    'stale_25h', 'cs.LG', '2612.00510', 1, 'T', 'S', '["A"]', 'h1', 100, 100, 'cs.LG', '["cs.LG"]', ?, ?
+                )""",
+                (ms_25h_ago, ms_25h_ago),
+            )
+            c.execute(
+                """INSERT INTO staging_papers VALUES (
+                    'fresh_23h', 'cs.LG', '2612.00511', 1, 'T', 'S', '["A"]', 'h2', 100, 100, 'cs.LG', '["cs.LG"]', ?, ?
+                )""",
+                (ms_23h_ago, ms_23h_ago),
+            )
+            c.execute(
+                """INSERT INTO staging_papers VALUES (
+                    'mixed_23h', 'cs.LG', '2612.00512', 1, 'T', 'S', '["A"]', 'h3', 100, 100, 'cs.LG', '["cs.LG"]', ?, ?
+                )""",
+                (ms_23h_ago, ms_25h_ago),
+            )
+    finally:
+        c.close()
+
+    t_ttl_run = t_now + timedelta(hours=26)
+    run_producer(
+        db_path=db_path, store_dir=store_dir, categories=["cs.LG"],
+        client_factory=lambda _cfg: _make_atom_client(
+            lambda u: (
+                200,
+                _atom_feed_xml(
+                    total_results=0,
+                    start_index=_parse_query_params(u)[4],
+                    items_per_page=_parse_query_params(u)[5],
+                    entries_xml=[],
+                ),
+            )
+        )[0],
+        now_fn=lambda: t_ttl_run,
+    )
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        remaining_runs = {r[0] for r in c.execute("SELECT run_id FROM staging_papers").fetchall()}
+        assert "stale_25h" not in remaining_runs
+        assert "fresh_23h" in remaining_runs
+        assert "mixed_23h" in remaining_runs
+    finally:
+        c.close()
+
 
 def test_m4_minute_bucket_splitting_and_production_5000_cap_8000_backlog(
     isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -529,17 +924,31 @@ def test_m4_minute_bucket_splitting_and_production_5000_cap_8000_backlog(
     finally:
         c1.close()
 
-    # 2. Single queried minute [12:00, 12:01] saturated at 5,000 MUST fail at depth 0
-    with pytest.raises(CoverageError, match="Window saturated"):
-        def _resp_1min_sat(url: str) -> tuple[int, bytes]:
-            _, _, _, _, start, ipp = _parse_query_params(url)
+    # 2. Single queried minute [12:00, 12:01] saturated at 5,000 MUST fail at depth 0 (preserving page-1 staging & failed run status)
+    db_sat1 = tmp_path / "sat_1min" / "store.sqlite3"
+    initialize_database(db_path=db_sat1, store_dir=db_sat1.parent)
+    wm_sat = int((m0 - timedelta(days=1)).timestamp() * 1000)
+    c1b = conn(db_path=db_sat1, store_dir=db_sat1.parent)
+    try:
+        with write_tx(c1b):
+            c1b.execute("INSERT INTO producer_state VALUES ('cs.LG', ?, ?, ?)", (wm_sat, wm_sat, wm_sat))
+    finally:
+        c1b.close()
+
+    def _resp_1min_sat(url: str) -> tuple[int, bytes]:
+        cat, field_name, ws, we, start, ipp = _parse_query_params(url)
+        if field_name == "submittedDate":
+            # Normal 1-min window saturated (returns valid 200 entries on first page + prior non-saturated window row)
             n_entries = max(0, min(ipp, 5000 - start))
             entries = [
-                _atom_entry_xml(f"2612.{90000 + start + i:05d}v1", "Sat", "S", ["cs.LG"], m0, m0)
+                _atom_entry_xml(f"2612.{90000 + start + i:05d}v1", "Sat", "S", ["cs.LG"], ws, ws)
                 for i in range(n_entries)
             ]
             return 200, _atom_feed_xml(total_results=5000, start_index=start, items_per_page=ipp, entries_xml=entries)
-        c1b = conn(db_path=db1, store_dir=db1.parent)
+        return 200, _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
+
+    with pytest.raises(CoverageError, match="Window saturated"):
+        c1b = conn(db_path=db_sat1, store_dir=db_sat1.parent)
         try:
             cfg1 = load_producer_config(categories=["cs.LG"])
             _fetch_date_window(
@@ -549,30 +958,48 @@ def test_m4_minute_bucket_splitting_and_production_5000_cap_8000_backlog(
         finally:
             c1b.close()
 
-    # 3. Depth-8 saturation on a 10-day range fails cleanly at depth 8
-    d10_start = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
-    d10_end = datetime(2026, 12, 11, 0, 0, tzinfo=timezone.utc)
+    # 3. Depth-8 saturation on a 10-day range fails cleanly at depth 8 with failed run, preserved watermark & staging
+    db_d8 = tmp_path / "sat_d8" / "store.sqlite3"
+    initialize_database(db_path=db_d8, store_dir=db_d8.parent)
+    d10_start = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    d10_end = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    d8_wm = int((d10_start + timedelta(days=3)).timestamp() * 1000)
+    c_d8 = conn(db_path=db_d8, store_dir=db_d8.parent)
+    try:
+        with write_tx(c_d8):
+            c_d8.execute("INSERT INTO producer_state VALUES ('cs.LG', ?, ?, ?)", (d8_wm, d8_wm, d8_wm))
+    finally:
+        c_d8.close()
+
     def _resp_always_5000(url: str) -> tuple[int, bytes]:
-        _, _, ws, _, start, ipp = _parse_query_params(url)
-        n_entries = max(0, min(ipp, 5000 - start))
-        entries = [
-            _atom_entry_xml(f"2612.{50000 + start + i:05d}v1", "Dense", "S", ["cs.LG"], ws, ws)
-            for i in range(n_entries)
-        ]
-        return 200, _atom_feed_xml(total_results=5000, start_index=start, items_per_page=ipp, entries_xml=entries)
+        cat, field_name, ws, _, start, ipp = _parse_query_params(url)
+        if cat == "cs.AI" and field_name == "submittedDate":
+            # Prior category succeeds and writes staging before cs.LG hits depth 8
+            e = _atom_entry_xml("2612.88888v1", "Prior OK", "S", ["cs.AI"], ws, ws)
+            return 200, _atom_feed_xml(total_results=1, start_index=start, items_per_page=ipp, entries_xml=[e])
+        if cat == "cs.LG" and field_name == "submittedDate":
+            n_entries = max(0, min(ipp, 5000 - start))
+            entries = [
+                _atom_entry_xml(f"2612.{50000 + start + i:05d}v1", "Dense", "S", ["cs.LG"], ws, ws)
+                for i in range(n_entries)
+            ]
+            return 200, _atom_feed_xml(total_results=5000, start_index=start, items_per_page=ipp, entries_xml=entries)
+        return 200, _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
 
     with pytest.raises(CoverageError, match="at depth=8"):
-        c1c = conn(db_path=db1, store_dir=db1.parent)
-        try:
-            cfg1 = load_producer_config(categories=["cs.LG"])
-            _fetch_date_window(
-                c1c, _make_atom_client(_resp_always_5000)[0], "rd8", "cs.LG", "submittedDate",
-                d10_start, d10_end, cfg1, ProducerReport(run_id="rd8"),
-            )
-        finally:
-            c1c.close()
+        run_producer(
+            db_path=db_d8, store_dir=db_d8.parent, categories=["cs.AI", "cs.LG"], update_strategy="range",
+            client_factory=lambda _cfg: _make_atom_client(_resp_always_5000)[0], now_fn=lambda: d10_end,
+        )
+    c_d8 = conn(db_path=db_d8, store_dir=db_d8.parent)
+    try:
+        assert c_d8.execute("SELECT status FROM producer_runs ORDER BY started_at DESC LIMIT 1").fetchone()[0] == "failed"
+        assert c_d8.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.LG'").fetchone()[0] == d8_wm
+        assert c_d8.execute("SELECT COUNT(*) FROM staging_papers WHERE category='cs.AI'").fetchone()[0] == 1
+    finally:
+        c_d8.close()
 
-    # 4. Production 5,000 cap with 8,000 papers in primary range mode (submittedDate + lastUpdatedDate)
+    # 4. Production 5,000 cap with 8,000 papers across two categories with cross-listed union & tie-break
     db8k = tmp_path / "m4_8k" / "store.sqlite3"
     end_dt = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
     start_dt = end_dt - timedelta(days=3)
@@ -581,14 +1008,37 @@ def test_m4_minute_bucket_splitting_and_production_5000_cap_8000_backlog(
         (f"2612.{i + 1:05d}v1", start_dt + timedelta(seconds=(i + 1) * step_sec))
         for i in range(8000)
     ]
+    shared_ids = {f"2612.{i + 1:05d}v1" for i in range(5)}
 
     def _resp_8k_range(url: str) -> tuple[int, bytes]:
         cat, field_name, ws, we, start, ipp = _parse_query_params(url)
-        matched = [
-            _atom_entry_xml(sid, f"P8K {sid}", "Abstract text", [cat], dt, dt)
-            for sid, dt in reversed(all_8k)
-            if ws <= dt <= we
-        ]
+        if cat == "cs.LG":
+            matched = [
+                _atom_entry_xml(
+                    sid,
+                    f"P8K {sid}",
+                    "Abstract text",
+                    ["cs.LG", "cs.AI"] if sid in shared_ids else ["cs.LG"],
+                    dt,
+                    dt,
+                )
+                for sid, dt in reversed(all_8k)
+                if ws <= dt <= we
+            ]
+        else:
+            # cs.AI sees shared_ids cross-listed with higher updated timestamp & extra cs.DC membership
+            matched = [
+                _atom_entry_xml(
+                    sid,
+                    f"P8K {sid}",
+                    "Abstract text",
+                    ["cs.AI", "cs.LG", "cs.DC"],
+                    dt,
+                    dt + timedelta(minutes=1),
+                )
+                for sid, dt in reversed(all_8k)
+                if sid in shared_ids and ws <= dt <= we
+            ]
         if len(matched) >= 5000:
             # First page validated (200 entries) before splitter recurses
             return 200, _atom_feed_xml(total_results=len(matched), start_index=start, items_per_page=ipp, entries_xml=matched[:ipp])
@@ -598,7 +1048,7 @@ def test_m4_minute_bucket_splitting_and_production_5000_cap_8000_backlog(
     rep_8k = run_producer(
         db_path=db8k,
         store_dir=db8k.parent,
-        categories=["cs.LG"],
+        categories=["cs.LG", "cs.AI"],
         update_strategy="range",
         client_factory=lambda _cfg: _make_atom_client(_resp_8k_range, page_size=200)[0],
         now_fn=lambda: end_dt,
@@ -606,50 +1056,68 @@ def test_m4_minute_bucket_splitting_and_production_5000_cap_8000_backlog(
     assert rep_8k.windows_split > 0
     assert rep_8k.papers_inserted == 8000
     assert rep_8k.jobs_enqueued == 8000
+    c8_check = conn(db_path=db8k, store_dir=db8k.parent)
+    try:
+        sh = c8_check.execute("SELECT primary_category, categories_json FROM papers WHERE arxiv_id='2612.00001'").fetchone()
+        assert sh["primary_category"] == "cs.AI"
+        assert set(json.loads(sh["categories_json"])) == {"cs.AI", "cs.LG", "cs.DC"}
+    finally:
+        c8_check.close()
 
-    # 5. Final transaction failure rolls back ALL papers, versions, jobs, and watermarks cleanly
+    # 5. REAL SQLite trigger failure inside final BEGIN IMMEDIATE rolls back existing dirtyable paper, fresh paper, jobs, versions & both watermarks
     c8 = conn(db_path=db8k, store_dir=db8k.parent)
     try:
-        old_wm = c8.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.LG'").fetchone()[0]
+        old_wm_lg = c8.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.LG'").fetchone()[0]
+        old_wm_ai = c8.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.AI'").fetchone()[0]
+        papers_before = c8.execute("SELECT COUNT(*) FROM papers").fetchone()[0]
+        vers_before = c8.execute("SELECT COUNT(*) FROM paper_versions").fetchone()[0]
+        jobs_before = c8.execute("SELECT COUNT(*) FROM analysis_jobs").fetchone()[0]
+        dirty_before = c8.execute("SELECT COUNT(*) FROM publisher_dirty_dates").fetchone()[0]
+        with write_tx(c8):
+            c8.execute(
+                """CREATE TRIGGER abort_wm_cs_ai
+                   BEFORE UPDATE ON producer_state
+                   WHEN NEW.category = 'cs.AI'
+                   BEGIN
+                       SELECT RAISE(ABORT, 'injected tx trigger fault');
+                   END"""
+            )
     finally:
         c8.close()
 
-    import producer.producer as prod_mod
+    with pytest.raises(sqlite3.IntegrityError, match="injected tx trigger fault"):
+        def _resp_trigger_tx(url: str) -> tuple[int, bytes]:
+            cat, field_name, _, _, start, ipp = _parse_query_params(url)
+            if cat == "cs.LG" and field_name == "submittedDate":
+                # Version advance on existing paper 2612.00001 -> would bump paper/version/job/dirty_date!
+                e = _atom_entry_xml("2612.00001v2", "V2 Should Rollback", "Abs2", ["cs.LG"], end_dt - timedelta(days=2), end_dt + timedelta(hours=1))
+                return 200, _atom_feed_xml(total_results=1, start_index=start, items_per_page=ipp, entries_xml=[e])
+            if cat == "cs.AI" and field_name == "submittedDate":
+                e = _atom_entry_xml("2612.99001v1", "Fresh AI Rollback", "S", ["cs.AI"], end_dt + timedelta(hours=1), end_dt + timedelta(hours=1))
+                return 200, _atom_feed_xml(total_results=1, start_index=start, items_per_page=ipp, entries_xml=[e])
+            return 200, _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
 
-    real_upsert_dirty = prod_mod._apply_staged_ingest
-
-    def _fail_final_commit(c, run_id, wms, prof, now_ms, rep):
-        raise ProducerError("injected final commit failure")
-
-    monkeypatch.setattr(prod_mod, "_apply_staged_ingest", _fail_final_commit)
-    with pytest.raises(ProducerError, match="injected final commit failure"):
         run_producer(
             db_path=db8k,
             store_dir=db8k.parent,
-            categories=["cs.LG"],
+            categories=["cs.LG", "cs.AI"],
             update_strategy="range",
-            client_factory=lambda _cfg: _make_atom_client(
-                lambda u: (
-                    200,
-                    _atom_feed_xml(
-                        total_results=1 if _parse_query_params(u)[1] == "submittedDate" else 0,
-                        start_index=_parse_query_params(u)[4],
-                        items_per_page=_parse_query_params(u)[5],
-                        entries_xml=[
-                            _atom_entry_xml("2612.99001v1", "ShouldRollback", "S", ["cs.LG"], end_dt + timedelta(hours=1), end_dt + timedelta(hours=1))
-                        ] if _parse_query_params(u)[1] == "submittedDate" else [],
-                    ),
-                )
-            )[0],
+            client_factory=lambda _cfg: _make_atom_client(_resp_trigger_tx)[0],
             now_fn=lambda: end_dt + timedelta(days=1),
         )
-    monkeypatch.undo()
 
     c8 = conn(db_path=db8k, store_dir=db8k.parent)
     try:
+        assert c8.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == papers_before
         assert c8.execute("SELECT COUNT(*) FROM papers WHERE arxiv_id='2612.99001'").fetchone()[0] == 0
-        assert c8.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.LG'").fetchone()[0] == old_wm
-        assert c8.execute("SELECT COUNT(*) FROM staging_papers").fetchone()[0] >= 1
+        assert c8.execute("SELECT latest_version FROM papers WHERE arxiv_id='2612.00001'").fetchone()[0] == 1
+        assert c8.execute("SELECT COUNT(*) FROM paper_versions").fetchone()[0] == vers_before
+        assert c8.execute("SELECT COUNT(*) FROM analysis_jobs").fetchone()[0] == jobs_before
+        assert c8.execute("SELECT COUNT(*) FROM publisher_dirty_dates").fetchone()[0] == dirty_before
+        assert c8.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.LG'").fetchone()[0] == old_wm_lg
+        assert c8.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.AI'").fetchone()[0] == old_wm_ai
+        assert c8.execute("SELECT COUNT(*) FROM staging_papers").fetchone()[0] == 2
+        assert c8.execute("SELECT status FROM producer_runs ORDER BY started_at DESC LIMIT 1").fetchone()[0] == "failed"
     finally:
         c8.close()
 
@@ -965,3 +1433,110 @@ def test_m5_sort_fallback_5000_cap_equality_and_plus1s_cli_exit2(
             assert c.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.LG'").fetchone()[0] == wm_ms
         finally:
             c.close()
+
+
+def test_b11_profile_switch_does_not_enqueue_unchanged_or_lower_versions(
+    isolated_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """After switching profile, ordinary Producer runs only enqueue new papers or genuine version advances."""
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+
+    focus_a = tmp_path / "focus_a.txt"
+    focus_b = tmp_path / "focus_b.txt"
+    focus_a.write_text("Focus Area Alpha", encoding="utf-8")
+    focus_b.write_text("Focus Area Beta", encoding="utf-8")
+    prof_a = get_analysis_profile(focus_a)
+    prof_b = get_analysis_profile(focus_b)
+    assert prof_a != prof_b
+
+    t_pub = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+    t_v2 = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+    t_now = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+
+    # Ingest v2 under profile A and store SUCCEEDED result for prof_a
+    def _init_v2(url: str) -> tuple[int, bytes]:
+        _, field_name, _, _, start, ipp = _parse_query_params(url)
+        if field_name == "submittedDate":
+            e = _atom_entry_xml("2612.60001v2", "V2 Title", "V2 Abs", ["cs.LG"], t_pub, t_v2)
+            return 200, _atom_feed_xml(total_results=1, start_index=start, items_per_page=ipp, entries_xml=[e])
+        return 200, _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
+
+    run_producer(
+        db_path=db_path, store_dir=store_dir, categories=["cs.LG"], focus_path=focus_a,
+        client_factory=lambda _cfg: _make_atom_client(_init_v2)[0], now_fn=lambda: t_now,
+    )
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("UPDATE analysis_jobs SET status='SUCCEEDED' WHERE arxiv_id='2612.60001' AND version=2 AND analysis_profile=?", (prof_a,))
+            c.execute(
+                """INSERT INTO analysis_results(
+                    arxiv_id, version, analysis_profile, input_hash, prompt_version, decision, relevance, payload_json, created_at, updated_at
+                ) VALUES ('2612.60001', 2, ?, 'ih', 'p1', 'INCLUDE', 8, '{}', 1000, 1000)""",
+                (prof_a,),
+            )
+    finally:
+        c.close()
+
+    # Switch to profile B, serve ONLY v1 -> MUST NOT enqueue v2 under prof_b!
+    def _only_v1(url: str) -> tuple[int, bytes]:
+        _, field_name, _, _, start, ipp = _parse_query_params(url)
+        if field_name is None:
+            e = _atom_entry_xml("2612.60001v1", "V1 Old Title", "V1 Abs", ["cs.LG"], t_pub, t_now - timedelta(hours=1))
+            floor = _atom_entry_xml("2612.00001v1", "Floor", "S", ["cs.LG"], t_pub - timedelta(days=5), t_pub - timedelta(days=5))
+            return 200, _atom_feed_xml(total_results=2, start_index=start, items_per_page=ipp, entries_xml=[e, floor])
+        return 200, _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
+
+    rep_v1 = run_producer(
+        db_path=db_path, store_dir=store_dir, categories=["cs.LG"], focus_path=focus_b,
+        client_factory=lambda _cfg: _make_atom_client(_only_v1)[0], now_fn=lambda: t_now + timedelta(minutes=10),
+    )
+    assert rep_v1.jobs_enqueued == 0
+
+    # Serve same-version v2 repeat under profile B -> still MUST NOT enqueue v2 under prof_b!
+    def _repeat_v2(url: str) -> tuple[int, bytes]:
+        _, field_name, _, _, start, ipp = _parse_query_params(url)
+        if field_name is None:
+            e = _atom_entry_xml("2612.60001v2", "V2 Title", "V2 Abs", ["cs.LG"], t_pub, t_now + timedelta(minutes=5))
+            floor = _atom_entry_xml("2612.00001v1", "Floor", "S", ["cs.LG"], t_pub - timedelta(days=5), t_pub - timedelta(days=5))
+            return 200, _atom_feed_xml(total_results=2, start_index=start, items_per_page=ipp, entries_xml=[e, floor])
+        return 200, _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
+
+    rep_rep = run_producer(
+        db_path=db_path, store_dir=store_dir, categories=["cs.LG"], focus_path=focus_b,
+        client_factory=lambda _cfg: _make_atom_client(_repeat_v2)[0], now_fn=lambda: t_now + timedelta(minutes=20),
+    )
+    assert rep_rep.jobs_enqueued == 0
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT COUNT(*) FROM analysis_jobs WHERE arxiv_id='2612.60001' AND analysis_profile=?", (prof_b,)).fetchone()[0] == 0
+        assert c.execute("SELECT latest_version FROM papers WHERE arxiv_id='2612.60001'").fetchone()[0] == 2
+    finally:
+        c.close()
+
+    # Genuine advance v2 -> v3 DOES enqueue v3 under profile B!
+    def _bump_v3(url: str) -> tuple[int, bytes]:
+        _, field_name, _, _, start, ipp = _parse_query_params(url)
+        if field_name is None:
+            e = _atom_entry_xml("2612.60001v3", "V3 New Title", "V3 Abs", ["cs.LG"], t_pub, t_now + timedelta(minutes=25))
+            floor = _atom_entry_xml("2612.00001v1", "Floor", "S", ["cs.LG"], t_pub - timedelta(days=5), t_pub - timedelta(days=5))
+            return 200, _atom_feed_xml(total_results=2, start_index=start, items_per_page=ipp, entries_xml=[e, floor])
+        return 200, _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
+
+    rep_v3 = run_producer(
+        db_path=db_path, store_dir=store_dir, categories=["cs.LG"], focus_path=focus_b,
+        client_factory=lambda _cfg: _make_atom_client(_bump_v3)[0], now_fn=lambda: t_now + timedelta(minutes=30),
+    )
+    assert rep_v3.jobs_enqueued == 1
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j = c.execute(
+            "SELECT version, status FROM analysis_jobs WHERE arxiv_id='2612.60001' AND analysis_profile=?",
+            (prof_b,),
+        ).fetchone()
+        assert (j["version"], j["status"]) == (3, "PENDING")
+    finally:
+        c.close()

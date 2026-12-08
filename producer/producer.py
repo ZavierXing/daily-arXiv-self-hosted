@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import math
 import os
@@ -28,6 +29,7 @@ from storage.migrate import initialize_database
 from storage.schema import (
     compute_content_hash,
     dumps_json_strict,
+    is_valid_arxiv_id,
     parse_arxiv_id_version,
     parse_json_strict,
 )
@@ -255,6 +257,8 @@ def _extract_result_record(result: Any) -> dict[str, Any]:
     base_id, version, has_explicit = parse_arxiv_id_version(str(raw_id))
     if not has_explicit or version < 1:
         raise CoverageError(f"Expected explicit version >= 1 in arXiv result id {raw_id!r}")
+    if not is_valid_arxiv_id(base_id):
+        raise CoverageError(f"Invalid arXiv base identifier in result id {raw_id!r}")
 
     title = _collapse_ws(getattr(result, "title", ""))
     summary = _collapse_ws(getattr(result, "summary", ""))
@@ -349,6 +353,7 @@ def _flush_staging_batch(
         if prev is None:
             deduped[k] = dict(item)
             deduped[k]["fetched_ms"] = fetched_ms
+            deduped[k]["primary_fetched_at"] = fetched_ms
             continue
         if prev["content_hash"] != item["content_hash"]:
             raise ProducerError(
@@ -358,19 +363,22 @@ def _flush_staging_batch(
             )
         prev_cats = parse_json_strict(prev["categories_json"])
         inc_cats = parse_json_strict(item["categories_json"])
+        prev_rank = (int(prev["arxiv_updated_at"]), int(prev["primary_fetched_at"]))
+        inc_rank = (int(item["arxiv_updated_at"]), fetched_ms)
         win_pri, union_cats = _union_category_lists(
             prev["primary_category"],
             prev_cats,
-            (int(prev["arxiv_updated_at"]), int(prev["fetched_ms"])),
+            prev_rank,
             item["primary_category"],
             inc_cats,
-            (int(item["arxiv_updated_at"]), fetched_ms),
+            inc_rank,
         )
         prev["primary_category"] = win_pri
         prev["categories_json"] = dumps_json_strict(union_cats)
         prev["arxiv_published_at"] = min(int(prev["arxiv_published_at"]), int(item["arxiv_published_at"]))
-        if int(item["arxiv_updated_at"]) > int(prev["arxiv_updated_at"]):
-            prev["arxiv_updated_at"] = int(item["arxiv_updated_at"])
+        if inc_rank > prev_rank:
+            prev["arxiv_updated_at"] = inc_rank[0]
+            prev["primary_fetched_at"] = inc_rank[1]
         prev["fetched_ms"] = max(int(prev["fetched_ms"]), fetched_ms)
 
     inserted_or_updated = 0
@@ -378,7 +386,7 @@ def _flush_staging_batch(
         for (arxiv_id, ver), item in deduped.items():
             existing = c.execute(
                 """SELECT title, content_hash, arxiv_published_at, arxiv_updated_at,
-                          primary_category, categories_json, source_fetched_at
+                          primary_category, categories_json, source_fetched_at, primary_fetched_at
                    FROM staging_papers
                    WHERE run_id=? AND category=? AND arxiv_id=? AND version=?""",
                 (run_id, category, arxiv_id, ver),
@@ -388,8 +396,8 @@ def _flush_staging_batch(
                     """INSERT INTO staging_papers (
                         run_id, category, arxiv_id, version, title, summary, authors_json,
                         content_hash, arxiv_published_at, arxiv_updated_at,
-                        primary_category, categories_json, source_fetched_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        primary_category, categories_json, source_fetched_at, primary_fetched_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         run_id,
                         category,
@@ -404,6 +412,7 @@ def _flush_staging_batch(
                         item["primary_category"],
                         item["categories_json"],
                         item["fetched_ms"],
+                        item["primary_fetched_at"],
                     ),
                 )
             else:
@@ -416,28 +425,38 @@ def _flush_staging_batch(
                     )
                 ex_cats = parse_json_strict(existing["categories_json"])
                 inc_cats = parse_json_strict(item["categories_json"])
+                ex_pf = (
+                    int(existing["primary_fetched_at"])
+                    if existing["primary_fetched_at"] is not None
+                    else int(existing["source_fetched_at"])
+                )
+                ex_rank = (int(existing["arxiv_updated_at"]), ex_pf)
+                inc_rank = (int(item["arxiv_updated_at"]), int(item["primary_fetched_at"]))
                 win_pri, union_cats = _union_category_lists(
                     existing["primary_category"],
                     ex_cats,
-                    (int(existing["arxiv_updated_at"]), int(existing["source_fetched_at"])),
+                    ex_rank,
                     item["primary_category"],
                     inc_cats,
-                    (int(item["arxiv_updated_at"]), item["fetched_ms"]),
+                    inc_rank,
                 )
+                win_upd_at, win_pri_fetched = inc_rank if inc_rank > ex_rank else ex_rank
                 c.execute(
                     """UPDATE staging_papers
                        SET arxiv_published_at = MIN(arxiv_published_at, ?),
-                           arxiv_updated_at = MAX(arxiv_updated_at, ?),
+                           arxiv_updated_at = ?,
                            primary_category = ?,
                            categories_json = ?,
-                           source_fetched_at = MAX(source_fetched_at, ?)
+                           source_fetched_at = MAX(source_fetched_at, ?),
+                           primary_fetched_at = ?
                        WHERE run_id=? AND category=? AND arxiv_id=? AND version=?""",
                     (
                         item["arxiv_published_at"],
-                        item["arxiv_updated_at"],
+                        win_upd_at,
                         win_pri,
                         dumps_json_strict(union_cats),
                         item["fetched_ms"],
+                        win_pri_fetched,
                         run_id,
                         category,
                         arxiv_id,
@@ -465,6 +484,8 @@ def _iter_validated_pages(
     offset = 0
     seen_in_query: set[tuple[str, int]] = set()
     prev_updated: datetime | None = None
+    expected_total: int | None = None
+    seen_yielded = 0
 
     while True:
         page_url = client._format_url(search, offset, page_size)
@@ -492,6 +513,13 @@ def _iter_validated_pages(
 
         if total_results < 0:
             raise CoverageError(f"Negative totalResults={total_results} ({ctx})")
+        if expected_total is None:
+            expected_total = total_results
+        elif total_results != expected_total:
+            raise CoverageError(
+                f"Inconsistent OpenSearch totalResults across pages: expected {expected_total}, got {total_results} ({ctx})"
+            )
+
         if start_index != offset:
             raise CoverageError(
                 f"Mismatched OpenSearch startIndex={start_index}, expected {offset} ({ctx})"
@@ -501,22 +529,22 @@ def _iter_validated_pages(
                 f"Mismatched OpenSearch itemsPerPage={items_per_page}, expected {page_size} ({ctx})"
             )
 
-        if total_results == 0:
+        if expected_total == 0:
             if len(entries) != 0:
                 raise CoverageError(
                     f"Inconsistent feed: totalResults=0 but returned {len(entries)} entries ({ctx})"
                 )
             return
 
-        if offset >= total_results:
+        if offset >= expected_total:
             raise CoverageError(
-                f"Unexpected offset={offset} >= totalResults={total_results} ({ctx})"
+                f"Unexpected offset={offset} >= totalResults={expected_total} ({ctx})"
             )
 
-        expected_count = min(page_size, total_results - offset)
+        expected_count = min(page_size, expected_total - offset)
         if len(entries) == 0:
             raise CoverageError(
-                f"Empty page when remaining totalResults={total_results - offset} ({ctx})"
+                f"Empty page when remaining totalResults={expected_total - offset} ({ctx})"
             )
         if len(entries) != expected_count:
             raise CoverageError(
@@ -524,26 +552,31 @@ def _iter_validated_pages(
             )
 
         # In bounded date queries, total_results >= max_results_per_window proves window saturation immediately.
-        if date_field is not None and total_results >= cfg.max_results_per_window:
+        if date_field is not None and expected_total >= cfg.max_results_per_window:
             yield (
                 {
                     "cap_hit_only": True,
-                    "total_results": total_results,
+                    "total_results": expected_total,
                 },
                 True,
-                total_results,
+                expected_total,
             )
             return
 
+        # Parse and validate the entire fetched page (IDs, duplicates, bounds, and sort order)
+        # before yielding any record or accepting a fallback floor crossing.
+        page_records: list[tuple[dict[str, Any], bool]] = []
         for idx_in_page, entry in enumerate(entries):
             try:
                 res = arxiv.Result._from_feed_entry(entry)
+                rec = _extract_result_record(res)
+            except CoverageError as exc:
+                raise CoverageError(f"{exc} (entry #{idx_in_page}, {ctx})") from exc
             except Exception as exc:
                 raise CoverageError(
                     f"Malformed Atom entry #{idx_in_page} ({ctx}): {exc}"
                 ) from exc
 
-            rec = _extract_result_record(res)
             key = (rec["arxiv_id"], rec["version"])
             if key in seen_in_query:
                 raise CoverageError(
@@ -559,7 +592,7 @@ def _iter_validated_pages(
                         f"Out-of-range {date_field} record {key[0]}v{key[1]} "
                         f"ts={ts_check.isoformat()} outside [{query_start.isoformat()}, {query_end.isoformat()}] ({ctx})"
                     )
-                yield rec, False, total_results
+                page_records.append((rec, False))
             else:
                 upd_dt = rec["updated_dt"]
                 if prev_updated is not None and upd_dt > prev_updated:
@@ -569,16 +602,18 @@ def _iter_validated_pages(
                     )
                 prev_updated = upd_dt
                 assert fallback_lower is not None
-                if upd_dt < fallback_lower:
-                    yield rec, True, total_results
-                    return
-                yield rec, False, total_results
+                page_records.append((rec, upd_dt < fallback_lower))
 
-            if len(seen_in_query) >= cfg.max_results_per_window:
+        for rec, is_crossing in page_records:
+            yield rec, is_crossing, expected_total
+            seen_yielded += 1
+            if is_crossing:
+                return
+            if seen_yielded >= cfg.max_results_per_window:
                 return
 
         offset += len(entries)
-        if offset >= total_results:
+        if offset >= expected_total:
             return
 
 
@@ -759,10 +794,14 @@ def _fetch_descending_update_fallback(
 
 def _merge_paper_version_group(rows: list[sqlite3.Row]) -> dict[str, Any]:
     """Merge staged category rows for one (arxiv_id, version) deterministically."""
-    # Sort descending by (arxiv_updated_at, source_fetched_at), ascending by category.
+    # Sort descending by (arxiv_updated_at, winning_primary_fetched_at), ascending by category.
     ordered_rows = sorted(
         rows,
-        key=lambda r: (-int(r["arxiv_updated_at"]), -int(r["source_fetched_at"]), str(r["category"])),
+        key=lambda r: (
+            -int(r["arxiv_updated_at"]),
+            -int(r["primary_fetched_at"] if r["primary_fetched_at"] is not None else r["source_fetched_at"]),
+            str(r["category"]),
+        ),
     )
     winner = ordered_rows[0]
     chosen_primary = str(winner["primary_category"] or "").strip()
@@ -881,9 +920,11 @@ def _process_one_paper_group(
         )
         report.papers_inserted += 1
         final_latest_ver = best_nonconflicted_ver
+        should_enqueue_latest = True
     else:
         old_latest = int(existing_paper["latest_version"])
         final_latest_ver = max(old_latest, best_nonconflicted_ver)
+        should_enqueue_latest = final_latest_ver > old_latest
         apply_meta = best_nonconflicted_ver >= old_latest
         new_cats_json = meta["categories_json"] if apply_meta else existing_paper["categories_json"]
         new_primary = meta["primary_category"] if apply_meta else existing_paper["primary_category"]
@@ -962,7 +1003,7 @@ def _process_one_paper_group(
         if cur_pv.rowcount == 1:
             report.versions_inserted += 1
 
-    if final_latest_ver not in conflicted_versions:
+    if should_enqueue_latest and final_latest_ver not in conflicted_versions:
         has_res = c.execute(
             """SELECT 1 FROM analysis_results
                WHERE arxiv_id=? AND version=? AND analysis_profile=?""",
@@ -1193,6 +1234,10 @@ def run_producer(
                             "UPDATE producer_runs SET finished_at=?, status='failed', error=? WHERE run_id=?",
                             (fail_ms, str(exc)[:2000], run_id),
                         )
+                except Exception:
+                    pass
+                try:
+                    with write_tx(c):
                         for cat in cfg.categories:
                             c.execute(
                                 """INSERT INTO producer_state (category, last_successful_watermark, last_run_at)
