@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -676,8 +677,18 @@ def test_dry_run_unmigrated_baseline_wal_snapshot_checkpoint_retry_and_bounded_w
             data_dir=data_dir, db_path=base_dir / "store.sqlite3", store_dir=base_dir, dry_run=False
         )
 
-    # 2. Active un-checkpointed WAL + missing -shm + concurrent checkpoint during copy
+    # 2. Aliased snapshot destination must fail before removing/copying any file
     initialize_database(db_path=db_path, store_dir=store_dir)
+    before_alias_bytes = db_path.read_bytes()
+    with pytest.raises(ValueError, match="aliases source database"):
+        copy_sqlite_snapshot_verified(db_path, db_path.parent)
+    assert db_path.exists() and db_path.read_bytes() == before_alias_bytes
+
+    # 3. Cold snapshot, orphan-WAL, and last-close checkpoint vanishing WAL retry
+    cold_dir = tmp_path / "snap_cold"
+    cold_snap = copy_sqlite_snapshot_verified(db_path, cold_dir)
+    assert cold_snap.exists()
+
     # Keep an idle reader connection attached so SQLite does not auto-checkpoint & unlink -wal on writer close
     wal_holder = conn(db_path=db_path, store_dir=store_dir)
     wal_holder.execute("SELECT 1 FROM schema_meta").fetchall()
@@ -712,31 +723,60 @@ def test_dry_run_unmigrated_baseline_wal_snapshot_checkpoint_retry_and_bounded_w
         wal_path = Path(f"{db_path}-wal")
         assert wal_path.exists() and wal_path.stat().st_size > 0
 
-        # Inject a checkpoint-during-copy on the first copy attempt so stat verification retries cleanly
+        # Close last writer RIGHT AFTER attempt 1 copies src_main so src_wal/src_shm vanish mid-copy!
         import shutil
         import storage.db as db_mod
 
         real_copy2 = shutil.copy2
-        copy_calls = 0
+        main_copy_calls = 0
 
-        def _checkpoint_mid_copy(src, dst):
-            nonlocal copy_calls
-            copy_calls += 1
+        def _last_close_mid_copy(src, dst):
+            nonlocal main_copy_calls
             res = real_copy2(src, dst)
-            if copy_calls == 1 and str(src) == str(db_path):
-                chk = sqlite3.connect(str(db_path))
-                chk.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                chk.close()
+            if str(src) == str(db_path):
+                main_copy_calls += 1
+                if main_copy_calls == 1:
+                    wal_holder.close()
             return res
 
-        monkeypatch.setattr(db_mod.shutil, "copy2", _checkpoint_mid_copy)
-
-        snap_dir = tmp_path / "snap_retry"
-        copy_sqlite_snapshot_verified(db_path, snap_dir)
-        assert copy_calls >= 2
+        monkeypatch.setattr(db_mod.shutil, "copy2", _last_close_mid_copy)
+        snap_dir = tmp_path / "snap_last_close_retry"
+        snap_db = copy_sqlite_snapshot_verified(db_path, snap_dir)
+        assert main_copy_calls == 2
         monkeypatch.undo()
 
-        # Re-seed un-checkpointed WAL frame and verify dry-run detects the WAL-only conflict with 0 live writes
+        check_snap = conn(db_path=snap_db, store_dir=snap_dir)
+        try:
+            assert (
+                check_snap.execute(
+                    "SELECT title FROM paper_versions WHERE arxiv_id='2609.00001' AND version=0"
+                ).fetchone()[0]
+                == "Different WAL Title"
+            )
+        finally:
+            check_snap.close()
+
+        # Repeated instability must fail after max_attempts and clean up partial files
+        bump_n = 0
+
+        def _always_mutate(src, dst):
+            nonlocal bump_n
+            res = real_copy2(src, dst)
+            if str(src) == str(db_path):
+                bump_n += 1
+                os.utime(src, (1_700_000_000 + bump_n, 1_700_000_000 + bump_n))
+            return res
+
+        monkeypatch.setattr(db_mod.shutil, "copy2", _always_mutate)
+        unstable_dir = tmp_path / "snap_unstable"
+        with pytest.raises(RuntimeError, match="after 3 attempts"):
+            copy_sqlite_snapshot_verified(db_path, unstable_dir, max_attempts=3)
+        assert list(unstable_dir.iterdir()) == []
+        monkeypatch.undo()
+
+        # Re-seed un-checkpointed WAL frame via fixture writer and verify dry-run opens ONLY temp DB
+        wal_holder = conn(db_path=db_path, store_dir=store_dir)
+        wal_holder.execute("SELECT 1 FROM schema_meta").fetchall()
         c2 = conn(db_path=db_path, store_dir=store_dir)
         try:
             with write_tx(c2):
@@ -776,9 +816,21 @@ def test_dry_run_unmigrated_baseline_wal_snapshot_checkpoint_retry_and_bounded_w
         before_wal_bytes = wal_path.read_bytes() if wal_path.exists() else b""
         assert len(before_wal_bytes) > 0
 
+        import storage.legacy_import as imp_mod
+
+        opened_dbs: list[str] = []
+        real_db_conn = imp_mod.db_conn
+
+        def _spy_db_conn(*, db_path=None, store_dir=None, **kwargs):
+            opened_dbs.append(str(db_path))
+            return real_db_conn(db_path=db_path, store_dir=store_dir, **kwargs)
+
+        monkeypatch.setattr(imp_mod, "db_conn", _spy_db_conn)
         dry = import_legacy_jsonl(
             data_dir=data_dir, db_path=db_path, store_dir=store_dir, dry_run=True
         )
+        monkeypatch.undo()
+        assert opened_dbs and all(p != str(db_path) and "legacy-import-" in p for p in opened_dbs)
         assert sorted(p.name for p in store_dir.iterdir()) == before_entries
         assert db_path.read_bytes() == before_db_bytes
         assert (wal_path.read_bytes() if wal_path.exists() else b"") == before_wal_bytes
@@ -793,7 +845,7 @@ def test_dry_run_unmigrated_baseline_wal_snapshot_checkpoint_retry_and_bounded_w
     assert dry.papers_inserted == real.papers_inserted == 1
     assert dry.results_inserted == real.results_inserted == 1
 
-    # 3. High-warning input (2,000 date mismatches) keeps report.warnings bounded
+    # 4. High-warning input (2,000 date mismatches) keeps report.warnings bounded
     many_lines = []
     for i in range(1, 2001):
         r = _make_legacy_row(i + 5000)
@@ -809,3 +861,129 @@ def test_dry_run_unmigrated_baseline_wal_snapshot_checkpoint_retry_and_bounded_w
     assert rep_warn.date_conflicts == 2000
     assert len(rep_warn.warnings) == 50
     assert rep_warn.warnings_suppressed == (2000 + len(real.warnings) - 50)
+
+
+def test_publisher_destination_dirs_u0085_whitespace_utf8_line_and_64bit_score_precision(
+    isolated_env: dict[str, Path],
+) -> None:
+    import sqlite3
+
+    data_dir = isolated_env["data_dir"]
+    assets_dir = isolated_env["assets_dir"]
+    db_path = isolated_env["db_path"]
+    initialize_database(db_path=db_path)
+
+    # 1. Signed 64-bit integer (2^53 + 1), float 8.75, and None must round-trip losslessly
+    row_i64 = _make_legacy_row(1)
+    row_i64["relevance_score"] = 9007199254740993
+    row_f = _make_legacy_row(2)
+    row_f["date"] = "2026-09-02"
+    row_f["relevance_score"] = 8.75
+    row_null = _make_legacy_row(3)
+    row_null["date"] = "2026-09-02"
+    row_null["relevance_score"] = None
+
+    f_01 = data_dir / "2026-09-01_AI_enhanced_English.jsonl"
+    f_02 = data_dir / "2026-09-02_AI_enhanced_English.jsonl"
+    f_01.write_text(json.dumps(row_i64) + "\n", encoding="utf-8")
+    f_02.write_text(json.dumps(row_f) + "\n" + json.dumps(row_null) + "\n", encoding="utf-8")
+
+    # Reject out-of-range integer (> signed 64-bit max) with file, line, and ID
+    f_bad_int = data_dir / "2026-09-03_AI_enhanced_English.jsonl"
+    row_bad_int = _make_legacy_row(4)
+    row_bad_int["relevance_score"] = 1 << 63
+    f_bad_int.write_text(json.dumps(row_bad_int) + "\n", encoding="utf-8")
+    with pytest.raises(LegacyImportError, match=r"2026-09-03_AI_enhanced_English\.jsonl:1.*2609\.00004"):
+        import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=True)
+    f_bad_int.unlink()
+
+    import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=False)
+    c = conn(db_path=db_path)
+    try:
+        stored = {
+            r["arxiv_id"]: (r["t"], r["v"])
+            for r in c.execute(
+                "SELECT arxiv_id, typeof(relevance) AS t, relevance AS v FROM analysis_results ORDER BY arxiv_id"
+            ).fetchall()
+        }
+        assert stored["2609.00001"] == ("integer", 9007199254740993)
+        assert stored["2609.00002"] == ("real", 8.75)
+        assert stored["2609.00003"] == ("null", None)
+    finally:
+        c.close()
+
+    rebuild_all_from_db(db_path=db_path, data_dir=data_dir, assets_dir=assets_dir)
+    rebuilt_1 = json.loads(f_01.read_text(encoding="utf-8").splitlines()[0])
+    rebuilt_2, rebuilt_3 = [json.loads(line) for line in f_02.read_text(encoding="utf-8").splitlines()]
+    assert rebuilt_1["relevance_score"] == 9007199254740993 and type(rebuilt_1["relevance_score"]) is int
+    assert rebuilt_2["relevance_score"] == 8.75 and type(rebuilt_2["relevance_score"]) is float
+    assert rebuilt_3["relevance_score"] is None
+
+    # Seed dirty state & rebuild marker before testing fail-closed preservation
+    c = conn(db_path=db_path)
+    try:
+        with write_tx(c):
+            c.execute("INSERT OR REPLACE INTO publisher_dirty_dates VALUES ('2026-09-01', 99)")
+            c.execute("INSERT OR REPLACE INTO publisher_dirty_dates VALUES ('2026-09-02', 99)")
+            c.execute("INSERT OR REPLACE INTO schema_meta VALUES ('publisher_rebuild_pending', '1')")
+    finally:
+        c.close()
+
+    manifest = assets_dir / "file-list.txt"
+    orig_01 = f_01.read_bytes()
+    orig_02 = f_02.read_bytes()
+    orig_manifest = manifest.read_bytes()
+
+    def _assert_state_intact() -> None:
+        assert f_01.read_bytes() == orig_01
+        if f_02.is_file():
+            assert f_02.read_bytes() == orig_02
+        if manifest.is_file():
+            assert manifest.read_bytes() == orig_manifest
+        chk = conn(db_path=db_path)
+        try:
+            assert chk.execute("SELECT COUNT(*) FROM publisher_dirty_dates").fetchone()[0] == 2
+            assert chk.execute("SELECT value FROM schema_meta WHERE key='publisher_rebuild_pending'").fetchone()[0] == "1"
+        finally:
+            chk.close()
+
+    # 2. Directory at assets/file-list.txt aborts BEFORE modifying 2026-09-01 or 2026-09-02
+    manifest.unlink()
+    manifest.mkdir()
+    with pytest.raises(PublisherError, match="non-regular public destination"):
+        rebuild_all_from_db(db_path=db_path, data_dir=data_dir, assets_dir=assets_dir)
+    _assert_state_intact()
+    manifest.rmdir()
+    manifest.write_bytes(orig_manifest)
+
+    # 3. Directory at second report basename aborts BEFORE replacing 2026-09-01 or manifest
+    f_02.unlink()
+    f_02.mkdir()
+    with pytest.raises(PublisherError, match="non-regular public destination"):
+        rebuild_all_from_db(db_path=db_path, data_dir=data_dir, assets_dir=assets_dir)
+    _assert_state_intact()
+    f_02.rmdir()
+    f_02.write_bytes(orig_02)
+
+    # 4. Non-JSON U+0085 prefix on line 2 fails BOTH importer and Publisher preflight
+    f_02.write_text(
+        json.dumps(row_f) + "\n\u0085" + json.dumps(row_null) + "\n", encoding="utf-8"
+    )
+    saved_02_u85 = f_02.read_bytes()
+    with pytest.raises(LegacyImportError, match=r"2026-09-02_AI_enhanced_English\.jsonl:2.*2609\.00003"):
+        import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=True)
+    with pytest.raises(PublisherError, match=r"2026-09-02_AI_enhanced_English\.jsonl:2.*2609\.00003"):
+        rebuild_all_from_db(db_path=db_path, data_dir=data_dir, assets_dir=assets_dir)
+    assert f_01.read_bytes() == orig_01 and f_02.read_bytes() == saved_02_u85 and manifest.read_bytes() == orig_manifest
+
+    # 5. Invalid UTF-8 bytes on line 2 report file, line number, and extractable ID
+    f_02.write_bytes(
+        (json.dumps(row_f) + "\n").encode("utf-8")
+        + b'{"id":"2609.00003","title":"\xffbad","categories":["cs.LG"]}\n'
+    )
+    saved_02_bad = f_02.read_bytes()
+    with pytest.raises(LegacyImportError, match=r"2026-09-02_AI_enhanced_English\.jsonl:2.*2609\.00003"):
+        import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=True)
+    with pytest.raises(PublisherError, match=r"2026-09-02_AI_enhanced_English\.jsonl:2.*2609\.00003"):
+        rebuild_all_from_db(db_path=db_path, data_dir=data_dir, assets_dir=assets_dir)
+    assert f_01.read_bytes() == orig_01 and f_02.read_bytes() == saved_02_bad and manifest.read_bytes() == orig_manifest

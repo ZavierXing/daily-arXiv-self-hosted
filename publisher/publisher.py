@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import sqlite3
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from storage.config import (
     LEGACY_IMPORT_PROFILE,
@@ -20,7 +22,11 @@ from storage.config import (
     get_store_dir,
 )
 from storage.db import conn as db_conn, read_tx, write_tx
-from storage.jsonl import StrictJsonlError, validate_and_parse_historical_line
+from storage.jsonl import (
+    StrictJsonlError,
+    iter_jsonl_file_lines,
+    validate_and_parse_historical_line,
+)
 from storage.locks import file_lock
 from storage.schema import (
     dumps_json_strict,
@@ -113,6 +119,47 @@ class RebuildReport:
     chinese_preserved: list[str] = field(default_factory=list)
 
 
+def _ensure_valid_public_destination(dest: Path) -> None:
+    """Validate that a planned public destination is either absent or a regular file."""
+    try:
+        st = os.lstat(dest)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise PublisherError(
+            f"Refusing non-regular public destination {dest} (expected absent or regular file)"
+        )
+
+
+def _open_exclusive_temp(
+    parent_dir: Path, prefix: str, suffix: str, mode: int = 0o644
+) -> tuple[Path, TextIO]:
+    """Open an owned exclusive temporary file inside parent_dir."""
+    last_exc: OSError | None = None
+    for _ in range(16):
+        candidate = parent_dir / f"{prefix}{secrets.token_hex(6)}{suffix}"
+        try:
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
+        except FileExistsError as exc:
+            last_exc = exc
+            continue
+        try:
+            os.fchmod(fd, mode)
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
+            raise
+        return candidate, fh
+    raise PublisherError(f"Failed to create exclusive temporary file in {parent_dir}: {last_exc}")
+
+
 def ensure_managed_english_filename(filename: str) -> str:
     """Validate that target filename is strictly a calendar-valid managed English JSONL file."""
     if parse_managed_english_filename(filename) is None:
@@ -125,30 +172,22 @@ def ensure_managed_english_filename(filename: str) -> str:
 def validate_existing_managed_jsonl(data_dir: str | os.PathLike[str]) -> int:
     """Stream and strictly validate all existing managed English JSONL files fail-closed."""
     resolved = Path(data_dir)
-    if not resolved.is_dir():
+    if not resolved.exists():
         return 0
+    if not resolved.is_dir():
+        raise PublisherError(f"Managed data directory is not a directory: {resolved}")
     files_checked = 0
     for entry in sorted(resolved.iterdir(), key=lambda p: p.name):
-        if not entry.is_file():
-            continue
         file_date = parse_managed_english_filename(entry.name)
         if file_date is None:
             continue
+        _ensure_valid_public_destination(entry)
         files_checked += 1
         try:
-            with entry.open("r", encoding="utf-8") as fh:
-                for line_no, raw_line in enumerate(fh, start=1):
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    try:
-                        validate_and_parse_historical_line(line, entry, line_no)
-                    except StrictJsonlError as exc:
-                        raise PublisherError(str(exc)) from exc
-        except UnicodeDecodeError as exc:
-            raise PublisherError(
-                f"Invalid UTF-8 encoding in managed JSONL {entry}: {exc}"
-            ) from exc
+            for line_no, raw_line in iter_jsonl_file_lines(entry):
+                validate_and_parse_historical_line(raw_line, entry, line_no)
+        except StrictJsonlError as exc:
+            raise PublisherError(str(exc)) from exc
     return files_checked
 
 
@@ -316,10 +355,11 @@ def _atomic_replace_text(tmp_path: Path, target_path: Path) -> None:
 
 
 def _read_preserved_chinese_entries(file_list_path: Path, data_dir: Path) -> list[str]:
-    if not file_list_path.is_file():
+    _ensure_valid_public_destination(file_list_path)
+    if not file_list_path.exists():
         return []
     try:
-        raw_text = file_list_path.read_text(encoding="utf-8")
+        raw_text = file_list_path.read_bytes().decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
         raise PublisherError(f"Invalid UTF-8 encoding in {file_list_path}: {exc}") from exc
 
@@ -365,13 +405,17 @@ def rebuild_all_from_db(
     )
 
     def _run_with_lock() -> RebuildReport:
+        if resolved_data_dir.exists() and not resolved_data_dir.is_dir():
+            raise PublisherError(f"Managed data path is not a directory: {resolved_data_dir}")
+        if resolved_assets_dir.exists() and not resolved_assets_dir.is_dir():
+            raise PublisherError(f"Managed assets path is not a directory: {resolved_assets_dir}")
         resolved_data_dir.mkdir(parents=True, exist_ok=True)
         resolved_assets_dir.mkdir(parents=True, exist_ok=True)
 
-        # Fail closed on malformed managed JSONLs or unreadable manifest before writing anything.
-        validate_existing_managed_jsonl(resolved_data_dir)
+        # Fail closed on non-regular destinations, malformed managed JSONLs, or unreadable manifest.
         file_list_path = resolved_assets_dir / "file-list.txt"
         preserved_zh = _read_preserved_chinese_entries(file_list_path, resolved_data_dir)
+        validate_existing_managed_jsonl(resolved_data_dir)
 
         owns_conn = conn is None
         c = conn if conn is not None else db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir)
@@ -379,7 +423,7 @@ def rebuild_all_from_db(
         temp_files: list[tuple[str, Path, Path]] = []
         tmp_manifest: Path | None = None
         observed_dirty: list[tuple[str, int]] = []
-        active_fh = None
+        active_fh: TextIO | None = None
         current_date: str | None = None
 
         try:
@@ -410,9 +454,11 @@ def rebuild_all_from_db(
                         target_name = ensure_managed_english_filename(
                             f"{pdate}_AI_enhanced_English.jsonl"
                         )
-                        tmp_path = resolved_data_dir / f".tmp-{pdate}.jsonl"
                         target_path = resolved_data_dir / target_name
-                        active_fh = tmp_path.open("w", encoding="utf-8")
+                        _ensure_valid_public_destination(target_path)
+                        tmp_path, active_fh = _open_exclusive_temp(
+                            resolved_data_dir, f".tmp-{pdate}-", ".jsonl"
+                        )
                         temp_files.append((pdate, tmp_path, target_path))
 
                     rec = format_jsonl_record(row)
@@ -431,15 +477,22 @@ def rebuild_all_from_db(
                     active_fh.close()
                     active_fh = None
 
-            # Stage the manifest BEFORE the first public rename so any failure preserves public state.
+            # Stage the manifest BEFORE pre-validating/replacing any public file.
             written_names = {target_path.name for _, _, target_path in temp_files}
             report.chinese_preserved = list(preserved_zh)
             manifest_entries = sorted(set(preserved_zh) | written_names)
-            tmp_manifest = resolved_assets_dir / ".tmp-file-list.txt"
-            with tmp_manifest.open("w", encoding="utf-8") as mf:
+            tmp_manifest, mf = _open_exclusive_temp(resolved_assets_dir, ".tmp-file-list-", ".txt")
+            try:
                 mf.write(("\n".join(manifest_entries) + "\n") if manifest_entries else "")
                 mf.flush()
                 os.fsync(mf.fileno())
+            finally:
+                mf.close()
+
+            # Pre-validate all planned public destinations before the first replacement.
+            _ensure_valid_public_destination(file_list_path)
+            for _, _, target_path in temp_files:
+                _ensure_valid_public_destination(target_path)
 
             # Atomic commit sequence: JSONL -> manifest -> prune -> conditional dirty cleanup.
             for pdate, tmp_path, target_path in temp_files:

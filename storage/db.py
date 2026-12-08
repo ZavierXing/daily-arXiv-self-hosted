@@ -131,6 +131,14 @@ def _stat_sig(p: Path) -> tuple[bool, int, int, int]:
         return (False, 0, 0, 0)
 
 
+def _cleanup_paths(*paths: Path) -> None:
+    for p in paths:
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def copy_sqlite_snapshot_verified(
     src_db: str | os.PathLike[str],
     dst_dir: str | os.PathLike[str],
@@ -139,18 +147,27 @@ def copy_sqlite_snapshot_verified(
 ) -> Path:
     """Copy a SQLite DB and its WAL/SHM sidecars into dst_dir with pre/post stat verification."""
     src_main = Path(src_db)
+    src_main_resolved = src_main.resolve()
+    out_dir = Path(dst_dir)
+    out_dir_resolved = out_dir.resolve()
+    dst_main = out_dir / src_main.name
+
+    if (
+        out_dir_resolved == src_main_resolved.parent
+        or (out_dir_resolved / src_main.name) == src_main_resolved
+    ):
+        raise ValueError(
+            f"Snapshot destination {out_dir} aliases source database location {src_main_resolved}"
+        )
+
     src_wal = Path(f"{src_main}-wal")
     src_shm = Path(f"{src_main}-shm")
-    out_dir = Path(dst_dir)
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    dst_main = out_dir / src_main.name
     dst_wal = Path(f"{dst_main}-wal")
     dst_shm = Path(f"{dst_main}-shm")
 
     for attempt in range(1, max_attempts + 1):
-        for p in (dst_main, dst_wal, dst_shm):
-            if p.exists():
-                p.unlink()
+        _cleanup_paths(dst_main, dst_wal, dst_shm)
 
         pre_main = _stat_sig(src_main)
         pre_wal = _stat_sig(src_wal)
@@ -158,25 +175,40 @@ def copy_sqlite_snapshot_verified(
         if not pre_main[0]:
             raise FileNotFoundError(f"Source database does not exist: {src_main}")
 
-        shutil.copy2(src_main, dst_main)
-        if pre_wal[0]:
-            shutil.copy2(src_wal, dst_wal)
-        if pre_shm[0]:
-            shutil.copy2(src_shm, dst_shm)
+        vanished_exc: FileNotFoundError | None = None
+        try:
+            shutil.copy2(src_main, dst_main)
+            if pre_wal[0]:
+                shutil.copy2(src_wal, dst_wal)
+            if pre_shm[0]:
+                shutil.copy2(src_shm, dst_shm)
+        except FileNotFoundError as exc:
+            vanished_exc = exc
 
         post_main = _stat_sig(src_main)
         post_wal = _stat_sig(src_wal)
         post_shm = _stat_sig(src_shm)
 
-        if pre_main == post_main and pre_wal == post_wal and pre_shm == post_shm:
+        if (
+            vanished_exc is None
+            and pre_main == post_main
+            and pre_wal == post_wal
+            and pre_shm == post_shm
+        ):
             return dst_main
 
-        for p in (dst_main, dst_wal, dst_shm):
-            if p.exists():
-                p.unlink()
+        _cleanup_paths(dst_main, dst_wal, dst_shm)
+
+        if (
+            vanished_exc is not None
+            and (pre_main, pre_wal, pre_shm) == (post_main, post_wal, post_shm)
+        ):
+            raise vanished_exc
+
         if attempt < max_attempts:
             time.sleep(0.01 * attempt)
 
+    _cleanup_paths(dst_main, dst_wal, dst_shm)
     raise RuntimeError(
         f"Failed to capture a consistent SQLite snapshot of {src_main} after {max_attempts} attempts"
     )

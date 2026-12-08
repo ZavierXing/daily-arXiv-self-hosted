@@ -63,6 +63,37 @@ def _check_lock_order(lock_name: str) -> None:
             )
 
 
+def ensure_private_dir_tree(
+    target_dir: str | os.PathLike[str],
+    *,
+    dir_mode: int = 0o700,
+    chmod_final_existing: bool = True,
+) -> Path:
+    """Create missing directories from the nearest existing ancestor without altering existing ancestors."""
+    resolved = Path(target_dir).resolve()
+    missing: list[Path] = []
+    cur = resolved
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+    for comp in reversed(missing):
+        try:
+            comp.mkdir(mode=dir_mode)
+        except FileExistsError:
+            pass
+        os.chmod(comp, dir_mode)
+
+    if not resolved.is_dir():
+        raise NotADirectoryError(f"Expected directory at {resolved}")
+    if chmod_final_existing and not missing:
+        os.chmod(resolved, dir_mode)
+    return resolved
+
+
 @contextmanager
 def file_lock(
     lock_name_or_path: str | os.PathLike[str],
@@ -82,14 +113,11 @@ def file_lock(
     canonical = _canonical_lock_name(p)
     _check_lock_order(canonical)
 
-    created_parent = not p.parent.exists()
-    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if created_parent:
-        os.chmod(p.parent, 0o700)
+    ensure_private_dir_tree(p.parent, dir_mode=0o700, chmod_final_existing=False)
     fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
-    os.fchmod(fd, 0o600)
     acquired = False
     try:
+        os.fchmod(fd, 0o600)
         if not blocking:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

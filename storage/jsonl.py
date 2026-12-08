@@ -6,7 +6,7 @@ import hashlib
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from storage.config import LEGACY_IMPORT_PROFILE
 from storage.schema import (
@@ -67,6 +67,8 @@ def coerce_numeric_relevance(raw_rel: Any) -> int | float | None:
     if isinstance(raw_rel, bool):
         raise ValueError("relevance_score must not be boolean")
     if isinstance(raw_rel, int):
+        if raw_rel < -(1 << 63) or raw_rel >= (1 << 63):
+            raise ValueError(f"relevance_score {raw_rel!r} exceeds signed 64-bit SQLite integer range")
         return raw_rel
     if isinstance(raw_rel, float):
         if math.isnan(raw_rel) or math.isinf(raw_rel):
@@ -77,7 +79,10 @@ def coerce_numeric_relevance(raw_rel: Any) -> int | float | None:
         if not text:
             return None
         try:
-            return int(text)
+            ival = int(text)
+            if ival < -(1 << 63) or ival >= (1 << 63):
+                raise ValueError(f"relevance_score {raw_rel!r} exceeds signed 64-bit SQLite integer range")
+            return ival
         except ValueError:
             try:
                 val = float(text)
@@ -220,3 +225,22 @@ def validate_and_parse_historical_line(
         "payload_json": payload_json,
     }
     return normalized, warning
+
+
+def iter_jsonl_file_lines(file_path: Path) -> Iterator[tuple[int, str]]:
+    """Stream LF-delimited bytes, decode strict UTF-8 per line, and preserve non-JSON whitespace."""
+    with file_path.open("rb") as fh:
+        for line_no, raw_bytes in enumerate(fh, start=1):
+            line_bytes = raw_bytes[:-1] if raw_bytes.endswith(b"\n") else raw_bytes
+            try:
+                line_text = line_bytes.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                lossy = line_bytes.decode("utf-8", errors="replace")
+                m = _FALLBACK_ID_RE.search(lossy)
+                hint_id = m.group(1) if m else "unknown"
+                raise StrictJsonlError(
+                    f"Invalid UTF-8 encoding at {file_path}:{line_no} (id={hint_id}): {exc}"
+                ) from exc
+            if line_text == "":
+                continue
+            yield line_no, line_text

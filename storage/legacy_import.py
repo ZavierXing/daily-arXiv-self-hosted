@@ -19,6 +19,7 @@ from storage.db import (
 )
 from storage.jsonl import (
     StrictJsonlError,
+    iter_jsonl_file_lines,
     legacy_input_hash,
     validate_and_parse_historical_line,
 )
@@ -98,8 +99,7 @@ def _stage_input_files(
             abs_url TEXT NOT NULL,
             pdf_url TEXT NOT NULL,
             decision TEXT NOT NULL,
-            relevance REAL,
-            relevance_is_int INTEGER NOT NULL,
+            relevance,
             payload_json TEXT NOT NULL,
             warning TEXT
         )"""
@@ -110,32 +110,24 @@ def _stage_input_files(
     try:
         for file_date, file_path in files:
             try:
-                with file_path.open("r", encoding="utf-8") as fh:
-                    for line_no, raw_line in enumerate(fh, start=1):
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        report.lines_read += 1
-                        try:
-                            rec, warning = validate_and_parse_historical_line(
-                                line, file_path, line_no, file_date=file_date
-                            )
-                        except StrictJsonlError as exc:
-                            raise LegacyImportError(str(exc)) from exc
+                for line_no, raw_line in iter_jsonl_file_lines(file_path):
+                    report.lines_read += 1
+                    rec, warning = validate_and_parse_historical_line(
+                        raw_line, file_path, line_no, file_date=file_date
+                    )
 
-                        staging_conn.execute(
-                            "INSERT OR IGNORE INTO seen_ids (arxiv_id) VALUES (?)",
-                            (rec["base_id"],),
-                        )
-                        rel = rec["relevance"]
-                        rel_is_int = 1 if isinstance(rel, int) else 0
+                    staging_conn.execute(
+                        "INSERT OR IGNORE INTO seen_ids (arxiv_id) VALUES (?)",
+                        (rec["base_id"],),
+                    )
+                    try:
                         staging_conn.execute(
                             """INSERT INTO staged_rows (
                                 file_path, line_no, base_id, version, file_date, ts_ms,
                                 title, summary, authors_json, cats_json, primary_cat,
                                 content_hash, abs_url, pdf_url, decision,
-                                relevance, relevance_is_int, payload_json, warning
-                            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                relevance, payload_json, warning
+                            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                             (
                                 str(file_path),
                                 line_no,
@@ -152,16 +144,17 @@ def _stage_input_files(
                                 rec["abs_url"],
                                 rec["pdf_url"],
                                 rec["decision"],
-                                rel,
-                                rel_is_int,
+                                rec["relevance"],
                                 rec["payload_json"],
                                 warning,
                             ),
                         )
-            except UnicodeDecodeError as exc:
-                raise LegacyImportError(
-                    f"Invalid UTF-8 encoding in {file_path}: {exc}"
-                ) from exc
+                    except (OverflowError, sqlite3.Error) as exc:
+                        raise LegacyImportError(
+                            f"Cannot stage row at {file_path}:{line_no} (id={rec['base_id']}): {exc}"
+                        ) from exc
+            except StrictJsonlError as exc:
+                raise LegacyImportError(str(exc)) from exc
         staging_conn.execute("COMMIT")
     except BaseException:
         if staging_conn.in_transaction:
@@ -275,8 +268,6 @@ def _apply_staged_rows_to_connection(
                     report.versions_inserted += 1
 
                 rel = row["relevance"]
-                if rel is not None and row["relevance_is_int"]:
-                    rel = int(rel)
 
                 cur = c.execute(
                     """INSERT INTO analysis_results (

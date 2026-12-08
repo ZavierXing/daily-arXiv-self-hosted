@@ -111,17 +111,42 @@ def test_private_store_permissions_under_umask_022(isolated_env: dict[str, Path]
     assert (ext_store / "schema_migration.lock").exists()
     assert not (ext_dir / "schema_migration.lock").exists()
 
-    # Restrictive umask 0777: first and second startups must both succeed with usable 0600 locks
-    umask_store = isolated_env["root"] / "umask_777_store"
-    umask_db = umask_store / "store.sqlite3"
+    # Restrictive umask 0777: nested two-component store & nested explicit DB paths succeed twice + WAL ops
+    assert os.getuid() != 0
+    nest_root = isolated_env["root"] / "nest_0750"
+    nest_root.mkdir(mode=0o750)
+    os.chmod(nest_root, 0o750)
+    ext_db_root = isolated_env["root"] / "ext_db_0750"
+    ext_db_root.mkdir(mode=0o750)
+    os.chmod(ext_db_root, 0o750)
+
+    nested_store = nest_root / "new" / "nested"
+    nested_db = ext_db_root / "deep" / "sub" / "custom.sqlite3"
     old_umask = os.umask(0o777)
     try:
-        initialize_database(db_path=umask_db, store_dir=umask_store)
-        assert stat.S_IMODE((umask_store / "schema_migration.lock").stat().st_mode) == 0o600
-        initialize_database(db_path=umask_db, store_dir=umask_store)
+        initialize_database(db_path=nested_db, store_dir=nested_store)
+        assert stat.S_IMODE((nested_store / "schema_migration.lock").stat().st_mode) == 0o600
+        initialize_database(db_path=nested_db, store_dir=nested_store)
+        with file_lock("publish", store_dir=nested_store):
+            c_nest = conn(db_path=nested_db, store_dir=nested_store)
+            try:
+                c_nest.execute("BEGIN IMMEDIATE")
+                c_nest.execute("INSERT INTO publisher_dirty_dates VALUES ('2026-09-02', 2)")
+                c_nest.execute("COMMIT")
+            finally:
+                c_nest.close()
     finally:
         os.umask(old_umask)
-    verify_store_permissions(store_dir=umask_store, db_path=umask_db)
+
+    assert stat.S_IMODE(nest_root.stat().st_mode) == 0o750
+    assert stat.S_IMODE(ext_db_root.stat().st_mode) == 0o750
+    assert stat.S_IMODE((nest_root / "new").stat().st_mode) == 0o700
+    assert stat.S_IMODE(nested_store.stat().st_mode) == 0o700
+    assert stat.S_IMODE(nested_db.stat().st_mode) == 0o600
+    assert stat.S_IMODE((nested_store / "publish.lock").stat().st_mode) == 0o600
+    assert not (nested_db.parent / "schema_migration.lock").exists()
+    assert not (nested_db.parent / "publish.lock").exists()
+    verify_store_permissions(store_dir=nested_store, db_path=nested_db)
 
 
 def test_lock_hierarchy_rejects_forbidden_nesting(isolated_env: dict[str, Path]) -> None:
@@ -477,10 +502,25 @@ def test_drifted_and_displaced_indexes_detected_and_repaired(
     rep3 = initialize_database(db_path=db_path)
     assert rep3.actions["marks"] == "ALTER"
 
+    # 4. Case-variant displaced index (IDX_PAPERS_DATE) on an unrelated extra table
+    raw = sqlite3.connect(str(db_path))
+    raw.execute("DROP INDEX idx_papers_date")
+    raw.execute("CREATE TABLE extra_tbl (d TEXT)")
+    raw.execute("CREATE INDEX IDX_PAPERS_DATE ON extra_tbl(d)")
+    raw.commit()
+    raw.close()
+
+    rep4 = initialize_database(db_path=db_path)
+    assert rep4.actions["papers"] == "ALTER"
+
     c = conn(db_path=db_path)
     ref = _build_reference_db()
     try:
         assert _validate_target_schema(c, ref) == []
+        extra_idx = c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND lower(name)='idx_papers_date' AND tbl_name='extra_tbl'"
+        ).fetchone()
+        assert extra_idx is None
     finally:
         ref.close()
         c.close()
@@ -615,6 +655,86 @@ def test_migration_rejects_null_duplicate_and_conflicting_attempt_ids(
     raw3.close()
     with pytest.raises(MigrationError, match=r"rowid=2, mapped=4, conflicts_with_rowid=1"):
         initialize_database(db_path=db_dup, store_dir=db_dup.parent)
+
+    # 4. Target-shaped analysis_jobs with nullable job_id (1, NULL, 10) must reject & preserve state
+    db_null_job = tmp_path / "null_job" / "store.sqlite3"
+    db_null_job.parent.mkdir(parents=True)
+    raw4 = sqlite3.connect(str(db_null_job))
+    raw4.executescript(
+        """
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta VALUES ('target_schema_version', '0');
+        CREATE TABLE analysis_jobs (
+            job_id INTEGER,
+            arxiv_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            analysis_profile TEXT NOT NULL,
+            status TEXT NOT NULL,
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 3,
+            run_id TEXT,
+            last_attempt_run_id TEXT,
+            worker_id TEXT,
+            lease_until INTEGER,
+            lease_token INTEGER NOT NULL DEFAULT 0,
+            next_retry_at INTEGER,
+            last_error TEXT,
+            error_class TEXT,
+            created_at INTEGER NOT NULL,
+            started_at INTEGER,
+            completed_at INTEGER,
+            UNIQUE (arxiv_id, version, analysis_profile)
+        );
+        INSERT INTO analysis_jobs (job_id, arxiv_id, version, analysis_profile, status, created_at)
+        VALUES (1, '2401.00001', 1, 'p1', 'PENDING', 1000);
+        INSERT INTO analysis_jobs (job_id, arxiv_id, version, analysis_profile, status, created_at)
+        VALUES (NULL, '2401.00002', 1, 'p2', 'PENDING', 1001);
+        INSERT INTO analysis_jobs (job_id, arxiv_id, version, analysis_profile, status, created_at)
+        VALUES (10, '2401.00003', 1, 'p3', 'PENDING', 1002);
+        """
+    )
+    raw4.close()
+    with pytest.raises(MigrationError, match=r"analysis_jobs has null or non-integer job_id.*rowid=2"):
+        initialize_database(db_path=db_null_job, store_dir=db_null_job.parent)
+
+    chk4 = sqlite3.connect(str(db_null_job))
+    try:
+        rows_after = chk4.execute("SELECT job_id, arxiv_id FROM analysis_jobs ORDER BY rowid").fetchall()
+        assert rows_after == [(1, "2401.00001"), (None, "2401.00002"), (10, "2401.00003")]
+        assert chk4.execute("SELECT value FROM schema_meta WHERE key='target_schema_version'").fetchone()[0] == "0"
+    finally:
+        chk4.close()
+
+    # 5. Text job_id in llm_attempts vs int target column affinity must fail exact association check & rollback
+    db_type_job = tmp_path / "type_job" / "store.sqlite3"
+    db_type_job.parent.mkdir(parents=True)
+    raw5 = sqlite3.connect(str(db_type_job))
+    raw5.executescript(
+        """
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta VALUES ('target_schema_version', '0');
+        CREATE TABLE llm_attempts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id,
+            arxiv_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            analysis_profile TEXT NOT NULL,
+            started_at INTEGER NOT NULL
+        );
+        INSERT INTO llm_attempts (id, job_id, arxiv_id, version, analysis_profile, started_at)
+        VALUES (1, '100', '2401.00001', 1, 'p1', 1000);
+        """
+    )
+    raw5.close()
+    with pytest.raises(MigrationError, match="mapping mismatch"):
+        initialize_database(db_path=db_type_job, store_dir=db_type_job.parent)
+    chk5 = sqlite3.connect(str(db_type_job))
+    try:
+        row5 = chk5.execute("SELECT id, job_id FROM llm_attempts").fetchone()
+        assert row5 == (1, "100") and type(row5[1]) is str
+        assert chk5.execute("SELECT value FROM schema_meta WHERE key='target_schema_version'").fetchone()[0] == "0"
+    finally:
+        chk5.close()
 
 
 def test_config_validation_guards(

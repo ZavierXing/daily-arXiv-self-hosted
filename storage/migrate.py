@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 from storage.config import get_db_path, get_store_dir
 from storage.db import assert_sqlite_capabilities, configure_connection
-from storage.locks import file_lock
+from storage.locks import ensure_private_dir_tree, file_lock
 from storage.schema import (
     LEGACY_REC,
     TARGET_SCHEMA_VERSION,
@@ -57,8 +57,12 @@ def _normalize_sql(sql: str | None) -> str:
     return s
 
 
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _table_columns(c: sqlite3.Connection, table: str) -> list[tuple[Any, ...]]:
-    rows = c.execute(f'PRAGMA table_info("{table}")').fetchall()
+    rows = c.execute(f"PRAGMA table_info({_quote_ident(table)})").fetchall()
     return [
         (r["name"], (r["type"] or "").upper(), int(r["notnull"]), r["dflt_value"], int(r["pk"]))
         for r in rows
@@ -70,13 +74,13 @@ def _table_indexes(
 ) -> tuple[dict[str, tuple[int, tuple[str, ...]]], set[tuple[str, ...]]]:
     explicit: dict[str, tuple[int, tuple[str, ...]]] = {}
     unique_sets: set[tuple[str, ...]] = set()
-    for idx in c.execute(f'PRAGMA index_list("{table}")').fetchall():
+    for idx in c.execute(f"PRAGMA index_list({_quote_ident(table)})").fetchall():
         idx_name = idx["name"]
         unique = int(idx["unique"])
         cols = tuple(
             r["name"]
             for r in sorted(
-                c.execute(f'PRAGMA index_info("{idx_name}")').fetchall(),
+                c.execute(f"PRAGMA index_info({_quote_ident(idx_name)})").fetchall(),
                 key=lambda x: int(x["seqno"]),
             )
         )
@@ -97,7 +101,7 @@ def _table_index_sqls(c: sqlite3.Connection, table: str) -> dict[str, str]:
 
 
 def _table_fks(c: sqlite3.Connection, table: str) -> list[tuple[str, str, str, str, str]]:
-    rows = c.execute(f'PRAGMA foreign_key_list("{table}")').fetchall()
+    rows = c.execute(f"PRAGMA foreign_key_list({_quote_ident(table)})").fetchall()
     return sorted(
         (
             r["table"],
@@ -176,7 +180,7 @@ def _drop_table_indexes(c: sqlite3.Connection, table: str) -> None:
         (table,),
     ).fetchall()
     for r in rows:
-        c.execute(f'DROP INDEX IF EXISTS "{r["name"]}"')
+        c.execute(f"DROP INDEX IF EXISTS {_quote_ident(r['name'])}")
 
 
 def _create_table_and_indexes(c: sqlite3.Connection, spec: TableSpec) -> None:
@@ -415,7 +419,49 @@ def _rebuild_paper_versions(c: sqlite3.Connection, spec: TableSpec) -> None:
     )
 
 
+def _validate_and_capture_jobs(c: sqlite3.Connection) -> set[int]:
+    """Validate every source analysis_jobs row has a unique non-null integer job_id before copying."""
+    existing_cols = {r["name"] for r in c.execute('PRAGMA table_info("analysis_jobs")').fetchall()}
+    if "job_id" not in existing_cols:
+        rows = c.execute(
+            "SELECT rowid AS _rowid, NULL AS job_id FROM analysis_jobs ORDER BY rowid ASC"
+        ).fetchall()
+    else:
+        rows = c.execute(
+            "SELECT rowid AS _rowid, job_id FROM analysis_jobs ORDER BY rowid ASC"
+        ).fetchall()
+
+    missing_or_bad: list[str] = []
+    duplicates: list[str] = []
+    seen_rowids: dict[int, int] = {}
+
+    for r in rows:
+        rowid = int(r["_rowid"])
+        raw_job_id = r["job_id"]
+        if type(raw_job_id) is not int:
+            missing_or_bad.append(f"(rowid={rowid}, job_id={raw_job_id!r})")
+            continue
+        if raw_job_id in seen_rowids:
+            duplicates.append(
+                f"(rowid={rowid}, job_id={raw_job_id}, conflicts_with_rowid={seen_rowids[raw_job_id]})"
+            )
+            continue
+        seen_rowids[raw_job_id] = rowid
+
+    if missing_or_bad:
+        raise MigrationError(
+            "analysis_jobs has null or non-integer job_id values: "
+            + ", ".join(missing_or_bad[:10])
+        )
+    if duplicates:
+        raise MigrationError(
+            "analysis_jobs has duplicate job_id values: " + ", ".join(duplicates[:10])
+        )
+    return set(seen_rowids.keys())
+
+
 def _rebuild_analysis_jobs(c: sqlite3.Connection, spec: TableSpec) -> None:
+    _validate_and_capture_jobs(c)
     old_seq = _read_sequence(c, "analysis_jobs")
     max_id_row = c.execute("SELECT COALESCE(MAX(job_id), 0) AS m FROM analysis_jobs").fetchone()
     old_max_id = int(max_id_row["m"]) if max_id_row else 0
@@ -434,8 +480,8 @@ def _rebuild_analysis_jobs(c: sqlite3.Connection, spec: TableSpec) -> None:
 
 def _validate_and_capture_attempts(
     c: sqlite3.Connection,
-) -> dict[int, int | None]:
-    """Validate every source attempt row has a unique non-null integer identity and capture job_id map."""
+) -> dict[int, tuple[type, Any] | None]:
+    """Validate every source attempt row has a unique non-null integer identity and exact job_id map."""
     existing_cols = {r["name"] for r in c.execute('PRAGMA table_info("llm_attempts")').fetchall()}
     has_id = "id" in existing_cols
     has_attempt_id = "attempt_id" in existing_cols
@@ -453,18 +499,18 @@ def _validate_and_capture_attempts(
     missing_or_bad: list[str] = []
     duplicates: list[str] = []
     seen_rowids: dict[int, int] = {}
-    expected_pairs: dict[int, int | None] = {}
+    expected_pairs: dict[int, tuple[type, Any] | None] = {}
 
     for r in rows:
         rowid = int(r["_rowid"])
         raw_id = r["id"]
         raw_att = r["attempt_id"]
-        if raw_id is not None and raw_att is not None and raw_id != raw_att:
+        if raw_id is not None and raw_att is not None and (type(raw_id) is not type(raw_att) or raw_id != raw_att):
             disagreeing.append(f"(rowid={rowid}, id={raw_id!r}, attempt_id={raw_att!r})")
             continue
 
         mapped = raw_att if raw_att is not None else raw_id
-        if mapped is None or isinstance(mapped, bool) or not isinstance(mapped, int):
+        if type(mapped) is not int:
             missing_or_bad.append(f"(rowid={rowid}, id={raw_id!r}, attempt_id={raw_att!r})")
             continue
 
@@ -477,7 +523,7 @@ def _validate_and_capture_attempts(
 
         seen_rowids[mapped] = rowid
         job_val = r["job_id"]
-        expected_pairs[mapped] = int(job_val) if job_val is not None else None
+        expected_pairs[mapped] = None if job_val is None else (type(job_val), job_val)
 
     if disagreeing:
         raise MigrationError(
@@ -823,11 +869,11 @@ def _drop_displaced_or_drifted_indexes(
     ref: sqlite3.Connection,
     planned: dict[str, str],
 ) -> None:
-    """Drop displaced, drifted, or extraneous explicit indexes globally before creating targets."""
-    target_idx_owner_and_sql: dict[str, tuple[str, str]] = {}
+    """Drop displaced (case-insensitive), drifted, or extraneous explicit indexes globally before creating targets."""
+    target_idx_owner_and_sql: dict[str, tuple[str, str, str]] = {}
     for spec in TARGET_TABLES:
         for idx_name, idx_sql in _table_index_sqls(ref, spec.name).items():
-            target_idx_owner_and_sql[idx_name] = (spec.name, idx_sql)
+            target_idx_owner_and_sql[idx_name.lower()] = (idx_name, spec.name, idx_sql)
 
     existing_indexes = c.execute(
         "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL"
@@ -835,33 +881,36 @@ def _drop_displaced_or_drifted_indexes(
     for r in existing_indexes:
         idx_name = r["name"]
         tbl_name = r["tbl_name"]
+        idx_key = idx_name.lower()
         idx_sql_norm = _normalize_sql(r["sql"])
-        if idx_name in target_idx_owner_and_sql:
-            exp_tbl, exp_sql = target_idx_owner_and_sql[idx_name]
+        if idx_key in target_idx_owner_and_sql:
+            exp_name, exp_tbl, exp_sql = target_idx_owner_and_sql[idx_key]
             if (
-                tbl_name != exp_tbl
+                idx_name != exp_name
+                or tbl_name.lower() != exp_tbl.lower()
                 or idx_sql_norm != exp_sql
                 or planned.get(exp_tbl) == "REBUILD"
             ):
-                c.execute(f'DROP INDEX IF EXISTS "{idx_name}"')
+                c.execute(f"DROP INDEX IF EXISTS {_quote_ident(idx_name)}")
         elif tbl_name in TARGET_TABLE_MAP and planned.get(tbl_name) in ("ALTER", "REBUILD"):
-            c.execute(f'DROP INDEX IF EXISTS "{idx_name}"')
+            c.execute(f"DROP INDEX IF EXISTS {_quote_ident(idx_name)}")
 
 
 def _capture_id_stats(
     c: sqlite3.Connection, existing: set[str]
 ) -> tuple[
+    tuple[set[int], int | None, int | None, int] | None,
     tuple[int, int | None, int | None, int] | None,
-    tuple[int, int | None, int | None, int] | None,
-    dict[int, int | None] | None,
+    dict[int, tuple[type, Any] | None] | None,
 ]:
     jobs_stats = None
     if "analysis_jobs" in existing:
+        job_ids_before = _validate_and_capture_jobs(c)
         row = c.execute(
-            "SELECT COUNT(*) AS cnt, MIN(job_id) AS mn, MAX(job_id) AS mx FROM analysis_jobs"
+            "SELECT MIN(job_id) AS mn, MAX(job_id) AS mx FROM analysis_jobs"
         ).fetchone()
         jobs_stats = (
-            int(row["cnt"]),
+            job_ids_before,
             int(row["mn"]) if row["mn"] is not None else None,
             int(row["mx"]) if row["mx"] is not None else None,
             _read_sequence(c, "analysis_jobs"),
@@ -901,11 +950,9 @@ def initialize_database(
     assert_sqlite_capabilities()
     resolved_store_dir = get_store_dir(store_dir)
     resolved_db_path = get_db_path(db_path=db_path, store_dir=resolved_store_dir)
-    resolved_store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(resolved_store_dir, 0o700)
-    if resolved_db_path.parent != resolved_store_dir and not resolved_db_path.parent.exists():
-        resolved_db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(resolved_db_path.parent, 0o700)
+    ensure_private_dir_tree(resolved_store_dir, dir_mode=0o700, chmod_final_existing=True)
+    if resolved_db_path.parent != resolved_store_dir:
+        ensure_private_dir_tree(resolved_db_path.parent, dir_mode=0o700, chmod_final_existing=False)
 
     lock_store_dir = resolved_store_dir
     report = MigrationReport()
@@ -915,8 +962,10 @@ def initialize_database(
         with file_lock("schema_migration", store_dir=lock_store_dir):
             if not resolved_db_path.exists():
                 fd = os.open(resolved_db_path, os.O_CREAT | os.O_RDWR, 0o600)
-                os.fchmod(fd, 0o600)
-                os.close(fd)
+                try:
+                    os.fchmod(fd, 0o600)
+                finally:
+                    os.close(fd)
             _enforce_private_permissions(resolved_store_dir, resolved_db_path)
 
             c = sqlite3.connect(str(resolved_db_path), timeout=15.0, isolation_level=None)
@@ -978,10 +1027,15 @@ def initialize_database(
                                         parts.append(f"DEFAULT {dflt}")
                                     c.execute(" ".join(parts))
 
-                            current_idx_names = set(_table_index_sqls(c, spec.name).keys())
+                            current_idx_keys = {k.lower() for k in _table_index_sqls(c, spec.name).keys()}
                             for idx_sql in spec.indexes_sql:
-                                idx_name = idx_sql.split()[2]
-                                if idx_name not in current_idx_names:
+                                m = re.match(
+                                    r'^\s*CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|([^\s(]+))',
+                                    idx_sql,
+                                    flags=re.IGNORECASE,
+                                )
+                                idx_name = (m.group(1) or m.group(2)) if m else idx_sql.split()[2]
+                                if idx_name.lower() not in current_idx_keys:
                                     c.execute(idx_sql)
                         elif action == "REBUILD":
                             if spec.name == "papers":
@@ -1022,7 +1076,18 @@ def initialize_database(
 
                     # Verify primary-key identity, job_id pairs & sqlite_sequence high-water preservation
                     if jobs_stats_before is not None:
-                        cnt_b, min_b, max_b, seq_b = jobs_stats_before
+                        job_ids_before, min_b, max_b, seq_b = jobs_stats_before
+                        actual_job_rows = c.execute("SELECT job_id FROM analysis_jobs").fetchall()
+                        actual_job_ids: set[int] = set()
+                        for r in actual_job_rows:
+                            val = r["job_id"]
+                            if type(val) is not int:
+                                raise MigrationError(f"analysis_jobs has non-integer target job_id: {val!r}")
+                            actual_job_ids.add(val)
+                        if actual_job_ids != job_ids_before:
+                            raise MigrationError(
+                                f"analysis_jobs identity set mismatch: before={len(job_ids_before)} after={len(actual_job_ids)}"
+                            )
                         row = c.execute(
                             "SELECT COUNT(*) AS cnt, MIN(job_id) AS mn, MAX(job_id) AS mx FROM analysis_jobs"
                         ).fetchone()
@@ -1031,9 +1096,9 @@ def initialize_database(
                             int(row["mn"]) if row["mn"] is not None else None,
                             int(row["mx"]) if row["mx"] is not None else None,
                         )
-                        if after_j != (cnt_b, min_b, max_b):
+                        if after_j != (len(job_ids_before), min_b, max_b):
                             raise MigrationError(
-                                f"analysis_jobs identity mismatch: before={(cnt_b, min_b, max_b)} after={after_j}"
+                                f"analysis_jobs identity mismatch: before={(len(job_ids_before), min_b, max_b)} after={after_j}"
                             )
                         req_seq_j = max(seq_b, max_b or 0)
                         if req_seq_j > 0 and _read_sequence(c, "analysis_jobs") < req_seq_j:
@@ -1055,10 +1120,13 @@ def initialize_database(
                             raise MigrationError(
                                 f"llm_attempts identity mismatch: before={(cnt_b, min_b, max_b)} after={after_a}"
                             )
-                        actual_attempt_job_map = {
-                            int(r["attempt_id"]): (int(r["job_id"]) if r["job_id"] is not None else None)
-                            for r in c.execute("SELECT attempt_id, job_id FROM llm_attempts").fetchall()
-                        }
+                        actual_attempt_job_map: dict[int, tuple[type, Any] | None] = {}
+                        for r in c.execute("SELECT attempt_id, job_id FROM llm_attempts").fetchall():
+                            att_val = r["attempt_id"]
+                            if type(att_val) is not int:
+                                raise MigrationError(f"llm_attempts has non-integer target attempt_id: {att_val!r}")
+                            j_val = r["job_id"]
+                            actual_attempt_job_map[att_val] = None if j_val is None else (type(j_val), j_val)
                         if actual_attempt_job_map != attempt_job_map_before:
                             raise MigrationError("llm_attempts (attempt_id, job_id) mapping mismatch")
                         req_seq_a = max(seq_b, max_b or 0)
