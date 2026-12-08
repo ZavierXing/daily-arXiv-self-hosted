@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 import uuid
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Sequence
 
 from storage.db import write_tx
 
@@ -45,6 +46,21 @@ class ClaimedJob:
     worker_id: str
     run_id: str
     created_at: int
+
+
+def _default_now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _resolve_now_ms(
+    now_ms: int | None, now_ms_fn: Callable[[], int] | None
+) -> int:
+    """Resolve timestamp inside an already-acquired write transaction."""
+    if now_ms_fn is not None:
+        return int(now_ms_fn())
+    if now_ms is not None:
+        return int(now_ms)
+    return _default_now_ms()
 
 
 @dataclass(frozen=True)
@@ -493,20 +509,67 @@ def claim_jobs(
     return claimed
 
 
+def record_consumer_attempts(
+    c: sqlite3.Connection,
+    *,
+    jobs: Sequence[ClaimedJob],
+    batch_id: str,
+    now_ms: int | None = None,
+    now_ms_fn: Callable[[], int] | None = None,
+) -> dict[int, int]:
+    """Persist pre-call llm_attempts rows (outcome IS NULL) in one write transaction."""
+    if not jobs:
+        return {}
+    if not batch_id or not batch_id.strip():
+        raise ValueError("batch_id must be non-empty")
+    attempt_map: dict[int, int] = {}
+    with write_tx(c):
+        lock_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
+        for job in jobs:
+            row = c.execute(
+                """INSERT INTO llm_attempts (
+                       batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                       run_id, worker_id, lease_token, started_at
+                   ) VALUES (?, 'consumer', ?, ?, ?, ?, ?, ?, ?, ?)
+                   RETURNING attempt_id""",
+                (
+                    batch_id,
+                    job.job_id,
+                    job.arxiv_id,
+                    job.version,
+                    job.analysis_profile,
+                    job.run_id,
+                    job.worker_id,
+                    job.lease_token,
+                    lock_now_ms,
+                ),
+            ).fetchone()
+            assert row is not None
+            attempt_map[job.job_id] = int(row["attempt_id"])
+    return attempt_map
+
+
 def complete_job(
     c: sqlite3.Connection,
     job: ClaimedJob,
     *,
+    attempt_id: int,
     input_hash: str,
     prompt_version: str,
     decision: str,
     relevance: int | None,
     payload_json: str,
-    now_ms: int,
-    attempt_id: int | None = None,
+    now_ms: int | None = None,
+    now_ms_fn: Callable[[], int] | None = None,
 ) -> CompleteResult:
-    """Atomically finalize a job only when PROCESSING lease and latest_version fence hold."""
+    """Atomically finalize a job only when PROCESSING lease, latest_version, and open attempt fence hold."""
+    if attempt_id is None or isinstance(attempt_id, bool) or int(attempt_id) <= 0:
+        raise ValueError("complete_job() requires a valid positive integer attempt_id")
+    att_id = int(attempt_id)
+
     with write_tx(c):
+        lock_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
+
         cur_sup = c.execute(
             """UPDATE analysis_jobs
                SET status = 'SUPERSEDED',
@@ -526,7 +589,7 @@ def complete_job(
                      FROM papers p
                      WHERE p.arxiv_id = analysis_jobs.arxiv_id
                  )""",
-            (job.job_id, job.worker_id, job.lease_token, now_ms),
+            (job.job_id, job.worker_id, job.lease_token, lock_now_ms),
         )
         if int(cur_sup.rowcount or 0) == 1:
             return CompleteResult(committed=False, superseded=True)
@@ -549,9 +612,37 @@ def complete_job(
                      FROM papers p
                      WHERE p.arxiv_id = analysis_jobs.arxiv_id
                  )""",
-            (now_ms, job.job_id, job.worker_id, job.lease_token, now_ms),
+            (lock_now_ms, job.job_id, job.worker_id, job.lease_token, lock_now_ms),
         )
         if int(cur_ok.rowcount or 0) != 1:
+            c.execute("ROLLBACK")
+            return CompleteResult(committed=False, superseded=False)
+
+        cur_att = c.execute(
+            """UPDATE llm_attempts
+               SET outcome = 'success',
+                   finished_at = ?,
+                   outcome_at = ?,
+                   consumed_at = ?
+               WHERE attempt_id = ?
+                 AND job_id = ?
+                 AND worker_id = ?
+                 AND lease_token = ?
+                 AND source = 'consumer'
+                 AND outcome IS NULL
+                 AND consumed_at IS NULL""",
+            (
+                lock_now_ms,
+                lock_now_ms,
+                lock_now_ms,
+                att_id,
+                job.job_id,
+                job.worker_id,
+                job.lease_token,
+            ),
+        )
+        if int(cur_att.rowcount or 0) != 1:
+            c.execute("ROLLBACK")
             return CompleteResult(committed=False, superseded=False)
 
         c.execute(
@@ -575,8 +666,8 @@ def complete_job(
                 decision,
                 relevance,
                 payload_json,
-                now_ms,
-                now_ms,
+                lock_now_ms,
+                lock_now_ms,
             ),
         )
         c.execute(
@@ -586,21 +677,8 @@ def complete_job(
                WHERE p.arxiv_id = ?
                ON CONFLICT (paper_date) DO UPDATE SET
                    updated_at = MAX(excluded.updated_at, publisher_dirty_dates.updated_at + 1)""",
-            (now_ms, job.arxiv_id),
+            (lock_now_ms, job.arxiv_id),
         )
-        if attempt_id is not None:
-            c.execute(
-                """UPDATE llm_attempts
-                   SET outcome = 'success',
-                       finished_at = ?,
-                       outcome_at = ?,
-                       consumed_at = ?
-                   WHERE attempt_id = ?
-                     AND job_id = ?
-                     AND source = 'consumer'
-                     AND consumed_at IS NULL""",
-                (now_ms, now_ms, now_ms, int(attempt_id), job.job_id),
-            )
         return CompleteResult(committed=True, superseded=False)
 
 
@@ -610,8 +688,10 @@ def fail_job(
     *,
     error_class: str,
     last_error: str,
-    next_retry_at: int | None,
-    now_ms: int,
+    next_retry_at: int | None = None,
+    now_ms: int | None = None,
+    now_ms_fn: Callable[[], int] | None = None,
+    retry_delay_ms: int | None = None,
 ) -> str | None:
     """Fail or schedule retry on a job while enforcing lease and version fencing."""
     if error_class in FORBIDDEN_GENERIC_FAIL_CLASSES:
@@ -620,50 +700,52 @@ def fail_job(
         )
 
     with write_tx(c):
+        lock_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
+
+        sup_row = c.execute(
+            """UPDATE analysis_jobs
+               SET status = 'SUPERSEDED',
+                   last_error = 'version_superseded',
+                   error_class = 'version_superseded',
+                   lease_until = NULL,
+                   lease_token = lease_token + 1,
+                   worker_id = NULL,
+                   next_retry_at = NULL
+               WHERE job_id = ?
+                 AND status = 'PROCESSING'
+                 AND worker_id = ?
+                 AND lease_token = ?
+                 AND lease_until >= ?
+                 AND version < (
+                     SELECT p.latest_version
+                     FROM papers p
+                     WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                 )
+               RETURNING status""",
+            (job.job_id, job.worker_id, job.lease_token, lock_now_ms),
+        ).fetchone()
+        if sup_row is not None:
+            return str(sup_row["status"])
+
+        if next_retry_at is not None:
+            effective_retry_at = int(next_retry_at)
+        elif retry_delay_ms is not None:
+            effective_retry_at = lock_now_ms + int(retry_delay_ms)
+        else:
+            effective_retry_at = lock_now_ms
+
         row = c.execute(
             """UPDATE analysis_jobs
                SET status = CASE
-                       WHEN version < (
-                           SELECT p.latest_version
-                           FROM papers p
-                           WHERE p.arxiv_id = analysis_jobs.arxiv_id
-                       ) THEN 'SUPERSEDED'
                        WHEN ? IN ('paper_context_limit', 'paper_output_limit') THEN 'FAILED'
                        WHEN attempt_count >= max_attempts THEN 'FAILED'
                        ELSE 'RETRY_WAIT'
                    END,
-                   last_error = CASE
-                       WHEN version < (
-                           SELECT p.latest_version
-                           FROM papers p
-                           WHERE p.arxiv_id = analysis_jobs.arxiv_id
-                       ) THEN 'version_superseded'
-                       ELSE ?
-                   END,
-                   error_class = CASE
-                       WHEN version < (
-                           SELECT p.latest_version
-                           FROM papers p
-                           WHERE p.arxiv_id = analysis_jobs.arxiv_id
-                       ) THEN 'version_superseded'
-                       ELSE ?
-                   END,
+                   last_error = ?,
+                   error_class = ?,
                    lease_until = NULL,
-                   lease_token = CASE
-                       WHEN version < (
-                           SELECT p.latest_version
-                           FROM papers p
-                           WHERE p.arxiv_id = analysis_jobs.arxiv_id
-                       ) THEN lease_token + 1
-                       ELSE lease_token
-                   END,
                    worker_id = NULL,
                    next_retry_at = CASE
-                       WHEN version < (
-                           SELECT p.latest_version
-                           FROM papers p
-                           WHERE p.arxiv_id = analysis_jobs.arxiv_id
-                       ) THEN NULL
                        WHEN ? IN ('paper_context_limit', 'paper_output_limit') THEN NULL
                        WHEN attempt_count >= max_attempts THEN NULL
                        ELSE ?
@@ -673,17 +755,22 @@ def fail_job(
                  AND worker_id = ?
                  AND lease_token = ?
                  AND lease_until >= ?
+                 AND version = (
+                     SELECT p.latest_version
+                     FROM papers p
+                     WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                 )
                RETURNING status""",
             (
                 error_class,
                 last_error,
                 error_class,
                 error_class,
-                next_retry_at if next_retry_at is not None else now_ms,
+                effective_retry_at,
                 job.job_id,
                 job.worker_id,
                 job.lease_token,
-                now_ms,
+                lock_now_ms,
             ),
         ).fetchone()
         return str(row["status"]) if row is not None else None

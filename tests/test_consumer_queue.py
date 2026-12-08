@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import subprocess
@@ -13,6 +14,13 @@ from pathlib import Path
 import pytest
 
 from consumer.config import ConsumerConfigError, load_consumer_config
+from consumer.consumer import (
+    ConsumerAccountSession,
+    ConsumerRuntimeError,
+    JobSuccessOutput,
+    claim_jobs_in_session,
+    run_consumer_once,
+)
 from consumer.heartbeat import LeaseHeartbeat, renew_job_leases, terminate_process_group
 from consumer.queue import (
     ClaimedJob,
@@ -21,6 +29,7 @@ from consumer.queue import (
     complete_job,
     fail_job,
     prepare_consumer_startup,
+    record_consumer_attempts,
     recover_pending_account_outcomes,
 )
 from storage.db import conn, write_tx
@@ -416,6 +425,259 @@ def test_complete_and_fail_job_fencing_and_obsolete_version_superseding(
         c.close()
 
 
+def test_b13_post_lock_expiry_and_version_above_latest_leave_state_untouched(
+    isolated_env: dict[str, Path],
+) -> None:
+    """B13: complete_job/fail_job sample wall clock inside write_tx and reject version > latest_version."""
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    prof = load_consumer_config().analysis_profile
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        now0 = int(time.time() * 1000)
+        for idx in (1, 2, 3, 4, 5):
+            _seed_paper(c, f"2612.3000{idx}", latest_version=1, paper_date="2026-12-08", now_ms=now0)
+            with write_tx(c):
+                c.execute(
+                    "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) "
+                    "VALUES (?, 1, ?, 'PENDING', ?)",
+                    (f"2612.3000{idx}", prof, now0 + idx),
+                )
+
+        # Claim with a 100s lease first, then set two jobs to ~250ms remaining and two to 5s remaining
+        jobs = claim_jobs(
+            c, current_profile=prof, worker_id="w_b13", run_id="r_b13",
+            run_max_job_id=100, lease_seconds=100, now_ms=now0, limit=5,
+        )
+        attempts = record_consumer_attempts(c, jobs=jobs, batch_id="b_b13", now_ms=now0)
+
+        # 1. Contention past expiry: j_exp_ok and j_exp_fail start with ~250ms left;
+        # blocker holds BEGIN IMMEDIATE for 600ms so lock is acquired ~350ms AFTER expiry!
+        j_exp_ok, j_exp_fail, j_ctrl_ok, j_ctrl_fail, j_above = jobs
+        cur_real = int(time.time() * 1000)
+        short_exp = cur_real + 250
+        long_exp = cur_real + 10_000
+        with write_tx(c):
+            for j in (j_exp_ok, j_exp_fail):
+                j.lease_until = short_exp
+                c.execute("UPDATE analysis_jobs SET lease_until=? WHERE job_id=?", (short_exp, j.job_id))
+            for j in (j_ctrl_ok, j_ctrl_fail, j_above):
+                j.lease_until = long_exp
+                c.execute("UPDATE analysis_jobs SET lease_until=? WHERE job_id=?", (long_exp, j.job_id))
+            # Corrupt j_above's paper latest_version down to 0 so job.version (1) > latest_version (0)
+            c.execute("UPDATE papers SET latest_version=0 WHERE arxiv_id=?", (j_above.arxiv_id,))
+
+        blocker_ready = threading.Event()
+
+        def _hold_past_expiry() -> None:
+            bc = conn(db_path=db_path, store_dir=store_dir)
+            try:
+                bc.execute("BEGIN IMMEDIATE")
+                blocker_ready.set()
+                time.sleep(0.65)
+                bc.execute("COMMIT")
+            finally:
+                bc.close()
+
+        t_hold = threading.Thread(target=_hold_past_expiry)
+        t_hold.start()
+        assert blocker_ready.wait(timeout=3.0)
+
+        # Called BEFORE expiry (~250ms left), acquires lock AFTER expiry!
+        res_exp = complete_job(
+            c,
+            j_exp_ok,
+            attempt_id=attempts[j_exp_ok.job_id],
+            input_hash="ih_exp",
+            prompt_version="p1",
+            decision="INCLUDE",
+            relevance=7,
+            payload_json='{"tldr":"late"}',
+        )
+        t_hold.join(timeout=3.0)
+        assert res_exp == CompleteResult(committed=False, superseded=False)
+        assert c.execute("SELECT status FROM analysis_jobs WHERE job_id=?", (j_exp_ok.job_id,)).fetchone()[0] == "PROCESSING"
+        assert c.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE attempt_id=?", (attempts[j_exp_ok.job_id],)).fetchone()[:] == (None, None)
+        assert c.execute("SELECT COUNT(*) FROM analysis_results WHERE arxiv_id=?", (j_exp_ok.arxiv_id,)).fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM publisher_dirty_dates").fetchone()[0] == 0
+
+        # Same contention for fail_job()
+        cur_real2 = int(time.time() * 1000)
+        short_exp2 = cur_real2 + 250
+        with write_tx(c):
+            j_exp_fail.lease_until = short_exp2
+            c.execute("UPDATE analysis_jobs SET lease_until=? WHERE job_id=?", (short_exp2, j_exp_fail.job_id))
+        blocker_ready2 = threading.Event()
+
+        def _hold_past_expiry2() -> None:
+            bc = conn(db_path=db_path, store_dir=store_dir)
+            try:
+                bc.execute("BEGIN IMMEDIATE")
+                blocker_ready2.set()
+                time.sleep(0.65)
+                bc.execute("COMMIT")
+            finally:
+                bc.close()
+
+        t_hold2 = threading.Thread(target=_hold_past_expiry2)
+        t_hold2.start()
+        assert blocker_ready2.wait(timeout=3.0)
+        st_exp_fail = fail_job(
+            c, j_exp_fail, error_class="unknown", last_error="after_exp", retry_delay_ms=1000
+        )
+        t_hold2.join(timeout=3.0)
+        assert st_exp_fail is None
+        assert c.execute("SELECT status FROM analysis_jobs WHERE job_id=?", (j_exp_fail.job_id,)).fetchone()[0] == "PROCESSING"
+
+        # 2. Valid-lease controls succeed with locked timestamps
+        with write_tx(c):
+            c.execute("UPDATE analysis_jobs SET lease_until=? WHERE job_id IN (?, ?)", (int(time.time() * 1000) + 20_000, j_ctrl_ok.job_id, j_ctrl_fail.job_id))
+        j_ctrl_ok.lease_until = int(time.time() * 1000) + 20_000
+        j_ctrl_fail.lease_until = int(time.time() * 1000) + 20_000
+
+        before_ctrl = int(time.time() * 1000)
+        res_ctrl = complete_job(
+            c,
+            j_ctrl_ok,
+            attempt_id=attempts[j_ctrl_ok.job_id],
+            input_hash="ih_ctrl",
+            prompt_version="p1",
+            decision="INCLUDE",
+            relevance=8,
+            payload_json='{"tldr":"ok"}',
+        )
+        assert res_ctrl == CompleteResult(committed=True, superseded=False)
+        comp_at = c.execute("SELECT completed_at FROM analysis_jobs WHERE job_id=?", (j_ctrl_ok.job_id,)).fetchone()[0]
+        assert comp_at >= before_ctrl
+
+        st_ctrl_fail = fail_job(
+            c, j_ctrl_fail, error_class="unknown", last_error="ctrl_err", retry_delay_ms=5000
+        )
+        assert st_ctrl_fail == "RETRY_WAIT"
+        # Wrong-worker / already-non-PROCESSING fail_job returns None without mutating
+        assert fail_job(
+            c, ClaimedJob(**{**j_above.__dict__, "worker_id": "wrong_w"}),
+            error_class="unknown", last_error="wrong_w",
+        ) is None
+
+        # 3. Job with version > papers.latest_version (v1 > v0) MUST be rejected by BOTH complete_job and fail_job
+        assert complete_job(
+            c,
+            j_above,
+            attempt_id=attempts[j_above.job_id],
+            input_hash="ih_above",
+            prompt_version="p1",
+            decision="INCLUDE",
+            relevance=5,
+            payload_json='{"tldr":"above"}',
+        ) == CompleteResult(committed=False, superseded=False)
+        assert fail_job(
+            c, j_above, error_class="unknown", last_error="above_ver"
+        ) is None
+        assert c.execute("SELECT status FROM analysis_jobs WHERE job_id=?", (j_above.job_id,)).fetchone()[0] == "PROCESSING"
+        assert c.execute("SELECT COUNT(*) FROM analysis_results WHERE arxiv_id=?", (j_above.arxiv_id,)).fetchone()[0] == 0
+        assert c.execute("SELECT outcome FROM llm_attempts WHERE attempt_id=?", (attempts[j_above.job_id],)).fetchone()[0] is None
+    finally:
+        c.close()
+
+
+def test_b15_complete_job_requires_matching_open_consumer_attempt(
+    isolated_env: dict[str, Path],
+) -> None:
+    """B15: complete_job rolls back job, result, and dirty date on missing/wrong/closed attempt_id."""
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    prof = load_consumer_config().analysis_profile
+    now_ms = 3_000_000
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        _seed_paper(c, "2612.40001", latest_version=1, paper_date="2026-12-08", now_ms=now_ms)
+        _seed_paper(c, "2612.40002", latest_version=1, paper_date="2026-12-08", now_ms=now_ms)
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, lease_token, created_at) "
+                "VALUES ('2612.40001', 1, ?, 'PENDING', 1, ?)",
+                (prof, now_ms),
+            )
+            c.execute(
+                "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, lease_token, created_at) "
+                "VALUES ('2612.40002', 1, ?, 'PENDING', 1, ?)",
+                (prof, now_ms),
+            )
+
+        jobs = claim_jobs(
+            c, current_profile=prof, worker_id="w_b15", run_id="r_b15",
+            run_max_job_id=100, lease_seconds=60, now_ms=now_ms, limit=5,
+        )
+        j1, j2 = jobs
+        assert j1.lease_token == 2
+
+        with write_tx(c):
+            # Previous token attempt for j1 (token=1, open)
+            prev_att = int(c.execute(
+                "INSERT INTO llm_attempts (batch_id, source, job_id, arxiv_id, version, analysis_profile, worker_id, lease_token, started_at) "
+                "VALUES ('b_prev', 'consumer', ?, '2612.40001', 1, ?, 'w_prev', 1, ?) RETURNING attempt_id",
+                (j1.job_id, prof, now_ms - 500),
+            ).fetchone()[0])
+            # Closed split row B0 for j1 (same worker & token=2, but outcome='batch_context_limit' & consumed_at set)
+            split_att = int(c.execute(
+                "INSERT INTO llm_attempts (batch_id, source, job_id, arxiv_id, version, analysis_profile, worker_id, lease_token, started_at, outcome, outcome_at, consumed_at) "
+                "VALUES ('b_split0', 'consumer', ?, '2612.40001', 1, ?, 'w_b15', ?, ?, 'batch_context_limit', ?, ?) RETURNING attempt_id",
+                (j1.job_id, prof, j1.lease_token, now_ms, now_ms + 5, now_ms + 5),
+            ).fetchone()[0])
+            # Valid open child sub-batch attempt B1 for j1
+            child_att = int(c.execute(
+                "INSERT INTO llm_attempts (batch_id, source, job_id, arxiv_id, version, analysis_profile, worker_id, lease_token, started_at) "
+                "VALUES ('b_child1', 'consumer', ?, '2612.40001', 1, ?, 'w_b15', ?, ?) RETURNING attempt_id",
+                (j1.job_id, prof, j1.lease_token, now_ms + 10),
+            ).fetchone()[0])
+            # Another paper's open attempt (j2)
+            other_att = int(c.execute(
+                "INSERT INTO llm_attempts (batch_id, source, job_id, arxiv_id, version, analysis_profile, worker_id, lease_token, started_at) "
+                "VALUES ('b_other', 'consumer', ?, '2612.40002', 1, ?, 'w_b15', ?, ?) RETURNING attempt_id",
+                (j2.job_id, prof, j2.lease_token, now_ms + 10),
+            ).fetchone()[0])
+
+        # 1. Omitted attempt_id -> TypeError; None -> ValueError
+        with pytest.raises(TypeError):
+            complete_job(c, j1, input_hash="ih", prompt_version="p1", decision="INCLUDE", relevance=8, payload_json="{}", now_ms=now_ms + 20)  # type: ignore[call-arg]
+        with pytest.raises(ValueError):
+            complete_job(c, j1, attempt_id=None, input_hash="ih", prompt_version="p1", decision="INCLUDE", relevance=8, payload_json="{}", now_ms=now_ms + 20)  # type: ignore[arg-type]
+
+        # 2. Missing row, previous token, completed split row, and another paper's attempt ALL roll back cleanly
+        for bad_att in (999999, prev_att, split_att, other_att):
+            res_bad = complete_job(
+                c, j1, attempt_id=bad_att, input_hash="ih_bad", prompt_version="p1",
+                decision="INCLUDE", relevance=8, payload_json='{"tldr":"bad"}', now_ms=now_ms + 25,
+            )
+            assert res_bad == CompleteResult(committed=False, superseded=False)
+            assert c.execute("SELECT status FROM analysis_jobs WHERE job_id=?", (j1.job_id,)).fetchone()[0] == "PROCESSING"
+            assert c.execute("SELECT COUNT(*) FROM analysis_results WHERE arxiv_id='2612.40001'").fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM publisher_dirty_dates").fetchone()[0] == 0
+
+        assert c.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE attempt_id=?", (prev_att,)).fetchone()[:] == (None, None)
+        assert c.execute("SELECT outcome FROM llm_attempts WHERE attempt_id=?", (split_att,)).fetchone()[0] == "batch_context_limit"
+        assert c.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE attempt_id=?", (other_att,)).fetchone()[:] == (None, None)
+
+        # 3. Valid child sub-batch attempt commits atomically & leaves B0 split row untouched
+        res_ok = complete_job(
+            c, j1, attempt_id=child_att, input_hash="ih_ok", prompt_version="p1",
+            decision="INCLUDE", relevance=9, payload_json='{"tldr":"child ok"}', now_ms=now_ms + 30,
+        )
+        assert res_ok == CompleteResult(committed=True, superseded=False)
+        assert c.execute("SELECT status FROM analysis_jobs WHERE job_id=?", (j1.job_id,)).fetchone()[0] == "SUCCEEDED"
+        assert c.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE attempt_id=?", (child_att,)).fetchone()[:] == ("success", now_ms + 30)
+        assert c.execute("SELECT outcome FROM llm_attempts WHERE attempt_id=?", (split_att,)).fetchone()[0] == "batch_context_limit"
+        assert c.execute("SELECT COUNT(*) FROM analysis_results WHERE arxiv_id='2612.40001'").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM publisher_dirty_dates WHERE paper_date='2026-12-08'").fetchone()[0] == 1
+    finally:
+        c.close()
+
+
 def test_heartbeat_mixed_tokens_sqlite_busy_survival_and_safety_loss(
     isolated_env: dict[str, Path], tmp_path: Path
 ) -> None:
@@ -714,3 +976,539 @@ def test_startup_sequence_exact_order_and_wallclock_busy_timeout(
     finally:
         t_long.join(timeout=4.0)
         terminate_process_group(proc_wc)
+
+
+def test_b14_connection_open_retry_deadline_and_descendant_pgid_cleanup(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B14: transient/persistent open failures retry to safety deadline and killpg signals descendants even after leader exits."""
+    import consumer.heartbeat as chb
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    prof = load_consumer_config().analysis_profile
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        now0 = int(time.time() * 1000)
+        _seed_paper(c, "2612.50001", latest_version=1, now_ms=now0)
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) "
+                "VALUES ('2612.50001', 1, ?, 'PENDING', ?)",
+                (prof, now0),
+            )
+        job = claim_jobs(
+            c, current_profile=prof, worker_id="w_b14", run_id="r_b14",
+            run_max_job_id=100, lease_seconds=6, now_ms=now0, limit=1,
+        )[0]
+    finally:
+        c.close()
+
+    # 1. Transient OperationalError on db_conn recovers inside safety deadline (both renew_once and _loop)
+    real_db_conn = chb.db_conn
+    calls = {"n": 0}
+
+    def _transient_conn(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real_db_conn(*a, **kw)
+
+    monkeypatch.setattr(chb, "db_conn", _transient_conn)
+    hb_ok = LeaseHeartbeat(
+        db_path=db_path,
+        store_dir=store_dir,
+        jobs=[job],
+        worker_id="w_b14",
+        lease_seconds=6,
+        heartbeat_seconds=0.2,
+        safety_margin_seconds=2,
+        busy_retry_seconds=0.1,
+    )
+    assert hb_ok.renew_once() is True
+    assert not hb_ok.heartbeat_lost
+    assert calls["n"] == 3
+
+    calls_loop = {"n": 0}
+
+    def _transient_loop_conn(*a, **kw):
+        calls_loop["n"] += 1
+        if calls_loop["n"] <= 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real_db_conn(*a, **kw)
+
+    monkeypatch.setattr(chb, "db_conn", _transient_loop_conn)
+    proc_alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], start_new_session=True)
+    try:
+        with LeaseHeartbeat(
+            db_path=db_path,
+            store_dir=store_dir,
+            jobs=[job],
+            worker_id="w_b14",
+            lease_seconds=6,
+            heartbeat_seconds=0.2,
+            safety_margin_seconds=2,
+            busy_retry_seconds=0.1,
+        ) as hb_loop_ok:
+            hb_loop_ok.register_process(proc_alive)
+            deadline = time.monotonic() + 2.0
+            while hb_loop_ok.renew_count < 1 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert hb_loop_ok.renew_count >= 1
+            assert not hb_loop_ok.heartbeat_lost
+            assert proc_alive.poll() is None
+            hb_loop_ok.unregister_process(proc_alive)
+            assert not hb_loop_ok._procs
+    finally:
+        terminate_process_group(proc_alive)
+
+    # 2. Persistent OperationalError on db_conn exhausts short safety window, sets heartbeat_lost, and kills descendant after leader exit
+    c_short = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        now1 = int(time.time() * 1000)
+        job.lease_until = now1 + 2500  # 2.5s lease - 2.0s margin = 500ms safety window
+        with write_tx(c_short):
+            c_short.execute("UPDATE analysis_jobs SET lease_until=? WHERE job_id=?", (job.lease_until, job.job_id))
+    finally:
+        c_short.close()
+
+    def _always_locked(*a, **kw):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(chb, "db_conn", _always_locked)
+
+    # Leader spawns sleeping descendant in its own session and IMMEDIATELY EXITS (proc.poll() is not None!)
+    proc_leader = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])",
+        ],
+        start_new_session=True,
+    )
+    leader_pgid = os.getpgid(proc_leader.pid)
+    # Wait until leader has exited while descendant remains alive in leader_pgid
+    assert proc_leader.wait(timeout=3.0) == 0
+    os.killpg(leader_pgid, 0)  # descendant is indeed alive!
+
+    try:
+        hb_fail = LeaseHeartbeat(
+            db_path=db_path,
+            store_dir=store_dir,
+            jobs=[job],
+            worker_id="w_b14",
+            lease_seconds=3,
+            heartbeat_seconds=0.2,
+            safety_margin_seconds=2,
+            busy_retry_seconds=0.1,
+        )
+        hb_fail.register_process(proc_leader, pgid=leader_pgid)
+        hb_fail.start()
+        deadline = time.monotonic() + 3.0
+        while not hb_fail.heartbeat_lost and time.monotonic() < deadline:
+            time.sleep(0.05)
+        hb_fail.stop(timeout=2.0)
+        assert hb_fail.heartbeat_lost
+        assert "connection" in (hb_fail.lost_reason or "").lower() or "safety" in (hb_fail.lost_reason or "").lower()
+        # Descendant in leader_pgid MUST now be dead even though leader exited beforehand!
+        for _ in range(20):
+            try:
+                os.killpg(leader_pgid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                break
+        with pytest.raises(ProcessLookupError):
+            os.killpg(leader_pgid, 0)
+    finally:
+        monkeypatch.undo()
+        terminate_process_group(proc_leader, pgid=leader_pgid)
+
+
+def test_consumer_cli_exclusion_cooldown_session_gate_and_loss_discard(
+    isolated_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """task7: python -m consumer.consumer --once lock exclusion, cooldown 0-claim, session guard, and loss discard."""
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    prof = load_consumer_config().analysis_profile
+    repo_root = Path(__file__).resolve().parent.parent
+
+    env = os.environ.copy()
+    env["ARXIV_STORE_DIR"] = str(store_dir)
+    env["DATA_DIR"] = str(isolated_env["data_dir"])
+    env["ASSETS_DIR"] = str(isolated_env["assets_dir"])
+    env["RESEARCH_FOCUS_PATH"] = str(isolated_env["focus_file"])
+
+    # 1. Idle CLI run exits 0 with valid JSON report
+    p_idle = subprocess.run(
+        [sys.executable, "-m", "consumer.consumer", "--once", "--db-path", str(db_path), "--store-dir", str(store_dir)],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert p_idle.returncode == 0, p_idle.stderr
+    assert "RuntimeWarning" not in p_idle.stderr
+    assert json.loads(p_idle.stdout)["status"] == "idle"
+
+    # 2. Two-process Consumer exclusion: Process 1 runs consumer.lock via run_consumer_once while Process 2 invokes CLI --once
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        now0 = int(time.time() * 1000)
+        _seed_paper(c, "2612.60001", latest_version=1, now_ms=now0)
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) "
+                "VALUES ('2612.60001', 1, ?, 'PENDING', ?)",
+                (prof, now0),
+            )
+    finally:
+        c.close()
+
+    p1_in_runner = threading.Event()
+    p1_release = threading.Event()
+    p1_reports = []
+
+    def _p1_slow_runner(jobs, hb):
+        p1_in_runner.set()
+        assert p1_release.wait(timeout=10.0)
+        return []
+
+    t_p1 = threading.Thread(
+        target=lambda: p1_reports.append(
+            run_consumer_once(db_path=db_path, store_dir=store_dir, runner=_p1_slow_runner)
+        )
+    )
+    t_p1.start()
+    try:
+        assert p1_in_runner.wait(timeout=5.0)
+        p_busy = subprocess.run(
+            [sys.executable, "-m", "consumer.consumer", "--once", "--db-path", str(db_path), "--store-dir", str(store_dir)],
+            cwd=str(repo_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert p_busy.returncode == 0, p_busy.stderr
+        rep_busy = json.loads(p_busy.stdout)
+        assert rep_busy["status"] == "skipped_busy"
+        assert rep_busy["claimed"] == 0
+    finally:
+        p1_release.set()
+        t_p1.join(timeout=10.0)
+    assert p1_reports and p1_reports[0].claimed == 1
+
+    # Reset job back to PENDING for cooldown & loss checks
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("UPDATE analysis_jobs SET status='PENDING', attempt_count=0, worker_id=NULL, lease_until=NULL, last_attempt_run_id=NULL WHERE arxiv_id='2612.60001'")
+            c.execute("DELETE FROM llm_attempts")
+    finally:
+        c.close()
+
+    # 3. Cooldown rejection (both quota_resume_at and rate_limit_until) via CLI produces zero claims and zero attempts
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+            c.execute("UPDATE consumer_state SET quota_resume_at=? WHERE id=1", (int(time.time() * 1000) + 600_000,))
+    finally:
+        c.close()
+
+    p_cd = subprocess.run(
+        [sys.executable, "-m", "consumer.consumer", "--once", "--db-path", str(db_path), "--store-dir", str(store_dir)],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert p_cd.returncode == 0, p_cd.stderr
+    rep_cd = json.loads(p_cd.stdout)
+    assert rep_cd["status"] == "paused_quota"
+    assert rep_cd["claimed"] == 0
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET quota_resume_at=NULL, rate_limit_until=? WHERE id=1", (int(time.time() * 1000) + 600_000,))
+    finally:
+        c.close()
+
+    p_rl = subprocess.run(
+        [sys.executable, "-m", "consumer.consumer", "--once", "--db-path", str(db_path), "--store-dir", str(store_dir)],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert p_rl.returncode == 0, p_rl.stderr
+    rep_rl = json.loads(p_rl.stdout)
+    assert rep_rl["status"] == "paused_rate_limit"
+    assert rep_rl["claimed"] == 0
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.60001'").fetchone()[:] == ("PENDING", 0)
+        assert c.execute("SELECT COUNT(*) FROM llm_attempts").fetchone()[0] == 0
+        # Structural check: claim_jobs_in_session refuses an inactive session
+        inactive_sess = ConsumerAccountSession(c, store_dir=store_dir)
+        with pytest.raises(ConsumerRuntimeError, match="ConsumerAccountSession"):
+            claim_jobs_in_session(
+                c, session=inactive_sess, current_profile=prof, worker_id="wx",
+                run_id="rx", run_max_job_id=100, lease_seconds=30, now_ms=now0, limit=1,
+            )
+        # Clear cooldown for the heartbeat-loss discard check
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET quota_resume_at=NULL, rate_limit_until=NULL WHERE id=1")
+    finally:
+        c.close()
+
+    # 4. End-to-end run_consumer_once() discards output with zero writes on heartbeat_lost
+    cfg_short = load_consumer_config(
+        focus_path=isolated_env["focus_file"],
+        job_lease_seconds=4,
+        lease_heartbeat_seconds=1,
+        heartbeat_safety_margin_seconds=2,
+        heartbeat_busy_retry_seconds=0.2,
+    )
+    blocker_done = threading.Event()
+
+    def _runner_that_loses_lease(jobs, hb: LeaseHeartbeat):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], start_new_session=True)
+        hb.register_process(proc)
+        bc = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            bc.execute("BEGIN IMMEDIATE")
+            time.sleep(2.4)  # past 2s safety window -> heartbeat kills proc and sets heartbeat_lost
+            bc.execute("COMMIT")
+        finally:
+            bc.close()
+            blocker_done.set()
+            proc.wait(timeout=3.0)
+            hb.unregister_process(proc)
+        # Even if caller attempts to return a valid success output, runner MUST discard it!
+        return [
+            JobSuccessOutput(
+                job_id=jobs[0].job_id,
+                input_hash="ih_discard",
+                prompt_version="p1",
+                decision="INCLUDE",
+                relevance=9,
+                payload_json='{"tldr":"must_be_discarded"}',
+            )
+        ]
+
+    rep_lost = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg_short,
+        runner=_runner_that_loses_lease,
+    )
+    assert blocker_done.is_set()
+    assert rep_lost.status == "heartbeat_lost"
+    assert rep_lost.batches_lost == 1
+    assert rep_lost.jobs_succeeded == 0
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT status FROM analysis_jobs WHERE arxiv_id='2612.60001'").fetchone()[0] == "PROCESSING"
+        assert c.execute("SELECT COUNT(*) FROM analysis_results").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM publisher_dirty_dates").fetchone()[0] == 0
+        assert c.execute("SELECT outcome, consumed_at FROM llm_attempts").fetchone()[:] == (None, None)
+    finally:
+        c.close()
+
+
+def test_prescribed_real_clock_heartbeat_timings_and_caller_discard(
+    isolated_env: dict[str, Path],
+) -> None:
+    """Prescribed real-clock acceptance: 40/5/10 survives 12s+20s holds over 60s; 30/5/10 kills at 20s on 25s hold."""
+    # Case A: 40/5/10 with mixed lease_tokens (1, 2, 3), 60s subprocess surviving 12s + 20s SQLITE_BUSY holds
+    db_a = isolated_env["store_dir"] / "prescribed_a.sqlite3"
+    dir_a = isolated_env["store_dir"] / "prescribed_a"
+    dir_a.mkdir(parents=True, exist_ok=True)
+    db_a = dir_a / "store.sqlite3"
+    initialize_database(db_path=db_a, store_dir=dir_a)
+
+    cfg_a = load_consumer_config(
+        focus_path=isolated_env["focus_file"],
+        job_lease_seconds=40,
+        lease_heartbeat_seconds=5,
+        heartbeat_safety_margin_seconds=10,
+        heartbeat_busy_retry_seconds=2.0,
+    )
+    c_a = conn(db_path=db_a, store_dir=dir_a)
+    try:
+        now0 = int(time.time() * 1000)
+        for idx, tok in enumerate((0, 1, 2), start=1):
+            _seed_paper(c_a, f"2612.7000{idx}", latest_version=1, now_ms=now0)
+            with write_tx(c_a):
+                c_a.execute(
+                    "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, attempt_count, lease_token, created_at) "
+                    "VALUES (?, 1, ?, 'PENDING', ?, ?, ?)",
+                    (f"2612.7000{idx}", cfg_a.analysis_profile, tok, tok, now0 + idx),
+                )
+    finally:
+        c_a.close()
+
+    renew_counts: list[int] = []
+
+    def _runner_60s_survival(jobs, hb: LeaseHeartbeat):
+        assert [j.lease_token for j in jobs] == [1, 2, 3]
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60.2)"], start_new_session=True)
+        hb.register_process(proc)
+        try:
+            # First 12s SQLITE_BUSY hold starting at +1s
+            time.sleep(1.0)
+            bc1 = conn(db_path=db_a, store_dir=dir_a)
+            try:
+                bc1.execute("BEGIN IMMEDIATE")
+                time.sleep(12.0)
+                bc1.execute("COMMIT")
+            finally:
+                bc1.close()
+
+            # Allow renewal recovery, then 20s SQLITE_BUSY hold starting around +20s
+            time.sleep(7.0)
+            bc2 = conn(db_path=db_a, store_dir=dir_a)
+            try:
+                bc2.execute("BEGIN IMMEDIATE")
+                time.sleep(20.0)
+                bc2.execute("COMMIT")
+            finally:
+                bc2.close()
+
+            rc = proc.wait(timeout=35.0)
+            assert rc == 0
+            assert not hb.heartbeat_lost
+            renew_counts.append(hb.renew_count)
+        finally:
+            hb.unregister_process(proc)
+            terminate_process_group(proc)
+
+        return [
+            JobSuccessOutput(
+                job_id=j.job_id,
+                input_hash=f"ih_{j.job_id}",
+                prompt_version="p1",
+                decision="INCLUDE",
+                relevance=8,
+                payload_json='{"tldr":"survived 60s"}',
+            )
+            for j in jobs
+        ]
+
+    rep_a = run_consumer_once(
+        db_path=db_a,
+        store_dir=dir_a,
+        config=cfg_a,
+        runner=_runner_60s_survival,
+    )
+    assert rep_a.status == "completed"
+    assert rep_a.jobs_succeeded == 3
+    assert renew_counts and renew_counts[0] >= 6
+
+    # Case B: 30/5/10 with a 25s SQLITE_BUSY hold -> kills subprocess at ~20.0s with no lease changes & caller discards
+    dir_b = isolated_env["store_dir"] / "prescribed_b"
+    dir_b.mkdir(parents=True, exist_ok=True)
+    db_b = dir_b / "store.sqlite3"
+    initialize_database(db_path=db_b, store_dir=dir_b)
+
+    cfg_b = load_consumer_config(
+        focus_path=isolated_env["focus_file"],
+        job_lease_seconds=30,
+        lease_heartbeat_seconds=5,
+        heartbeat_safety_margin_seconds=10,
+        heartbeat_busy_retry_seconds=2.0,
+    )
+    c_b = conn(db_path=db_b, store_dir=dir_b)
+    try:
+        now_b = int(time.time() * 1000)
+        _seed_paper(c_b, "2612.80001", latest_version=1, now_ms=now_b)
+        with write_tx(c_b):
+            c_b.execute(
+                "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) "
+                "VALUES ('2612.80001', 1, ?, 'PENDING', ?)",
+                (cfg_b.analysis_profile, now_b),
+            )
+    finally:
+        c_b.close()
+
+    lease_snapshot_before: list[int] = []
+    kill_elapsed: list[float] = []
+
+    def _runner_25s_hold_loss(jobs, hb: LeaseHeartbeat):
+        c_snap = conn(db_path=db_b, store_dir=dir_b)
+        try:
+            lease_snapshot_before.append(
+                int(c_snap.execute("SELECT lease_until FROM analysis_jobs WHERE job_id=?", (jobs[0].job_id,)).fetchone()[0])
+            )
+        finally:
+            c_snap.close()
+
+        t_start = time.monotonic()
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        hb.register_process(proc)
+
+        blocker_ready = threading.Event()
+
+        def _hold_25s() -> None:
+            bc = conn(db_path=db_b, store_dir=dir_b)
+            try:
+                bc.execute("BEGIN IMMEDIATE")
+                blocker_ready.set()
+                time.sleep(25.0)
+                bc.execute("COMMIT")
+            finally:
+                bc.close()
+
+        t_blocker = threading.Thread(target=_hold_25s)
+        t_blocker.start()
+        try:
+            assert blocker_ready.wait(timeout=3.0)
+            proc.wait(timeout=30.0)
+            kill_elapsed.append(time.monotonic() - t_start)
+        finally:
+            t_blocker.join(timeout=30.0)
+            hb.unregister_process(proc)
+            terminate_process_group(proc)
+
+        # Caller attempts to return valid output, which MUST be discarded due to heartbeat_lost!
+        return [
+            JobSuccessOutput(
+                job_id=jobs[0].job_id,
+                input_hash="ih_discard_b",
+                prompt_version="p1",
+                decision="INCLUDE",
+                relevance=8,
+                payload_json='{"tldr":"discarded"}',
+            )
+        ]
+
+    rep_b = run_consumer_once(
+        db_path=db_b,
+        store_dir=dir_b,
+        config=cfg_b,
+        runner=_runner_25s_hold_loss,
+    )
+    assert rep_b.status == "heartbeat_lost"
+    assert rep_b.jobs_succeeded == 0
+    assert kill_elapsed and 18.0 <= kill_elapsed[0] <= 22.5
+    c_b2 = conn(db_path=db_b, store_dir=dir_b)
+    try:
+        row_b = c_b2.execute("SELECT status, lease_until FROM analysis_jobs WHERE arxiv_id='2612.80001'").fetchone()
+        assert row_b["status"] == "PROCESSING"
+        assert int(row_b["lease_until"]) == lease_snapshot_before[0]
+        assert c_b2.execute("SELECT COUNT(*) FROM analysis_results").fetchone()[0] == 0
+        assert c_b2.execute("SELECT COUNT(*) FROM publisher_dirty_dates").fetchone()[0] == 0
+        assert c_b2.execute("SELECT outcome, consumed_at FROM llm_attempts").fetchone()[:] == (None, None)
+    finally:
+        c_b2.close()

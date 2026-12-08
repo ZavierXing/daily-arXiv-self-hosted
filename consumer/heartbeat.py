@@ -28,23 +28,71 @@ def _is_sqlite_lock_or_transient(exc: sqlite3.Error) -> bool:
     return isinstance(exc, sqlite3.OperationalError) or "locked" in msg or "busy" in msg
 
 
-def terminate_process_group(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
-    """Terminate an external CLI process group and reap its status without hanging."""
+def _handle_sqlite_retry_error(
+    hb_conn: sqlite3.Connection,
+    *,
+    exc: sqlite3.Error,
+    phase_label: str,
+    safety_deadline_ms: int,
+    busy_retry_seconds: float,
+    now_ms_fn: Callable[[], int],
+    stop_event: threading.Event | None,
+    on_lost: Callable[[str], None] | None,
+) -> str:
+    """Rollback partial tx and sleep within safety window; return 'retry', 'lost', or 'stopped'."""
     try:
-        if proc.poll() is not None:
-            return
-    except Exception:
-        return
-    try:
-        pgid = os.getpgid(proc.pid)
-        os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
+        if hb_conn.in_transaction:
+            hb_conn.execute("ROLLBACK")
+    except sqlite3.Error:
         pass
-    except Exception:
+    if not _is_sqlite_lock_or_transient(exc):
+        if on_lost is not None:
+            on_lost(f"Heartbeat SQLite error {phase_label}: {exc}")
+        return "lost"
+    after_err_ms = int(now_ms_fn())
+    rem_after = safety_deadline_ms - after_err_ms
+    if rem_after <= 0:
+        if on_lost is not None:
+            on_lost(f"Heartbeat exhausted safety window {phase_label} ({exc})")
+        return "lost"
+    sleep_s = min(float(busy_retry_seconds), max(0.0, rem_after / 1000.0))
+    if stop_event is not None:
+        if stop_event.wait(sleep_s):
+            return "stopped"
+    else:
+        time.sleep(sleep_s)
+    return "retry"
+
+
+def terminate_process_group(
+    proc: subprocess.Popen[bytes] | subprocess.Popen[str],
+    *,
+    pgid: int | None = None,
+) -> None:
+    """Terminate an external CLI process group (even if leader exited) and reap leader."""
+    target_pgid = pgid
+    if target_pgid is None:
         try:
-            proc.kill()
+            target_pgid = os.getpgid(proc.pid)
+        except ProcessLookupError:
+            target_pgid = proc.pid
+        except Exception:
+            target_pgid = None
+
+    if target_pgid is not None:
+        try:
+            os.killpg(target_pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         except Exception:
             pass
+
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
+
     try:
         proc.wait(timeout=5.0)
     except Exception:
@@ -95,30 +143,21 @@ def renew_job_leases(
         try:
             hb_conn.execute(f"PRAGMA busy_timeout={clamped_busy_ms}")
             hb_conn.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as exc:
-            try:
-                if hb_conn.in_transaction:
-                    hb_conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            if not _is_sqlite_lock_or_transient(exc):
-                if on_lost is not None:
-                    on_lost(f"Heartbeat SQLite error before lock: {exc}")
+        except sqlite3.Error as exc:
+            outcome = _handle_sqlite_retry_error(
+                hb_conn,
+                exc=exc,
+                phase_label="before lock",
+                safety_deadline_ms=safety_deadline_ms,
+                busy_retry_seconds=busy_retry_seconds,
+                now_ms_fn=now_ms_fn,
+                stop_event=stop_event,
+                on_lost=on_lost,
+            )
+            if outcome == "stopped":
+                return True
+            if outcome == "lost":
                 return False
-            after_err_ms = int(now_ms_fn())
-            rem_after = safety_deadline_ms - after_err_ms
-            if rem_after <= 0:
-                if on_lost is not None:
-                    on_lost(
-                        f"Heartbeat exhausted safety window waiting on busy lock ({exc})"
-                    )
-                return False
-            sleep_s = min(float(busy_retry_seconds), max(0.0, rem_after / 1000.0))
-            if stop_event is not None:
-                if stop_event.wait(sleep_s):
-                    return True
-            else:
-                time.sleep(sleep_s)
             continue
 
         # Lock acquired: resample wall clock immediately before modifying any rows.
@@ -166,24 +205,21 @@ def renew_job_leases(
                     )
                 return False
             hb_conn.execute("COMMIT")
-        except sqlite3.OperationalError as exc:
-            try:
-                if hb_conn.in_transaction:
-                    hb_conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            after_err_ms = int(now_ms_fn())
-            rem_after = safety_deadline_ms - after_err_ms
-            if rem_after <= 0:
-                if on_lost is not None:
-                    on_lost(f"Heartbeat SQLite error during UPDATE: {exc}")
+        except sqlite3.Error as exc:
+            outcome = _handle_sqlite_retry_error(
+                hb_conn,
+                exc=exc,
+                phase_label="during UPDATE",
+                safety_deadline_ms=safety_deadline_ms,
+                busy_retry_seconds=busy_retry_seconds,
+                now_ms_fn=now_ms_fn,
+                stop_event=stop_event,
+                on_lost=on_lost,
+            )
+            if outcome == "stopped":
+                return True
+            if outcome == "lost":
                 return False
-            sleep_s = min(float(busy_retry_seconds), max(0.0, rem_after / 1000.0))
-            if stop_event is not None:
-                if stop_event.wait(sleep_s):
-                    return True
-            else:
-                time.sleep(sleep_s)
             continue
 
         for j in job_list:
@@ -220,7 +256,7 @@ class LeaseHeartbeat:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._procs: list[subprocess.Popen[bytes] | subprocess.Popen[str]] = []
+        self._procs: dict[int, tuple[subprocess.Popen[bytes] | subprocess.Popen[str], int]] = {}
         self._lost_event = threading.Event()
         self._lost_reason: str | None = None
         self._renew_count = 0
@@ -238,34 +274,108 @@ class LeaseHeartbeat:
         with self._lock:
             return self._renew_count
 
-    def register_process(self, proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
+    def _safety_deadline_ms(self) -> int:
+        margin_ms = int(self._safety_margin_seconds) * 1000
+        return min(int(j.lease_until) for j in self._jobs) - margin_ms
+
+    def register_process(
+        self,
+        proc: subprocess.Popen[bytes] | subprocess.Popen[str],
+        *,
+        pgid: int | None = None,
+    ) -> int:
+        target_pgid = pgid
+        if target_pgid is None:
+            try:
+                target_pgid = os.getpgid(proc.pid)
+            except ProcessLookupError:
+                target_pgid = proc.pid
+            except Exception:
+                target_pgid = proc.pid
         with self._lock:
-            self._procs.append(proc)
             already_lost = self._lost_event.is_set()
+            if not already_lost:
+                self._procs[id(proc)] = (proc, target_pgid)
         if already_lost:
-            terminate_process_group(proc)
+            terminate_process_group(proc, pgid=target_pgid)
+        return target_pgid
+
+    def unregister_process(
+        self, proc: subprocess.Popen[bytes] | subprocess.Popen[str]
+    ) -> None:
+        with self._lock:
+            self._procs.pop(id(proc), None)
 
     def _trigger_loss(self, reason: str) -> None:
         with self._lock:
             if self._lost_reason is None:
                 self._lost_reason = reason
-            procs = list(self._procs)
+            procs = list(self._procs.values())
             self._lost_event.set()
             self._stop_event.set()
         logger.warning("Consumer lease lost: %s", reason)
-        for p in procs:
-            terminate_process_group(p)
+        for proc, pgid in procs:
+            terminate_process_group(proc, pgid=pgid)
+
+    def _open_connection_with_retry(self) -> sqlite3.Connection | None:
+        """Open independent SQLite connection with bounded retries inside lease safety window."""
+        if not self._jobs:
+            return db_conn(
+                db_path=self._db_path,
+                store_dir=self._store_dir,
+                busy_timeout_ms=int(HEARTBEAT_SQLITE_TIMEOUT_SECONDS * 1000),
+                timeout=HEARTBEAT_SQLITE_TIMEOUT_SECONDS,
+            )
+
+        safety_deadline_ms = self._safety_deadline_ms()
+        while not self._stop_event.is_set():
+            pre_now_ms = int(self._now_ms_fn())
+            rem_ms = safety_deadline_ms - pre_now_ms
+            if rem_ms <= 0:
+                self._trigger_loss(
+                    f"Heartbeat safety deadline expired before connection open (rem_ms={rem_ms})"
+                )
+                return None
+
+            clamped_busy_ms = max(
+                1, min(int(HEARTBEAT_SQLITE_TIMEOUT_SECONDS * 1000), rem_ms)
+            )
+            clamped_timeout_s = max(0.001, clamped_busy_ms / 1000.0)
+            try:
+                return db_conn(
+                    db_path=self._db_path,
+                    store_dir=self._store_dir,
+                    busy_timeout_ms=clamped_busy_ms,
+                    timeout=clamped_timeout_s,
+                )
+            except sqlite3.Error as exc:
+                if not _is_sqlite_lock_or_transient(exc):
+                    self._trigger_loss(f"Heartbeat connection error: {exc}")
+                    return None
+                after_err_ms = int(self._now_ms_fn())
+                rem_after = safety_deadline_ms - after_err_ms
+                if rem_after <= 0:
+                    self._trigger_loss(
+                        f"Heartbeat exhausted safety window opening connection ({exc})"
+                    )
+                    return None
+                sleep_s = min(
+                    float(self._busy_retry_seconds), max(0.0, rem_after / 1000.0)
+                )
+                if self._stop_event.wait(sleep_s):
+                    return None
+            except Exception as exc:
+                self._trigger_loss(f"Unexpected heartbeat connection failure: {exc}")
+                return None
+        return None
 
     def renew_once(self) -> bool:
         """Perform a synchronous lease renewal on an ephemeral independent SQLite connection."""
         if self._lost_event.is_set():
             return False
-        hb_conn = db_conn(
-            db_path=self._db_path,
-            store_dir=self._store_dir,
-            busy_timeout_ms=int(HEARTBEAT_SQLITE_TIMEOUT_SECONDS * 1000),
-            timeout=HEARTBEAT_SQLITE_TIMEOUT_SECONDS,
-        )
+        hb_conn = self._open_connection_with_retry()
+        if hb_conn is None:
+            return False
         try:
             ok = renew_job_leases(
                 hb_conn,
@@ -282,18 +392,26 @@ class LeaseHeartbeat:
                 with self._lock:
                     self._renew_count += 1
             return ok
+        except Exception as exc:
+            self._trigger_loss(f"Unexpected heartbeat renewal failure: {exc}")
+            return False
         finally:
-            hb_conn.close()
+            try:
+                hb_conn.close()
+            except Exception:
+                pass
 
     def _loop(self) -> None:
-        hb_conn = db_conn(
-            db_path=self._db_path,
-            store_dir=self._store_dir,
-            busy_timeout_ms=int(HEARTBEAT_SQLITE_TIMEOUT_SECONDS * 1000),
-            timeout=HEARTBEAT_SQLITE_TIMEOUT_SECONDS,
-        )
+        hb_conn: sqlite3.Connection | None = None
         try:
+            hb_conn = self._open_connection_with_retry()
+            if hb_conn is None:
+                return
             while not self._stop_event.wait(self._heartbeat_seconds):
+                if hb_conn is None:
+                    hb_conn = self._open_connection_with_retry()
+                    if hb_conn is None:
+                        return
                 ok = renew_job_leases(
                     hb_conn,
                     jobs=self._jobs,
@@ -313,7 +431,11 @@ class LeaseHeartbeat:
         except Exception as exc:
             self._trigger_loss(f"Unexpected heartbeat exception: {exc}")
         finally:
-            hb_conn.close()
+            if hb_conn is not None:
+                try:
+                    hb_conn.close()
+                except Exception:
+                    pass
 
     def start(self) -> None:
         if self._thread is not None:
