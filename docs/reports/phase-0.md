@@ -79,8 +79,16 @@
     {"case": "missing_cred", "posts": 0, "rc": 1, "has_429": false, "has_code": false, "has_retry_int": false, "has_retry_date": false, "stdout_head": ["{\"type\":\"thread.started\",\"thread_id\":\"01a25591-3fec-7a33-b004-4f06fad9a302\"}", "{\"type\":\"turn.started\"}", "{\"type\":\"error\",\"message\":\"Missing environment variable: `CODEX_FIXTURE_TOKEN`.\"}", "{\"type\":\"turn.failed\",\"error\":{\"message\":\"Missing environment variable: `CODEX_FIXTURE_TOKEN`.\"}}"]}
     ```
   - Host & blocker status (`task1` / `task8` / `task13`):
+    - Installed & latest upstream release check (`2026-12-08T14:24Z`):
+      - `CODEX_CLI_PATH=/home/ubuntu/.bun/bin/codex` -> `/home/ubuntu/.bun/install/global/node_modules/@openai/codex/bin/codex.js` (`codex-cli 0.174.0`, `npm latest: 0.174.0`, wrapper SHA-256 `2df5872e22d0da48d1a4bcc4791ce30ae7e00f9b9214b2dd261ba6d9baae590b`).
+      - Native binary: `/home/ubuntu/.bun/install/global/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex` (SHA-256 `3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f`).
     - Round 0 host probe (reviewer) confirmed `codex exec --ephemeral --json --sandbox read-only -m gpt-6-luna -c 'model_reasoning_effort="max"'` returned `PONG` + `turn.completed` (exit `0`).
-    - On installed `codex-cli 0.174.0`, 429 JSON error codes (`fixture429_unique`) and both `Retry-After` formats are stripped from stdout/stderr. Before accepting `task8`/`task13`, a compatible CLI artifact whose structured output surfaces status, error code, and `Retry-After` presence/value (with agreed fallback cooldown when upstream headers are genuinely absent) must be pinned and both this fixture and a real Luna/Max call must be re-verified under the systemd service user (`open`).
+    - Extended loopback `--json` probe on `codex-cli 0.174.0` (`2026-12-08T14:24Z`):
+      - `401_auth`: `posts=1, rc=1`, `--json` error `"unexpected status 401 Unauthorized: unauthorized, url: ..."`.
+      - `503_unavail`: `posts=1, rc=1`, `--json` error `"unexpected status 503 Service Unavailable: overloaded, url: ..."`.
+      - `429` (`retry_after_int`, `retry_after_http_date`, `retry_after_absent`): `posts=1, rc=1`, all three emit identical `"exceeded retry limit, last status: 429 Too Many Requests"`, stripping JSON `error.code` and both `Retry-After` headers.
+      - `missing_cred`: `posts=0, rc=1`, `--json` error `"Missing environment variable: \`CODEX_FIXTURE_TOKEN\`."`.
+    - **Blocker status**: No newer `@openai/codex` release exists upstream (`npm latest: 0.174.0`). Therefore, `task8` builds the strict driver on the working pre-send and structured-status `--json` paths (`401`/`403`, `429`, `502`/`503`/`504`, missing credentials, timeout) without free-form stderr scraping, and `Retry-After` / upstream error-code recovery via `codex-cli` remains blocked on an upstream CLI fix (plus target service-user verification).
 - **Live arXiv API Probe**:
   - Probe command executed via `.venv/bin/python`:
     ```python
