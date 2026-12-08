@@ -1,0 +1,789 @@
+"""Transactional SQLite schema initialization and baseline-to-target migration."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from storage.config import get_db_path, get_store_dir
+from storage.db import assert_sqlite_capabilities, configure_connection
+from storage.locks import file_lock
+from storage.schema import (
+    LEGACY_REC,
+    TARGET_SCHEMA_VERSION,
+    TARGET_TABLE_MAP,
+    TARGET_TABLES,
+    TableSpec,
+    normalize_arxiv_id,
+)
+
+
+class MigrationError(RuntimeError):
+    """Raised when schema migration or pre-commit validation fails."""
+
+
+@dataclass
+class MigrationReport:
+    actions: dict[str, str] = field(default_factory=dict)
+    marks_merged: int = 0
+    reviews_merged: int = 0
+    source_backfilled: int = 0
+    batch_id_backfilled: int = 0
+    papers_backfilled: int = 0
+    orphan_job_attempts_before: int = 0
+    orphan_job_attempts_after: int = 0
+    sqlite_version: str = sqlite3.sqlite_version
+
+
+def _normalize_sql(sql: str | None) -> str:
+    if not sql:
+        return ""
+    s = re.sub(r"--[^\n]*", " ", sql)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\bCREATE TABLE IF NOT EXISTS\b", "CREATE TABLE", s, flags=re.IGNORECASE)
+    s = re.sub(r'"([A-Za-z_][A-Za-z0-9_]*)"', r"\1", s)
+    s = re.sub(r"\bCREATE UNIQUE INDEX IF NOT EXISTS\b", "CREATE UNIQUE INDEX", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bCREATE INDEX IF NOT EXISTS\b", "CREATE INDEX", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s*\(\s*", "(", s)
+    s = re.sub(r"\s*\)\s*", ")", s)
+    s = re.sub(r"\s*,\s*", ",", s)
+    return s
+
+
+def _table_columns(c: sqlite3.Connection, table: str) -> list[tuple[Any, ...]]:
+    rows = c.execute(f'PRAGMA table_info("{table}")').fetchall()
+    return [
+        (r["name"], (r["type"] or "").upper(), int(r["notnull"]), r["dflt_value"], int(r["pk"]))
+        for r in rows
+    ]
+
+
+def _table_indexes(
+    c: sqlite3.Connection, table: str
+) -> tuple[dict[str, tuple[int, tuple[str, ...]]], set[tuple[str, ...]]]:
+    explicit: dict[str, tuple[int, tuple[str, ...]]] = {}
+    unique_sets: set[tuple[str, ...]] = set()
+    for idx in c.execute(f'PRAGMA index_list("{table}")').fetchall():
+        idx_name = idx["name"]
+        unique = int(idx["unique"])
+        cols = tuple(
+            r["name"]
+            for r in sorted(
+                c.execute(f'PRAGMA index_info("{idx_name}")').fetchall(),
+                key=lambda x: int(x["seqno"]),
+            )
+        )
+        if idx["origin"] == "u" or idx_name.startswith("sqlite_autoindex_"):
+            if unique:
+                unique_sets.add(cols)
+        else:
+            explicit[idx_name] = (unique, cols)
+    return explicit, unique_sets
+
+
+def _table_fks(c: sqlite3.Connection, table: str) -> list[tuple[str, str, str, str, str]]:
+    rows = c.execute(f'PRAGMA foreign_key_list("{table}")').fetchall()
+    return sorted(
+        (
+            r["table"],
+            r["from"],
+            r["to"] or "",
+            (r["on_update"] or "").upper(),
+            (r["on_delete"] or "").upper(),
+        )
+        for r in rows
+    )
+
+
+def _table_sql(c: sqlite3.Connection, table: str) -> str:
+    row = c.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone()
+    return _normalize_sql(row["sql"] if row else "")
+
+
+def _build_reference_db() -> sqlite3.Connection:
+    ref = sqlite3.connect(":memory:", isolation_level=None)
+    ref.row_factory = sqlite3.Row
+    ref.execute("PRAGMA foreign_keys=ON")
+    for spec in TARGET_TABLES:
+        ref.execute(spec.create_sql)
+        for idx_sql in spec.indexes_sql:
+            ref.execute(idx_sql)
+    return ref
+
+
+def _validate_target_schema(c: sqlite3.Connection, ref: sqlite3.Connection) -> list[str]:
+    errors: list[str] = []
+    for spec in TARGET_TABLES:
+        name = spec.name
+        got_cols = _table_columns(c, name)
+        exp_cols = _table_columns(ref, name)
+        if got_cols != exp_cols:
+            errors.append(f"{name}: column mismatch got={got_cols} expected={exp_cols}")
+
+        got_idx, got_uniq = _table_indexes(c, name)
+        exp_idx, exp_uniq = _table_indexes(ref, name)
+        if got_idx != exp_idx:
+            errors.append(f"{name}: index mismatch got={got_idx} expected={exp_idx}")
+        if got_uniq != exp_uniq:
+            errors.append(f"{name}: unique constraint mismatch got={got_uniq} expected={exp_uniq}")
+
+        got_fks = _table_fks(c, name)
+        exp_fks = _table_fks(ref, name)
+        if got_fks != exp_fks:
+            errors.append(f"{name}: foreign key mismatch got={got_fks} expected={exp_fks}")
+
+        got_sql = _table_sql(c, name)
+        exp_sql = _table_sql(ref, name)
+        if got_sql != exp_sql:
+            errors.append(f"{name}: sqlite_master SQL mismatch")
+    return errors
+
+
+def _existing_tables(c: sqlite3.Connection) -> set[str]:
+    rows = c.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+    ).fetchall()
+    return {r["name"] for r in rows}
+
+
+def _drop_table_indexes(c: sqlite3.Connection, table: str) -> None:
+    rows = c.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL",
+        (table,),
+    ).fetchall()
+    for r in rows:
+        c.execute(f'DROP INDEX IF EXISTS "{r["name"]}"')
+
+
+def _create_table_and_indexes(c: sqlite3.Connection, spec: TableSpec) -> None:
+    c.execute(spec.create_sql)
+    for idx_sql in spec.indexes_sql:
+        c.execute(idx_sql)
+
+
+def _read_sequence(c: sqlite3.Connection, table_name: str) -> int:
+    has_seq = c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+    ).fetchone()
+    if not has_seq:
+        return 0
+    row = c.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (table_name,)).fetchone()
+    return int(row["seq"]) if row else 0
+
+
+def _ensure_sequence_at_least(c: sqlite3.Connection, table_name: str, min_seq: int) -> None:
+    if min_seq <= 0:
+        return
+    has_seq = c.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+    ).fetchone()
+    if not has_seq:
+        return
+    row = c.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (table_name,)).fetchone()
+    if row is None:
+        c.execute("INSERT INTO sqlite_sequence(name, seq) VALUES (?, ?)", (table_name, min_seq))
+    elif int(row["seq"]) < min_seq:
+        c.execute("UPDATE sqlite_sequence SET seq=? WHERE name=?", (min_seq, table_name))
+
+
+def _can_alter_trailing_columns(
+    c: sqlite3.Connection, ref: sqlite3.Connection, table: str
+) -> list[tuple[str, str, int, Any, int]] | None:
+    got_cols = _table_columns(c, table)
+    exp_cols = _table_columns(ref, table)
+    if len(got_cols) >= len(exp_cols):
+        return None
+    if got_cols != exp_cols[: len(got_cols)]:
+        return None
+    if _table_fks(c, table) != _table_fks(ref, table):
+        return None
+    _, got_uniq = _table_indexes(c, table)
+    _, exp_uniq = _table_indexes(ref, table)
+    if got_uniq != exp_uniq:
+        return None
+    # Verify existing prefix SQL matches so sqlite_master stays clean.
+    # For tables with CHECK constraints on existing columns or non-null without default, rebuild.
+    trailing = exp_cols[len(got_cols) :]
+    for _, _, notnull, dflt, pk in trailing:
+        if pk:
+            return None
+        if notnull and dflt is None:
+            return None
+    return trailing
+
+
+def _needs_marks_normalization(c: sqlite3.Connection) -> bool:
+    rows = c.execute("SELECT id FROM marks").fetchall()
+    return any(normalize_arxiv_id(r["id"]) != r["id"] for r in rows)
+
+
+def _needs_reviews_cleanup(c: sqlite3.Connection) -> bool:
+    cols = {r["name"] for r in c.execute("PRAGMA table_info(reviews)").fetchall()}
+    if "lang" not in cols:
+        return True
+    rows = c.execute("SELECT id, recommend, sections FROM reviews").fetchall()
+    for r in rows:
+        if normalize_arxiv_id(r["id"]) != r["id"]:
+            return True
+        if r["recommend"] in LEGACY_REC:
+            return True
+        try:
+            sec = json.loads(r["sections"])
+            if isinstance(sec, dict) and sec.get("recommend") in LEGACY_REC:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _plan_table_action(
+    c: sqlite3.Connection, ref: sqlite3.Connection, spec: TableSpec, existing: set[str]
+) -> str:
+    name = spec.name
+    if name not in existing:
+        return "CREATE"
+
+    got_cols = _table_columns(c, name)
+    exp_cols = _table_columns(ref, name)
+    got_idx, got_uniq = _table_indexes(c, name)
+    exp_idx, exp_uniq = _table_indexes(ref, name)
+    got_fks = _table_fks(c, name)
+    exp_fks = _table_fks(ref, name)
+    got_sql = _table_sql(c, name)
+    exp_sql = _table_sql(ref, name)
+
+    exact_schema = (
+        got_cols == exp_cols
+        and got_idx == exp_idx
+        and got_uniq == exp_uniq
+        and got_fks == exp_fks
+        and got_sql == exp_sql
+    )
+
+    if name == "marks" and (not exact_schema or _needs_marks_normalization(c)):
+        return "REBUILD"
+    if name == "reviews" and (not exact_schema or _needs_reviews_cleanup(c)):
+        return "REBUILD"
+    if exact_schema:
+        return "UNCHANGED"
+
+    # If only missing indexes on an otherwise identical table definition
+    if (
+        got_cols == exp_cols
+        and got_uniq == exp_uniq
+        and got_fks == exp_fks
+        and got_sql == exp_sql
+    ):
+        return "ALTER"
+
+    # Check if only trailing addable columns (or missing indexes) differ
+    trailing = _can_alter_trailing_columns(c, ref, name)
+    if trailing is not None and name not in ("marks", "reviews", "analysis_jobs", "llm_attempts"):
+        return "ALTER"
+
+    return "REBUILD"
+
+
+def _rebuild_generic(
+    c: sqlite3.Connection, spec: TableSpec, defaults: dict[str, str] | None = None
+) -> None:
+    name = spec.name
+    tmp_name = f"{name}__new"
+    existing_cols = {r["name"] for r in c.execute(f'PRAGMA table_info("{name}")').fetchall()}
+
+    ref = sqlite3.connect(":memory:")
+    ref.execute(spec.create_sql)
+    target_cols = [r[1] for r in ref.execute(f'PRAGMA table_info("{name}")').fetchall()]
+    ref.close()
+
+    create_tmp_sql = re.sub(
+        rf"^\s*CREATE\s+TABLE\s+{re.escape(name)}\b",
+        f"CREATE TABLE {tmp_name}",
+        spec.create_sql,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    c.execute(f'DROP TABLE IF EXISTS "{tmp_name}"')
+    c.execute(create_tmp_sql)
+
+    select_exprs: list[str] = []
+    insert_cols: list[str] = []
+    defaults = defaults or {}
+    for col in target_cols:
+        if col in existing_cols:
+            insert_cols.append(f'"{col}"')
+            if col in defaults:
+                select_exprs.append(f'COALESCE("{col}", {defaults[col]})')
+            else:
+                select_exprs.append(f'"{col}"')
+        elif col in defaults:
+            insert_cols.append(f'"{col}"')
+            select_exprs.append(defaults[col])
+
+    if insert_cols:
+        c.execute(
+            f'INSERT INTO "{tmp_name}" ({", ".join(insert_cols)}) '
+            f'SELECT {", ".join(select_exprs)} FROM "{name}"'
+        )
+
+    _drop_table_indexes(c, name)
+    c.execute(f'DROP TABLE "{name}"')
+    c.execute(f'ALTER TABLE "{tmp_name}" RENAME TO "{name}"')
+    for idx_sql in spec.indexes_sql:
+        c.execute(idx_sql)
+
+
+def _rebuild_papers(c: sqlite3.Connection, spec: TableSpec, report: MigrationReport) -> None:
+    existing_cols = {r["name"] for r in c.execute('PRAGMA table_info("papers")').fetchall()}
+    if "latest_version_first_seen_at" in existing_cols:
+        null_count = c.execute(
+            "SELECT COUNT(*) FROM papers WHERE latest_version_first_seen_at IS NULL"
+        ).fetchone()[0]
+    else:
+        null_count = c.execute("SELECT COUNT(*) FROM papers").fetchone()[0]
+    report.papers_backfilled = int(null_count)
+
+    _rebuild_generic(
+        c,
+        spec,
+        defaults={
+            "latest_version_first_seen_at": "first_seen_at",
+            "created_at": "first_seen_at",
+            "updated_at": "first_seen_at",
+        },
+    )
+
+
+def _rebuild_paper_versions(c: sqlite3.Connection, spec: TableSpec) -> None:
+    _rebuild_generic(
+        c,
+        spec,
+        defaults={
+            "content_source": "'arxiv_api'",
+        },
+    )
+
+
+def _rebuild_analysis_jobs(c: sqlite3.Connection, spec: TableSpec) -> None:
+    old_seq = _read_sequence(c, "analysis_jobs")
+    max_id_row = c.execute("SELECT COALESCE(MAX(job_id), 0) AS m FROM analysis_jobs").fetchone()
+    old_max_id = int(max_id_row["m"]) if max_id_row else 0
+
+    _rebuild_generic(
+        c,
+        spec,
+        defaults={
+            "attempt_count": "0",
+            "max_attempts": "3",
+            "lease_token": "0",
+        },
+    )
+    _ensure_sequence_at_least(c, "analysis_jobs", max(old_seq, old_max_id))
+
+
+def _rebuild_llm_attempts(
+    c: sqlite3.Connection, spec: TableSpec, report: MigrationReport
+) -> None:
+    existing_cols = {r["name"] for r in c.execute('PRAGMA table_info("llm_attempts")').fetchall()}
+    has_id = "id" in existing_cols
+    has_attempt_id = "attempt_id" in existing_cols
+    if not has_id and not has_attempt_id:
+        raise MigrationError("llm_attempts has neither id nor attempt_id column")
+
+    if has_id and has_attempt_id:
+        conflict = c.execute(
+            "SELECT COUNT(*) FROM llm_attempts "
+            "WHERE attempt_id IS NOT NULL AND id IS NOT NULL AND attempt_id != id"
+        ).fetchone()[0]
+        if conflict:
+            raise MigrationError(
+                f"llm_attempts has {conflict} row(s) with conflicting id and attempt_id"
+            )
+        id_expr = "COALESCE(attempt_id, id)"
+    elif has_attempt_id:
+        id_expr = "attempt_id"
+    else:
+        id_expr = "id"
+
+    old_seq = _read_sequence(c, "llm_attempts")
+    max_row = c.execute(f"SELECT COALESCE(MAX({id_expr}), 0) AS m FROM llm_attempts").fetchone()
+    old_max_id = int(max_row["m"]) if max_row else 0
+
+    if "source" in existing_cols:
+        src_nulls = c.execute(
+            "SELECT COUNT(*) FROM llm_attempts WHERE source IS NULL"
+        ).fetchone()[0]
+    else:
+        src_nulls = c.execute("SELECT COUNT(*) FROM llm_attempts").fetchone()[0]
+    report.source_backfilled = int(src_nulls)
+
+    if "batch_id" in existing_cols:
+        bid_nulls = c.execute(
+            "SELECT COUNT(*) FROM llm_attempts WHERE batch_id IS NULL"
+        ).fetchone()[0]
+    else:
+        bid_nulls = c.execute("SELECT COUNT(*) FROM llm_attempts").fetchone()[0]
+    report.batch_id_backfilled = int(bid_nulls)
+
+    tmp_name = "llm_attempts__new"
+    create_tmp_sql = re.sub(
+        r"^\s*CREATE\s+TABLE\s+llm_attempts\b",
+        f"CREATE TABLE {tmp_name}",
+        spec.create_sql,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    c.execute(f'DROP TABLE IF EXISTS "{tmp_name}"')
+    c.execute(create_tmp_sql)
+
+    def _col_or(col: str, fallback: str) -> str:
+        return f'COALESCE("{col}", {fallback})' if col in existing_cols else fallback
+
+    source_expr = _col_or("source", "CASE WHEN job_id IS NOT NULL THEN 'consumer' ELSE 'api_review' END")
+    batch_expr = _col_or("batch_id", f"'legacy-' || {id_expr}")
+    job_expr = '"job_id"' if "job_id" in existing_cols else "NULL"
+    arxiv_expr = '"arxiv_id"' if "arxiv_id" in existing_cols else "''"
+    version_expr = _col_or("version", "0")
+    profile_expr = _col_or("analysis_profile", "'legacy_unknown'")
+    run_expr = '"run_id"' if "run_id" in existing_cols else "NULL"
+    worker_expr = '"worker_id"' if "worker_id" in existing_cols else "NULL"
+    lease_tok_expr = '"lease_token"' if "lease_token" in existing_cols else "NULL"
+    started_expr = _col_or("started_at", "0")
+    finished_expr = '"finished_at"' if "finished_at" in existing_cols else "NULL"
+    outcome_expr = '"outcome"' if "outcome" in existing_cols else "NULL"
+    err_expr = '"error_class"' if "error_class" in existing_cols else "NULL"
+    retry_expr = '"retry_at"' if "retry_at" in existing_cols else "NULL"
+    outcome_at_expr = '"outcome_at"' if "outcome_at" in existing_cols else "NULL"
+    consumed_expr = '"consumed_at"' if "consumed_at" in existing_cols else "NULL"
+    resp_expr = '"response_path"' if "response_path" in existing_cols else "NULL"
+
+    c.execute(
+        f"""
+        INSERT INTO "{tmp_name}" (
+            attempt_id, batch_id, source, job_id, arxiv_id, version, analysis_profile,
+            run_id, worker_id, lease_token, started_at, finished_at, outcome,
+            error_class, retry_at, outcome_at, consumed_at, response_path
+        )
+        SELECT
+            {id_expr}, {batch_expr}, {source_expr}, {job_expr}, {arxiv_expr},
+            {version_expr}, {profile_expr}, {run_expr}, {worker_expr}, {lease_tok_expr},
+            {started_expr}, {finished_expr}, {outcome_expr}, {err_expr},
+            {retry_expr}, {outcome_at_expr}, {consumed_expr}, {resp_expr}
+        FROM llm_attempts
+        """
+    )
+
+    _drop_table_indexes(c, "llm_attempts")
+    c.execute("DROP TABLE llm_attempts")
+    c.execute(f'ALTER TABLE "{tmp_name}" RENAME TO llm_attempts')
+    for idx_sql in spec.indexes_sql:
+        c.execute(idx_sql)
+    _ensure_sequence_at_least(c, "llm_attempts", max(old_seq, old_max_id))
+
+
+def _rebuild_marks(c: sqlite3.Connection, spec: TableSpec, report: MigrationReport) -> None:
+    rows = c.execute(
+        "SELECT rowid, user, id, title, url, date, categories, relevance_score, topic, marked_at "
+        "FROM marks ORDER BY marked_at ASC, rowid ASC"
+    ).fetchall()
+    kept: dict[tuple[str, str], sqlite3.Row] = {}
+    for r in rows:
+        key = (r["user"], normalize_arxiv_id(r["id"]))
+        if key not in kept:
+            kept[key] = r
+    report.marks_merged += len(rows) - len(kept)
+
+    tmp_name = "marks__new"
+    create_tmp_sql = re.sub(
+        r"^\s*CREATE\s+TABLE\s+marks\b",
+        f"CREATE TABLE {tmp_name}",
+        spec.create_sql,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    c.execute(f'DROP TABLE IF EXISTS "{tmp_name}"')
+    c.execute(create_tmp_sql)
+    for (user, base_id), r in kept.items():
+        c.execute(
+            f'INSERT INTO "{tmp_name}" '
+            "(user, id, title, url, date, categories, relevance_score, topic, marked_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                user,
+                base_id,
+                r["title"],
+                r["url"],
+                r["date"],
+                r["categories"],
+                r["relevance_score"],
+                r["topic"],
+                r["marked_at"],
+            ),
+        )
+
+    _drop_table_indexes(c, "marks")
+    c.execute("DROP TABLE marks")
+    c.execute(f'ALTER TABLE "{tmp_name}" RENAME TO marks')
+    for idx_sql in spec.indexes_sql:
+        c.execute(idx_sql)
+
+
+def _normalize_review_recommend(
+    recommend: str | None, sections_raw: str
+) -> tuple[str | None, str]:
+    col_rec = LEGACY_REC.get(recommend, recommend) if recommend is not None else None
+    try:
+        sec = json.loads(sections_raw)
+    except Exception:
+        return col_rec, sections_raw
+    if isinstance(sec, dict):
+        sec_rec = sec.get("recommend")
+        new_sec_rec = LEGACY_REC.get(sec_rec, sec_rec)
+        if new_sec_rec != sec_rec:
+            sec["recommend"] = new_sec_rec
+            return col_rec, json.dumps(sec, ensure_ascii=False)
+    return col_rec, sections_raw
+
+
+def _rebuild_reviews(c: sqlite3.Connection, spec: TableSpec, report: MigrationReport) -> None:
+    cols = {r["name"] for r in c.execute("PRAGMA table_info(reviews)").fetchall()}
+    lang_sel = "COALESCE(NULLIF(lang, ''), 'zh-CN')" if "lang" in cols else "'zh-CN'"
+    rows = c.execute(
+        f"SELECT rowid, user, id, mode, {lang_sel} AS lang, venue, model, title, "
+        "sections, rating, recommend, confidence, elapsed, created_at FROM reviews"
+    ).fetchall()
+
+    def _sort_key(r: sqlite3.Row) -> tuple[int, int, str, int]:
+        non_empty = sum(1 for k in ("venue", "model", "sections") if r[k])
+        # Higher created_at first, more populated fields first, then deterministic id/rowid.
+        return (-int(r["created_at"] or 0), -non_empty, str(r["id"]), int(r["rowid"]))
+
+    kept: dict[tuple[str, str, str, str], sqlite3.Row] = {}
+    for r in sorted(rows, key=_sort_key):
+        key = (r["user"], normalize_arxiv_id(r["id"]), r["mode"], r["lang"])
+        if key not in kept:
+            kept[key] = r
+    report.reviews_merged += len(rows) - len(kept)
+
+    tmp_name = "reviews__new"
+    create_tmp_sql = re.sub(
+        r"^\s*CREATE\s+TABLE\s+reviews\b",
+        f"CREATE TABLE {tmp_name}",
+        spec.create_sql,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    c.execute(f'DROP TABLE IF EXISTS "{tmp_name}"')
+    c.execute(create_tmp_sql)
+    for (user, base_id, mode, lang), r in kept.items():
+        rec, sections = _normalize_review_recommend(r["recommend"], r["sections"])
+        c.execute(
+            f'INSERT INTO "{tmp_name}" '
+            "(user, id, mode, lang, venue, model, title, sections, "
+            "rating, recommend, confidence, elapsed, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                user,
+                base_id,
+                mode,
+                lang,
+                r["venue"],
+                r["model"],
+                r["title"],
+                sections,
+                r["rating"],
+                rec,
+                r["confidence"],
+                r["elapsed"],
+                r["created_at"],
+            ),
+        )
+
+    _drop_table_indexes(c, "reviews")
+    c.execute("DROP TABLE reviews")
+    c.execute(f'ALTER TABLE "{tmp_name}" RENAME TO reviews')
+    for idx_sql in spec.indexes_sql:
+        c.execute(idx_sql)
+
+
+def _count_orphan_job_attempts(c: sqlite3.Connection, existing: set[str]) -> int:
+    if "llm_attempts" not in existing:
+        return 0
+    cols = {r["name"] for r in c.execute("PRAGMA table_info(llm_attempts)").fetchall()}
+    if "job_id" not in cols:
+        return 0
+    if "analysis_jobs" not in existing:
+        return int(
+            c.execute("SELECT COUNT(*) FROM llm_attempts WHERE job_id IS NOT NULL").fetchone()[0]
+        )
+    return int(
+        c.execute(
+            "SELECT COUNT(*) FROM llm_attempts a "
+            "WHERE a.job_id IS NOT NULL "
+            "AND NOT EXISTS (SELECT 1 FROM analysis_jobs j WHERE j.job_id = a.job_id)"
+        ).fetchone()[0]
+    )
+
+
+def initialize_database(
+    db_path: str | os.PathLike[str] | None = None,
+    *,
+    store_dir: str | os.PathLike[str] | None = None,
+    _test_fail_hook: Callable[[sqlite3.Connection], None] | None = None,
+) -> MigrationReport:
+    """Create or transactionally migrate store.sqlite3 under schema_migration.lock."""
+    assert_sqlite_capabilities()
+    resolved_store_dir = get_store_dir(store_dir)
+    resolved_db_path = get_db_path(db_path=db_path, store_dir=resolved_store_dir)
+    resolved_store_dir.mkdir(parents=True, exist_ok=True)
+    resolved_db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    lock_store_dir = resolved_db_path.parent if db_path is not None and store_dir is None else resolved_store_dir
+    report = MigrationReport()
+    ref = _build_reference_db()
+
+    try:
+        with file_lock("schema_migration", store_dir=lock_store_dir):
+            c = sqlite3.connect(str(resolved_db_path), timeout=15.0, isolation_level=None)
+            try:
+                c.execute("PRAGMA journal_mode=WAL")
+                configure_connection(c, busy_timeout_ms=15000, foreign_keys=True)
+                existing = _existing_tables(c)
+
+                if "schema_meta" in existing:
+                    ver_row = c.execute(
+                        "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+                    ).fetchone()
+                    if (
+                        ver_row
+                        and ver_row["value"] == TARGET_SCHEMA_VERSION
+                        and all(spec.name in existing for spec in TARGET_TABLES)
+                        and not _validate_target_schema(c, ref)
+                        and not _needs_marks_normalization(c)
+                        and not _needs_reviews_cleanup(c)
+                        and _test_fail_hook is None
+                    ):
+                        c.execute("BEGIN IMMEDIATE")
+                        c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+                        c.execute("COMMIT")
+                        report.actions = {spec.name: "UNCHANGED" for spec in TARGET_TABLES}
+                        return report
+
+                report.orphan_job_attempts_before = _count_orphan_job_attempts(c, existing)
+
+                planned = {
+                    spec.name: _plan_table_action(c, ref, spec, existing)
+                    for spec in TARGET_TABLES
+                }
+                report.actions = dict(planned)
+
+                c.execute("PRAGMA foreign_keys=OFF")
+                try:
+                    c.execute("BEGIN IMMEDIATE")
+                    for spec in TARGET_TABLES:
+                        action = planned[spec.name]
+                        if action == "UNCHANGED":
+                            continue
+                        if action == "CREATE":
+                            _create_table_and_indexes(c, spec)
+                        elif action == "ALTER":
+                            trailing = _can_alter_trailing_columns(c, ref, spec.name)
+                            if trailing:
+                                for col_name, col_type, notnull, dflt, _ in trailing:
+                                    parts = [f"ALTER TABLE {spec.name} ADD COLUMN {col_name} {col_type}"]
+                                    if notnull:
+                                        parts.append("NOT NULL")
+                                    if dflt is not None:
+                                        parts.append(f"DEFAULT {dflt}")
+                                    c.execute(" ".join(parts))
+                            existing_idx_names = set(_table_indexes(c, spec.name)[0].keys())
+                            for idx_sql in spec.indexes_sql:
+                                idx_name = idx_sql.split()[2]
+                                if idx_name not in existing_idx_names:
+                                    c.execute(idx_sql)
+                        elif action == "REBUILD":
+                            if spec.name == "papers":
+                                _rebuild_papers(c, spec, report)
+                            elif spec.name == "paper_versions":
+                                _rebuild_paper_versions(c, spec)
+                            elif spec.name == "analysis_jobs":
+                                _rebuild_analysis_jobs(c, spec)
+                            elif spec.name == "llm_attempts":
+                                _rebuild_llm_attempts(c, spec, report)
+                            elif spec.name == "marks":
+                                _rebuild_marks(c, spec, report)
+                            elif spec.name == "reviews":
+                                _rebuild_reviews(c, spec, report)
+                            else:
+                                _rebuild_generic(c, spec)
+
+                    c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+
+                    if _test_fail_hook is not None:
+                        _test_fail_hook(c)
+
+                    schema_errors = _validate_target_schema(c, ref)
+                    if schema_errors:
+                        raise MigrationError("Schema validation failed: " + "; ".join(schema_errors))
+
+                    fk_errors = c.execute("PRAGMA foreign_key_check").fetchall()
+                    if fk_errors:
+                        raise MigrationError(
+                            f"PRAGMA foreign_key_check failed with {len(fk_errors)} violation(s)"
+                        )
+
+                    integrity = c.execute("PRAGMA integrity_check").fetchall()
+                    if [r[0] for r in integrity] != ["ok"]:
+                        raise MigrationError(f"PRAGMA integrity_check failed: {integrity}")
+
+                    report.orphan_job_attempts_after = _count_orphan_job_attempts(
+                        c, {spec.name for spec in TARGET_TABLES}
+                    )
+                    if report.orphan_job_attempts_after != report.orphan_job_attempts_before:
+                        raise MigrationError(
+                            f"Orphan job attempt count changed from "
+                            f"{report.orphan_job_attempts_before} to {report.orphan_job_attempts_after}"
+                        )
+
+                    c.execute(
+                        "INSERT INTO schema_meta(key, value) VALUES ('target_schema_version', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (TARGET_SCHEMA_VERSION,),
+                    )
+                    c.execute("COMMIT")
+                except BaseException:
+                    if c.in_transaction:
+                        c.execute("ROLLBACK")
+                    raise
+                finally:
+                    if not c.in_transaction:
+                        c.execute("PRAGMA foreign_keys=ON")
+            finally:
+                c.close()
+    finally:
+        ref.close()
+
+    return report
+
+
+def main() -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Initialize or migrate store.sqlite3")
+    ap.add_argument("--db-path", default=None, help="Explicit path to store.sqlite3")
+    ap.add_argument("--store-dir", default=None, help="Explicit ARXIV_STORE_DIR")
+    args = ap.parse_args()
+    rep = initialize_database(db_path=args.db_path, store_dir=args.store_dir)
+    print(json.dumps(rep.__dict__, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,357 @@
+"""Target SQLite schema definitions and canonical arXiv/content helpers."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from typing import Iterable
+
+TARGET_SCHEMA_VERSION = "1"
+
+LEGACY_REC: dict[str, str] = {
+    "接收": "accept",
+    "小修": "minor",
+    "大修": "major",
+    "拒稿": "reject",
+}
+
+_VERSION_SUFFIX_RE = re.compile(r"^(?P<base>.+?)v(?P<ver>\d+)$")
+_BASE_ARXIV_ID_RE = re.compile(
+    r"^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})$"
+)
+
+
+@dataclass(frozen=True)
+class TableSpec:
+    name: str
+    create_sql: str
+    indexes_sql: tuple[str, ...] = ()
+
+
+TARGET_TABLES: tuple[TableSpec, ...] = (
+    TableSpec(
+        name="schema_meta",
+        create_sql="""
+CREATE TABLE schema_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+)""".strip(),
+    ),
+    TableSpec(
+        name="papers",
+        create_sql="""
+CREATE TABLE papers (
+    arxiv_id                     TEXT PRIMARY KEY,
+    paper_date                   TEXT NOT NULL,
+    arxiv_published_at           INTEGER NOT NULL,
+    arxiv_updated_at             INTEGER NOT NULL,
+    first_seen_at                INTEGER NOT NULL,
+    latest_version_first_seen_at INTEGER NOT NULL,
+    latest_version               INTEGER NOT NULL,
+    categories_json              TEXT NOT NULL,
+    primary_category             TEXT NOT NULL,
+    abs_url                      TEXT NOT NULL,
+    pdf_url                      TEXT,
+    created_at                   INTEGER NOT NULL,
+    updated_at                   INTEGER NOT NULL
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_papers_date ON papers(paper_date)",
+        ),
+    ),
+    TableSpec(
+        name="paper_versions",
+        create_sql="""
+CREATE TABLE paper_versions (
+    arxiv_id           TEXT NOT NULL,
+    version            INTEGER NOT NULL,
+    title              TEXT NOT NULL,
+    summary            TEXT NOT NULL,
+    authors_json       TEXT NOT NULL,
+    content_hash       TEXT NOT NULL,
+    content_source     TEXT NOT NULL DEFAULT 'arxiv_api' CHECK (content_source IN ('legacy_inferred','arxiv_api')),
+    arxiv_published_at INTEGER NOT NULL,
+    arxiv_updated_at   INTEGER NOT NULL,
+    first_seen_at      INTEGER NOT NULL,
+    PRIMARY KEY (arxiv_id, version),
+    FOREIGN KEY (arxiv_id) REFERENCES papers(arxiv_id) ON DELETE CASCADE
+)""".strip(),
+    ),
+    TableSpec(
+        name="analysis_jobs",
+        create_sql="""
+CREATE TABLE analysis_jobs (
+    job_id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    arxiv_id            TEXT NOT NULL,
+    version             INTEGER NOT NULL,
+    analysis_profile    TEXT NOT NULL,
+    status              TEXT NOT NULL CHECK (status IN (
+                            'PENDING','PROCESSING','SUCCEEDED',
+                            'RETRY_WAIT','DEFERRED_QUOTA','FAILED','SUPERSEDED')),
+    attempt_count       INTEGER NOT NULL DEFAULT 0,
+    max_attempts        INTEGER NOT NULL DEFAULT 3,
+    run_id              TEXT,
+    last_attempt_run_id TEXT,
+    worker_id           TEXT,
+    lease_until         INTEGER,
+    lease_token         INTEGER NOT NULL DEFAULT 0,
+    next_retry_at       INTEGER,
+    last_error          TEXT,
+    error_class         TEXT,
+    created_at          INTEGER NOT NULL,
+    started_at          INTEGER,
+    completed_at        INTEGER,
+    UNIQUE (arxiv_id, version, analysis_profile)
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_jobs_claim ON analysis_jobs(status, next_retry_at, created_at, job_id)",
+            "CREATE INDEX idx_jobs_lease ON analysis_jobs(status, lease_until)",
+            "CREATE INDEX idx_jobs_arxiv ON analysis_jobs(arxiv_id, version)",
+        ),
+    ),
+    TableSpec(
+        name="analysis_results",
+        create_sql="""
+CREATE TABLE analysis_results (
+    arxiv_id         TEXT NOT NULL,
+    version          INTEGER NOT NULL,
+    analysis_profile TEXT NOT NULL,
+    input_hash       TEXT NOT NULL,
+    prompt_version   TEXT NOT NULL,
+    decision         TEXT NOT NULL CHECK (decision IN ('INCLUDE','EXCLUDE','UNCERTAIN')),
+    relevance        INTEGER,
+    payload_json     TEXT NOT NULL,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    PRIMARY KEY (arxiv_id, version, analysis_profile),
+    FOREIGN KEY (arxiv_id, version)
+        REFERENCES paper_versions(arxiv_id, version) ON DELETE CASCADE
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_results_profile ON analysis_results(analysis_profile, arxiv_id, version)",
+        ),
+    ),
+    TableSpec(
+        name="producer_state",
+        create_sql="""
+CREATE TABLE producer_state (
+    category                  TEXT PRIMARY KEY,
+    last_successful_watermark INTEGER,
+    last_run_at               INTEGER,
+    last_success_at           INTEGER
+)""".strip(),
+    ),
+    TableSpec(
+        name="producer_runs",
+        create_sql="""
+CREATE TABLE producer_runs (
+    run_id      TEXT PRIMARY KEY,
+    started_at  INTEGER NOT NULL,
+    finished_at INTEGER,
+    status      TEXT NOT NULL CHECK (status IN ('running','committed','failed')),
+    error       TEXT
+)""".strip(),
+    ),
+    TableSpec(
+        name="consumer_state",
+        create_sql="""
+CREATE TABLE consumer_state (
+    id                    INTEGER PRIMARY KEY CHECK (id = 1),
+    last_run_started_at   INTEGER,
+    last_run_finished_at  INTEGER,
+    last_run_id           TEXT,
+    run_max_job_id        INTEGER,
+    next_run_at           INTEGER,
+    rate_limit_until      INTEGER,
+    quota_scope           TEXT,
+    quota_exhausted_at    INTEGER,
+    quota_resume_at       INTEGER,
+    external_schedule_seq INTEGER NOT NULL DEFAULT 0,
+    schedule_source       TEXT,
+    updated_at            INTEGER
+)""".strip(),
+    ),
+    TableSpec(
+        name="staging_papers",
+        create_sql="""
+CREATE TABLE staging_papers (
+    run_id             TEXT NOT NULL,
+    category           TEXT NOT NULL,
+    arxiv_id           TEXT NOT NULL,
+    version            INTEGER NOT NULL,
+    title              TEXT NOT NULL,
+    summary            TEXT NOT NULL,
+    authors_json       TEXT NOT NULL,
+    content_hash       TEXT NOT NULL,
+    arxiv_published_at INTEGER NOT NULL,
+    arxiv_updated_at   INTEGER NOT NULL,
+    primary_category   TEXT NOT NULL,
+    categories_json    TEXT NOT NULL,
+    source_fetched_at  INTEGER NOT NULL,
+    PRIMARY KEY (run_id, category, arxiv_id, version)
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_staging_run ON staging_papers(run_id)",
+        ),
+    ),
+    TableSpec(
+        name="review_inflight",
+        create_sql="""
+CREATE TABLE review_inflight (
+    user       TEXT NOT NULL,
+    arxiv_id   TEXT NOT NULL,
+    mode       TEXT NOT NULL,
+    lang       TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (user, arxiv_id, mode, lang)
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_review_inflight_exp ON review_inflight(expires_at)",
+        ),
+    ),
+    TableSpec(
+        name="llm_attempts",
+        create_sql="""
+CREATE TABLE llm_attempts (
+    attempt_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id         TEXT NOT NULL,
+    source           TEXT NOT NULL,
+    job_id           INTEGER,
+    arxiv_id         TEXT NOT NULL,
+    version          INTEGER NOT NULL,
+    analysis_profile TEXT NOT NULL,
+    run_id           TEXT,
+    worker_id        TEXT,
+    lease_token      INTEGER,
+    started_at       INTEGER NOT NULL,
+    finished_at      INTEGER,
+    outcome          TEXT,
+    error_class      TEXT,
+    retry_at         INTEGER,
+    outcome_at       INTEGER,
+    consumed_at      INTEGER,
+    response_path    TEXT
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_llm_attempts_unconsumed ON llm_attempts(consumed_at, outcome, batch_id)",
+            "CREATE INDEX idx_llm_attempts_job ON llm_attempts(job_id, lease_token, worker_id)",
+        ),
+    ),
+    TableSpec(
+        name="publisher_dirty_dates",
+        create_sql="""
+CREATE TABLE publisher_dirty_dates (
+    paper_date TEXT PRIMARY KEY,
+    updated_at INTEGER NOT NULL
+)""".strip(),
+    ),
+    TableSpec(
+        name="response_gc_queue",
+        create_sql="""
+CREATE TABLE response_gc_queue (
+    response_path TEXT PRIMARY KEY,
+    enqueued_at   INTEGER NOT NULL
+)""".strip(),
+    ),
+    TableSpec(
+        name="retention_runs",
+        create_sql="""
+CREATE TABLE retention_runs (
+    run_id         TEXT PRIMARY KEY,
+    started_at     INTEGER NOT NULL,
+    finished_at    INTEGER,
+    cutoff_date    TEXT NOT NULL,
+    deleted_papers INTEGER DEFAULT 0,
+    rebuilt_files  INTEGER DEFAULT 0,
+    status         TEXT NOT NULL,
+    error          TEXT
+)""".strip(),
+    ),
+    TableSpec(
+        name="marks",
+        create_sql="""
+CREATE TABLE marks (
+    user            TEXT NOT NULL,
+    id              TEXT NOT NULL,
+    title           TEXT,
+    url             TEXT,
+    date            TEXT,
+    categories      TEXT,
+    relevance_score INTEGER,
+    topic           TEXT,
+    marked_at       INTEGER NOT NULL,
+    PRIMARY KEY (user, id)
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_marks_user_time ON marks(user, marked_at DESC)",
+            "CREATE INDEX idx_marks_id ON marks(id)",
+        ),
+    ),
+    TableSpec(
+        name="reviews",
+        create_sql="""
+CREATE TABLE reviews (
+    user       TEXT NOT NULL,
+    id         TEXT NOT NULL,
+    mode       TEXT NOT NULL,
+    lang       TEXT NOT NULL DEFAULT 'zh-CN',
+    venue      TEXT,
+    model      TEXT,
+    title      TEXT,
+    sections   TEXT NOT NULL,
+    rating     INTEGER,
+    recommend  TEXT,
+    confidence INTEGER,
+    elapsed    REAL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user, id, mode, lang)
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_reviews_user_id ON reviews(user, id)",
+            "CREATE INDEX idx_reviews_id ON reviews(id)",
+        ),
+    ),
+)
+
+TARGET_TABLE_MAP: dict[str, TableSpec] = {spec.name: spec for spec in TARGET_TABLES}
+
+
+def parse_arxiv_id_version(raw_id: str) -> tuple[str, int, bool]:
+    """Return (base_id, version, has_explicit_version) from a raw arXiv identifier."""
+    s = str(raw_id or "").strip()
+    if s.startswith("http://") or s.startswith("https://"):
+        s = s.rstrip("/").rsplit("/", 1)[-1]
+    m = _VERSION_SUFFIX_RE.match(s)
+    if m:
+        return m.group("base"), int(m.group("ver")), True
+    return s, 0, False
+
+
+def normalize_arxiv_id(raw_id: str) -> str:
+    """Strip optional vN version suffix and return canonical base arXiv ID."""
+    base, _, _ = parse_arxiv_id_version(raw_id)
+    return base
+
+
+def is_valid_arxiv_id(raw_id: str) -> bool:
+    base = normalize_arxiv_id(raw_id)
+    return bool(_BASE_ARXIV_ID_RE.match(base))
+
+
+def compute_content_hash(title: str, summary: str, authors: Iterable[str]) -> str:
+    """Compute canonical SHA-256 content hash over paper content fields only."""
+    payload = json.dumps(
+        {
+            "title": str(title or ""),
+            "summary": str(summary or ""),
+            "authors": [str(a) for a in authors],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
