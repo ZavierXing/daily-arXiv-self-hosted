@@ -29,7 +29,7 @@
 # Exit code: 0
 
 .venv/bin/pytest -v tests/test_llm_and_backfill.py
-# Exit code: 0 — 20 passed
+# Exit code: 0 — 24 passed
 ```
 
 ### Automated Test Coverage (`tests/test_llm_and_backfill.py`)
@@ -53,3 +53,7 @@
 18. `test_max_job_attempts_and_deprecated_alias_across_producer_backfill_and_consumer`: Verifies deprecated `MAX_JOB_RETRIES` warning + `max_attempts` propagation through Producer ingest and Backfill, `MAX_JOB_ATTEMPTS` precedence over existing stored job limits, and Consumer fail enforcement at stored `max_attempts=2`.
 19. `test_b28_status_precedence_fresh_baseline_and_repeated_ambiguity`: Verifies structured `429`/`401`/`503` precedence ahead of ambiguous `"Rate limit reached"` text (preserving `86400`, literal `0`, and HTTP-date `Retry-After`), fresh `next_run_at=NULL` scheduling `+60s` for initial `suspected_quota`, and repeated ambiguity across restart routing to `rate_limited` (`900s` fallback) and clearing probe metadata.
 20. `test_task13_shared_codex_session_response_artifacts_and_retry_after_warnings`: Verifies `ai.llm.codex_session()` shared lock lifecycle and cooldown release, `llm_responses/` confinement (rejecting absolute paths, `..`, and escaping symlinks) + `response_path` audit retention, `Retry-After` invalid-format and over-ceiling warning logs while preserving `0`/`86400`/HTTP-date, and `recover_pending_account_outcomes_in_tx()` inside outer write transactions.
+21. `test_b22_artifact_failure_still_resets_connectivity_streak`: Replaces `llm_responses/` with a regular file and injects an `attach_attempt_response_path()` failure across both valid responses and `MarkerParseError`, proving connectivity streak resets (`0` -> next `network_pre_send` at `60s`).
+22. `test_b28_transport_errors_beat_untyped_limit_fallback`: Verifies `pre_send` / connection transport errors classify as `network_pre_send` and `turn.started` stream errors classify as `network_post_send` ahead of the untyped `_LIMIT_REACHED_RE` `suspected_quota` fallback.
+23. `test_b29_symlinked_private_subdir_roots_refused`: Verifies symlinked `llm_responses/` and `pre_launch_aborts/` roots are refused via `os.lstat` / `O_DIRECTORY | O_NOFOLLOW` before any `chmod`, write, list, or unlink occurs.
+24. `test_task13_session_single_run_attempt_ids_and_lock_guards`: Verifies removal of direct `ai.llm.generate()`, requirement for committed non-empty open `attempt_ids` and max 1 `run()` per `CodexAccountSession` acquisition, `LockOrderError` on `expired_only=False` without `codex-account.lock`, `prepare_consumer_startup()` `expired_only=True` contention fallback, and lock release on body exceptions.

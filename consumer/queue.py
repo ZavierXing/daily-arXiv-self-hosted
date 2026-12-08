@@ -18,7 +18,16 @@ from typing import Callable, Sequence
 
 from storage.config import get_store_dir
 from storage.db import write_tx
-from storage.locks import ensure_private_dir_tree
+from storage.locks import (
+    LockAcquisitionError,
+    LockOrderError,
+    file_lock,
+    is_lock_held,
+    list_confined_files,
+    read_confined_file_bytes,
+    unlink_confined_file,
+    write_confined_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +137,7 @@ class StartupState:
     superseded_versions: int
     recovered_leases: int
     released_deferred: int
+    baseline_ext_seq: int = 0
 
 
 def _parse_duration_seconds(raw: str | None, default_seconds: int) -> int:
@@ -693,19 +703,6 @@ def persist_attempt_outcome(
 
         eff_error_class = error_class
         eff_retry_at = int(retry_at)
-        probe = _read_suspected_quota_probe(c)
-        if (
-            eff_error_class == "suspected_quota"
-            and probe is not None
-            and str(probe.get("root_batch") or "") != root_batch
-        ):
-            eff_error_class = "rate_limited"
-            if eff_retry_at == int(now_ms) + _parse_duration_seconds(
-                os.environ.get("QUOTA_CONFIRM_RETRY_DELAY"), DEFAULT_QUOTA_CONFIRM_RETRY_SECONDS
-            ) * 1000:
-                eff_retry_at = compute_account_error_retry_at(
-                    "rate_limited", now_ms=now_ms, conn=c
-                )
         streak_op = _default_streak_op(eff_error_class, connectivity_proved=connectivity_proved)
 
         meta_key = f"{_PENDING_BATCH_META_PREFIX}{root_batch}"
@@ -994,18 +991,11 @@ def _apply_batch_account_state_once_in_tx(
 
     probe = _read_suspected_quota_probe(c)
     clear_probe_quota_if_rate = eff_outcome == "rate_limited" and probe is not None
-    probe_quota_at = int(probe["probe_at"]) if probe is not None and probe.get("probe_at") is not None else None
-    if (
-        eff_outcome == "suspected_quota"
-        and probe is not None
-        and (not root_batch or str(probe.get("root_batch") or "") != root_batch)
-    ):
-        eff_outcome = "rate_limited"
-        eff_retry_at = compute_account_error_retry_at("rate_limited", now_ms=now_ms, conn=c)
-        clear_probe_quota_if_rate = True
-        if rec is not None:
-            rec["outcome"] = eff_outcome
-            rec["retry_at"] = eff_retry_at
+    probe_quota_at = (
+        int(probe["probe_at"])
+        if probe is not None and probe.get("probe_at") is not None
+        else None
+    )
 
     is_current, wm = _get_or_update_watermark_seq_in_tx(
         c, call_seq=eff_call_seq, outcome_at=eff_outcome_at, allow_out_of_band_check=True
@@ -1216,7 +1206,7 @@ def _resolve_store_dir_for_conn(
         return None
 
 
-def _resolve_abort_proof_dirs(
+def _resolve_abort_proof_stores(
     c: sqlite3.Connection, *, store_dir: str | os.PathLike[str] | None = None
 ) -> list[Path]:
     candidates: list[Path] = []
@@ -1235,15 +1225,14 @@ def _resolve_abort_proof_dirs(
         candidates.append(Path(env_dir))
 
     seen: set[Path] = set()
-    dirs: list[Path] = []
+    stores: list[Path] = []
     for base in candidates:
-        p = (base / _PRE_LAUNCH_ABORTS_DIR).resolve()
-        if p in seen:
+        resolved_base = base.resolve()
+        if resolved_base in seen or not resolved_base.is_dir():
             continue
-        seen.add(p)
-        if p.is_dir():
-            dirs.append(p)
-    return dirs
+        seen.add(resolved_base)
+        stores.append(resolved_base)
+    return stores
 
 
 def record_pre_launch_abort_proof(
@@ -1257,15 +1246,12 @@ def record_pre_launch_abort_proof(
     reason: str = "Lease lost before Codex launch",
     now_ms: int | None = None,
 ) -> Path | None:
-    """Persist positive no-launch proof atomically in ARXIV_STORE_DIR/pre_launch_aborts."""
+    """Persist positive no-launch proof atomically in confined ARXIV_STORE_DIR/pre_launch_aborts."""
     if store_dir is None or (not attempt_ids and not jobs and not attempt_map):
         return None
     eff_now_ms = int(now_ms) if now_ms is not None else _default_now_ms()
     eff_batch = (batch_id or f"preabort-{eff_now_ms}-{uuid.uuid4().hex[:8]}").strip()
     safe_stem = _SAFE_PROOF_NAME_RE.sub("_", eff_batch).strip("._") or f"abort-{eff_now_ms}"
-
-    proof_dir = ensure_private_dir_tree(Path(store_dir) / _PRE_LAUNCH_ABORTS_DIR, dir_mode=0o700)
-    proof_path = proof_dir / f"{safe_stem}.json"
 
     jobs_by_id = {int(j.job_id): j for j in jobs}
     attempt_entries: list[dict[str, Any]] = []
@@ -1315,30 +1301,20 @@ def record_pre_launch_abort_proof(
         ],
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    tmp_path = proof_dir / f".{proof_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-    fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    try:
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, raw)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp_path, proof_path)
-        _fsync_dir_best_effort(proof_dir)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return proof_path
+    return write_confined_file(
+        store_dir,
+        _PRE_LAUNCH_ABORTS_DIR,
+        f"{safe_stem}.json",
+        raw,
+        dir_mode=0o700,
+        file_mode=0o600,
+    )
 
 
-def _unlink_proof_paths(paths: Sequence[Path]) -> None:
-    for p in paths:
+def _unlink_confined_proof_entries(entries: Sequence[tuple[Path, str]]) -> None:
+    for base_dir, rel_name in entries:
         try:
-            p.unlink(missing_ok=True)
+            unlink_confined_file(base_dir, _PRE_LAUNCH_ABORTS_DIR, rel_name)
         except OSError:
             pass
 
@@ -1349,26 +1325,38 @@ def _replay_pre_launch_aborts_in_tx(
     now_ms: int,
     store_dir: str | os.PathLike[str] | None = None,
     current_profile: str | None = None,
-) -> tuple[int, list[Path]]:
+) -> tuple[int, list[tuple[Path, str]]]:
     """Replay verified pre-launch abort proofs inside an active write_tx before ordinary lease expiry."""
-    proof_dirs = _resolve_abort_proof_dirs(c, store_dir=store_dir)
-    if not proof_dirs:
+    proof_stores = _resolve_abort_proof_stores(c, store_dir=store_dir)
+    if not proof_stores:
         return 0, []
 
     released_total = 0
-    to_unlink: list[Path] = []
+    to_unlink: list[tuple[Path, str]] = []
     st_row = c.execute(
         "SELECT quota_resume_at, rate_limit_until FROM consumer_state WHERE id = 1"
     ).fetchone()
     q_res = st_row["quota_resume_at"] if st_row is not None else None
     r_lim = st_row["rate_limit_until"] if st_row is not None else None
 
-    for proof_dir in proof_dirs:
-        for proof_path in sorted(proof_dir.glob("*.json"), key=lambda p: p.name):
+    for store_base in proof_stores:
+        proof_names = list_confined_files(store_base, _PRE_LAUNCH_ABORTS_DIR, suffix=".json")
+        for rel_name in proof_names:
             try:
-                data = json.loads(proof_path.read_text(encoding="utf-8"))
+                raw_bytes = read_confined_file_bytes(
+                    store_base, _PRE_LAUNCH_ABORTS_DIR, rel_name
+                )
+                data = json.loads(raw_bytes.decode("utf-8"))
+            except ValueError:
+                raise
             except Exception as exc:
-                logger.warning("Skipping unreadable pre-launch abort proof %s: %s", proof_path, exc)
+                logger.warning(
+                    "Skipping unreadable pre-launch abort proof %s/%s/%s: %s",
+                    store_base,
+                    _PRE_LAUNCH_ABORTS_DIR,
+                    rel_name,
+                    exc,
+                )
                 continue
             if not isinstance(data, dict):
                 continue
@@ -1376,10 +1364,9 @@ def _replay_pre_launch_aborts_in_tx(
             att_entries = list(data.get("attempts") or [])
             job_entries = list(data.get("jobs") or [])
             if not att_entries and not job_entries:
-                to_unlink.append(proof_path)
+                to_unlink.append((store_base, rel_name))
                 continue
 
-            # Verify this proof belongs to this database (matching original attempt & job tuples).
             if att_entries:
                 matched_any_attempt = False
                 mismatch = False
@@ -1489,7 +1476,7 @@ def _replay_pre_launch_aborts_in_tx(
                     (eff_st, reason, eff_err, eff_retry, jid, wid, ltok),
                 )
                 released_total += int(cur_j.rowcount or 0)
-            to_unlink.append(proof_path)
+            to_unlink.append((store_base, rel_name))
     return released_total, to_unlink
 
 
@@ -1501,7 +1488,7 @@ def replay_pre_launch_aborts(
     current_profile: str | None = None,
 ) -> int:
     """Atomically replay durable pre-launch abort proofs and remove proofs only after COMMIT."""
-    to_unlink: list[Path] = []
+    to_unlink: list[tuple[Path, str]] = []
     with write_tx(c):
         released, to_unlink = _replay_pre_launch_aborts_in_tx(
             c,
@@ -1509,7 +1496,7 @@ def replay_pre_launch_aborts(
             store_dir=store_dir,
             current_profile=current_profile,
         )
-    _unlink_proof_paths(to_unlink)
+    _unlink_confined_proof_entries(to_unlink)
     return released
 
 
@@ -1526,7 +1513,7 @@ def abort_unlaunched_attempts_and_release_jobs(
     batch_id: str | None = None,
     attempt_map: dict[int, int] | None = None,
 ) -> int:
-    """Persist no-launch proof, retry contended SQLite writes, close open rows, and clear proof on commit."""
+    """Persist no-launch proof, retry contended SQLite writes, close open rows, and clear proof after COMMIT."""
     resolved_store_dir = _resolve_store_dir_for_conn(c, store_dir)
     proof_path = record_pre_launch_abort_proof(
         resolved_store_dir,
@@ -1542,6 +1529,7 @@ def abort_unlaunched_attempts_and_release_jobs(
     deadline = time.monotonic() + max(0.5, float(max_wait_seconds))
     prev_busy = int(c.execute("PRAGMA busy_timeout").fetchone()[0])
     committed_ok = False
+    released = 0
     try:
         c.execute("PRAGMA busy_timeout=1000")
         while True:
@@ -1601,16 +1589,16 @@ def abort_unlaunched_attempts_and_release_jobs(
                                 ),
                             )
                             released += int(cur.rowcount or 0)
-                    committed_ok = True
-                    return released
+                committed_ok = True
+                return released
             except sqlite3.Error as exc:
                 if _is_sqlite_busy_or_locked(exc) and time.monotonic() < deadline:
                     time.sleep(_ABORT_RETRY_STEP_SECONDS)
                     continue
                 raise
     finally:
-        if committed_ok and proof_path is not None:
-            _unlink_proof_paths((proof_path,))
+        if committed_ok and proof_path is not None and resolved_store_dir is not None:
+            _unlink_confined_proof_entries(((resolved_store_dir.resolve(), proof_path.name),))
         try:
             c.execute(f"PRAGMA busy_timeout={prev_busy}")
         except sqlite3.Error:
@@ -1624,6 +1612,10 @@ def recover_pending_account_outcomes_in_tx(
     expired_only: bool = False,
 ) -> int:
     """Recover unconsumed account outcomes inside an already-opened write transaction."""
+    if not expired_only and not is_lock_held("codex-account"):
+        raise LockOrderError(
+            "Unrestricted recover_pending_account_outcomes(expired_only=False) requires holding codex-account.lock"
+        )
     placeholders = ",".join("?" for _ in ACCOUNT_RECOVERY_OUTCOMES)
     sql = (
         f"SELECT a.* FROM llm_attempts a "
@@ -1681,28 +1673,17 @@ def recover_pending_account_outcomes_in_tx(
                 worker_id=row["worker_id"],
                 lease_token=row["lease_token"],
                 outcome=eff_outcome,
-                error_class=(eff_outcome if eff_outcome != outcome else err_cls),
+                error_class=err_cls,
                 last_error=None,
                 retry_at=eff_retry_at,
             )
 
         if root_batch:
             touched_batches.add(root_batch)
-        if eff_outcome != outcome:
-            cur_upd = c.execute(
-                """UPDATE llm_attempts
-                   SET outcome = ?,
-                       error_class = ?,
-                       retry_at = ?,
-                       consumed_at = ?
-                   WHERE attempt_id = ? AND consumed_at IS NULL""",
-                (eff_outcome, eff_outcome, int(eff_retry_at), now_ms, int(row["attempt_id"])),
-            )
-        else:
-            cur_upd = c.execute(
-                "UPDATE llm_attempts SET consumed_at = ? WHERE attempt_id = ? AND consumed_at IS NULL",
-                (now_ms, int(row["attempt_id"])),
-            )
+        cur_upd = c.execute(
+            "UPDATE llm_attempts SET consumed_at = ? WHERE attempt_id = ? AND consumed_at IS NULL",
+            (now_ms, int(row["attempt_id"])),
+        )
         consumed += int(cur_upd.rowcount or 0)
     for rb in sorted(touched_batches):
         _cleanup_pending_batch_meta_if_fully_consumed_in_tx(c, root_batch=rb)
@@ -1716,6 +1697,10 @@ def recover_pending_account_outcomes(
     expired_only: bool = False,
 ) -> int:
     """Recover persisted unconsumed account outcomes from llm_attempts idempotently."""
+    if not expired_only and not is_lock_held("codex-account"):
+        raise LockOrderError(
+            "Unrestricted recover_pending_account_outcomes(expired_only=False) requires holding codex-account.lock"
+        )
     with write_tx(c):
         return recover_pending_account_outcomes_in_tx(
             c, now_ms=now_ms, expired_only=expired_only
@@ -1769,7 +1754,7 @@ def recover_expired_leases_in_tx(
     current_profile: str,
     now_ms: int,
     store_dir: str | os.PathLike[str] | None = None,
-) -> tuple[int, list[Path]]:
+) -> tuple[int, list[tuple[Path, str]]]:
     """Recover pre-launch aborts and expired/NULL PROCESSING leases inside an active write_tx."""
     total, to_unlink = _replay_pre_launch_aborts_in_tx(
         c,
@@ -1895,7 +1880,7 @@ def recover_expired_leases(
     store_dir: str | os.PathLike[str] | None = None,
 ) -> int:
     """Recover pre-launch aborts and NULL/expired PROCESSING leases split by version, profile, and attempts."""
-    to_unlink: list[Path] = []
+    to_unlink: list[tuple[Path, str]] = []
     with write_tx(c):
         total, to_unlink = recover_expired_leases_in_tx(
             c,
@@ -1903,7 +1888,7 @@ def recover_expired_leases(
             now_ms=now_ms,
             store_dir=store_dir,
         )
-    _unlink_proof_paths(to_unlink)
+    _unlink_confined_proof_entries(to_unlink)
     return total
 
 
@@ -1926,14 +1911,26 @@ def recover_deferred_quota(
         return int(cur.rowcount or 0)
 
 
-def init_consumer_run(c: sqlite3.Connection, *, run_id: str, now_ms: int) -> int:
-    """Record Consumer run identity and max claimable job_id ceiling for this trigger."""
+def init_consumer_run(
+    c: sqlite3.Connection,
+    *,
+    run_id: str,
+    now_ms: int,
+    baseline_ext_seq_out: list[int] | None = None,
+) -> int:
+    """Record Consumer run identity, capture baseline external_schedule_seq, and set run_max_job_id."""
     with write_tx(c):
         c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
         row = c.execute(
             "SELECT COALESCE(MAX(job_id), 0) AS max_id FROM analysis_jobs"
         ).fetchone()
         run_max_job_id = int(row["max_id"]) if row is not None else 0
+        seq_row = c.execute(
+            "SELECT external_schedule_seq FROM consumer_state WHERE id = 1"
+        ).fetchone()
+        baseline_seq = int(seq_row["external_schedule_seq"] or 0) if seq_row is not None else 0
+        if baseline_ext_seq_out is not None:
+            baseline_ext_seq_out.append(baseline_seq)
         c.execute(
             """UPDATE consumer_state
                SET last_run_started_at = ?,
@@ -1951,6 +1948,101 @@ def init_consumer_run(c: sqlite3.Connection, *, run_id: str, now_ms: int) -> int
         return run_max_job_id
 
 
+def finalize_consumer_run_exit(
+    c: sqlite3.Connection,
+    *,
+    current_profile: str,
+    baseline_ext_seq: int,
+    finish_ms: int,
+    queue_status: str = "completed",
+) -> int:
+    """Merge exit next_run_at cleanly inside BEGIN IMMEDIATE while honoring run-start external_schedule_seq."""
+    cooldown_s = _parse_duration_seconds(
+        os.environ.get("QUOTA_COOLDOWN"), DEFAULT_QUOTA_COOLDOWN_SECONDS
+    )
+    baseline_next = int(finish_ms) + cooldown_s * 1000
+    with write_tx(c):
+        c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+        st = c.execute(
+            "SELECT next_run_at, quota_resume_at, rate_limit_until, external_schedule_seq "
+            "FROM consumer_state WHERE id = 1"
+        ).fetchone()
+        cur_next = st["next_run_at"] if st is not None else None
+        q_res = st["quota_resume_at"] if st is not None else None
+        r_lim = st["rate_limit_until"] if st is not None else None
+        cur_ext_seq = int(st["external_schedule_seq"] or 0) if st is not None else 0
+
+        q_active = int(q_res) if q_res is not None and int(q_res) > int(finish_ms) else None
+        r_active = int(r_lim) if r_lim is not None and int(r_lim) > int(finish_ms) else None
+        active_gate = max(v for v in (q_active, r_active) if v is not None) if (q_active or r_active) else None
+
+        retry_row = c.execute(
+            """SELECT MIN(aj.next_retry_at) AS min_retry
+               FROM analysis_jobs aj
+               JOIN papers p ON p.arxiv_id = aj.arxiv_id
+               WHERE aj.status IN ('RETRY_WAIT', 'DEFERRED_QUOTA')
+                 AND aj.analysis_profile = ?
+                 AND aj.version = p.latest_version
+                 AND aj.next_retry_at IS NOT NULL
+                 AND aj.next_retry_at > ?""",
+            (current_profile, int(finish_ms)),
+        ).fetchone()
+        future_retry = int(retry_row["min_retry"]) if retry_row is not None and retry_row["min_retry"] is not None else None
+
+        due_row = None
+        if queue_status == "completed" and active_gate is None:
+            due_row = c.execute(
+                """SELECT 1
+                   FROM analysis_jobs aj
+                   JOIN papers p ON p.arxiv_id = aj.arxiv_id
+                   WHERE aj.analysis_profile = ?
+                     AND aj.version = p.latest_version
+                     AND (
+                         aj.status = 'PENDING'
+                         OR (
+                             aj.status IN ('RETRY_WAIT', 'DEFERRED_QUOTA')
+                             AND (aj.next_retry_at IS NULL OR aj.next_retry_at <= ?)
+                         )
+                     )
+                   LIMIT 1""",
+                (current_profile, int(finish_ms)),
+            ).fetchone()
+
+        short_candidates: list[int] = []
+        if due_row is not None:
+            short_candidates.append(int(finish_ms))
+        if future_retry is not None:
+            short_candidates.append(future_retry)
+        if queue_status == "codex_busy":
+            short_candidates.append(int(finish_ms) + DEFAULT_SHORT_ACCOUNT_BACKOFF_SECONDS * 1000)
+
+        if cur_ext_seq != int(baseline_ext_seq) and cur_next is not None:
+            ext_next = int(cur_next)
+            if active_gate is not None:
+                eff_next = max(ext_next, active_gate) if q_active is not None else ext_next
+            elif short_candidates:
+                eff_next = min(ext_next, *short_candidates)
+            else:
+                eff_next = ext_next
+        else:
+            if active_gate is not None:
+                eff_next = max(baseline_next, active_gate)
+            elif short_candidates:
+                eff_next = min(baseline_next, *short_candidates)
+            else:
+                eff_next = baseline_next
+
+        c.execute(
+            """UPDATE consumer_state
+               SET last_run_finished_at = ?,
+                   next_run_at = ?,
+                   updated_at = ?
+               WHERE id = 1""",
+            (int(finish_ms), int(eff_next), int(finish_ms)),
+        )
+        return int(eff_next)
+
+
 def prepare_consumer_startup(
     c: sqlite3.Connection,
     *,
@@ -1960,7 +2052,7 @@ def prepare_consumer_startup(
     account_recovery_fn: Callable[[sqlite3.Connection, int], int] | None = None,
     store_dir: str | os.PathLike[str] | None = None,
 ) -> StartupState:
-    """Execute mandatory ordered startup sequence prior to claim_jobs()."""
+    """Execute mandatory ordered startup sequence under consumer.lock prior to claim_jobs()."""
     effective_run_id = run_id or f"cons-{now_ms}-{uuid.uuid4().hex[:8]}"
     replayed_aborts = replay_pre_launch_aborts(
         c,
@@ -1968,11 +2060,28 @@ def prepare_consumer_startup(
         store_dir=store_dir,
         current_profile=current_profile,
     )
-    recovered_outcomes = (
-        account_recovery_fn(c, now_ms)
-        if account_recovery_fn is not None
-        else recover_pending_account_outcomes(c, now_ms=now_ms, expired_only=False)
-    )
+    if account_recovery_fn is not None:
+        recovered_outcomes = account_recovery_fn(c, now_ms)
+    elif is_lock_held("codex-account"):
+        recovered_outcomes = recover_pending_account_outcomes(
+            c, now_ms=now_ms, expired_only=False
+        )
+    else:
+        eff_store_dir = _resolve_store_dir_for_conn(c, store_dir)
+        if eff_store_dir is not None and not is_lock_held("publish"):
+            try:
+                with file_lock("codex-account", store_dir=eff_store_dir, blocking=False):
+                    recovered_outcomes = recover_pending_account_outcomes(
+                        c, now_ms=now_ms, expired_only=False
+                    )
+            except LockAcquisitionError:
+                recovered_outcomes = recover_pending_account_outcomes(
+                    c, now_ms=now_ms, expired_only=True
+                )
+        else:
+            recovered_outcomes = recover_pending_account_outcomes(
+                c, now_ms=now_ms, expired_only=True
+            )
     superseded_profiles = supersede_stale_profiles(c, current_profile=current_profile)
     superseded_versions = supersede_obsolete_versions(c)
     recovered_leases = replayed_aborts + recover_expired_leases(
@@ -1981,7 +2090,13 @@ def prepare_consumer_startup(
     released_deferred = recover_deferred_quota(
         c, current_profile=current_profile, now_ms=now_ms
     )
-    run_max_job_id = init_consumer_run(c, run_id=effective_run_id, now_ms=now_ms)
+    ext_seq_holder: list[int] = []
+    run_max_job_id = init_consumer_run(
+        c,
+        run_id=effective_run_id,
+        now_ms=now_ms,
+        baseline_ext_seq_out=ext_seq_holder,
+    )
     return StartupState(
         run_id=effective_run_id,
         run_max_job_id=run_max_job_id,
@@ -1990,6 +2105,7 @@ def prepare_consumer_startup(
         superseded_versions=superseded_versions,
         recovered_leases=recovered_leases,
         released_deferred=released_deferred,
+        baseline_ext_seq=(ext_seq_holder[0] if ext_seq_holder else 0),
     )
 
 
@@ -2123,6 +2239,95 @@ def _insert_consumer_attempt_rows_in_tx(
         assert row is not None
         attempt_map[job.job_id] = int(row["attempt_id"])
     return attempt_map
+
+
+def record_review_attempt(
+    c: sqlite3.Connection,
+    *,
+    batch_id: str,
+    arxiv_id: str,
+    version: int,
+    request_id: str,
+    analysis_profile: str = "review",
+    now_ms: int | None = None,
+    now_ms_fn: Callable[[], int] | None = None,
+) -> int:
+    """Commit a pre-call api_review llm_attempts row sharing monotonic account call ordering."""
+    if not batch_id or not batch_id.strip():
+        raise ValueError("batch_id must be non-empty")
+    if not request_id or not request_id.strip():
+        raise ValueError("request_id must be non-empty")
+    with write_tx(c):
+        lock_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
+        _get_or_alloc_batch_call_seq_in_tx(c, root_batch=_root_batch_id(batch_id))
+        row = c.execute(
+            """INSERT INTO llm_attempts (
+                   batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                   run_id, worker_id, lease_token, started_at
+               ) VALUES (?, 'api_review', NULL, ?, ?, ?, ?, ?, NULL, ?)
+               RETURNING attempt_id""",
+            (
+                batch_id,
+                arxiv_id,
+                int(version),
+                analysis_profile,
+                request_id,
+                request_id,
+                lock_now_ms,
+            ),
+        ).fetchone()
+        assert row is not None
+        return int(row["attempt_id"])
+
+
+def record_and_finalize_account_error(
+    c: sqlite3.Connection,
+    *,
+    error_class: str,
+    last_error: str,
+    attempt_ids: Sequence[int],
+    jobs: Sequence[ClaimedJob] = (),
+    uncalled_siblings: Sequence[ClaimedJob] = (),
+    batch_id: str | None = None,
+    retry_after_raw: str | None = None,
+    connectivity_proved: bool | None = None,
+    attempt_count: int = 1,
+    now_ms: int,
+    schedule_source: str = "consumer",
+) -> tuple[str, int]:
+    """Shared account-error disposition -> journal persist -> atomic finalize path for Consumer and Review."""
+    eff_error_class, retry_at = resolve_account_error_disposition(
+        c,
+        error_class=error_class,
+        retry_after_raw=retry_after_raw,
+        attempt_count=attempt_count,
+        now_ms=now_ms,
+        exclude_batch_id=batch_id,
+    )
+    sib_att_ids: list[int] = []
+    persist_attempt_outcome(
+        c,
+        attempt_ids,
+        error_class=eff_error_class,
+        retry_at=retry_at,
+        now_ms=now_ms,
+        uncalled_siblings=uncalled_siblings,
+        sibling_ids_out=sib_att_ids,
+        connectivity_proved=connectivity_proved,
+    )
+    finalize_account_error(
+        c,
+        error_class=eff_error_class,
+        last_error=last_error[:500],
+        jobs=jobs,
+        attempt_ids=list(attempt_ids) + sib_att_ids,
+        retry_at=retry_at,
+        now_ms=now_ms,
+        schedule_source=schedule_source,
+        uncalled_siblings=uncalled_siblings,
+        connectivity_proved=connectivity_proved,
+    )
+    return eff_error_class, retry_at
 
 
 def attach_attempt_response_path(

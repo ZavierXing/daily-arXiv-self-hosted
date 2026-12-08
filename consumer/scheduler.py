@@ -1,0 +1,273 @@
+"""Unified non-nested systemd user timer reconciliation for arxiv-consumer.service."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass
+from typing import Any, Callable, Sequence
+
+from storage.config import get_db_path, get_store_dir
+from storage.db import conn as db_conn
+from storage.locks import LockAcquisitionError, file_lock
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_SCHEDULER_LOCK_TIMEOUT_SECONDS = 30.0
+RESUME_UNIT_NAME = "arxiv-consumer-resume"
+CONSUMER_SERVICE_UNIT = "arxiv-consumer.service"
+_ACTIVE_SYSTEMD_STATES = frozenset({"active", "activating", "reloading"})
+_MONOTONIC_TOLERANCE_US = 2_000_000
+
+
+def _default_now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _get_scheduler_lock_timeout(explicit: float | None = None) -> float:
+    if explicit is not None:
+        return float(explicit)
+    raw = os.environ.get("SCHEDULER_LOCK_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_SCHEDULER_LOCK_TIMEOUT_SECONDS
+    try:
+        val = float(raw)
+        return val if val > 0 else DEFAULT_SCHEDULER_LOCK_TIMEOUT_SECONDS
+    except ValueError:
+        return DEFAULT_SCHEDULER_LOCK_TIMEOUT_SECONDS
+
+
+@dataclass(frozen=True)
+class ScheduleReconcileResult:
+    action: str
+    ok: bool = True
+    next_run_at: int | None = None
+    delta_ms: int | None = None
+    target_mono_us: int | None = None
+    error: str | None = None
+
+
+def _parse_timer_show_output(stdout: str) -> tuple[str | None, int | None]:
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return None, None
+    active_state: str | None = None
+    pending_us: int | None = None
+    for val in lines:
+        low = val.lower()
+        if low in ("infinity", "[not set]", "n/a"):
+            continue
+        if val.isdigit():
+            pending_us = int(val)
+        elif active_state is None:
+            active_state = low
+    return active_state, pending_us
+
+
+def reconcile_consumer_schedule(
+    *,
+    db_path: str | os.PathLike[str] | None = None,
+    store_dir: str | os.PathLike[str] | None = None,
+    lock_timeout: float | None = None,
+    now_ms_fn: Callable[[], int] = _default_now_ms,
+    mono_ns_fn: Callable[[], int] = time.monotonic_ns,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> ScheduleReconcileResult:
+    """Reconcile consumer_state.next_run_at with systemd --user resume timer under consumer-scheduler.lock."""
+    resolved_store_dir = get_store_dir(store_dir)
+    resolved_db_path = get_db_path(db_path=db_path, store_dir=resolved_store_dir)
+    eff_timeout = _get_scheduler_lock_timeout(lock_timeout)
+
+    def _exec(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return run_cmd(list(cmd), capture_output=True, text=True, check=False)
+
+    with file_lock("consumer-scheduler", store_dir=resolved_store_dir, timeout=eff_timeout):
+        now_ms = int(now_ms_fn())
+        c = db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir, busy_timeout_ms=3000)
+        try:
+            row = c.execute(
+                "SELECT next_run_at FROM consumer_state WHERE id = 1"
+            ).fetchone()
+            next_run_at = int(row["next_run_at"]) if row is not None and row["next_run_at"] is not None else None
+        finally:
+            c.close()
+
+        if next_run_at is None:
+            return ScheduleReconcileResult(action="noop_none", ok=True, next_run_at=None)
+
+        try:
+            st_proc = _exec(
+                [
+                    "systemctl",
+                    "--user",
+                    "show",
+                    CONSUMER_SERVICE_UNIT,
+                    "-p",
+                    "ActiveState",
+                    "--value",
+                ]
+            )
+            if st_proc.returncode == 0:
+                svc_state = (st_proc.stdout or "").strip().lower()
+                if svc_state in _ACTIVE_SYSTEMD_STATES:
+                    return ScheduleReconcileResult(
+                        action="noop_consumer_active",
+                        ok=True,
+                        next_run_at=next_run_at,
+                    )
+
+            delta_ms = max(0, next_run_at - now_ms)
+            if delta_ms == 0:
+                start_proc = _exec(
+                    ["systemctl", "--user", "start", "--no-block", CONSUMER_SERVICE_UNIT]
+                )
+                if start_proc.returncode != 0:
+                    err = (start_proc.stderr or start_proc.stdout or f"rc={start_proc.returncode}").strip()
+                    logger.warning("resume_schedule_failed immediate start (%s): %s", CONSUMER_SERVICE_UNIT, err)
+                    return ScheduleReconcileResult(
+                        action="error",
+                        ok=False,
+                        next_run_at=next_run_at,
+                        delta_ms=0,
+                        error=err,
+                    )
+                return ScheduleReconcileResult(
+                    action="started_now",
+                    ok=True,
+                    next_run_at=next_run_at,
+                    delta_ms=0,
+                )
+
+            target_mono_us = (int(mono_ns_fn()) // 1000) + delta_ms * 1000
+            tm_proc = _exec(
+                [
+                    "systemctl",
+                    "--user",
+                    "show",
+                    f"{RESUME_UNIT_NAME}.timer",
+                    "-p",
+                    "ActiveState",
+                    "-p",
+                    "NextElapseUSecMonotonic",
+                    "--value",
+                ]
+            )
+            if tm_proc.returncode == 0:
+                tm_state, pending_us = _parse_timer_show_output(tm_proc.stdout)
+                if (
+                    tm_state in _ACTIVE_SYSTEMD_STATES
+                    and pending_us is not None
+                    and abs(pending_us - target_mono_us) <= _MONOTONIC_TOLERANCE_US
+                ):
+                    return ScheduleReconcileResult(
+                        action="noop_within_tolerance",
+                        ok=True,
+                        next_run_at=next_run_at,
+                        delta_ms=delta_ms,
+                        target_mono_us=target_mono_us,
+                    )
+
+            _exec(["systemctl", "--user", "stop", f"{RESUME_UNIT_NAME}.timer"])
+            _exec(["systemctl", "--user", "reset-failed", f"{RESUME_UNIT_NAME}.service"])
+
+            run_proc = _exec(
+                [
+                    "systemd-run",
+                    "--user",
+                    f"--on-active={delta_ms}ms",
+                    "--timer-property=AccuracySec=1s",
+                    f"--unit={RESUME_UNIT_NAME}",
+                    "--collect",
+                    "/usr/bin/systemctl",
+                    "--user",
+                    "start",
+                    "--no-block",
+                    CONSUMER_SERVICE_UNIT,
+                ]
+            )
+            if run_proc.returncode != 0:
+                err = (run_proc.stderr or run_proc.stdout or f"rc={run_proc.returncode}").strip()
+                logger.warning("resume_schedule_failed systemd-run (%s): %s", RESUME_UNIT_NAME, err)
+                return ScheduleReconcileResult(
+                    action="error",
+                    ok=False,
+                    next_run_at=next_run_at,
+                    delta_ms=delta_ms,
+                    target_mono_us=target_mono_us,
+                    error=err,
+                )
+            return ScheduleReconcileResult(
+                action="scheduled_timer",
+                ok=True,
+                next_run_at=next_run_at,
+                delta_ms=delta_ms,
+                target_mono_us=target_mono_us,
+            )
+        except Exception as exc:
+            logger.warning("resume_schedule_failed exception: %s", exc)
+            return ScheduleReconcileResult(
+                action="error",
+                ok=False,
+                next_run_at=next_run_at,
+                error=str(exc),
+            )
+
+
+def schedule_consumer_from_state(
+    *,
+    db_path: str | os.PathLike[str] | None = None,
+    store_dir: str | os.PathLike[str] | None = None,
+    lock_timeout: float | None = None,
+    now_ms_fn: Callable[[], int] = _default_now_ms,
+    mono_ns_fn: Callable[[], int] = time.monotonic_ns,
+    run_cmd: Callable[..., Any] = subprocess.run,
+) -> ScheduleReconcileResult:
+    """Best-effort out-of-lock entrypoint to sync consumer_state.next_run_at with systemd timer."""
+    try:
+        return reconcile_consumer_schedule(
+            db_path=db_path,
+            store_dir=store_dir,
+            lock_timeout=lock_timeout,
+            now_ms_fn=now_ms_fn,
+            mono_ns_fn=mono_ns_fn,
+            run_cmd=run_cmd,
+        )
+    except LockAcquisitionError as exc:
+        logger.warning("resume_schedule_busy (deferring to periodic scheduler timer): %s", exc)
+        return ScheduleReconcileResult(action="skipped_busy", ok=False, error=str(exc))
+    except Exception as exc:
+        logger.warning("resume_schedule_failed unexpected error: %s", exc)
+        return ScheduleReconcileResult(action="error", ok=False, error=str(exc))
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Daily arXiv Consumer Systemd Scheduler")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    rec = sub.add_parser("reconcile", help="Reconcile consumer_state.next_run_at with systemd timer")
+    rec.add_argument("--db-path", default=None, help="Path to store.sqlite3")
+    rec.add_argument("--store-dir", default=None, help="Path to ARXIV_STORE_DIR")
+    rec.add_argument("--lock-timeout", type=float, default=None, help="Scheduler lock timeout seconds")
+    args = ap.parse_args(argv)
+
+    if args.cmd == "reconcile":
+        try:
+            res = reconcile_consumer_schedule(
+                db_path=args.db_path,
+                store_dir=args.store_dir,
+                lock_timeout=args.lock_timeout,
+            )
+        except LockAcquisitionError as exc:
+            res = ScheduleReconcileResult(action="skipped_busy", ok=False, error=str(exc))
+            logger.warning("scheduler reconcile lock busy: %s", exc)
+        print(json.dumps(asdict(res), ensure_ascii=False, indent=2))
+        return 0 if res.ok else 1
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import os
 import secrets
+import stat
 import threading
 import time
 from contextlib import contextmanager
@@ -43,6 +44,279 @@ def _held_locks() -> list[str]:
         held = []
         _lock_state.held = held
     return held
+
+
+def is_lock_held(lock_name_or_path: str | os.PathLike[str]) -> bool:
+    """Return True iff the current thread currently holds the canonical lock."""
+    return _canonical_lock_name(lock_name_or_path) in _held_locks()
+
+
+def _validate_single_segment(name: str, *, label: str) -> str:
+    raw = str(name or "")
+    if (
+        not raw
+        or raw in (".", "..")
+        or "/" in raw
+        or "\\" in raw
+        or "\x00" in raw
+    ):
+        raise ValueError(f"Invalid {label}: {name!r}")
+    return raw
+
+
+def _validate_relative_subpath(rel_path: str) -> tuple[str, ...]:
+    raw = str(rel_path or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError(f"Empty or NUL path: {rel_path!r}")
+    p_rel = Path(raw)
+    if p_rel.is_absolute():
+        raise ValueError(f"Absolute path forbidden outside confined root: {rel_path!r}")
+    parts = p_rel.parts
+    if not parts or any(part in ("", ".", "..") or "\\" in part for part in parts):
+        raise ValueError(f"Traversing or invalid relative path forbidden: {rel_path!r}")
+    return parts
+
+
+@contextmanager
+def open_confined_private_subdir(
+    store_dir: str | os.PathLike[str],
+    subdir_name: str,
+    *,
+    create: bool = True,
+    dir_mode: int = 0o700,
+) -> Iterator[tuple[Path, int]]:
+    """Open a verified non-symlink private store subdirectory (refusing symlinked roots before chmod/IO)."""
+    sub = _validate_single_segment(subdir_name, label="private subdirectory")
+    base_input = Path(store_dir)
+    if create and not base_input.exists():
+        ensure_private_dir_tree(base_input, dir_mode=dir_mode, chmod_final_existing=False)
+    canon_store = base_input.resolve()
+    if not canon_store.is_dir():
+        raise NotADirectoryError(f"Expected private store directory at {canon_store}")
+
+    target = canon_store / sub
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        if not create:
+            raise
+        _publish_private_dir(target, dir_mode)
+        st = os.lstat(target)
+
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Refusing symlink at private store subdirectory {target}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise NotADirectoryError(f"Expected directory at {target}")
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        dir_fd = os.open(target, flags)
+    except OSError as exc:
+        raise ValueError(f"Failed O_NOFOLLOW directory open for {target}: {exc}") from exc
+    try:
+        if create:
+            os.fchmod(dir_fd, dir_mode)
+        yield target, dir_fd
+    finally:
+        os.close(dir_fd)
+
+
+def _walk_parent_dir_fds(root_fd: int, parts: tuple[str, ...]) -> list[int]:
+    """Open intermediate directories strictly via O_DIRECTORY | O_NOFOLLOW, returning new fds."""
+    opened: list[int] = []
+    cur_fd = root_fd
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        for seg in parts[:-1]:
+            nxt = os.open(seg, flags, dir_fd=cur_fd)
+            opened.append(nxt)
+            cur_fd = nxt
+        return opened
+    except BaseException:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+
+
+def resolve_confined_store_subpath(
+    store_dir: str | os.PathLike[str],
+    subdir_name: str,
+    rel_path: str,
+) -> Path:
+    """Resolve rel_path strictly inside store_dir/subdir_name without following root or child symlinks."""
+    sub = _validate_single_segment(subdir_name, label="private subdirectory")
+    parts = _validate_relative_subpath(rel_path)
+
+    canon_store = Path(store_dir).resolve()
+    base_dir = canon_store / sub
+    try:
+        st_root = os.lstat(base_dir)
+    except FileNotFoundError:
+        st_root = None
+
+    if st_root is not None:
+        if stat.S_ISLNK(st_root.st_mode):
+            raise ValueError(f"Refusing symlink at private store subdirectory {base_dir}")
+        if not stat.S_ISDIR(st_root.st_mode):
+            raise NotADirectoryError(f"Expected directory at {base_dir}")
+
+    cur = base_dir
+    for seg in parts:
+        cur = cur / seg
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Symlink component rejected in confined path {rel_path!r}: {cur}")
+
+    resolved_base = base_dir.resolve()
+    resolved = cur.resolve()
+    try:
+        resolved.relative_to(resolved_base)
+    except ValueError as exc:
+        raise ValueError(f"Escaped confined path {rel_path!r}") from exc
+    return resolved
+
+
+def write_confined_file(
+    store_dir: str | os.PathLike[str],
+    subdir_name: str,
+    filename: str,
+    data: bytes,
+    *,
+    dir_mode: int = 0o700,
+    file_mode: int = 0o600,
+) -> Path:
+    """Atomically write filename inside a verified non-symlink store subdirectory using dir_fd."""
+    safe_name = _validate_single_segment(filename, label="filename")
+    with open_confined_private_subdir(
+        store_dir, subdir_name, create=True, dir_mode=dir_mode
+    ) as (base_dir, dir_fd):
+        try:
+            st_leaf = os.lstat(safe_name, dir_fd=dir_fd)
+            if stat.S_ISLNK(st_leaf.st_mode):
+                raise ValueError(f"Refusing overwrite of symlink leaf {base_dir / safe_name}")
+        except FileNotFoundError:
+            pass
+        tmp_name = f".{safe_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        fd = os.open(
+            tmp_name,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+            file_mode,
+            dir_fd=dir_fd,
+        )
+        replaced = False
+        try:
+            try:
+                os.fchmod(fd, file_mode)
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    written += os.write(fd, view[written:])
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp_name, safe_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            replaced = True
+            os.fsync(dir_fd)
+        finally:
+            if not replaced:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+        return base_dir / safe_name
+
+
+def read_confined_file_bytes(
+    store_dir: str | os.PathLike[str],
+    subdir_name: str,
+    rel_path: str,
+) -> bytes:
+    """Read a regular file strictly inside store_dir/subdir_name using O_NOFOLLOW dir_fds."""
+    parts = _validate_relative_subpath(rel_path)
+    with open_confined_private_subdir(store_dir, subdir_name, create=False) as (_base, root_fd):
+        parent_fds = _walk_parent_dir_fds(root_fd, parts)
+        leaf_dir_fd = parent_fds[-1] if parent_fds else root_fd
+        try:
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=leaf_dir_fd)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"Expected regular file for {rel_path!r}")
+                chunks: list[bytes] = []
+                while True:
+                    buf = os.read(fd, 65536)
+                    if not buf:
+                        break
+                    chunks.append(buf)
+                return b"".join(chunks)
+            finally:
+                os.close(fd)
+        finally:
+            for pfd in parent_fds:
+                os.close(pfd)
+
+
+def list_confined_files(
+    store_dir: str | os.PathLike[str],
+    subdir_name: str,
+    *,
+    suffix: str | None = None,
+) -> list[str]:
+    """List non-symlink regular file names inside a verified store_dir/subdir_name."""
+    try:
+        with open_confined_private_subdir(store_dir, subdir_name, create=False) as (base_dir, dir_fd):
+            names: list[str] = []
+            for entry in os.scandir(base_dir):
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                if suffix is not None and not name.endswith(suffix):
+                    continue
+                try:
+                    st = os.lstat(name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    continue
+                names.append(name)
+            return sorted(names)
+    except FileNotFoundError:
+        return []
+
+
+def unlink_confined_file(
+    store_dir: str | os.PathLike[str],
+    subdir_name: str,
+    rel_path: str,
+) -> bool:
+    """Safely unlink a confined regular file (treating ENOENT as False and refusing symlinks)."""
+    parts = _validate_relative_subpath(rel_path)
+    try:
+        with open_confined_private_subdir(store_dir, subdir_name, create=False) as (_base, root_fd):
+            parent_fds = _walk_parent_dir_fds(root_fd, parts)
+            leaf_dir_fd = parent_fds[-1] if parent_fds else root_fd
+            try:
+                leaf = parts[-1]
+                st = os.lstat(leaf, dir_fd=leaf_dir_fd)
+                if stat.S_ISLNK(st.st_mode):
+                    raise ValueError(f"Refusing to unlink symlink {rel_path!r}")
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"Refusing to unlink non-regular entry {rel_path!r}")
+                os.unlink(leaf, dir_fd=leaf_dir_fd)
+                return True
+            except FileNotFoundError:
+                return False
+            finally:
+                for pfd in parent_fds:
+                    os.close(pfd)
+    except FileNotFoundError:
+        return False
 
 
 def _canonical_lock_name(lock_name_or_path: str | os.PathLike[str]) -> str:

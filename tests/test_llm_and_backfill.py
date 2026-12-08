@@ -1618,6 +1618,7 @@ elif mode == "ok":
 
     # Persisted pre_send retry_at survives SIGKILL before finalize_account_error and recovers idempotently at streak tier (900s)
     from consumer.queue import ClaimedJob, persist_attempt_outcome, record_consumer_attempts, recover_pending_account_outcomes
+    from storage.locks import file_lock
     c = conn(db_path=db_path, store_dir=store_dir)
     try:
         j2_row = c.execute("SELECT job_id, version, analysis_profile FROM analysis_jobs WHERE arxiv_id='2612.93002'").fetchone()
@@ -1640,8 +1641,9 @@ elif mode == "ok":
         persist_attempt_outcome(
             c, [amap[cj.job_id]], error_class="network_pre_send", retry_at=expected_crash_retry, now_ms=clock_ms
         )
-        assert recover_pending_account_outcomes(c, now_ms=clock_ms + 50, expired_only=False) == 1
-        assert recover_pending_account_outcomes(c, now_ms=clock_ms + 60, expired_only=False) == 0  # idempotent!
+        with file_lock("codex-account", store_dir=store_dir):
+            assert recover_pending_account_outcomes(c, now_ms=clock_ms + 50, expired_only=False) == 1
+            assert recover_pending_account_outcomes(c, now_ms=clock_ms + 60, expired_only=False) == 0  # idempotent!
         j2_rec = c.execute("SELECT status, attempt_count, next_retry_at FROM analysis_jobs WHERE job_id=?", (cj.job_id,)).fetchone()
         assert (j2_rec["status"], j2_rec["attempt_count"], j2_rec["next_retry_at"]) == ("RETRY_WAIT", 0, expected_crash_retry)
 
@@ -2906,13 +2908,13 @@ def test_task10_split_sibling_sigkill_before_and_after_expiry_with_lock_contenti
             (
                 "import os, signal, sys\n"
                 f"sys.path.insert(0, {str(repo_root)!r})\n"
-                "import consumer.consumer as cc\n"
+                "import consumer.queue as cq\n"
                 "from ai.llm import CodexError\n"
                 "from consumer.config import load_consumer_config\n"
                 "from consumer.consumer import run_consumer_once\n"
                 "def _kill_finalize(*a, **kw):\n"
                 "    os.kill(os.getpid(), signal.SIGKILL)\n"
-                "cc.finalize_account_error = _kill_finalize\n"
+                "cq.finalize_account_error = _kill_finalize\n"
                 "def _runner(jobs, _hb):\n"
                 "    if len(jobs) == 5:\n"
                 "        raise CodexError('split 5', error_class='batch_context_limit', account_level=False)\n"
@@ -3443,9 +3445,11 @@ print(json.dumps({"type": "turn.completed"}))
                    ) VALUES ('b_in_tx', 'api_review', NULL, '2612.99001', 1, 'rev', 'rq1', 'rq1', NULL, ?, ?, 'quota_exhausted', 'quota_exhausted', ?, ?)""",
                 (now_ms, now_ms, now_ms + 60_000, now_ms),
             )
-        # In-transaction recovery for Retention avoids nested BEGIN IMMEDIATE
-        with write_tx(c):
-            assert recover_pending_account_outcomes_in_tx(c, now_ms=now_ms + 100, expired_only=False) == 1
+        # In-transaction recovery for Retention avoids nested BEGIN IMMEDIATE (requires codex-account.lock for expired_only=False)
+        from storage.locks import file_lock
+        with file_lock("codex-account", store_dir=store_dir):
+            with write_tx(c):
+                assert recover_pending_account_outcomes_in_tx(c, now_ms=now_ms + 100, expired_only=False) == 1
 
         # Next codex_session() sees active quota_resume_at -> raises QuotaPausedError and releases codex-account.lock cleanly
         with pytest.raises(QuotaPausedError):
@@ -3469,5 +3473,365 @@ print(json.dumps({"type": "turn.completed"}))
         row_rp = c.execute("SELECT response_path FROM llm_attempts WHERE attempt_id=?", (sess_aid,)).fetchone()[0]
         assert row_rp == sess.last_response_path
         assert resolve_confined_response_path(store_dir, row_rp).read_text(encoding="utf-8") == "UNPARSED RAW OUTPUT FOR AUDIT"
+    finally:
+        c.close()
+
+
+def test_b22_artifact_failure_still_resets_connectivity_streak(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B22: Optional artifact write/DB-attach failures never block connectivity proof or streak reset."""
+    from consumer.consumer import run_consumer_once
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    mode_file = tmp_path / "b22_mode.txt"
+    codex_home = _setup_codex_home(tmp_path / "b22_codex_home")
+    fake_cli = _write_fake_codex(
+        tmp_path / "b22_codex",
+        f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+if mode == "ok":
+    text = (
+        "@@ITEM 0@@\\n"
+        "@@TLDR@@ ok\\n"
+        "@@MOTIVATION@@ ok\\n"
+        "@@METHOD@@ ok\\n"
+        "@@RESULT@@ ok\\n"
+        "@@CONCLUSION@@ ok\\n"
+        "@@RELEVANCE@@ 8\\n"
+        "@@TOPICS@@ cs.AI\\n"
+        "@@CORE_PROBLEM@@ ok\\n"
+        "@@APPROACH@@ ok\\n"
+        "@@PERFORMANCE@@ N/A\\n"
+        "@@ENGINEERING_VALUE@@ ok\\n"
+        "@@RELEVANCE_REASON@@ ok\\n"
+        "@@DECISION@@ INCLUDE\\n"
+    )
+    Path(out_path).write_text(text, encoding="utf-8")
+    print(json.dumps({{"type": "turn.completed"}}))
+elif mode == "bad_marker":
+    Path(out_path).write_text("UNPARSEABLE MARKERS", encoding="utf-8")
+    print(json.dumps({{"type": "turn.completed"}}))
+else:
+    print(json.dumps({{"type": "error", "message": "connection refused"}}))
+    sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    now_ms = 1_765_400_000_000
+    from consumer.config import load_consumer_config
+    prof_b22 = load_consumer_config(focus_path=isolated_env["focus_file"]).analysis_profile
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        for aid in ("2612.93101", "2612.93102"):
+            with write_tx(c):
+                c.execute(
+                    """INSERT INTO papers (
+                        arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                        first_seen_at, latest_version_first_seen_at, latest_version,
+                        categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                    ) VALUES (?, '2026-12-08', ?, ?, ?, ?, 1, '["cs.AI"]', 'cs.AI', ?, ?, ?, ?)""",
+                    (aid, now_ms, now_ms, now_ms, now_ms, f"https://arxiv.org/abs/{aid}", f"https://arxiv.org/pdf/{aid}", now_ms, now_ms),
+                )
+                c.execute(
+                    """INSERT INTO paper_versions (
+                        arxiv_id, version, title, summary, authors_json, content_hash,
+                        content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+                    ) VALUES (?, 1, 'T', 'S', '["A"]', ?, 'arxiv_api', ?, ?, ?)""",
+                    (aid, f"hash_{aid}_1", now_ms, now_ms, now_ms),
+                )
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO analysis_jobs (
+                       arxiv_id, version, analysis_profile, status, created_at
+                   ) VALUES
+                   ('2612.93101', 1, ?, 'PENDING', ?),
+                   ('2612.93102', 1, ?, 'RETRY_WAIT', ?)""",
+                (prof_b22, now_ms, prof_b22, now_ms + 1),
+            )
+            c.execute(
+                "UPDATE analysis_jobs SET next_retry_at = ? WHERE arxiv_id = '2612.93102'",
+                (now_ms + 9_999_999,),
+            )
+            c.execute(
+                """INSERT OR REPLACE INTO schema_meta (key, value)
+                   VALUES ('consumer_pre_send_streak', '3')"""
+            )
+    finally:
+        c.close()
+
+    # Replace llm_responses with a regular file AND make attach_attempt_response_path raise
+    resp_blocker = store_dir / "llm_responses"
+    resp_blocker.write_text("not a dir", encoding="utf-8")
+    import consumer.queue as cq
+    monkeypatch.setattr(cq, "attach_attempt_response_path", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("db attach err")))
+
+    # Case 1: valid response succeeds and resets streak despite artifact failure
+    mode_file.write_text("ok", encoding="utf-8")
+    rep1 = run_consumer_once(
+        db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"], now_ms_fn=lambda: now_ms
+    )
+    assert rep1.jobs_succeeded == 1
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT value FROM schema_meta WHERE key='consumer_pre_send_streak'").fetchone()[0] == "0"
+        with write_tx(c):
+            c.execute(
+                """INSERT OR REPLACE INTO schema_meta (key, value)
+                   VALUES ('consumer_pre_send_streak', '3')"""
+            )
+            c.execute(
+                "UPDATE analysis_jobs SET status='PENDING', next_retry_at=NULL WHERE arxiv_id='2612.93102'"
+            )
+    finally:
+        c.close()
+
+    # Case 2: MarkerParseError still proves connectivity and resets streak -> next network_pre_send is 60s, not 900s
+    mode_file.write_text("bad_marker", encoding="utf-8")
+    rep2 = run_consumer_once(
+        db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"], now_ms_fn=lambda: now_ms + 2000
+    )
+    assert rep2.jobs_retried == 1
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT value FROM schema_meta WHERE key='consumer_pre_send_streak'").fetchone()[0] == "0"
+        j2_row = c.execute(
+            "SELECT error_class, next_retry_at FROM analysis_jobs WHERE arxiv_id='2612.93102'"
+        ).fetchone()
+        assert j2_row["error_class"] == "json"
+        with write_tx(c):
+            c.execute(
+                "UPDATE analysis_jobs SET status='PENDING', next_retry_at=NULL WHERE arxiv_id='2612.93102'"
+            )
+    finally:
+        c.close()
+
+    mode_file.write_text("pre_send", encoding="utf-8")
+    rep3 = run_consumer_once(
+        db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"], now_ms_fn=lambda: now_ms + 50_000
+    )
+    assert rep3.status == "account_error_network_pre_send"
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j2_pre = c.execute("SELECT next_retry_at FROM analysis_jobs WHERE arxiv_id='2612.93102'").fetchone()[0]
+        assert j2_pre == now_ms + 50_000 + 60_000
+    finally:
+        c.close()
+
+
+def test_b28_transport_errors_beat_untyped_limit_fallback() -> None:
+    """B28: Pre-send and post-send transport failures classify ahead of untyped _LIMIT_REACHED_RE fallback."""
+    from ai.llm import _classify_json_events
+
+    pre = _classify_json_events(
+        json.dumps({"type": "error", "message": "Temporary limit reached during handshake; connection refused"}),
+        returncode=1,
+    )
+    assert pre.error_class == "network_pre_send"
+    assert pre.account_level is True
+    assert pre.connectivity_proved is False
+
+    post = _classify_json_events(
+        json.dumps({"type": "turn.started"})
+        + "\n"
+        + json.dumps({"type": "error", "message": "Temporary limit reached; stream disconnected"}),
+        returncode=1,
+    )
+    assert post.error_class == "network_post_send"
+    assert post.account_level is False
+    assert post.connectivity_proved is True
+
+
+def test_b29_symlinked_private_subdir_roots_refused(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+) -> None:
+    """B29: Refuse symlinked llm_responses/ and pre_launch_aborts/ roots BEFORE any chmod/write/unlink."""
+    from ai.llm import persist_raw_llm_response
+    from consumer.queue import ClaimedJob, record_pre_launch_abort_proof, replay_pre_launch_aborts
+    from storage.locks import list_confined_files, unlink_confined_file
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+
+    outside_resp = tmp_path / "outside_resp"
+    outside_aborts = tmp_path / "outside_aborts"
+    outside_resp.mkdir()
+    outside_aborts.mkdir()
+    outside_resp.chmod(0o755)
+    outside_aborts.chmod(0o755)
+    (outside_resp / "keep.txt").write_text("keep", encoding="utf-8")
+    (outside_aborts / "keep.json").write_text("{}", encoding="utf-8")
+
+    (store_dir / "llm_responses").symlink_to(outside_resp)
+    (store_dir / "pre_launch_aborts").symlink_to(outside_aborts)
+
+    with pytest.raises(ValueError, match="symlink"):
+        persist_raw_llm_response(store_dir, key_prefix="sym", raw_text="secret")
+    assert (outside_resp.stat().st_mode & 0o777) == 0o755
+    assert [p.name for p in outside_resp.iterdir()] == ["keep.txt"]
+
+    cj = ClaimedJob(
+        job_id=99, arxiv_id="2612.99999", version=1, analysis_profile="p",
+        attempt_count=1, max_attempts=3, lease_token=1, lease_until=999_999,
+        worker_id="w", run_id="r", created_at=100,
+    )
+    with pytest.raises(ValueError, match="symlink"):
+        record_pre_launch_abort_proof(
+            store_dir, batch_id="b_sym", attempt_ids=[1], jobs=[cj], attempt_map={99: 1}, now_ms=1000
+        )
+    with pytest.raises(ValueError, match="symlink"):
+        list_confined_files(store_dir, "pre_launch_aborts", suffix=".json")
+    with pytest.raises(ValueError, match="symlink"):
+        unlink_confined_file(store_dir, "pre_launch_aborts", "keep.json")
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with pytest.raises(ValueError, match="symlink"):
+            replay_pre_launch_aborts(c, now_ms=2000, store_dir=store_dir)
+    finally:
+        c.close()
+
+    assert (outside_aborts.stat().st_mode & 0o777) == 0o755
+    assert [p.name for p in outside_aborts.iterdir()] == ["keep.json"]
+
+
+def test_task13_session_single_run_attempt_ids_and_lock_guards(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Task 13: Session requires committed open attempt_ids, 1 run() per acquisition, lock-ordered recovery, and Review terminal safety."""
+    from ai.llm import codex_session, load_codex_config
+    import ai.llm as lmod
+    from consumer.queue import (
+        prepare_consumer_startup,
+        record_review_attempt,
+        recover_pending_account_outcomes,
+        recover_pending_account_outcomes_in_tx,
+    )
+    from storage.locks import LockOrderError, file_lock, is_lock_held
+
+    assert not hasattr(lmod, "generate")
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    codex_home = _setup_codex_home(tmp_path / "t13_g_home")
+    spawn_log = tmp_path / "t13_g_spawns.txt"
+    fake_cli = _write_fake_codex(
+        tmp_path / "t13_g_codex",
+        f"""
+import json, sys
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+Path(out_path).write_text("OK_RUN", encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    cfg = load_codex_config()
+
+    from consumer.config import load_consumer_config
+    prof_t13 = load_consumer_config(focus_path=isolated_env["focus_file"]).analysis_profile
+    now_ms = 1_765_500_000_000
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        # 1. expired_only=False without codex-account.lock raises LockOrderError
+        with pytest.raises(LockOrderError):
+            recover_pending_account_outcomes(c, now_ms=now_ms, expired_only=False)
+        with write_tx(c):
+            with pytest.raises(LockOrderError):
+                recover_pending_account_outcomes_in_tx(c, now_ms=now_ms, expired_only=False)
+
+        # 2. prepare_consumer_startup degrades to expired_only=True if codex-account.lock is held externally,
+        #    recovering stale Review attempts while sparing active review_inflight attempts
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at)
+                   VALUES ('u', '2612.99002', 'normal', 'en', 'req_active_lock', ?, ?)""",
+                (now_ms, now_ms + 120_000),
+            )
+            c.execute(
+                """INSERT INTO llm_attempts (
+                       batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                       run_id, worker_id, lease_token, started_at, outcome, error_class, retry_at, outcome_at
+                   ) VALUES
+                   ('b_act', 'api_review', NULL, '2612.99002', 1, 'rev', 'req_active_lock', 'req_active_lock', NULL, ?, 'rate_limited', 'rate_limited', ?, ?),
+                   ('b_exp', 'api_review', NULL, '2612.99002', 1, 'rev', 'req_old_lock', 'req_old_lock', NULL, ?, 'rate_limited', 'rate_limited', ?, ?)""",
+                (now_ms, now_ms + 900_000, now_ms, now_ms - 5000, now_ms + 60_000, now_ms - 5000),
+            )
+
+        import threading
+
+        holder_ready = threading.Event()
+        holder_release = threading.Event()
+
+        def _hold_account_lock() -> None:
+            with file_lock("codex-account", store_dir=store_dir):
+                holder_ready.set()
+                holder_release.wait(timeout=10.0)
+
+        holder_t = threading.Thread(target=_hold_account_lock, daemon=True)
+        holder_t.start()
+        assert holder_ready.wait(timeout=5.0)
+        try:
+            st = prepare_consumer_startup(c, current_profile=prof_t13, now_ms=now_ms + 50, store_dir=store_dir)
+            assert st.recovered_outcomes == 1
+        finally:
+            holder_release.set()
+            holder_t.join(timeout=5.0)
+        assert c.execute("SELECT consumed_at IS NOT NULL FROM llm_attempts WHERE batch_id='b_exp'").fetchone()[0] == 1
+        assert c.execute("SELECT consumed_at IS NULL FROM llm_attempts WHERE batch_id='b_act'").fetchone()[0] == 1
+
+        # 3. Single run() per acquisition + non-empty open attempt_ids enforcement + lock release on body error
+        with write_tx(c):
+            c.execute("UPDATE llm_attempts SET consumed_at=? WHERE batch_id='b_act'", (now_ms + 60,))
+            c.execute("UPDATE consumer_state SET quota_resume_at=NULL, rate_limit_until=NULL, next_run_at=NULL WHERE id=1")
+        a1 = record_review_attempt(c, batch_id="b_s1", arxiv_id="2612.99002", version=1, request_id="r_s1", now_ms=now_ms + 100)
+        a_done = record_review_attempt(c, batch_id="b_done", arxiv_id="2612.99002", version=1, request_id="r_done", now_ms=now_ms + 101)
+        with write_tx(c):
+            c.execute("UPDATE llm_attempts SET outcome='done', consumed_at=? WHERE attempt_id=?", (now_ms + 102, a_done))
+
+        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 1000) as sess:
+            with pytest.raises(ValueError, match="non-empty"):
+                sess.run("p", config=cfg, attempt_ids=[])
+            with pytest.raises(RuntimeError, match="open llm_attempts"):
+                sess.run("p", config=cfg, attempt_ids=[a_done])
+            assert not spawn_log.exists()
+            assert sess.run("p", config=cfg, attempt_ids=[a1]) == "OK_RUN"
+            with pytest.raises(RuntimeError, match="at most one"):
+                sess.run("p2", config=cfg, attempt_ids=[a1])
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
+        assert not is_lock_held("codex-account")
+
+        # Terminal Review row outcome is preserved even if attachment/finalizer runs later
+        assert c.execute("SELECT outcome FROM llm_attempts WHERE attempt_id=?", (a_done,)).fetchone()[0] == "done"
+
+        # Exception inside with body still releases codex-account.lock
+        with pytest.raises(RuntimeError, match="body boom"):
+            with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 2000):
+                raise RuntimeError("body boom")
+        assert not is_lock_held("codex-account")
     finally:
         c.close()

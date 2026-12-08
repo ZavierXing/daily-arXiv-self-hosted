@@ -1992,6 +1992,7 @@ def test_b27_apply_once_and_review_expired_only_exclusion(
 ) -> None:
     """B27: Apply account state at most once across expired_only recovery + live finalizer and exclude live api_review."""
     from consumer.queue import finalize_account_error, persist_attempt_outcome
+    from storage.locks import file_lock
 
     db_path = isolated_env["db_path"]
     store_dir = isolated_env["store_dir"]
@@ -2070,7 +2071,8 @@ def test_b27_apply_once_and_review_expired_only_exclusion(
         assert c.execute("SELECT external_schedule_seq FROM consumer_state WHERE id=1").fetchone()[0] == 5
         assert c.execute("SELECT value FROM schema_meta WHERE key='consumer_pre_send_streak'").fetchone()[0] == "1"
 
-        assert recover_pending_account_outcomes(c, now_ms=now_ms + 5, expired_only=False) == 1
+        with file_lock("codex-account", store_dir=store_dir):
+            assert recover_pending_account_outcomes(c, now_ms=now_ms + 5, expired_only=False) == 1
         assert c.execute("SELECT external_schedule_seq FROM consumer_state WHERE id=1").fetchone()[0] == 5
         assert c.execute("SELECT value FROM schema_meta WHERE key='consumer_pre_send_streak'").fetchone()[0] == "1"
         assert c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.89004'").fetchone()[:] == ("RETRY_WAIT", 0)
@@ -2126,7 +2128,8 @@ def test_b27_apply_once_and_review_expired_only_exclusion(
             schedule_source="api_review",
         )
         # Note: external_schedule_seq is now 2, rate_limit_until == next_run_at == t_base + 86_400_000
-        assert recover_pending_account_outcomes(c, now_ms=t_base + 2000, expired_only=False) == 1
+        with file_lock("codex-account", store_dir=store_dir):
+            assert recover_pending_account_outcomes(c, now_ms=t_base + 2000, expired_only=False) == 1
         st_b27 = c.execute(
             "SELECT rate_limit_until, next_run_at, external_schedule_seq FROM consumer_state WHERE id=1"
         ).fetchone()
@@ -2163,7 +2166,236 @@ def test_b27_apply_once_and_review_expired_only_exclusion(
         assert recover_pending_account_outcomes(c, now_ms=t_pair + 30, expired_only=True) == 1
         assert c.execute("SELECT rate_limit_until FROM consumer_state WHERE id=1").fetchone()[0] == t_pair + 900_000
         # Later when rev_second recovers, newer call_seq/outcome wins -> 86_400_000!
-        assert recover_pending_account_outcomes(c, now_ms=t_pair + 40, expired_only=False) == 1
+        with file_lock("codex-account", store_dir=store_dir):
+            assert recover_pending_account_outcomes(c, now_ms=t_pair + 40, expired_only=False) == 1
         assert c.execute("SELECT rate_limit_until FROM consumer_state WHERE id=1").fetchone()[0] == t_pair + 86_400_000
+    finally:
+        c.close()
+
+
+def test_b26_commit_phase_abort_proof_replay_at_max_attempts(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B26: COMMIT failure during abort preserves proof, refunds claim at max_attempts on fresh replay, and unlinks post-commit."""
+    from contextlib import contextmanager
+    import consumer.queue as cq
+    from consumer.queue import abort_unlaunched_attempts_and_release_jobs
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    now_ms = int(time.time() * 1000)
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        _seed_paper(c, "2612.88101", latest_version=1, now_ms=now_ms)
+        _seed_paper(c, "2612.88102", latest_version=1, now_ms=now_ms)
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO analysis_jobs (
+                       arxiv_id, version, analysis_profile, status, attempt_count, max_attempts,
+                       worker_id, lease_token, lease_until, created_at
+                   ) VALUES
+                   ('2612.88101', 1, ?, 'PROCESSING', 3, 3, 'w_b26', 1, ?, ?),
+                   ('2612.88102', 1, ?, 'PROCESSING', 3, 3, 'w_crash', 1, ?, ?)""",
+                (
+                    cfg.analysis_profile, now_ms - 50, now_ms,
+                    cfg.analysis_profile, now_ms - 50, now_ms + 1,
+                ),
+            )
+            j1_id = int(c.execute("SELECT job_id FROM analysis_jobs WHERE arxiv_id='2612.88101'").fetchone()[0])
+            j2_id = int(c.execute("SELECT job_id FROM analysis_jobs WHERE arxiv_id='2612.88102'").fetchone()[0])
+
+        cj1 = ClaimedJob(
+            job_id=j1_id, arxiv_id="2612.88101", version=1,
+            analysis_profile=cfg.analysis_profile, attempt_count=3, max_attempts=3,
+            lease_token=1, lease_until=now_ms - 50, worker_id="w_b26", run_id="r_b26", created_at=now_ms,
+        )
+        amap1 = record_consumer_attempts(c, jobs=[cj1], batch_id="b26_commit_fail", now_ms=now_ms - 500)
+        # Seed unexplained crash attempt for 2612.88102 (no abort proof written)
+        cj2 = ClaimedJob(
+            job_id=j2_id, arxiv_id="2612.88102", version=1,
+            analysis_profile=cfg.analysis_profile, attempt_count=3, max_attempts=3,
+            lease_token=1, lease_until=now_ms - 50, worker_id="w_crash", run_id="r_crash", created_at=now_ms + 1,
+        )
+        record_consumer_attempts(c, jobs=[cj2], batch_id="b26_crash_noproof", now_ms=now_ms - 500)
+
+        orig_write_tx = cq.write_tx
+        armed = {"fail_once": True}
+
+        @contextmanager
+        def _failing_commit_tx(conn_arg: sqlite3.Connection, **kw):
+            with orig_write_tx(conn_arg, **kw):
+                yield
+                if armed["fail_once"]:
+                    armed["fail_once"] = False
+                    raise sqlite3.OperationalError("injected COMMIT failure")
+
+        monkeypatch.setattr(cq, "write_tx", _failing_commit_tx)
+        with pytest.raises(sqlite3.OperationalError, match="injected COMMIT failure"):
+            abort_unlaunched_attempts_and_release_jobs(
+                c,
+                attempt_ids=[amap1[j1_id]],
+                jobs=[cj1],
+                error_class="heartbeat_lost",
+                reason="commit phase failure",
+                now_ms=now_ms,
+                store_dir=store_dir,
+                batch_id="b26_commit_fail",
+                attempt_map=amap1,
+            )
+        monkeypatch.undo()
+
+        # Rolled-back DB retains PROCESSING at max_attempts=3 AND proof file stays intact on disk
+        proofs = list((store_dir / "pre_launch_aborts").glob("*.json"))
+        assert len(proofs) == 1
+        j1_mid = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE job_id=?", (j1_id,)).fetchone()
+        assert (j1_mid["status"], j1_mid["attempt_count"]) == ("PROCESSING", 3)
+        att1_mid = c.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE batch_id='b26_commit_fail'").fetchone()
+        assert (att1_mid["outcome"], att1_mid["consumed_at"]) == (None, None)
+    finally:
+        c.close()
+
+    # Fresh connection replays durable proof ONCE -> refunds 3 -> 2 PENDING instead of dead-lettering,
+    # unlinks proof post-commit, while unexplained crash without proof at max_attempts=3 dead-letters to FAILED.
+    c2 = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        st = prepare_consumer_startup(
+            c2,
+            current_profile=cfg.analysis_profile,
+            now_ms=now_ms + 5000,
+            store_dir=store_dir,
+        )
+        assert st.recovered_leases >= 2
+        j1_post = c2.execute("SELECT status, attempt_count, error_class FROM analysis_jobs WHERE job_id=?", (j1_id,)).fetchone()
+        j2_post = c2.execute("SELECT status, attempt_count FROM analysis_jobs WHERE job_id=?", (j2_id,)).fetchone()
+        assert (j1_post["status"], j1_post["attempt_count"], j1_post["error_class"]) == ("PENDING", 2, "heartbeat_lost")
+        assert (j2_post["status"], j2_post["attempt_count"]) == ("FAILED", 3)
+        att1_post = c2.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE batch_id='b26_commit_fail'").fetchone()
+        assert att1_post["outcome"] == "aborted_before_launch"
+        assert att1_post["consumed_at"] is not None
+        assert list((store_dir / "pre_launch_aborts").glob("*.json")) == []
+    finally:
+        c2.close()
+
+
+def test_b27_suspected_quota_call_order_and_review_seq(
+    isolated_env: dict[str, Path],
+) -> None:
+    """B27: Never rewrite suspected_quota -> rate_limited on replay; allocate Review call_seq pre-call and order state."""
+    from consumer.queue import (
+        persist_attempt_outcome,
+        record_and_finalize_account_error,
+        record_review_attempt,
+    )
+    from storage.locks import file_lock
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    now_ms = int(time.time() * 1000)
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        for idx in (1, 2, 3):
+            _seed_paper(c, f"2612.8910{idx}", latest_version=1, now_ms=now_ms)
+            with write_tx(c):
+                c.execute(
+                    """INSERT INTO analysis_jobs (
+                           arxiv_id, version, analysis_profile, status, attempt_count,
+                           worker_id, lease_token, lease_until, created_at
+                       ) VALUES (?, 1, ?, 'PROCESSING', 1, ?, 1, ?, ?)""",
+                    (
+                        f"2612.8910{idx}",
+                        cfg.analysis_profile,
+                        f"w_sq_{idx}",
+                        now_ms + (60_000 if idx == 3 else -50),
+                        now_ms + idx,
+                    ),
+                )
+
+        def _cj(idx: int, lease_u: int) -> ClaimedJob:
+            jid = int(c.execute("SELECT job_id FROM analysis_jobs WHERE arxiv_id=?", (f"2612.8910{idx}",)).fetchone()[0])
+            return ClaimedJob(
+                job_id=jid, arxiv_id=f"2612.8910{idx}", version=1,
+                analysis_profile=cfg.analysis_profile, attempt_count=1, max_attempts=3,
+                lease_token=1, lease_until=lease_u, worker_id=f"w_sq_{idx}", run_id=f"r_{idx}", created_at=now_ms + idx,
+            )
+
+        # Order A: allocate seq1 (older Consumer suspected_quota with uncalled live sibling j3) then seq2 (newer Review call)
+        j1 = _cj(1, now_ms - 50)
+        j3 = _cj(3, now_ms + 60_000)
+        amap_old = record_consumer_attempts(c, jobs=[j1], batch_id="b_sq_old", now_ms=now_ms - 100)
+        rev_new_aid = record_review_attempt(
+            c, batch_id="rev_sq_new", arxiv_id="2612.89101", version=1, request_id="req_sq_new", now_ms=now_ms - 50
+        )
+        old_seq, new_seq = (
+            int(c.execute("SELECT value FROM schema_meta WHERE key='batch_call_seq:b_sq_old'").fetchone()[0]),
+            int(c.execute("SELECT value FROM schema_meta WHERE key='batch_call_seq:rev_sq_new'").fetchone()[0]),
+        )
+        assert new_seq > old_seq
+
+        # Persist suspected_quota on older batch (with partial sibling j3 live) BEFORE finalization
+        sib_ids: list[int] = []
+        persist_attempt_outcome(
+            c, [amap_old[j1.job_id]], error_class="suspected_quota", retry_at=now_ms + 60_000, now_ms=now_ms,
+            uncalled_siblings=[j3], sibling_ids_out=sib_ids, connectivity_proved=False,
+        )
+        # Newer Review call completes first and imposes 24h rate_limited!
+        record_and_finalize_account_error(
+            c,
+            error_class="rate_limited",
+            last_error="newer 24h",
+            attempt_ids=[rev_new_aid],
+            batch_id="rev_sq_new",
+            retry_after_raw=str(now_ms + 86_400_000 if False else 86400),
+            connectivity_proved=True,
+            now_ms=now_ms + 100,
+            schedule_source="api_review",
+        )
+        # Older batch j1 recovers via expired_only=True (partially expired batch), then j3 under codex-account.lock
+        assert recover_pending_account_outcomes(c, now_ms=now_ms + 200, expired_only=True) == 1
+        with file_lock("codex-account", store_dir=store_dir):
+            assert recover_pending_account_outcomes(c, now_ms=now_ms + 300, expired_only=False) == 1
+
+        # Persisted suspected_quota row must remain suspected_quota + +60s (never rewritten to rate_limited)
+        for aid in [amap_old[j1.job_id]] + sib_ids:
+            arow = c.execute(
+                "SELECT outcome, error_class, retry_at FROM llm_attempts WHERE attempt_id=?", (aid,)
+            ).fetchone()
+            assert (arow["outcome"], arow["error_class"], arow["retry_at"]) == (
+                "suspected_quota", "suspected_quota", now_ms + 60_000
+            )
+        # Newer rate_limit_until (+86,400s) stayed intact!
+        st_a = c.execute("SELECT rate_limit_until, quota_resume_at, next_run_at FROM consumer_state WHERE id=1").fetchone()
+        assert st_a["rate_limit_until"] == now_ms + 100 + 86_400_000
+        assert st_a["next_run_at"] == now_ms + 100 + 86_400_000
+
+        # Order B: older Review suspected_quota recovers first, newer Review rate_limited recovers second
+        t1 = now_ms + 500_000
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET quota_resume_at=NULL, rate_limit_until=NULL, next_run_at=NULL, updated_at=? WHERE id=1", (t1,))
+            c.execute("DELETE FROM schema_meta WHERE key = 'consumer_suspected_quota_probe'")
+            c.execute(
+                """INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at)
+                   VALUES ('u_b', '2612.89102', 'normal', 'en', 'req_b_new', ?, ?)""",
+                (t1, t1 + 120_000),
+            )
+        r_old = record_review_attempt(c, batch_id="b_rev_sq_old", arxiv_id="2612.89102", version=1, request_id="req_b_old", now_ms=t1)
+        r_new = record_review_attempt(c, batch_id="b_rev_sq_new", arxiv_id="2612.89102", version=1, request_id="req_b_new", now_ms=t1 + 10)
+        persist_attempt_outcome(c, [r_old], error_class="suspected_quota", retry_at=t1 + 60_000, now_ms=t1 + 20)
+        persist_attempt_outcome(c, [r_new], error_class="rate_limited", retry_at=t1 + 1_800_000, now_ms=t1 + 30)
+
+        assert recover_pending_account_outcomes(c, now_ms=t1 + 40, expired_only=True) == 1
+        assert c.execute("SELECT quota_resume_at FROM consumer_state WHERE id=1").fetchone()[0] == t1 + 60_000
+        with file_lock("codex-account", store_dir=store_dir):
+            assert recover_pending_account_outcomes(c, now_ms=t1 + 50, expired_only=False) == 1
+        st_b = c.execute("SELECT quota_resume_at, rate_limit_until, next_run_at FROM consumer_state WHERE id=1").fetchone()
+        assert st_b["rate_limit_until"] == t1 + 1_800_000
+        r_old_row = c.execute("SELECT outcome, error_class, retry_at FROM llm_attempts WHERE attempt_id=?", (r_old,)).fetchone()
+        assert (r_old_row["outcome"], r_old_row["error_class"], r_old_row["retry_at"]) == ("suspected_quota", "suspected_quota", t1 + 60_000)
     finally:
         c.close()

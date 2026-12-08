@@ -1,0 +1,508 @@
+"""Tests for unified Consumer scheduler, external_schedule_seq, and max_runtime_seconds."""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Sequence
+
+import pytest
+
+from ai.llm import CodexError
+from consumer.config import ConsumerConfigError, load_consumer_config
+from consumer.consumer import ClaimedJob, JobSuccessOutput, run_consumer_once
+from consumer.queue import record_and_finalize_account_error, record_review_attempt
+from consumer.scheduler import main as scheduler_main
+from consumer.scheduler import reconcile_consumer_schedule
+from storage.db import conn, write_tx
+from storage.migrate import initialize_database
+
+
+def _seed_pending_papers(db_path: Path, store_dir: Path, profile: str, arxiv_ids: Sequence[str], now_ms: int) -> None:
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            for idx, aid in enumerate(arxiv_ids):
+                ts = now_ms + idx
+                c.execute(
+                    """INSERT INTO papers (
+                        arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                        first_seen_at, latest_version_first_seen_at, latest_version,
+                        categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                    ) VALUES (?, '2026-12-08', ?, ?, ?, ?, 1, '["cs.AI"]', 'cs.AI', ?, ?, ?, ?)""",
+                    (aid, ts, ts, ts, ts, f"https://arxiv.org/abs/{aid}", f"https://arxiv.org/pdf/{aid}", ts, ts),
+                )
+                c.execute(
+                    """INSERT INTO paper_versions (
+                        arxiv_id, version, title, summary, authors_json, content_hash,
+                        content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+                    ) VALUES (?, 1, ?, ?, '["A"]', ?, 'arxiv_api', ?, ?, ?)""",
+                    (aid, f"Title {aid}", f"Abstract {aid}", f"hash_{aid}_1", ts, ts, ts),
+                )
+                c.execute(
+                    "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) "
+                    "VALUES (?, 1, ?, 'PENDING', ?)",
+                    (aid, profile, ts),
+                )
+    finally:
+        c.close()
+
+
+def test_ac6_external_schedule_seq_interleave_across_lock_reacquire(
+    isolated_env: dict[str, Path],
+) -> None:
+    """Consumer captures baseline_ext_seq once at start, survives mid-run self-writes & lock re-acquires, preserves API 60s schedule."""
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    profile = cfg.analysis_profile
+    t0 = 1_765_600_000_000
+    _seed_pending_papers(db_path, store_dir, profile, ["2612.60001", "2612.60002"], t0)
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO consumer_state (id, external_schedule_seq, updated_at) VALUES (1, 5, ?) "
+                "ON CONFLICT(id) DO UPDATE SET external_schedule_seq = 5, updated_at = ?",
+                (t0, t0),
+            )
+    finally:
+        c.close()
+
+    cfg_batch1 = type(cfg)(
+        **{**cfg.__dict__, "llm_batch_size": 1}
+    )
+
+    batches_seen: list[str] = []
+
+    def _interleaved_runner(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
+        aid = jobs[0].arxiv_id
+        batches_seen.append(aid)
+        if len(batches_seen) == 1:
+            # Step 2: API Review writes a 60s service_unavailable schedule (seq 5 -> 6)
+            c_api = conn(db_path=db_path, store_dir=store_dir)
+            try:
+                rev_aid = record_review_attempt(
+                    c_api,
+                    batch_id="rev_api_su",
+                    arxiv_id="2612.60001",
+                    version=1,
+                    request_id="req_api_su",
+                    now_ms=t0 + 500,
+                )
+                record_and_finalize_account_error(
+                    c_api,
+                    error_class="service_unavailable",
+                    last_error="api 503",
+                    attempt_ids=[rev_aid],
+                    batch_id="rev_api_su",
+                    now_ms=t0 + 1000,
+                    schedule_source="api_review",
+                )
+                # Step 3: normal Consumer self-write without touching external_schedule_seq
+                with write_tx(c_api):
+                    c_api.execute(
+                        "UPDATE consumer_state SET updated_at = ? WHERE id = 1",
+                        (t0 + 1500,),
+                    )
+            finally:
+                c_api.close()
+        return [
+            JobSuccessOutput(
+                job_id=j.job_id,
+                input_hash=f"ih_{j.arxiv_id}",
+                prompt_version=cfg.prompt_version,
+                decision="INCLUDE",
+                relevance=8,
+                payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+            )
+            for j in jobs
+        ]
+
+    rep = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg_batch1,
+        runner=_interleaved_runner,
+        now_ms_fn=lambda: t0 + 2000,
+    )
+    assert rep.status == "completed"
+    assert batches_seen == ["2612.60001", "2612.60002"]
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        st = c.execute(
+            "SELECT next_run_at, external_schedule_seq FROM consumer_state WHERE id = 1"
+        ).fetchone()
+        assert st["external_schedule_seq"] == 6
+        assert st["next_run_at"] == t0 + 1000 + 60_000
+    finally:
+        c.close()
+
+    # Reconcile programs systemd-run timer within +-2s matching preserved 60s schedule
+    cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        cmds.append(list(cmd))
+        if cmd[:3] == ["systemctl", "--user", "show"] and "ActiveState" in cmd and "NextElapseUSecMonotonic" not in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "inactive\n", "")
+        if cmd[:3] == ["systemctl", "--user", "show"] and "NextElapseUSecMonotonic" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "inactive\n\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    res = reconcile_consumer_schedule(
+        db_path=db_path,
+        store_dir=store_dir,
+        now_ms_fn=lambda: t0 + 2000,
+        mono_ns_fn=lambda: 1_000_000_000_000,
+        run_cmd=_fake_run,
+    )
+    assert res.ok and res.action == "scheduled_timer"
+    assert res.delta_ms == 59_000
+    assert any(c_args[0] == "systemd-run" and "--on-active=59000ms" in c_args for c_args in cmds)
+
+
+def test_ac6_empty_queue_with_and_without_cooldown(
+    isolated_env: dict[str, Path],
+) -> None:
+    """Empty queue without cooldown advances to now + QUOTA_COOLDOWN; active cooldown preserves MAX."""
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    now_ms = 1_765_610_000_000
+
+    # 1. Empty queue, no cooldown -> advances to now + 18_600_000 (5h10m default QUOTA_COOLDOWN)
+    rep_idle = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg,
+        runner=lambda _js, _hb: [],
+        now_ms_fn=lambda: now_ms,
+    )
+    assert rep_idle.status == "idle"
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        st1 = c.execute("SELECT next_run_at FROM consumer_state WHERE id = 1").fetchone()[0]
+        assert st1 == now_ms + 18_600_000
+
+        # 2. Empty queue WITH active cooldown > 5h10m -> preserves active cooldown
+        long_cd = now_ms + 25_000_000
+        with write_tx(c):
+            c.execute(
+                "UPDATE consumer_state SET quota_resume_at = ?, next_run_at = ? WHERE id = 1",
+                (long_cd, long_cd),
+            )
+    finally:
+        c.close()
+
+    rep_cd = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg,
+        runner=lambda _js, _hb: [],
+        now_ms_fn=lambda: now_ms + 1000,
+    )
+    assert rep_cd.status == "paused_quota"
+    assert rep_cd.cooldown_resume_at == long_cd
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        st2 = c.execute("SELECT next_run_at FROM consumer_state WHERE id = 1").fetchone()[0]
+        assert st2 == long_cd
+    finally:
+        c.close()
+
+
+def test_ac6_reconcile_states_tolerance_noblock_and_failure(
+    isolated_env: dict[str, Path],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify activating/reloading skip, +-2s NextElapseUSecMonotonic tolerance, --no-block delta=0, and systemd-run failure handling."""
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    now_ms = 1_765_620_000_000
+    mono_ns = 500_000_000_000  # 500_000_000 us
+
+    # 1. next_run_at IS NULL -> noop_none
+    res0 = reconcile_consumer_schedule(db_path=db_path, store_dir=store_dir, run_cmd=lambda *a, **k: pytest.fail("no cmd"))
+    assert res0.ok and res0.action == "noop_none"
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO consumer_state (id, next_run_at, updated_at) VALUES (1, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET next_run_at = ?, updated_at = ?",
+                (now_ms + 120_000, now_ms, now_ms + 120_000, now_ms),
+            )
+    finally:
+        c.close()
+
+    # 2. ActiveState in (active, activating, reloading) skips systemd-run
+    for state in ("active", "activating", "reloading"):
+        cmds: list[list[str]] = []
+
+        def _state_cmd(cmd: list[str], s=state, **_kw: Any) -> subprocess.CompletedProcess[str]:
+            cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, f"{s}\n", "")
+
+        res_act = reconcile_consumer_schedule(
+            db_path=db_path, store_dir=store_dir, now_ms_fn=lambda: now_ms, run_cmd=_state_cmd
+        )
+        assert res_act.ok and res_act.action == "noop_consumer_active"
+        assert len(cmds) == 1
+
+    # 3. Within +-2s NextElapseUSecMonotonic tolerance skips systemd-run; >2s replaces timer
+    target_us = (mono_ns // 1000) + 120_000 * 1000
+    within_cmds: list[list[str]] = []
+
+    def _within_tol(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        within_cmds.append(list(cmd))
+        if "NextElapseUSecMonotonic" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, f"active\n{target_us + 1_500_000}\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "inactive\n", "")
+
+    res_tol = reconcile_consumer_schedule(
+        db_path=db_path, store_dir=store_dir, now_ms_fn=lambda: now_ms, mono_ns_fn=lambda: mono_ns, run_cmd=_within_tol
+    )
+    assert res_tol.ok and res_tol.action == "noop_within_tolerance"
+    assert not any(c_args[0] == "systemd-run" for c_args in within_cmds)
+
+    rep_cmds: list[list[str]] = []
+
+    def _outside_tol(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        rep_cmds.append(list(cmd))
+        if "NextElapseUSecMonotonic" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, f"active\n{target_us + 5_000_000}\n", "")
+        if cmd[:3] == ["systemctl", "--user", "show"]:
+            return subprocess.CompletedProcess(cmd, 0, "inactive\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    res_rep = reconcile_consumer_schedule(
+        db_path=db_path, store_dir=store_dir, now_ms_fn=lambda: now_ms, mono_ns_fn=lambda: mono_ns, run_cmd=_outside_tol
+    )
+    assert res_rep.ok and res_rep.action == "scheduled_timer"
+    assert ["systemctl", "--user", "stop", "arxiv-consumer-resume.timer"] in rep_cmds
+    assert ["systemctl", "--user", "reset-failed", "arxiv-consumer-resume.service"] in rep_cmds
+    sd_run = next(c_args for c_args in rep_cmds if c_args[0] == "systemd-run")
+    assert "--timer-property=AccuracySec=1s" in sd_run
+    assert "--no-block" in sd_run
+
+    # 4. Failure on systemd-run logs warning and leaves consumer_state.next_run_at untouched
+    def _fail_sd_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[0] == "systemd-run":
+            return subprocess.CompletedProcess(cmd, 1, "", "systemd-run failed")
+        if "NextElapseUSecMonotonic" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "inactive\n\n", "")
+        if cmd[:3] == ["systemctl", "--user", "show"]:
+            return subprocess.CompletedProcess(cmd, 0, "inactive\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with caplog.at_level(logging.WARNING):
+        res_err = reconcile_consumer_schedule(
+            db_path=db_path, store_dir=store_dir, now_ms_fn=lambda: now_ms, mono_ns_fn=lambda: mono_ns, run_cmd=_fail_sd_run
+        )
+    assert not res_err.ok and res_err.action == "error"
+    assert any("resume_schedule_failed" in rec.message for rec in caplog.records)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT next_run_at FROM consumer_state WHERE id = 1").fetchone()[0] == now_ms + 120_000
+        # 5. delta == 0 executes systemctl start --no-block arxiv-consumer.service
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET next_run_at = ? WHERE id = 1", (now_ms - 100,))
+    finally:
+        c.close()
+
+    due_cmds: list[list[str]] = []
+
+    def _due_cmd(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        due_cmds.append(list(cmd))
+        if cmd[:3] == ["systemctl", "--user", "show"]:
+            return subprocess.CompletedProcess(cmd, 0, "inactive\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    res_due = reconcile_consumer_schedule(
+        db_path=db_path, store_dir=store_dir, now_ms_fn=lambda: now_ms, run_cmd=_due_cmd
+    )
+    assert res_due.ok and res_due.action == "started_now" and res_due.delta_ms == 0
+    assert ["systemctl", "--user", "start", "--no-block", "arxiv-consumer.service"] in due_cmds
+
+    # CLI entrypoint smoke check (reconcile returns 0 on noop_none)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET next_run_at = NULL WHERE id = 1")
+    finally:
+        c.close()
+    assert scheduler_main(["reconcile", "--db-path", str(db_path), "--store-dir", str(store_dir)]) == 0
+
+
+def test_ac6_ten_concurrent_reconcile_runs(isolated_env: dict[str, Path]) -> None:
+    """10 concurrent reconcile runs serialize cleanly under consumer-scheduler.lock."""
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    now_ms = 1_765_630_000_000
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO consumer_state (id, next_run_at, updated_at) VALUES (1, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET next_run_at = ?, updated_at = ?",
+                (now_ms + 300_000, now_ms, now_ms + 300_000, now_ms),
+            )
+    finally:
+        c.close()
+
+    barrier = threading.Barrier(10)
+    mu = threading.Lock()
+    active = {"n": 0, "max": 0, "programmed": 0}
+
+    def _serialized_cmd(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        with mu:
+            active["n"] += 1
+            active["max"] = max(active["max"], active["n"])
+        try:
+            time.sleep(0.01)
+            if "NextElapseUSecMonotonic" in cmd:
+                if active["programmed"] > 0:
+                    return subprocess.CompletedProcess(cmd, 0, f"active\n{800_000_000_000 + 300_000 * 1000}\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "inactive\n\n", "")
+            if cmd[:3] == ["systemctl", "--user", "show"]:
+                return subprocess.CompletedProcess(cmd, 0, "inactive\n", "")
+            if cmd[0] == "systemd-run":
+                with mu:
+                    active["programmed"] += 1
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        finally:
+            with mu:
+                active["n"] -= 1
+
+    def _worker(_idx: int):
+        barrier.wait(timeout=10.0)
+        return reconcile_consumer_schedule(
+            db_path=db_path,
+            store_dir=store_dir,
+            now_ms_fn=lambda: now_ms,
+            mono_ns_fn=lambda: 800_000_000_000_000,
+            run_cmd=_serialized_cmd,
+        )
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        results = list(pool.map(_worker, range(10)))
+
+    assert all(r.ok for r in results)
+    assert active["max"] == 1
+    assert active["programmed"] == 1
+
+
+def test_ac6_max_runtime_seconds_outer_and_split_boundaries(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Validate CONSUMER_MAX_RUNTIME_SECONDS config and outer + split-subbatch stopping without charging siblings."""
+    for bad in ("0", "-5", "abc"):
+        monkeypatch.setenv("CONSUMER_MAX_RUNTIME_SECONDS", bad)
+        with pytest.raises(ConsumerConfigError):
+            load_consumer_config(focus_path=isolated_env["focus_file"])
+    monkeypatch.setenv("CONSUMER_MAX_RUNTIME_SECONDS", "15")
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    assert cfg.max_runtime_seconds == 15
+    monkeypatch.delenv("CONSUMER_MAX_RUNTIME_SECONDS", raising=False)
+
+    # Case A: Outer batch boundary stops after Batch 1 when runtime budget expires
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    profile = cfg.analysis_profile
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    now_ms = 1_765_640_000_000
+    _seed_pending_papers(db_path, store_dir, profile, ["2612.60101", "2612.60102"], now_ms)
+
+    cfg_outer = type(cfg)(**{**cfg.__dict__, "llm_batch_size": 1, "max_runtime_seconds": 10})
+    mono_val = {"t": 100.0}
+
+    def _outer_runner(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
+        mono_val["t"] += 12.0  # exceeds 10s budget during Batch 1
+        return [
+            JobSuccessOutput(
+                job_id=jobs[0].job_id,
+                input_hash="ih_o",
+                prompt_version=cfg.prompt_version,
+                decision="INCLUDE",
+                relevance=7,
+                payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+            )
+        ]
+
+    rep_outer = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg_outer,
+        runner=_outer_runner,
+        now_ms_fn=lambda: now_ms,
+        now_mono_fn=lambda: mono_val["t"],
+    )
+    assert rep_outer.jobs_succeeded == 1
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j2_outer = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.60102'").fetchone()
+        assert (j2_outer["status"], j2_outer["attempt_count"]) == ("PENDING", 0)
+        # Due PENDING paper triggers immediate resume (next_run_at == finish_ms) instead of 5h10m stall
+        assert c.execute("SELECT next_run_at FROM consumer_state WHERE id=1").fetchone()[0] == now_ms
+    finally:
+        c.close()
+
+    # Case B: Split sub-batch boundary releases uncalled right half uncharged when budget expires after left half
+    _seed_pending_papers(db_path, store_dir, profile, ["2612.60201", "2612.60202"], now_ms + 10)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("UPDATE analysis_jobs SET status='SUCCEEDED' WHERE arxiv_id='2612.60102'")
+    finally:
+        c.close()
+
+    cfg_split = type(cfg)(**{**cfg.__dict__, "llm_batch_size": 2, "max_runtime_seconds": 10})
+    split_mono = {"t": 200.0}
+    seen_split: list[list[str]] = []
+
+    def _split_runner(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
+        seen_split.append([j.arxiv_id for j in jobs])
+        if len(jobs) == 2:
+            raise CodexError("batch too big", error_class="batch_context_limit", account_level=False, connectivity_proved=True)
+        split_mono["t"] += 12.0  # expires during first split child
+        return [
+            JobSuccessOutput(
+                job_id=jobs[0].job_id,
+                input_hash="ih_s",
+                prompt_version=cfg.prompt_version,
+                decision="INCLUDE",
+                relevance=8,
+                payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+            )
+        ]
+
+    rep_split = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg_split,
+        runner=_split_runner,
+        now_ms_fn=lambda: now_ms + 20,
+        now_mono_fn=lambda: split_mono["t"],
+    )
+    assert seen_split == [["2612.60201", "2612.60202"], ["2612.60201"]]
+    assert rep_split.jobs_succeeded == 1
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        right_row = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.60202'").fetchone()
+        assert (right_row["status"], right_row["attempt_count"]) == ("PENDING", 0)
+    finally:
+        c.close()

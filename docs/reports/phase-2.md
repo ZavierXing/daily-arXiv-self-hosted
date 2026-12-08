@@ -18,7 +18,7 @@
 # Exit code: 0
 
 .venv/bin/pytest -v --show-capture=no tests/test_consumer_queue.py
-# Exit code: 0 — 13 passed
+# Exit code: 0 — 15 passed
 ```
 
 ### Automated Test Coverage (`tests/test_consumer_queue.py`)
@@ -35,3 +35,5 @@
 11. `test_prescribed_real_clock_heartbeat_timings_and_caller_discard`: Exercises exact prescribed real-clock timings: `lease=40s/hb=5s/margin=10s` with mixed tokens `1/2/3` surviving `12s` + `20s` `SQLITE_BUSY` holds across `60.2s` (`>= 6` renewals), and `lease=30s/hb=5s/margin=10s` with a `25s` hold killing the child at `~20.0s` with unchanged `lease_until` and caller output discarded.
 12. `test_b26_journal_contention_launch_gate_zero_spawns_and_zero_charges`: Exercises a `4.15s` SQLite `BEGIN IMMEDIATE` hold between synchronous `renew_once()` and `record_consumer_attempts()` (`0` spawns, `0` attempts, `0` charges), post-journal pre-spawn deadline loss (`aborted_before_launch`, `0` CLI spawns, `0` charges), a `19s` post-journal SQLite write-lock hold past `15s` `busy_timeout` tripping the real `run_codex_exec()` gate with contended abort retries (`0` CLI launches, `aborted_before_launch`, `0` charges), a `65s` write-lock hold outlasting the `60s` abort budget AT `attempt_count=max_attempts` where durable `pre_launch_aborts` proof replays on restart before ordinary expiry without charging `FAILED` (completing cleanly next run), and post-journal unexplained crash retaining at-least-once attempt charge.
 13. `test_b27_apply_once_and_review_expired_only_exclusion`: Exercises `recover_pending_account_outcomes(expired_only=True)` + late `finalize_account_error()`, partial expired-subset recovery (`seq`/`streak` applied once per logical batch), exclusion of live unexpired `review_inflight` requests vs consumption of stale/replaced `api_review` requests, and monotonic call-order precedence so older Review `900s` recovery consumes attempts without overwriting newer `86,400s` rate limits/schedules (`live-first` and `recovery-first`).
+14. `test_b26_commit_phase_abort_proof_replay_at_max_attempts`: Fault-injects a SQLite `COMMIT` failure inside `abort_unlaunched_attempts_and_release_jobs()` at `attempt_count == max_attempts`, verifying the confined `pre_launch_aborts/` proof stays on disk, fresh-connection `prepare_consumer_startup()` replays it once to refund `3 -> 2` (`PENDING`) before unlinking the proof post-commit, and an unexplained crash without proof at `max_attempts=3` dead-letters to `FAILED`.
+15. `test_b27_suspected_quota_call_order_and_review_seq`: Verifies `record_review_attempt()` allocates monotonic `batch_call_seq:*` before execution and `recover_pending_account_outcomes()` never rewrites persisted `suspected_quota` -> `rate_limited` during partial-sibling or live-first / recovery-first replay.

@@ -29,8 +29,6 @@ from ai.llm import (
     compute_analysis_input_hash,
     load_codex_config,
     parse_analysis_markers,
-    persist_raw_llm_response,
-    run_codex_exec,
     validate_startup_profile_and_focus,
 )
 from consumer.config import ConsumerConfig, ConsumerConfigError, load_consumer_config
@@ -39,21 +37,20 @@ from consumer.queue import (
     AttemptJournalAbortError,
     ClaimedJob,
     abort_unlaunched_attempts_and_release_jobs,
-    attach_attempt_response_path,
     claim_jobs,
     close_batch_split_attempts,
     complete_job,
     compute_exponential_backoff_ms,
     fail_job,
-    finalize_account_error,
-    persist_attempt_outcome,
+    finalize_consumer_run_exit,
     prepare_consumer_startup,
     record_account_connectivity_observation,
+    record_and_finalize_account_error,
     record_consumer_attempts,
     recover_pending_account_outcomes,
     release_unstarted_sibling_jobs,
-    resolve_account_error_disposition,
 )
+from consumer.scheduler import schedule_consumer_from_state
 from publisher.publisher import drain_dirty_from_db
 from storage.config import (
     DEFAULT_PROMPT_VERSION,
@@ -185,39 +182,21 @@ def _rollback_batch_on_account_error(
 ) -> tuple[str, int]:
     """Resolve and persist account-level outcome, apply cooldowns/schedule, and roll back jobs."""
     max_att = max((j.attempt_count for j in jobs), default=1)
-    eff_error_class, retry_at = resolve_account_error_disposition(
+    att_ids = [attempt_map[j.job_id] for j in jobs if j.job_id in attempt_map]
+    return record_and_finalize_account_error(
         c,
         error_class=exc.error_class,
+        last_error=str(exc)[:500],
+        attempt_ids=att_ids,
+        jobs=jobs,
+        uncalled_siblings=uncalled_siblings,
+        batch_id=batch_id,
         retry_after_raw=exc.retry_after_raw,
+        connectivity_proved=exc.connectivity_proved,
         attempt_count=max_att,
         now_ms=now_ms,
-        exclude_batch_id=batch_id,
-    )
-    att_ids = [attempt_map[j.job_id] for j in jobs if j.job_id in attempt_map]
-    sib_att_ids: list[int] = []
-    persist_attempt_outcome(
-        c,
-        att_ids,
-        error_class=eff_error_class,
-        retry_at=retry_at,
-        now_ms=now_ms,
-        uncalled_siblings=uncalled_siblings,
-        sibling_ids_out=sib_att_ids,
-        connectivity_proved=exc.connectivity_proved,
-    )
-    finalize_account_error(
-        c,
-        error_class=eff_error_class,
-        last_error=str(exc)[:500],
-        jobs=jobs,
-        attempt_ids=att_ids + sib_att_ids,
-        retry_at=retry_at,
-        now_ms=now_ms,
         schedule_source="consumer",
-        uncalled_siblings=uncalled_siblings,
-        connectivity_proved=exc.connectivity_proved,
     )
-    return eff_error_class, retry_at
 
 
 def _prepare_batch_inputs(
@@ -350,29 +329,22 @@ def _make_default_codex_runner(
         active_batch_id: str | None = ctx_state.get("batch_id")
         active_att_ids: tuple[int, ...] = tuple(ctx_state.get("attempt_ids") or ())
         try:
-            if active_session is not None and active_session.is_active:
-                raw_text = active_session.run(
-                    prompt,
-                    config=codex_cfg,
-                    heartbeat=hb,
-                    item_count=len(jobs),
-                    save_response_prefix=(active_batch_id or f"cons-{jobs[0].job_id}"),
-                    attempt_ids=active_att_ids,
+            if active_session is None or not active_session.is_active:
+                raise ConsumerRuntimeError(
+                    "Default codex runner requires an active CodexAccountSession"
                 )
-            else:
-                raw_text = run_codex_exec(
-                    prompt,
-                    config=codex_cfg,
-                    heartbeat=hb,
-                    item_count=len(jobs),
+            if not active_att_ids:
+                raise ConsumerRuntimeError(
+                    "Default codex runner requires committed pre-launch attempt_ids"
                 )
-                if store_dir is not None and active_att_ids:
-                    rel_path = persist_raw_llm_response(
-                        store_dir,
-                        key_prefix=(active_batch_id or f"cons-{jobs[0].job_id}"),
-                        raw_text=raw_text,
-                    )
-                    attach_attempt_response_path(c, active_att_ids, response_path=rel_path)
+            raw_text = active_session.run(
+                prompt,
+                config=codex_cfg,
+                heartbeat=hb,
+                item_count=len(jobs),
+                save_response_prefix=(active_batch_id or f"cons-{jobs[0].job_id}"),
+                attempt_ids=active_att_ids,
+            )
             parsed = parse_analysis_markers(raw_text, expected_count=len(jobs))
         except CodexError as exc:
             if (
@@ -806,6 +778,7 @@ def run_consumer_once(
     account_lock_timeout: float | None = 5.0,
     consumer_lock_blocking: bool = False,
     now_ms_fn: Callable[[], int] = _default_now_ms,
+    now_mono_fn: Callable[[], float] = time.monotonic,
 ) -> ConsumerReport:
     """Execute one locked Consumer trigger pass with startup recovery, session gating, and heartbeat."""
     cfg = config if config is not None else load_consumer_config(focus_path=focus_path)
@@ -846,6 +819,7 @@ def run_consumer_once(
             legacy_profiles=legacy_profiles,
         )
 
+    acquired_consumer_lock = False
     try:
         lock_ctx = file_lock(
             "consumer",
@@ -853,6 +827,7 @@ def run_consumer_once(
             blocking=consumer_lock_blocking,
         )
         with lock_ctx:
+            acquired_consumer_lock = True
             c = db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir)
             unwinding_exc = False
             try:
@@ -864,9 +839,18 @@ def run_consumer_once(
                 )
                 report.run_id = startup.run_id
                 remaining = cfg.max_papers_per_trigger
+                run_start_mono = float(now_mono_fn())
+
+                def _runtime_budget_exceeded() -> bool:
+                    return (
+                        cfg.max_runtime_seconds is not None
+                        and (float(now_mono_fn()) - run_start_mono) >= cfg.max_runtime_seconds
+                    )
 
                 while True:
                     if remaining is not None and remaining <= 0:
+                        break
+                    if _runtime_budget_exceeded():
                         break
                     limit = (
                         cfg.llm_batch_size
@@ -1020,6 +1004,19 @@ def run_consumer_once(
 
                     # Execute any split sub-batches sequentially, re-entering codex-account.lock per call.
                     while sub_queue and not stop_trigger:
+                        if _runtime_budget_exceeded():
+                            pending_rem = [rem for q_sub, _ in sub_queue for rem in q_sub]
+                            if pending_rem:
+                                release_unstarted_sibling_jobs(
+                                    c,
+                                    pending_rem,
+                                    outcome="pending",
+                                    last_error="Released uncalled split sibling after runtime budget exceeded",
+                                    retry_at=None,
+                                )
+                            sub_queue.clear()
+                            stop_trigger = True
+                            break
                         sub_jobs, depth = sub_queue.popleft()
                         pending_all = list(sub_jobs) + [rem for q_sub, _ in sub_queue for rem in q_sub]
                         sub_outputs = None
@@ -1112,14 +1109,13 @@ def run_consumer_once(
                         break
 
                 finish_ms = int(now_ms_fn())
-                with write_tx(c):
-                    c.execute(
-                        """UPDATE consumer_state
-                           SET last_run_finished_at = ?,
-                               updated_at = ?
-                           WHERE id = 1""",
-                        (finish_ms, finish_ms),
-                    )
+                finalize_consumer_run_exit(
+                    c,
+                    current_profile=snap_profile,
+                    baseline_ext_seq=startup.baseline_ext_seq,
+                    finish_ms=finish_ms,
+                    queue_status=report.status,
+                )
             except BaseException:
                 unwinding_exc = True
                 raise
@@ -1138,6 +1134,13 @@ def run_consumer_once(
     except LockAcquisitionError:
         report.status = "skipped_busy"
         return report
+    finally:
+        if acquired_consumer_lock:
+            schedule_consumer_from_state(
+                db_path=resolved_db_path,
+                store_dir=resolved_store_dir,
+                now_ms_fn=now_ms_fn,
+            )
 
     return report
 

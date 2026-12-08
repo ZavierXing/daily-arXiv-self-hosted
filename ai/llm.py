@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -25,8 +26,14 @@ from storage.config import (
     capture_profile_snapshot,
     get_store_dir,
 )
-from storage.locks import ensure_private_dir_tree, file_lock
+from storage.locks import (
+    file_lock,
+    resolve_confined_store_subpath,
+    write_confined_file,
+)
 from storage.schema import dumps_json_strict
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from consumer.heartbeat import LeaseHeartbeat
@@ -746,24 +753,6 @@ def _classify_json_events(
             connectivity_proved=True,
         )
 
-    if error_code == "suspected_quota" or (
-        error_code is None
-        and status_code is None
-        and _LIMIT_REACHED_RE.search(err_msg)
-        and not _EXPLICIT_QUOTA_RE.search(err_msg)
-    ):
-        return CodexError(
-            diag,
-            error_class="suspected_quota",
-            account_level=True,
-            pre_send=False,
-            status_code=status_code,
-            error_code=error_code,
-            retry_after_raw=retry_after_raw,
-            returncode=returncode,
-            connectivity_proved=True,
-        )
-
     if (
         pre_send
         or error_code in ("network_pre_send", "dns_error", "connect_error", "tls_error")
@@ -792,6 +781,24 @@ def _classify_json_events(
             pre_send=False,
             status_code=status_code,
             error_code=error_code,
+            returncode=returncode,
+            connectivity_proved=True,
+        )
+
+    if error_code == "suspected_quota" or (
+        error_code is None
+        and status_code is None
+        and _LIMIT_REACHED_RE.search(err_msg)
+        and not _EXPLICIT_QUOTA_RE.search(err_msg)
+    ):
+        return CodexError(
+            diag,
+            error_class="suspected_quota",
+            account_level=True,
+            pre_send=False,
+            status_code=status_code,
+            error_code=error_code,
+            retry_after_raw=retry_after_raw,
             returncode=returncode,
             connectivity_proved=True,
         )
@@ -1013,31 +1020,8 @@ class RateLimitedError(AccountCooldownError):
 def resolve_confined_response_path(
     store_dir: str | os.PathLike[str], rel_path: str
 ) -> Path:
-    """Resolve rel_path strictly inside ARXIV_STORE_DIR/llm_responses/, rejecting traversal/symlinks."""
-    raw = str(rel_path or "").strip()
-    if not raw:
-        raise ValueError("Empty response_path")
-    p_rel = Path(raw)
-    if p_rel.is_absolute() or ".." in p_rel.parts:
-        raise ValueError(f"Unsafe response_path outside llm_responses: {rel_path!r}")
-    base_dir = (Path(store_dir) / _LLM_RESPONSES_DIR).resolve()
-    candidate = base_dir / p_rel
-    # Walk components before resolve to refuse intermediate symlinks escaping base_dir.
-    cur = base_dir
-    for part in p_rel.parts:
-        cur = cur / part
-        if cur.is_symlink():
-            target = cur.resolve()
-            try:
-                target.relative_to(base_dir)
-            except ValueError as exc:
-                raise ValueError(f"Symlink escape in response_path {rel_path!r}") from exc
-    resolved = candidate.resolve()
-    try:
-        resolved.relative_to(base_dir)
-    except ValueError as exc:
-        raise ValueError(f"Escaped response_path {rel_path!r}") from exc
-    return resolved
+    """Resolve rel_path strictly inside non-symlink ARXIV_STORE_DIR/llm_responses/."""
+    return resolve_confined_store_subpath(store_dir, _LLM_RESPONSES_DIR, rel_path)
 
 
 def persist_raw_llm_response(
@@ -1046,28 +1030,17 @@ def persist_raw_llm_response(
     key_prefix: str,
     raw_text: str,
 ) -> str:
-    """Atomically save raw Codex response under ARXIV_STORE_DIR/llm_responses/ and return relative path."""
-    resp_dir = ensure_private_dir_tree(Path(store_dir) / _LLM_RESPONSES_DIR, dir_mode=0o700)
+    """Atomically save raw Codex response inside confined ARXIV_STORE_DIR/llm_responses/ and return relative path."""
     safe_stem = _SAFE_RESPONSE_NAME_RE.sub("_", str(key_prefix or "resp")).strip("._") or "resp"
     rel_name = f"{safe_stem}-{secrets.token_hex(4)}.txt"
-    target = resolve_confined_response_path(store_dir, rel_name)
-    tmp_path = resp_dir / f".{rel_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-    encoded = raw_text.encode("utf-8")
-    fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    try:
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, encoded)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp_path, target)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    write_confined_file(
+        store_dir,
+        _LLM_RESPONSES_DIR,
+        rel_name,
+        raw_text.encode("utf-8"),
+        dir_mode=0o700,
+        file_mode=0o600,
+    )
     return rel_name
 
 
@@ -1098,6 +1071,7 @@ class CodexAccountSession:
         self._recover_fn = recover_fn
         self._lock_cm: Any = None
         self.is_active = False
+        self._has_run = False
         self.last_response_path: str | None = None
 
     @property
@@ -1113,6 +1087,7 @@ class CodexAccountSession:
         cm = file_lock("codex-account", store_dir=self._store_dir, timeout=self._lock_timeout)
         cm.__enter__()
         self._lock_cm = cm
+        self._has_run = False
         prev_busy: int | None = None
         try:
             if self._busy_timeout_ms is not None:
@@ -1175,9 +1150,30 @@ class CodexAccountSession:
         save_response_prefix: str | None = None,
         attempt_ids: Sequence[int] = (),
     ) -> str:
-        """Execute one strict Codex CLI call inside the active account lock session."""
+        """Execute at most one journaled Codex CLI call inside this active codex-account.lock session."""
         if not self.is_active:
             raise RuntimeError("CodexAccountSession.run() called outside an active codex_session()")
+        if self._has_run:
+            raise RuntimeError(
+                "CodexAccountSession.run() allows at most one CLI invocation per codex-account.lock acquisition"
+            )
+        att_list = [int(a) for a in attempt_ids]
+        if not att_list:
+            raise ValueError("CodexAccountSession.run() requires non-empty committed attempt_ids")
+        ph = ",".join("?" for _ in att_list)
+        open_rows = self._conn.execute(
+            f"""SELECT attempt_id FROM llm_attempts
+                WHERE attempt_id IN ({ph})
+                  AND outcome IS NULL
+                  AND consumed_at IS NULL""",
+            tuple(att_list),
+        ).fetchall()
+        if len(open_rows) != len(set(att_list)):
+            raise RuntimeError(
+                f"CodexAccountSession.run() requires committed open llm_attempts rows (expected {len(set(att_list))}, found {len(open_rows)})"
+            )
+
+        self._has_run = True
         raw_text = run_codex_exec(
             prompt,
             config=config,
@@ -1186,21 +1182,28 @@ class CodexAccountSession:
             heartbeat=heartbeat,
             item_count=item_count,
         )
-        if save_response_prefix or attempt_ids:
+        try:
             from consumer.queue import attach_attempt_response_path
 
             rel_path = persist_raw_llm_response(
                 self._store_dir,
-                key_prefix=(save_response_prefix or "codex"),
+                key_prefix=(save_response_prefix or f"att-{att_list[0]}"),
                 raw_text=raw_text,
             )
             self.last_response_path = rel_path
-            if attempt_ids:
-                attach_attempt_response_path(self._conn, attempt_ids, response_path=rel_path)
+            attach_attempt_response_path(self._conn, att_list, response_path=rel_path)
+        except Exception as exc:
+            self.last_response_path = None
+            logger.warning(
+                "Optional raw LLM response archival failed (attempt_ids=%s): %s; continuing with CLI disposition",
+                att_list,
+                exc,
+            )
         return raw_text
 
     def __exit__(self, exc_type, exc, tb) -> bool:
         self.is_active = False
+        self._has_run = False
         cm = self._lock_cm
         self._lock_cm = None
         if cm is not None:
@@ -1228,18 +1231,6 @@ def codex_session(
         pending_jobs=pending_jobs,
         recover_fn=recover_fn,
     )
-
-
-def generate(
-    prompt: str,
-    tier: str = "deep",
-    timeout: int | None = None,
-    cwd: str | os.PathLike[str] | None = None,
-    retries: int | None = None,
-) -> str:
-    """Strict Codex single-call entry point (no Claude fallback, no internal retries)."""
-    del tier, retries  # Fixed Luna + Max with zero internal retries
-    return run_codex_exec(prompt, timeout=timeout, cwd=cwd)
 
 
 def stats() -> dict[str, int]:

@@ -79,6 +79,7 @@ class ConsumerConfig:
     llm_batch_size: int = DEFAULT_LLM_BATCH_SIZE
     max_job_attempts: int = DEFAULT_MAX_JOB_ATTEMPTS
     max_papers_per_trigger: int | None = None
+    max_runtime_seconds: int | None = None
     retry_base_seconds: int = DEFAULT_RETRY_BASE_SECONDS
     retry_max_seconds: int = DEFAULT_RETRY_MAX_SECONDS
 
@@ -93,6 +94,7 @@ def load_consumer_config(
     llm_batch_size: int | None = None,
     max_job_attempts: int | None = None,
     max_papers_per_trigger: int | None = None,
+    max_runtime_seconds: int | None = None,
 ) -> ConsumerConfig:
     """Load and strictly validate consumer configuration via storage.config helpers."""
     try:
@@ -142,6 +144,16 @@ def load_consumer_config(
     if max_papers is not None and max_papers <= 0:
         raise ConsumerConfigError(f"MAX_PAPERS_PER_TRIGGER must be > 0, got {max_papers}")
 
+    max_runtime = (
+        int(max_runtime_seconds)
+        if max_runtime_seconds is not None
+        else _parse_optional_positive_int("CONSUMER_MAX_RUNTIME_SECONDS")
+    )
+    if max_runtime is not None and max_runtime <= 0:
+        raise ConsumerConfigError(
+            f"CONSUMER_MAX_RUNTIME_SECONDS must be > 0, got {max_runtime}"
+        )
+
     retry_base = _parse_int_env("RETRY_BASE_SECONDS", DEFAULT_RETRY_BASE_SECONDS)
     retry_max = _parse_int_env("RETRY_MAX_SECONDS", DEFAULT_RETRY_MAX_SECONDS)
     if retry_base <= 0 or retry_max < retry_base:
@@ -161,6 +173,7 @@ def load_consumer_config(
         llm_batch_size=batch_sz,
         max_job_attempts=max_att,
         max_papers_per_trigger=max_papers,
+        max_runtime_seconds=max_runtime,
         retry_base_seconds=retry_base,
         retry_max_seconds=retry_max,
     )
