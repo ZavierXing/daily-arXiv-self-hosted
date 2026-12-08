@@ -1065,7 +1065,9 @@ def test_migration_staging_name_collision_rolls_back_and_concurrent_lock_race(
     monkeypatch.undo()
     assert len(opened_fds) == 1 and closed_fds == opened_fds
 
-    # 5. executescript() inside active migration transaction must raise MigrationError and roll back cleanly
+    # 5. executescript() on connection, cursor(), and execute() cursor must raise & roll back with FK=1
+    import storage.migrate as mig_mod
+
     db_script = tmp_path / "script_guard" / "store.sqlite3"
     initialize_database(db_path=db_script, store_dir=db_script.parent)
     raw_s = sqlite3.connect(str(db_script))
@@ -1077,36 +1079,68 @@ def test_migration_staging_name_collision_rolls_back_and_concurrent_lock_race(
     )
     raw_s.close()
 
-    def _bad_script_hook(mig_conn: sqlite3.Connection) -> None:
-        mig_conn.executescript("CREATE TABLE fault_probe(dummy INTEGER);")
+    fk_states_at_close: list[int] = []
+    real_connect_s = sqlite3.connect
 
-    with pytest.raises(MigrationError, match="executescript\\(\\) is forbidden"):
-        initialize_database(
-            db_path=db_script, store_dir=db_script.parent, _test_fail_hook=_bad_script_hook
-        )
+    class _ScriptSpyProxy:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            object.__setattr__(self, "_inner", inner)
 
-    chk_s = sqlite3.connect(str(db_script))
-    try:
-        assert (
-            chk_s.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fault_probe'"
-            ).fetchone()
-            is None
-        )
-        assert (
-            chk_s.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_papers_date'"
-            ).fetchone()
-            is None
-        )
-        assert (
-            chk_s.execute(
-                "SELECT value FROM schema_meta WHERE key='target_schema_version'"
-            ).fetchone()[0]
-            == "0"
-        )
-    finally:
-        chk_s.close()
+        def __getattr__(self, item: str):
+            return getattr(self._inner, item)
+
+        def __setattr__(self, name: str, value) -> None:
+            if name == "_inner":
+                object.__setattr__(self, name, value)
+            else:
+                setattr(self._inner, name, value)
+
+        def close(self) -> None:
+            fk_states_at_close.append(int(self._inner.execute("PRAGMA foreign_keys").fetchone()[0]))
+            self._inner.close()
+
+    def _wrapped_connect_s(database, *args, **kwargs):
+        c_real = real_connect_s(database, *args, **kwargs)
+        if str(database) == str(db_script):
+            return _ScriptSpyProxy(c_real)
+        return c_real
+
+    hooks = [
+        lambda mc: mc.executescript("CREATE TABLE fault_probe(dummy INTEGER);"),
+        lambda mc: mc.cursor().executescript("CREATE TABLE fault_probe(dummy INTEGER);"),
+        lambda mc: mc.execute("SELECT 1").executescript("CREATE TABLE fault_probe(dummy INTEGER);"),
+    ]
+    for idx_hook, bad_hook in enumerate(hooks):
+        monkeypatch.setattr(mig_mod.sqlite3, "connect", _wrapped_connect_s)
+        with pytest.raises(MigrationError, match="executescript\\(\\) is forbidden"):
+            initialize_database(
+                db_path=db_script, store_dir=db_script.parent, _test_fail_hook=bad_hook
+            )
+        monkeypatch.undo()
+        assert fk_states_at_close[-1] == 1, f"FK not restored for hook index {idx_hook}"
+
+        chk_s = sqlite3.connect(str(db_script))
+        try:
+            assert (
+                chk_s.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fault_probe'"
+                ).fetchone()
+                is None
+            )
+            assert (
+                chk_s.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_papers_date'"
+                ).fetchone()
+                is None
+            )
+            assert (
+                chk_s.execute(
+                    "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+                ).fetchone()[0]
+                == "0"
+            )
+        finally:
+            chk_s.close()
 
 
 def test_config_validation_guards(

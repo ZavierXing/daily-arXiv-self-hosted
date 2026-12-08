@@ -101,16 +101,16 @@
 ## Validation Commands & Outcomes
 
 ```bash
-.venv/bin/python -m compileall -q storage publisher deploy/api scripts tests
+.venv/bin/python -m compileall -q storage publisher producer deploy/api scripts tests
 # Exit code: 0
 
 .venv/bin/pytest -v --show-capture=no
-# Exit code: 0 — 25 passed in 7.67s
+# Exit code: 0 — 32 passed in 53.04s
 
 git diff --check
 # Exit code: 0
 
-grep -rnE "AC-[0-9]+|Milestone|Phase [0-9]" storage/ publisher/ deploy/api/store.py deploy/api/server.py scripts/migrate_jsonl_to_db.py tests/ || echo "CLEAN"
+grep -rnE "AC-[0-9]+|Milestone|Phase [0-9]" storage/ publisher/ producer/ deploy/api/store.py deploy/api/server.py scripts/migrate_jsonl_to_db.py tests/ || echo "CLEAN"
 # Output: CLEAN
 ```
 
@@ -125,7 +125,7 @@ grep -rnE "AC-[0-9]+|Milestone|Phase [0-9]" storage/ publisher/ deploy/api/store
      - **Partial queue schema** (`var/store.sqlite3`): `papers_backfilled=1`, `source_backfilled=2`, `batch_id_backfilled=2`, `orphan_job_attempts_before=1`, `orphan_job_attempts_after=1`, `actions["consumer_state"]=="REBUILD"`, `actions["review_inflight"]=="REBUILD"`, `sqlite_sequence` high-water marks preserved (`analysis_jobs` `seq=120` with `MAX(job_id)=100` -> next `121`; `llm_attempts` `seq=550` with `MAX(attempt_id)=501` -> next `551`), and suffixed `review_inflight` composite keys (`2401.00002v1`, `2401.00002v2`, `2401.00003`) retained with 3 distinct `request_id` UUIDs.
      - **Partial optional-column schemas** (`partial_opt`, `emp_job_with_att`, `emp_att_noid`): Empty ID-less `analysis_jobs` + `llm_attempts` without `job_id` (`id=42`), empty ID-less `analysis_jobs` + `llm_attempts(id=42, job_id=99)` (`orphan_job_attempts_before==1`, `after==1`, `source='consumer'`), and empty `llm_attempts` lacking both `id`/`attempt_id` all rebuild cleanly with preserved IDs & `sqlite_sequence`.
      - **Drifted & case-variant displaced indexes**: `idx_papers_date` moved to `marks`, `IDX_PAPERS_DATE` moved to extra table `extra_tbl`, `idx_marks_user_time` sort order `ASC` -> all repaired via `ALTER` with case-insensitive global drop + `_quote_ident()` quoting (`_validate_target_schema == []`).
-     - **Negative / rollback faults**: Orphan `paper_versions` row (`'9999.99999'`) triggers `MigrationError: PRAGMA foreign_key_check failed` and full rollback (`target_schema_version` stays `'0'`, dropped `idx_papers_date` remains absent, same migration connection confirms `PRAGMA foreign_keys == 1` prior to `close()`); `_MigrationConnection` rejects `executescript()` inside active transactions and rolls back prior index/schema changes cleanly (`fault_probe` absent, `idx_papers_date` absent, `target_schema_version == '0'`); staging-name collision (`marks__new`) aborts without dropping `marks__new` and rolls back prior repairs; disagreeing `(id=10, attempt_id=11)`, NULL `attempt_id`s, duplicate `attempt_id`s, populated ID-less `llm_attempts`, nullable interior `analysis_jobs.job_id` `(1, NULL, 10)`, populated ID-less `analysis_jobs` with linked attempts, duplicate `analysis_jobs.job_id` `(7, 7)`, and type-mismatched text `llm_attempts.job_id='100'` (reporting `rowid=1`, `attempt_id=1`, `expected=(str, '100')`, `actual=(int, 100)`) all abort cleanly leaving original rows & `schema_meta` untouched.
+     - **Negative / rollback faults**: Orphan `paper_versions` row (`'9999.99999'`) triggers `MigrationError: PRAGMA foreign_key_check failed` and full rollback (`target_schema_version` stays `'0'`, dropped `idx_papers_date` remains absent, same migration connection confirms `PRAGMA foreign_keys == 1` prior to `close()`); `_MigrationConnection` and `_MigrationCursor` reject `executescript()` inside active transactions across connection, `cursor()`, and `execute()` cursors, rolling back prior index/schema changes cleanly (`fault_probe` absent, `idx_papers_date` absent, `target_schema_version == '0'`, `PRAGMA foreign_keys == 1` verified prior to `close()`); staging-name collision (`marks__new`) aborts without dropping `marks__new` and rolls back prior repairs; disagreeing `(id=10, attempt_id=11)`, NULL `attempt_id`s, duplicate `attempt_id`s, populated ID-less `llm_attempts`, nullable interior `analysis_jobs.job_id` `(1, NULL, 10)`, populated ID-less `analysis_jobs` with linked attempts, duplicate `analysis_jobs.job_id` `(7, 7)`, and type-mismatched text `llm_attempts.job_id='100'` (reporting `rowid=1`, `attempt_id=1`, `expected=(str, '100')`, `actual=(int, 100)`) all abort cleanly leaving original rows & `schema_meta` untouched.
 2. **API Startup & Store Fixes (`deploy/api/server.py`, `deploy/api/store.py`)**:
    - `deploy/api/server.py` calls `store.initialize_database()` once at startup (forwarding explicit `store_dir`) while keeping request-time `store.conn()` DDL-free; verified via `--users`, `--import-reviews`, and HTTP `/api/health` + `/api/marks` against fresh and tagged-baseline (`022dc34`) DBs.
    - Fixed `import_reviews_json` missing `lang` argument, normalized `vN`-suffixed IDs to base IDs across `mark_put`/`mark_delete`/`review_put`/`review_get`/`review_all`, and verified orphan mark deletion succeeds without `papers` FKs.

@@ -29,8 +29,32 @@ class MigrationError(RuntimeError):
     """Raised when schema migration or pre-commit validation fails."""
 
 
+class _MigrationCursor(sqlite3.Cursor):
+    """Cursor that forbids implicit-COMMIT executescript() inside active migration transactions."""
+
+    def executescript(self, sql_script: str) -> sqlite3.Cursor:
+        if self.connection.in_transaction:
+            raise MigrationError(
+                "executescript() is forbidden inside an active migration transaction"
+            )
+        return super().executescript(sql_script)
+
+
 class _MigrationConnection(sqlite3.Connection):
-    """SQLite connection that forbids implicit-COMMIT executescript() inside active transactions."""
+    """SQLite connection that forbids executescript() across connection and all cursors."""
+
+    def cursor(self, factory: type[sqlite3.Cursor] | None = None) -> sqlite3.Cursor:
+        if factory is None:
+            return super().cursor(_MigrationCursor)
+        if not isinstance(factory, type) or not issubclass(factory, _MigrationCursor):
+            raise MigrationError("Custom cursor factories must inherit from _MigrationCursor")
+        return super().cursor(factory)
+
+    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        return self.cursor().execute(sql, parameters)
+
+    def executemany(self, sql: str, seq_of_parameters: Any, /) -> sqlite3.Cursor:
+        return self.cursor().executemany(sql, seq_of_parameters)
 
     def executescript(self, sql_script: str) -> sqlite3.Cursor:
         if self.in_transaction:
