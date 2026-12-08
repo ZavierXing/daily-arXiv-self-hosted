@@ -1,0 +1,689 @@
+"""Consumer SQLite queue state machine, recovery ordering, claim, and fencing."""
+
+from __future__ import annotations
+
+import sqlite3
+import uuid
+from dataclasses import dataclass
+from typing import Callable
+
+from storage.db import write_tx
+
+ACCOUNT_RECOVERY_OUTCOMES = (
+    "quota_exhausted",
+    "suspected_quota",
+    "rate_limited",
+    "auth",
+    "service_unavailable",
+    "network_pre_send",
+)
+
+FORBIDDEN_GENERIC_FAIL_CLASSES = frozenset(
+    {
+        "batch_context_limit",
+        "batch_output_limit",
+        "quota_exhausted",
+        "suspected_quota",
+        "rate_limited",
+        "auth",
+        "service_unavailable",
+        "network_pre_send",
+    }
+)
+
+
+@dataclass
+class ClaimedJob:
+    job_id: int
+    arxiv_id: str
+    version: int
+    analysis_profile: str
+    attempt_count: int
+    max_attempts: int
+    lease_token: int
+    lease_until: int
+    worker_id: str
+    run_id: str
+    created_at: int
+
+
+@dataclass(frozen=True)
+class CompleteResult:
+    committed: bool
+    superseded: bool
+
+
+@dataclass(frozen=True)
+class StartupState:
+    run_id: str
+    run_max_job_id: int
+    recovered_outcomes: int
+    superseded_profiles: int
+    superseded_versions: int
+    recovered_leases: int
+    released_deferred: int
+
+
+def compute_schedule_after_outcome(
+    *,
+    outcome: str,
+    baseline: int | None,
+    retry_at: int | None,
+    now_ms: int,
+) -> int:
+    """Shared schedule merge rule between account outcomes and the baseline next run time."""
+    if baseline is None:
+        base_val = now_ms
+    else:
+        base_val = int(baseline)
+    target = int(retry_at) if retry_at is not None else now_ms
+
+    if outcome == "quota_exhausted":
+        return max(base_val, target)
+    if outcome == "suspected_quota":
+        return min(base_val, target)
+    if outcome == "rate_limited":
+        return target
+    if outcome in ("network_pre_send", "service_unavailable"):
+        return min(base_val, target)
+    if outcome == "auth":
+        return max(base_val, target)
+    return target
+
+
+def recover_pending_account_outcomes(
+    c: sqlite3.Connection,
+    *,
+    now_ms: int,
+    expired_only: bool = False,
+) -> int:
+    """Recover persisted unconsumed account outcomes from llm_attempts idempotently."""
+    placeholders = ",".join("?" for _ in ACCOUNT_RECOVERY_OUTCOMES)
+    sql = (
+        f"SELECT a.* FROM llm_attempts a "
+        f"LEFT JOIN analysis_jobs j ON j.job_id = a.job_id "
+        f"WHERE a.consumed_at IS NULL "
+        f"  AND a.outcome IN ({placeholders}) "
+    )
+    params: list[object] = list(ACCOUNT_RECOVERY_OUTCOMES)
+    if expired_only:
+        sql += (
+            "AND ( "
+            "  (a.source = 'consumer' AND (j.job_id IS NULL OR j.status <> 'PROCESSING' OR j.lease_until IS NULL OR j.lease_until < ?)) "
+            "  OR a.source <> 'consumer' "
+            ") "
+        )
+        params.append(now_ms)
+    sql += "ORDER BY a.attempt_id ASC"
+
+    consumed = 0
+    with write_tx(c):
+        rows = c.execute(sql, tuple(params)).fetchall()
+        if not rows:
+            return 0
+        c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+        state = c.execute(
+            "SELECT last_run_finished_at, next_run_at, quota_exhausted_at, quota_resume_at, rate_limit_until "
+            "FROM consumer_state WHERE id = 1"
+        ).fetchone()
+        baseline = state["next_run_at"] if state is not None else None
+        cur_q_ex = state["quota_exhausted_at"] if state is not None else None
+        cur_q_res = state["quota_resume_at"] if state is not None else None
+        cur_rate = state["rate_limit_until"] if state is not None else None
+
+        for row in rows:
+            outcome = str(row["outcome"])
+            err_cls = str(row["error_class"] or outcome)
+            retry_at = int(row["retry_at"]) if row["retry_at"] is not None else now_ms
+            outcome_at = int(row["outcome_at"]) if row["outcome_at"] is not None else now_ms
+
+            if row["source"] == "consumer" and row["job_id"] is not None:
+                if outcome in ("quota_exhausted", "suspected_quota"):
+                    new_status = "DEFERRED_QUOTA"
+                    new_next_retry: int | None = retry_at
+                elif outcome == "auth":
+                    new_status = "PENDING"
+                    new_next_retry = None
+                else:
+                    new_status = "RETRY_WAIT"
+                    new_next_retry = retry_at
+
+                c.execute(
+                    """UPDATE analysis_jobs
+                       SET status = ?,
+                           attempt_count = MAX(attempt_count - 1, 0),
+                           last_error = COALESCE(last_error, ?),
+                           error_class = ?,
+                           lease_until = NULL,
+                           worker_id = NULL,
+                           next_retry_at = ?
+                       WHERE job_id = ?
+                         AND status = 'PROCESSING'
+                         AND worker_id IS ?
+                         AND lease_token IS ?""",
+                    (
+                        new_status,
+                        err_cls,
+                        err_cls,
+                        new_next_retry,
+                        int(row["job_id"]),
+                        row["worker_id"],
+                        row["lease_token"],
+                    ),
+                )
+
+            if outcome in ("quota_exhausted", "suspected_quota"):
+                cur_q_ex = outcome_at
+                cur_q_res = retry_at
+            elif outcome == "rate_limited":
+                cur_rate = retry_at
+
+            computed_next = compute_schedule_after_outcome(
+                outcome=outcome,
+                baseline=baseline,
+                retry_at=retry_at,
+                now_ms=now_ms,
+            )
+            baseline = computed_next
+
+            c.execute(
+                """UPDATE consumer_state
+                   SET quota_exhausted_at = ?,
+                       quota_resume_at = ?,
+                       rate_limit_until = ?,
+                       next_run_at = ?,
+                       external_schedule_seq = external_schedule_seq + 1,
+                       schedule_source = 'account_recovery',
+                       updated_at = ?
+                   WHERE id = 1""",
+                (cur_q_ex, cur_q_res, cur_rate, computed_next, now_ms),
+            )
+            cur_upd = c.execute(
+                "UPDATE llm_attempts SET consumed_at = ? WHERE attempt_id = ? AND consumed_at IS NULL",
+                (now_ms, int(row["attempt_id"])),
+            )
+            consumed += int(cur_upd.rowcount or 0)
+    return consumed
+
+
+def supersede_stale_profiles(c: sqlite3.Connection, *, current_profile: str) -> int:
+    """Supersede unstarted jobs whose analysis_profile differs from current_profile."""
+    with write_tx(c):
+        cur = c.execute(
+            """UPDATE analysis_jobs
+               SET status = 'SUPERSEDED',
+                   last_error = 'profile_superseded',
+                   error_class = 'profile_superseded',
+                   lease_until = NULL,
+                   lease_token = lease_token + 1,
+                   worker_id = NULL,
+                   next_retry_at = NULL
+               WHERE analysis_profile <> ?
+                 AND status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')""",
+            (current_profile,),
+        )
+        return int(cur.rowcount or 0)
+
+
+def supersede_obsolete_versions(c: sqlite3.Connection) -> int:
+    """Supersede unstarted jobs targeting a version strictly older than papers.latest_version."""
+    with write_tx(c):
+        cur = c.execute(
+            """UPDATE analysis_jobs
+               SET status = 'SUPERSEDED',
+                   last_error = 'version_superseded',
+                   error_class = 'version_superseded',
+                   lease_until = NULL,
+                   lease_token = lease_token + 1,
+                   worker_id = NULL,
+                   next_retry_at = NULL
+               WHERE status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')
+                 AND version < (
+                     SELECT p.latest_version
+                     FROM papers p
+                     WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                 )"""
+        )
+        return int(cur.rowcount or 0)
+
+
+def recover_expired_leases(
+    c: sqlite3.Connection, *, current_profile: str, now_ms: int
+) -> int:
+    """Recover NULL or expired PROCESSING leases split by version, profile, and attempts."""
+    total = 0
+    with write_tx(c):
+        cur1 = c.execute(
+            """UPDATE analysis_jobs
+               SET status = 'SUPERSEDED',
+                   last_error = 'version_superseded_after_lease',
+                   error_class = 'version_superseded',
+                   lease_until = NULL,
+                   lease_token = lease_token + 1,
+                   worker_id = NULL,
+                   next_retry_at = NULL
+               WHERE status = 'PROCESSING'
+                 AND (lease_until IS NULL OR lease_until < ?)
+                 AND version < (
+                     SELECT p.latest_version
+                     FROM papers p
+                     WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                 )""",
+            (now_ms,),
+        )
+        total += int(cur1.rowcount or 0)
+
+        cur2 = c.execute(
+            """UPDATE analysis_jobs
+               SET status = 'SUPERSEDED',
+                   last_error = 'profile_superseded_after_lease',
+                   error_class = 'profile_superseded',
+                   lease_until = NULL,
+                   lease_token = lease_token + 1,
+                   worker_id = NULL,
+                   next_retry_at = NULL
+               WHERE status = 'PROCESSING'
+                 AND (lease_until IS NULL OR lease_until < ?)
+                 AND analysis_profile <> ?""",
+            (now_ms, current_profile),
+        )
+        total += int(cur2.rowcount or 0)
+
+        cur3 = c.execute(
+            """UPDATE analysis_jobs
+               SET status = CASE
+                       WHEN attempt_count >= max_attempts THEN 'FAILED'
+                       ELSE 'RETRY_WAIT'
+                   END,
+                   last_error = 'lease_expired',
+                   error_class = 'timeout',
+                   lease_until = NULL,
+                   lease_token = lease_token + 1,
+                   worker_id = NULL,
+                   next_retry_at = ?
+               WHERE status = 'PROCESSING'
+                 AND (lease_until IS NULL OR lease_until < ?)
+                 AND analysis_profile = ?
+                 AND version = (
+                     SELECT p.latest_version
+                     FROM papers p
+                     WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                 )""",
+            (now_ms, now_ms, current_profile),
+        )
+        total += int(cur3.rowcount or 0)
+    return total
+
+
+def recover_deferred_quota(
+    c: sqlite3.Connection, *, current_profile: str, now_ms: int
+) -> int:
+    """Release eligible DEFERRED_QUOTA jobs back to PENDING for current_profile."""
+    with write_tx(c):
+        cur = c.execute(
+            """UPDATE analysis_jobs
+               SET status = 'PENDING',
+                   next_retry_at = NULL,
+                   last_error = NULL
+               WHERE status = 'DEFERRED_QUOTA'
+                 AND analysis_profile = ?
+                 AND next_retry_at IS NOT NULL
+                 AND next_retry_at <= ?""",
+            (current_profile, now_ms),
+        )
+        return int(cur.rowcount or 0)
+
+
+def init_consumer_run(c: sqlite3.Connection, *, run_id: str, now_ms: int) -> int:
+    """Record Consumer run identity and max claimable job_id ceiling for this trigger."""
+    with write_tx(c):
+        c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+        row = c.execute(
+            "SELECT COALESCE(MAX(job_id), 0) AS max_id FROM analysis_jobs"
+        ).fetchone()
+        run_max_job_id = int(row["max_id"]) if row is not None else 0
+        c.execute(
+            """UPDATE consumer_state
+               SET last_run_started_at = ?,
+                   last_run_id = ?,
+                   run_max_job_id = ?,
+                   rate_limit_until = CASE
+                       WHEN rate_limit_until IS NOT NULL AND ? >= rate_limit_until
+                       THEN NULL
+                       ELSE rate_limit_until
+                   END,
+                   updated_at = ?
+               WHERE id = 1""",
+            (now_ms, run_id, run_max_job_id, now_ms, now_ms),
+        )
+        return run_max_job_id
+
+
+def prepare_consumer_startup(
+    c: sqlite3.Connection,
+    *,
+    current_profile: str,
+    now_ms: int,
+    run_id: str | None = None,
+    account_recovery_fn: Callable[[sqlite3.Connection, int], int] | None = None,
+) -> StartupState:
+    """Execute mandatory ordered startup sequence prior to claim_jobs()."""
+    effective_run_id = run_id or f"cons-{now_ms}-{uuid.uuid4().hex[:8]}"
+    recovered_outcomes = (
+        account_recovery_fn(c, now_ms)
+        if account_recovery_fn is not None
+        else recover_pending_account_outcomes(c, now_ms=now_ms, expired_only=False)
+    )
+    superseded_profiles = supersede_stale_profiles(c, current_profile=current_profile)
+    superseded_versions = supersede_obsolete_versions(c)
+    recovered_leases = recover_expired_leases(
+        c, current_profile=current_profile, now_ms=now_ms
+    )
+    released_deferred = recover_deferred_quota(
+        c, current_profile=current_profile, now_ms=now_ms
+    )
+    run_max_job_id = init_consumer_run(c, run_id=effective_run_id, now_ms=now_ms)
+    return StartupState(
+        run_id=effective_run_id,
+        run_max_job_id=run_max_job_id,
+        recovered_outcomes=recovered_outcomes,
+        superseded_profiles=superseded_profiles,
+        superseded_versions=superseded_versions,
+        recovered_leases=recovered_leases,
+        released_deferred=released_deferred,
+    )
+
+
+def claim_jobs(
+    c: sqlite3.Connection,
+    *,
+    current_profile: str,
+    worker_id: str,
+    run_id: str,
+    run_max_job_id: int,
+    lease_seconds: int,
+    now_ms: int,
+    limit: int,
+    supersede_obsolete_first: bool = True,
+) -> list[ClaimedJob]:
+    """Atomically claim up to limit eligible current-profile latest-version jobs."""
+    if limit <= 0:
+        return []
+    lease_until_ms = int(now_ms) + int(lease_seconds) * 1000
+    with write_tx(c):
+        if supersede_obsolete_first:
+            c.execute(
+                """UPDATE analysis_jobs
+                   SET status = 'SUPERSEDED',
+                       last_error = 'version_superseded',
+                       error_class = 'version_superseded',
+                       lease_until = NULL,
+                       lease_token = lease_token + 1,
+                       worker_id = NULL,
+                       next_retry_at = NULL
+                   WHERE status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')
+                     AND version < (
+                         SELECT p.latest_version
+                         FROM papers p
+                         WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                     )"""
+            )
+
+        rows = c.execute(
+            """UPDATE analysis_jobs
+               SET status = 'PROCESSING',
+                   worker_id = ?,
+                   run_id = ?,
+                   last_attempt_run_id = ?,
+                   attempt_count = attempt_count + 1,
+                   started_at = ?,
+                   lease_until = ?,
+                   lease_token = lease_token + 1,
+                   next_retry_at = NULL
+               WHERE job_id IN (
+                   SELECT job_id
+                   FROM analysis_jobs
+                   WHERE status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')
+                     AND analysis_profile = ?
+                     AND version = (
+                         SELECT p.latest_version
+                         FROM papers p
+                         WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                     )
+                     AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                     AND attempt_count < max_attempts
+                     AND job_id <= ?
+                     AND (last_attempt_run_id IS NULL OR last_attempt_run_id <> ?)
+                   ORDER BY created_at, job_id
+                   LIMIT ?
+               )
+               RETURNING job_id, arxiv_id, version, analysis_profile, attempt_count,
+                         max_attempts, lease_token, lease_until, worker_id, run_id, created_at""",
+            (
+                worker_id,
+                run_id,
+                run_id,
+                now_ms,
+                lease_until_ms,
+                current_profile,
+                now_ms,
+                run_max_job_id,
+                run_id,
+                limit,
+            ),
+        ).fetchall()
+
+    claimed = [
+        ClaimedJob(
+            job_id=int(r["job_id"]),
+            arxiv_id=str(r["arxiv_id"]),
+            version=int(r["version"]),
+            analysis_profile=str(r["analysis_profile"]),
+            attempt_count=int(r["attempt_count"]),
+            max_attempts=int(r["max_attempts"]),
+            lease_token=int(r["lease_token"]),
+            lease_until=int(r["lease_until"]),
+            worker_id=str(r["worker_id"]),
+            run_id=str(r["run_id"]),
+            created_at=int(r["created_at"]),
+        )
+        for r in rows
+    ]
+    claimed.sort(key=lambda j: (j.created_at, j.job_id))
+    return claimed
+
+
+def complete_job(
+    c: sqlite3.Connection,
+    job: ClaimedJob,
+    *,
+    input_hash: str,
+    prompt_version: str,
+    decision: str,
+    relevance: int | None,
+    payload_json: str,
+    now_ms: int,
+    attempt_id: int | None = None,
+) -> CompleteResult:
+    """Atomically finalize a job only when PROCESSING lease and latest_version fence hold."""
+    with write_tx(c):
+        cur_sup = c.execute(
+            """UPDATE analysis_jobs
+               SET status = 'SUPERSEDED',
+                   last_error = 'version_superseded',
+                   error_class = 'version_superseded',
+                   lease_until = NULL,
+                   lease_token = lease_token + 1,
+                   worker_id = NULL,
+                   next_retry_at = NULL
+               WHERE job_id = ?
+                 AND status = 'PROCESSING'
+                 AND worker_id = ?
+                 AND lease_token = ?
+                 AND lease_until >= ?
+                 AND version < (
+                     SELECT p.latest_version
+                     FROM papers p
+                     WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                 )""",
+            (job.job_id, job.worker_id, job.lease_token, now_ms),
+        )
+        if int(cur_sup.rowcount or 0) == 1:
+            return CompleteResult(committed=False, superseded=True)
+
+        cur_ok = c.execute(
+            """UPDATE analysis_jobs
+               SET status = 'SUCCEEDED',
+                   completed_at = ?,
+                   lease_until = NULL,
+                   worker_id = NULL,
+                   last_error = NULL,
+                   error_class = NULL
+               WHERE job_id = ?
+                 AND status = 'PROCESSING'
+                 AND worker_id = ?
+                 AND lease_token = ?
+                 AND lease_until >= ?
+                 AND version = (
+                     SELECT p.latest_version
+                     FROM papers p
+                     WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                 )""",
+            (now_ms, job.job_id, job.worker_id, job.lease_token, now_ms),
+        )
+        if int(cur_ok.rowcount or 0) != 1:
+            return CompleteResult(committed=False, superseded=False)
+
+        c.execute(
+            """INSERT INTO analysis_results (
+                   arxiv_id, version, analysis_profile, input_hash, prompt_version,
+                   decision, relevance, payload_json, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (arxiv_id, version, analysis_profile) DO UPDATE SET
+                   input_hash = excluded.input_hash,
+                   prompt_version = excluded.prompt_version,
+                   decision = excluded.decision,
+                   relevance = excluded.relevance,
+                   payload_json = excluded.payload_json,
+                   updated_at = excluded.updated_at""",
+            (
+                job.arxiv_id,
+                job.version,
+                job.analysis_profile,
+                input_hash,
+                prompt_version,
+                decision,
+                relevance,
+                payload_json,
+                now_ms,
+                now_ms,
+            ),
+        )
+        c.execute(
+            """INSERT INTO publisher_dirty_dates (paper_date, updated_at)
+               SELECT p.paper_date, ?
+               FROM papers p
+               WHERE p.arxiv_id = ?
+               ON CONFLICT (paper_date) DO UPDATE SET
+                   updated_at = MAX(excluded.updated_at, publisher_dirty_dates.updated_at + 1)""",
+            (now_ms, job.arxiv_id),
+        )
+        if attempt_id is not None:
+            c.execute(
+                """UPDATE llm_attempts
+                   SET outcome = 'success',
+                       finished_at = ?,
+                       outcome_at = ?,
+                       consumed_at = ?
+                   WHERE attempt_id = ?
+                     AND job_id = ?
+                     AND source = 'consumer'
+                     AND consumed_at IS NULL""",
+                (now_ms, now_ms, now_ms, int(attempt_id), job.job_id),
+            )
+        return CompleteResult(committed=True, superseded=False)
+
+
+def fail_job(
+    c: sqlite3.Connection,
+    job: ClaimedJob,
+    *,
+    error_class: str,
+    last_error: str,
+    next_retry_at: int | None,
+    now_ms: int,
+) -> str | None:
+    """Fail or schedule retry on a job while enforcing lease and version fencing."""
+    if error_class in FORBIDDEN_GENERIC_FAIL_CLASSES:
+        raise AssertionError(
+            f"fail_job() forbidden for special error_class={error_class!r}"
+        )
+
+    with write_tx(c):
+        row = c.execute(
+            """UPDATE analysis_jobs
+               SET status = CASE
+                       WHEN version < (
+                           SELECT p.latest_version
+                           FROM papers p
+                           WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                       ) THEN 'SUPERSEDED'
+                       WHEN ? IN ('paper_context_limit', 'paper_output_limit') THEN 'FAILED'
+                       WHEN attempt_count >= max_attempts THEN 'FAILED'
+                       ELSE 'RETRY_WAIT'
+                   END,
+                   last_error = CASE
+                       WHEN version < (
+                           SELECT p.latest_version
+                           FROM papers p
+                           WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                       ) THEN 'version_superseded'
+                       ELSE ?
+                   END,
+                   error_class = CASE
+                       WHEN version < (
+                           SELECT p.latest_version
+                           FROM papers p
+                           WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                       ) THEN 'version_superseded'
+                       ELSE ?
+                   END,
+                   lease_until = NULL,
+                   lease_token = CASE
+                       WHEN version < (
+                           SELECT p.latest_version
+                           FROM papers p
+                           WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                       ) THEN lease_token + 1
+                       ELSE lease_token
+                   END,
+                   worker_id = NULL,
+                   next_retry_at = CASE
+                       WHEN version < (
+                           SELECT p.latest_version
+                           FROM papers p
+                           WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                       ) THEN NULL
+                       WHEN ? IN ('paper_context_limit', 'paper_output_limit') THEN NULL
+                       WHEN attempt_count >= max_attempts THEN NULL
+                       ELSE ?
+                   END
+               WHERE job_id = ?
+                 AND status = 'PROCESSING'
+                 AND worker_id = ?
+                 AND lease_token = ?
+                 AND lease_until >= ?
+               RETURNING status""",
+            (
+                error_class,
+                last_error,
+                error_class,
+                error_class,
+                next_retry_at if next_retry_at is not None else now_ms,
+                job.job_id,
+                job.worker_id,
+                job.lease_token,
+                now_ms,
+            ),
+        ).fetchone()
+        return str(row["status"]) if row is not None else None

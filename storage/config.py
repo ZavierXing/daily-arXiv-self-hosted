@@ -172,15 +172,34 @@ def _parse_positive_int_env(name: str, default: int) -> int:
     return val
 
 
-def validate_lease_config() -> tuple[int, int, int]:
-    lease = _parse_positive_int_env("JOB_LEASE_SECONDS", DEFAULT_JOB_LEASE_SECONDS)
-    heartbeat = _parse_positive_int_env(
-        "LEASE_HEARTBEAT_SECONDS", DEFAULT_LEASE_HEARTBEAT_SECONDS
+def validate_lease_config(
+    *,
+    job_lease_seconds: int | None = None,
+    lease_heartbeat_seconds: int | None = None,
+    heartbeat_safety_margin_seconds: int | None = None,
+) -> tuple[int, int, int]:
+    lease = (
+        int(job_lease_seconds)
+        if job_lease_seconds is not None
+        else _parse_positive_int_env("JOB_LEASE_SECONDS", DEFAULT_JOB_LEASE_SECONDS)
     )
-    margin = _parse_positive_int_env(
-        "HEARTBEAT_SAFETY_MARGIN_SECONDS", DEFAULT_HEARTBEAT_SAFETY_MARGIN_SECONDS
+    heartbeat = (
+        int(lease_heartbeat_seconds)
+        if lease_heartbeat_seconds is not None
+        else _parse_positive_int_env("LEASE_HEARTBEAT_SECONDS", DEFAULT_LEASE_HEARTBEAT_SECONDS)
+    )
+    margin = (
+        int(heartbeat_safety_margin_seconds)
+        if heartbeat_safety_margin_seconds is not None
+        else _parse_positive_int_env(
+            "HEARTBEAT_SAFETY_MARGIN_SECONDS", DEFAULT_HEARTBEAT_SAFETY_MARGIN_SECONDS
+        )
     )
 
+    if lease <= 0 or heartbeat <= 0 or margin <= 0:
+        raise ConfigError(
+            f"Invalid lease config: lease={lease}, heartbeat={heartbeat}, margin={margin} must all be > 0"
+        )
     if heartbeat * 3 >= lease:
         raise ConfigError(
             f"Invalid lease config: LEASE_HEARTBEAT_SECONDS * 3 ({heartbeat * 3}) "

@@ -1,0 +1,154 @@
+"""Consumer runtime configuration loading and lease-timing validation."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+from storage.config import (
+    DEFAULT_HEARTBEAT_SAFETY_MARGIN_SECONDS,
+    DEFAULT_JOB_LEASE_SECONDS,
+    DEFAULT_LEASE_HEARTBEAT_SECONDS,
+    ConfigError,
+    get_analysis_profile,
+    validate_lease_config,
+)
+
+DEFAULT_HEARTBEAT_BUSY_RETRY_SECONDS = 2.0
+DEFAULT_LLM_BATCH_SIZE = 5
+DEFAULT_MAX_JOB_ATTEMPTS = 3
+DEFAULT_RETRY_BASE_SECONDS = 60
+DEFAULT_RETRY_MAX_SECONDS = 21600
+HEARTBEAT_SQLITE_TIMEOUT_SECONDS = 5.0
+
+
+class ConsumerConfigError(ValueError):
+    """Raised when consumer lease or queue configuration violates safety constraints."""
+
+
+def _parse_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise ConsumerConfigError(f"Invalid integer for {name}={raw!r}") from exc
+
+
+def _parse_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError as exc:
+        raise ConsumerConfigError(f"Invalid float for {name}={raw!r}") from exc
+
+
+def _parse_optional_positive_int(name: str) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ConsumerConfigError(
+            f"Invalid {name}={raw!r}; expected positive integer or unset/empty"
+        ) from exc
+    if val <= 0:
+        raise ConsumerConfigError(
+            f"Invalid {name}={val}; expected strictly positive integer (> 0)"
+        )
+    return val
+
+
+@dataclass(frozen=True)
+class ConsumerConfig:
+    analysis_profile: str
+    job_lease_seconds: int = DEFAULT_JOB_LEASE_SECONDS
+    lease_heartbeat_seconds: int = DEFAULT_LEASE_HEARTBEAT_SECONDS
+    heartbeat_safety_margin_seconds: int = DEFAULT_HEARTBEAT_SAFETY_MARGIN_SECONDS
+    heartbeat_busy_retry_seconds: float = DEFAULT_HEARTBEAT_BUSY_RETRY_SECONDS
+    llm_batch_size: int = DEFAULT_LLM_BATCH_SIZE
+    max_job_attempts: int = DEFAULT_MAX_JOB_ATTEMPTS
+    max_papers_per_trigger: int | None = None
+    retry_base_seconds: int = DEFAULT_RETRY_BASE_SECONDS
+    retry_max_seconds: int = DEFAULT_RETRY_MAX_SECONDS
+
+
+def load_consumer_config(
+    *,
+    focus_path: str | os.PathLike[str] | None = None,
+    job_lease_seconds: int | None = None,
+    lease_heartbeat_seconds: int | None = None,
+    heartbeat_safety_margin_seconds: int | None = None,
+    heartbeat_busy_retry_seconds: float | None = None,
+    llm_batch_size: int | None = None,
+    max_job_attempts: int | None = None,
+    max_papers_per_trigger: int | None = None,
+) -> ConsumerConfig:
+    """Load and strictly validate consumer configuration via storage.config helpers."""
+    try:
+        profile = get_analysis_profile(focus_path)
+        lease_s, hb_s, margin_s = validate_lease_config(
+            job_lease_seconds=job_lease_seconds,
+            lease_heartbeat_seconds=lease_heartbeat_seconds,
+            heartbeat_safety_margin_seconds=heartbeat_safety_margin_seconds,
+        )
+    except ConfigError as exc:
+        raise ConsumerConfigError(str(exc)) from exc
+
+    busy_s = (
+        heartbeat_busy_retry_seconds
+        if heartbeat_busy_retry_seconds is not None
+        else _parse_float_env("HEARTBEAT_BUSY_RETRY_SECONDS", DEFAULT_HEARTBEAT_BUSY_RETRY_SECONDS)
+    )
+    if busy_s <= 0:
+        raise ConsumerConfigError(
+            f"HEARTBEAT_BUSY_RETRY_SECONDS must be > 0, got {busy_s}"
+        )
+
+    batch_sz = (
+        llm_batch_size
+        if llm_batch_size is not None
+        else _parse_int_env("LLM_BATCH_SIZE", DEFAULT_LLM_BATCH_SIZE)
+    )
+    if batch_sz <= 0:
+        raise ConsumerConfigError(f"LLM_BATCH_SIZE must be > 0, got {batch_sz}")
+
+    max_att = (
+        max_job_attempts
+        if max_job_attempts is not None
+        else _parse_int_env("MAX_JOB_ATTEMPTS", DEFAULT_MAX_JOB_ATTEMPTS)
+    )
+    if max_att <= 0:
+        raise ConsumerConfigError(f"MAX_JOB_ATTEMPTS must be > 0, got {max_att}")
+
+    max_papers = (
+        max_papers_per_trigger
+        if max_papers_per_trigger is not None
+        else _parse_optional_positive_int("MAX_PAPERS_PER_TRIGGER")
+    )
+    if max_papers is not None and max_papers <= 0:
+        raise ConsumerConfigError(f"MAX_PAPERS_PER_TRIGGER must be > 0, got {max_papers}")
+
+    retry_base = _parse_int_env("RETRY_BASE_SECONDS", DEFAULT_RETRY_BASE_SECONDS)
+    retry_max = _parse_int_env("RETRY_MAX_SECONDS", DEFAULT_RETRY_MAX_SECONDS)
+    if retry_base <= 0 or retry_max < retry_base:
+        raise ConsumerConfigError(
+            f"Invalid retry bounds: RETRY_BASE_SECONDS={retry_base}, RETRY_MAX_SECONDS={retry_max}"
+        )
+
+    return ConsumerConfig(
+        analysis_profile=profile,
+        job_lease_seconds=lease_s,
+        lease_heartbeat_seconds=hb_s,
+        heartbeat_safety_margin_seconds=margin_s,
+        heartbeat_busy_retry_seconds=busy_s,
+        llm_batch_size=batch_sz,
+        max_job_attempts=max_att,
+        max_papers_per_trigger=max_papers,
+        retry_base_seconds=retry_base,
+        retry_max_seconds=retry_max,
+    )
