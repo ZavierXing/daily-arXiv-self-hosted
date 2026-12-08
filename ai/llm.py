@@ -54,8 +54,17 @@ VALID_DECISIONS = frozenset({"INCLUDE", "EXCLUDE", "UNCERTAIN"})
 _MARKER_LINE_RE = re.compile(r"(?m)^[ \t]*@@([A-Za-z0-9_ -]+)@@[ \t]*(.*)$")
 _ITEM_TAG_RE = re.compile(r"\AITEM\s+(-?\d+)\Z")
 _STATUS_IN_JSON_EVENT_RE = re.compile(r"\bstatus(?::|\s)+(\d{3})\b")
-_POST_SEND_TRANSPORT_RE = re.compile(
-    r"stream disconnected|transport error|error decoding response body|unexpected eof|broken pipe|connection reset",
+_CODEX_CONTEXT_WINDOW_DIAG = "codex ran out of room in the model's context window"
+_PRE_SEND_TRANSPORT_RE = re.compile(
+    r"dns error|failed to lookup address|name or service not known|connection refused|"
+    r"tls handshake|certificate verify failed|invalid peer certificate|could not connect|"
+    r"before sending|before delivery",
+    re.IGNORECASE,
+)
+_POST_SEND_STREAM_RE = re.compile(
+    r"stream disconnected|error decoding response body|"
+    r"unexpected eof(?:\s+while reading|\s+during response|\s+on response)|"
+    r"response stream|sse stream",
     re.IGNORECASE,
 )
 
@@ -545,6 +554,20 @@ def _build_explicit_codex_env(cfg: CodexConfig) -> dict[str, str]:
     return env
 
 
+def _try_parse_nested_error_json(msg: str) -> dict[str, Any] | None:
+    stripped = msg.strip()
+    if not (stripped.startswith("{") and stripped.endswith("}")):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    inner = parsed.get("error")
+    return inner if isinstance(inner, dict) else parsed
+
+
 def _classify_json_events(
     stdout_text: str, *, returncode: int, item_count: int = 1
 ) -> CodexError:
@@ -567,27 +590,38 @@ def _classify_json_events(
     retry_after_raw: str | None = None
     pre_send = False
 
+    def _scan_fields(src: dict[str, Any]) -> None:
+        nonlocal status_code, error_code, retry_after_raw, pre_send
+        sc = src.get("status_code") if src.get("status_code") is not None else src.get("status")
+        if isinstance(sc, int) and not isinstance(sc, bool):
+            status_code = sc
+        elif isinstance(sc, str) and sc.isdigit():
+            status_code = int(sc)
+        ec = src.get("code") or src.get("error_code")
+        if isinstance(ec, str) and ec.strip():
+            error_code = ec.strip()
+        ra = src.get("retry_after")
+        if ra is not None and str(ra).strip() != "":
+            retry_after_raw = str(ra).strip()
+        if src.get("pre_send") is True:
+            pre_send = True
+
     for ev in events:
-        ev_type = ev.get("type")
-        if ev_type not in ("error", "turn.failed"):
+        if ev.get("type") not in ("error", "turn.failed"):
             continue
         err_obj = ev.get("error") if isinstance(ev.get("error"), dict) else ev
         msg_candidate = str(err_obj.get("message") or ev.get("message") or "").strip()
         if msg_candidate:
             err_msg = msg_candidate
-        sc = err_obj.get("status_code") or err_obj.get("status") or ev.get("status_code") or ev.get("status")
-        if isinstance(sc, int):
-            status_code = sc
-        elif isinstance(sc, str) and sc.isdigit():
-            status_code = int(sc)
-        ec = err_obj.get("code") or err_obj.get("error_code") or ev.get("code") or ev.get("error_code")
-        if isinstance(ec, str) and ec.strip():
-            error_code = ec.strip()
-        ra = err_obj.get("retry_after") or ev.get("retry_after")
-        if ra is not None and str(ra).strip():
-            retry_after_raw = str(ra).strip()
-        if err_obj.get("pre_send") is True or ev.get("pre_send") is True:
-            pre_send = True
+            nested = _try_parse_nested_error_json(msg_candidate)
+            if nested is not None:
+                _scan_fields(nested)
+        _scan_fields(ev)
+        if err_obj is not ev:
+            _scan_fields(err_obj)
+
+    if error_code is None and _CODEX_CONTEXT_WINDOW_DIAG in err_msg.lower():
+        error_code = "context_length_exceeded"
 
     if status_code is None and err_msg:
         m_st = _STATUS_IN_JSON_EVENT_RE.search(err_msg)
@@ -677,7 +711,15 @@ def _classify_json_events(
             returncode=returncode,
         )
 
-    if pre_send:
+    if (
+        pre_send
+        or error_code in ("network_pre_send", "dns_error", "connect_error", "tls_error")
+        or (
+            status_code is None
+            and _PRE_SEND_TRANSPORT_RE.search(err_msg)
+            and not _POST_SEND_STREAM_RE.search(err_msg)
+        )
+    ):
         return CodexError(
             diag,
             error_class="network_pre_send",
@@ -688,7 +730,7 @@ def _classify_json_events(
             returncode=returncode,
         )
 
-    if error_code in ("network_post_send", "stream_disconnected") or _POST_SEND_TRANSPORT_RE.search(err_msg):
+    if error_code in ("network_post_send", "stream_disconnected") or _POST_SEND_STREAM_RE.search(err_msg):
         return CodexError(
             diag,
             error_class="network_post_send",
@@ -771,6 +813,13 @@ def run_codex_exec(
             )
         args.extend(["-o", out_path, "-"])
         env = _build_explicit_codex_env(cfg)
+        if heartbeat is not None and (heartbeat.heartbeat_lost or not heartbeat.check_safety_deadline()):
+            raise CodexError(
+                f"Lease safety gate blocked Codex spawn: {heartbeat.lost_reason}",
+                error_class="heartbeat_lost",
+                account_level=False,
+                pre_send=True,
+            )
         try:
             proc, pgid = spawn_session_process(
                 args,

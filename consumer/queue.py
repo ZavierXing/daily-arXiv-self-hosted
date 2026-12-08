@@ -18,7 +18,26 @@ DEFAULT_QUOTA_CONFIRM_RETRY_SECONDS = 60
 DEFAULT_RATE_LIMIT_MIN_BACKOFF_SECONDS = 900
 DEFAULT_RATE_LIMIT_MAX_BACKOFF_SECONDS = 21600
 DEFAULT_SHORT_ACCOUNT_BACKOFF_SECONDS = 60
+DEFAULT_RETRY_BASE_SECONDS = 60
+DEFAULT_RETRY_MAX_SECONDS = 900
 _DURATION_TOKEN_RE = re.compile(r"(\d+)\s*([hms]?)", re.IGNORECASE)
+
+CONNECTIVITY_PROVING_OUTCOMES = frozenset(
+    {
+        "success",
+        "quota_exhausted",
+        "suspected_quota",
+        "rate_limited",
+        "batch_context_limit",
+        "batch_output_limit",
+        "paper_context_limit",
+        "paper_output_limit",
+        "network_post_send",
+        "json",
+        "review_failed",
+        "review_parse_error",
+    }
+)
 
 ACCOUNT_RECOVERY_OUTCOMES = (
     "quota_exhausted",
@@ -41,6 +60,18 @@ FORBIDDEN_GENERIC_FAIL_CLASSES = frozenset(
         "network_pre_send",
     }
 )
+
+
+class AttemptJournalAbortError(RuntimeError):
+    """Raised when pre-call journal contention or lease fencing aborts launch."""
+
+
+def _is_sqlite_busy_or_locked(exc: sqlite3.Error) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code in (5, 6):
+        return True
+    msg = str(exc).lower()
+    return "database is locked" in msg or "database schema is locked" in msg or "busy" in msg
 
 
 @dataclass
@@ -135,8 +166,8 @@ def parse_retry_after_ms(raw: str | None, *, now_ms: int) -> int | None:
 def compute_exponential_backoff_ms(
     attempt_count: int,
     *,
-    base_seconds: int = 60,
-    max_seconds: int = DEFAULT_RATE_LIMIT_MAX_BACKOFF_SECONDS,
+    base_seconds: int = DEFAULT_RETRY_BASE_SECONDS,
+    max_seconds: int = DEFAULT_RETRY_MAX_SECONDS,
 ) -> int:
     """Compute bounded exponential retry delay in ms: clamp(base * 2^(attempt-1), base, max)."""
     eff_att = max(1, int(attempt_count))
@@ -146,12 +177,42 @@ def compute_exponential_backoff_ms(
     return delay_s * 1000
 
 
+def get_consecutive_pre_send_failures(
+    c: sqlite3.Connection, *, exclude_batch_id: str | None = None
+) -> int:
+    """Count consecutive recent real Codex calls failing with network_pre_send before connectivity."""
+    rows = c.execute(
+        """SELECT batch_id,
+                  GROUP_CONCAT(DISTINCT outcome) AS outcomes,
+                  MAX(attempt_id) AS max_att
+           FROM llm_attempts
+           WHERE source IN ('consumer', 'api_review')
+             AND outcome IS NOT NULL
+             AND outcome <> 'aborted_before_launch'
+             AND (? IS NULL OR batch_id <> ?)
+           GROUP BY batch_id
+           ORDER BY max_att DESC
+           LIMIT 64""",
+        (exclude_batch_id, exclude_batch_id),
+    ).fetchall()
+    streak = 0
+    for r in rows:
+        outs = {tok.strip() for tok in str(r["outcomes"] or "").split(",") if tok.strip()}
+        if outs & CONNECTIVITY_PROVING_OUTCOMES:
+            break
+        if "network_pre_send" in outs:
+            streak += 1
+    return streak
+
+
 def compute_account_error_retry_at(
     error_class: str,
     *,
     retry_after_raw: str | None = None,
     attempt_count: int = 1,
     now_ms: int,
+    conn: sqlite3.Connection | None = None,
+    exclude_batch_id: str | None = None,
 ) -> int:
     """Compute account/job retry_at epoch ms according to plan §4.3."""
     if error_class == "quota_exhausted":
@@ -181,12 +242,19 @@ def compute_account_error_retry_at(
         clamped_s = max(min_s, min(max_s, raw_backoff_s))
         return int(now_ms) + clamped_s * 1000
     if error_class == "network_pre_send":
-        base_s = _parse_duration_seconds(os.environ.get("RETRY_BASE_SECONDS"), 60)
+        base_s = _parse_duration_seconds(
+            os.environ.get("RETRY_BASE_SECONDS"), DEFAULT_RETRY_BASE_SECONDS
+        )
         max_s = _parse_duration_seconds(
-            os.environ.get("RETRY_MAX_SECONDS"), DEFAULT_RATE_LIMIT_MAX_BACKOFF_SECONDS
+            os.environ.get("RETRY_MAX_SECONDS"), DEFAULT_RETRY_MAX_SECONDS
+        )
+        tier = (
+            get_consecutive_pre_send_failures(conn, exclude_batch_id=exclude_batch_id) + 1
+            if conn is not None
+            else max(1, int(attempt_count))
         )
         return int(now_ms) + compute_exponential_backoff_ms(
-            attempt_count, base_seconds=base_s, max_seconds=max_s
+            tier, base_seconds=base_s, max_seconds=max_s
         )
     return int(now_ms) + DEFAULT_SHORT_ACCOUNT_BACKOFF_SECONDS * 1000
 
@@ -320,14 +388,24 @@ def persist_attempt_outcome(
     error_class: str,
     retry_at: int,
     now_ms: int,
+    uncalled_siblings: Sequence[ClaimedJob] = (),
+    sibling_ids_out: list[int] | None = None,
 ) -> int:
-    """Commit known account/service error outcome on open llm_attempts before finalize_account_error()."""
-    if not attempt_ids:
+    """Commit known account/service error outcome on open llm_attempts and uncalled siblings atomically."""
+    if not attempt_ids and not uncalled_siblings:
         return 0
     if error_class not in ACCOUNT_RECOVERY_OUTCOMES:
         raise ValueError(f"Unsupported account outcome {error_class!r}")
     updated = 0
     with write_tx(c):
+        parent_batch_id: str | None = None
+        if attempt_ids:
+            row_b = c.execute(
+                "SELECT batch_id FROM llm_attempts WHERE attempt_id = ?",
+                (int(attempt_ids[0]),),
+            ).fetchone()
+            if row_b is not None:
+                parent_batch_id = str(row_b["batch_id"])
         for att_id in attempt_ids:
             cur = c.execute(
                 """UPDATE llm_attempts
@@ -348,6 +426,41 @@ def persist_attempt_outcome(
                 ),
             )
             updated += int(cur.rowcount or 0)
+        if uncalled_siblings:
+            sib_batch_id = (
+                f"{parent_batch_id}:sibling_release"
+                if parent_batch_id
+                else f"sibling-release-{int(now_ms)}-{uuid.uuid4().hex[:8]}"
+            )
+            for sib in uncalled_siblings:
+                row_s = c.execute(
+                    """INSERT INTO llm_attempts (
+                           batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                           run_id, worker_id, lease_token, started_at, finished_at,
+                           outcome, error_class, retry_at, outcome_at, consumed_at
+                       ) VALUES (?, 'consumer_sibling_release', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                       RETURNING attempt_id""",
+                    (
+                        sib_batch_id,
+                        int(sib.job_id),
+                        sib.arxiv_id,
+                        int(sib.version),
+                        sib.analysis_profile,
+                        sib.run_id,
+                        sib.worker_id,
+                        int(sib.lease_token),
+                        int(now_ms),
+                        int(now_ms),
+                        error_class,
+                        error_class,
+                        int(retry_at),
+                        int(now_ms),
+                    ),
+                ).fetchone()
+                if row_s is not None:
+                    if sibling_ids_out is not None:
+                        sibling_ids_out.append(int(row_s["attempt_id"]))
+                    updated += 1
     return updated
 
 
@@ -404,7 +517,7 @@ def release_unstarted_sibling_jobs(
         if outcome in ("quota_exhausted", "suspected_quota")
         else (
             ("PENDING", None)
-            if outcome in ("auth", "codex_busy")
+            if outcome in ("auth", "codex_busy", "pending", "split_depth_limit")
             else ("RETRY_WAIT", int(retry_at) if retry_at is not None else None)
         )
     )
@@ -482,6 +595,72 @@ def finalize_account_error(
     return computed_next
 
 
+def abort_unlaunched_attempts_and_release_jobs(
+    c: sqlite3.Connection,
+    *,
+    attempt_ids: Sequence[int],
+    jobs: Sequence[ClaimedJob],
+    error_class: str = "heartbeat_lost",
+    reason: str = "Lease lost before Codex launch",
+    now_ms: int,
+) -> int:
+    """Close proven-unlaunched journal rows and release active PROCESSING jobs without charging attempts."""
+    released = 0
+    with write_tx(c):
+        for att_id in attempt_ids:
+            c.execute(
+                """UPDATE llm_attempts
+                   SET outcome = 'aborted_before_launch',
+                       error_class = ?,
+                       finished_at = ?,
+                       outcome_at = ?,
+                       consumed_at = ?
+                   WHERE attempt_id = ?
+                     AND outcome IS NULL
+                     AND consumed_at IS NULL""",
+                (error_class, int(now_ms), int(now_ms), int(now_ms), int(att_id)),
+            )
+        if jobs:
+            st_row = c.execute(
+                "SELECT quota_resume_at, rate_limit_until FROM consumer_state WHERE id = 1"
+            ).fetchone()
+            q_res = st_row["quota_resume_at"] if st_row is not None else None
+            r_lim = st_row["rate_limit_until"] if st_row is not None else None
+            if q_res is not None and int(q_res) > int(now_ms):
+                rel_status, rel_retry, rel_err = "DEFERRED_QUOTA", int(q_res), "quota_exhausted"
+            elif r_lim is not None and int(r_lim) > int(now_ms):
+                rel_status, rel_retry, rel_err = "RETRY_WAIT", int(r_lim), "rate_limited"
+            else:
+                rel_status, rel_retry, rel_err = "PENDING", None, error_class
+            for j in jobs:
+                cur = c.execute(
+                    """UPDATE analysis_jobs
+                       SET status = ?,
+                           attempt_count = MAX(attempt_count - 1, 0),
+                           last_error = ?,
+                           error_class = ?,
+                           lease_until = NULL,
+                           lease_token = lease_token + 1,
+                           worker_id = NULL,
+                           next_retry_at = ?
+                       WHERE job_id = ?
+                         AND status = 'PROCESSING'
+                         AND worker_id = ?
+                         AND lease_token = ?""",
+                    (
+                        rel_status,
+                        reason[:500],
+                        rel_err,
+                        rel_retry,
+                        j.job_id,
+                        j.worker_id,
+                        j.lease_token,
+                    ),
+                )
+                released += int(cur.rowcount or 0)
+    return released
+
+
 def recover_pending_account_outcomes(
     c: sqlite3.Connection,
     *,
@@ -500,8 +679,8 @@ def recover_pending_account_outcomes(
     if expired_only:
         sql += (
             "AND ( "
-            "  (a.source = 'consumer' AND (j.job_id IS NULL OR j.status <> 'PROCESSING' OR j.lease_until IS NULL OR j.lease_until < ?)) "
-            "  OR a.source <> 'consumer' "
+            "  (a.source IN ('consumer', 'consumer_sibling_release') AND (j.job_id IS NULL OR j.status <> 'PROCESSING' OR j.lease_until IS NULL OR j.lease_until < ?)) "
+            "  OR a.source NOT IN ('consumer', 'consumer_sibling_release') "
             ") "
         )
         params.append(now_ms)
@@ -512,13 +691,14 @@ def recover_pending_account_outcomes(
         rows = c.execute(sql, tuple(params)).fetchall()
         if not rows:
             return 0
+        seen_state_batches: set[tuple[str, str, int]] = set()
         for row in rows:
             outcome = str(row["outcome"])
             err_cls = str(row["error_class"] or outcome)
             retry_at = int(row["retry_at"]) if row["retry_at"] is not None else now_ms
             outcome_at = int(row["outcome_at"]) if row["outcome_at"] is not None else now_ms
 
-            if row["source"] == "consumer" and row["job_id"] is not None:
+            if row["source"] in ("consumer", "consumer_sibling_release") and row["job_id"] is not None:
                 _rollback_fenced_job_in_tx(
                     c,
                     job_id=int(row["job_id"]),
@@ -530,14 +710,23 @@ def recover_pending_account_outcomes(
                     retry_at=retry_at,
                 )
 
-            _apply_consumer_state_outcome_in_tx(
-                c,
-                outcome=outcome,
-                retry_at=retry_at,
-                outcome_at=outcome_at,
-                now_ms=now_ms,
-                schedule_source="account_recovery",
+            raw_batch = str(row["batch_id"] or "")
+            root_batch = (
+                raw_batch[: -len(":sibling_release")]
+                if raw_batch.endswith(":sibling_release")
+                else raw_batch
             )
+            state_key = (root_batch, outcome, retry_at)
+            if state_key not in seen_state_batches:
+                seen_state_batches.add(state_key)
+                _apply_consumer_state_outcome_in_tx(
+                    c,
+                    outcome=outcome,
+                    retry_at=retry_at,
+                    outcome_at=outcome_at,
+                    now_ms=now_ms,
+                    schedule_source="account_recovery",
+                )
             cur_upd = c.execute(
                 "UPDATE llm_attempts SET consumed_at = ? WHERE attempt_id = ? AND consumed_at IS NULL",
                 (now_ms, int(row["attempt_id"])),
@@ -883,6 +1072,38 @@ def claim_jobs(
     return claimed
 
 
+def _insert_consumer_attempt_rows_in_tx(
+    c: sqlite3.Connection,
+    *,
+    jobs: Sequence[ClaimedJob],
+    batch_id: str,
+    started_at: int,
+) -> dict[int, int]:
+    attempt_map: dict[int, int] = {}
+    for job in jobs:
+        row = c.execute(
+            """INSERT INTO llm_attempts (
+                   batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                   run_id, worker_id, lease_token, started_at
+               ) VALUES (?, 'consumer', ?, ?, ?, ?, ?, ?, ?, ?)
+               RETURNING attempt_id""",
+            (
+                batch_id,
+                job.job_id,
+                job.arxiv_id,
+                job.version,
+                job.analysis_profile,
+                job.run_id,
+                job.worker_id,
+                job.lease_token,
+                started_at,
+            ),
+        ).fetchone()
+        assert row is not None
+        attempt_map[job.job_id] = int(row["attempt_id"])
+    return attempt_map
+
+
 def record_consumer_attempts(
     c: sqlite3.Connection,
     *,
@@ -890,37 +1111,106 @@ def record_consumer_attempts(
     batch_id: str,
     now_ms: int | None = None,
     now_ms_fn: Callable[[], int] | None = None,
+    fenced_jobs: Sequence[ClaimedJob] | None = None,
+    safety_deadline_ms: int | None = None,
+    busy_retry_seconds: float = 2.0,
+    sqlite_timeout_seconds: float = 5.0,
 ) -> dict[int, int]:
-    """Persist pre-call llm_attempts rows (outcome IS NULL) in one write transaction."""
+    """Persist pre-call llm_attempts rows fenced by ownership and safety deadline under BEGIN IMMEDIATE."""
     if not jobs:
         return {}
     if not batch_id or not batch_id.strip():
         raise ValueError("batch_id must be non-empty")
-    attempt_map: dict[int, int] = {}
-    with write_tx(c):
-        lock_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
-        for job in jobs:
-            row = c.execute(
-                """INSERT INTO llm_attempts (
-                       batch_id, source, job_id, arxiv_id, version, analysis_profile,
-                       run_id, worker_id, lease_token, started_at
-                   ) VALUES (?, 'consumer', ?, ?, ?, ?, ?, ?, ?, ?)
-                   RETURNING attempt_id""",
-                (
-                    batch_id,
-                    job.job_id,
-                    job.arxiv_id,
-                    job.version,
-                    job.analysis_profile,
-                    job.run_id,
-                    job.worker_id,
-                    job.lease_token,
-                    lock_now_ms,
-                ),
-            ).fetchone()
-            assert row is not None
-            attempt_map[job.job_id] = int(row["attempt_id"])
-    return attempt_map
+
+    check_jobs = list(fenced_jobs) if fenced_jobs is not None else []
+    pair_params: list[object] = []
+    values_sql = ", ".join("(?, ?)" for _ in check_jobs)
+    for fj in check_jobs:
+        pair_params.extend([int(fj.job_id), int(fj.lease_token)])
+    check_worker = check_jobs[0].worker_id if check_jobs else jobs[0].worker_id
+
+    if safety_deadline_ms is None and not check_jobs:
+        with write_tx(c):
+            lock_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
+            return _insert_consumer_attempt_rows_in_tx(
+                c, jobs=jobs, batch_id=batch_id, started_at=lock_now_ms
+            )
+
+    prev_busy = int(c.execute("PRAGMA busy_timeout").fetchone()[0])
+    try:
+        while True:
+            pre_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
+            if safety_deadline_ms is not None:
+                rem_ms = int(safety_deadline_ms) - pre_now_ms
+                if rem_ms <= 0:
+                    raise AttemptJournalAbortError(
+                        f"Safety deadline expired before journal write lock (rem_ms={rem_ms})"
+                    )
+                clamped_ms = max(1, min(int(float(sqlite_timeout_seconds) * 1000), rem_ms))
+                c.execute(f"PRAGMA busy_timeout={clamped_ms}")
+
+            try:
+                c.execute("BEGIN IMMEDIATE")
+            except sqlite3.Error as exc:
+                if safety_deadline_ms is not None and _is_sqlite_busy_or_locked(exc):
+                    after_err_ms = _resolve_now_ms(now_ms, now_ms_fn)
+                    rem_after = int(safety_deadline_ms) - after_err_ms
+                    if rem_after <= 0:
+                        raise AttemptJournalAbortError(
+                            f"Safety deadline expired waiting for journal write lock ({exc})"
+                        ) from exc
+                    time.sleep(min(float(busy_retry_seconds), max(0.0, rem_after / 1000.0)))
+                    continue
+                raise
+
+            try:
+                lock_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
+                if safety_deadline_ms is not None and lock_now_ms >= int(safety_deadline_ms):
+                    c.execute("ROLLBACK")
+                    raise AttemptJournalAbortError(
+                        f"Journal write lock acquired at lock_now_ms={lock_now_ms} >= safety_deadline_ms={safety_deadline_ms}"
+                    )
+
+                if check_jobs:
+                    matched_row = c.execute(
+                        f"""WITH claimed(job_id, lease_token) AS (VALUES {values_sql})
+                            SELECT COUNT(*) FROM analysis_jobs aj
+                            WHERE aj.status = 'PROCESSING'
+                              AND aj.worker_id = ?
+                              AND aj.lease_until >= ?
+                              AND EXISTS (
+                                  SELECT 1 FROM claimed cl
+                                  WHERE cl.job_id = aj.job_id
+                                    AND cl.lease_token = aj.lease_token
+                              )""",
+                        (*pair_params, check_worker, lock_now_ms),
+                    ).fetchone()
+                    matched = int(matched_row[0]) if matched_row is not None else 0
+                    if matched != len(check_jobs):
+                        c.execute("ROLLBACK")
+                        raise AttemptJournalAbortError(
+                            f"Journal fencing mismatch: {matched} of {len(check_jobs)} active jobs valid"
+                        )
+
+                attempt_map = _insert_consumer_attempt_rows_in_tx(
+                    c, jobs=jobs, batch_id=batch_id, started_at=lock_now_ms
+                )
+                c.execute("COMMIT")
+                return attempt_map
+            except AttemptJournalAbortError:
+                raise
+            except Exception:
+                try:
+                    if c.in_transaction:
+                        c.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+    finally:
+        try:
+            c.execute(f"PRAGMA busy_timeout={prev_busy}")
+        except sqlite3.Error:
+            pass
 
 
 def complete_job(
@@ -1062,16 +1352,22 @@ def fail_job(
     *,
     error_class: str,
     last_error: str,
+    attempt_id: int | None = None,
     next_retry_at: int | None = None,
     now_ms: int | None = None,
     now_ms_fn: Callable[[], int] | None = None,
     retry_delay_ms: int | None = None,
 ) -> str | None:
-    """Fail or schedule retry on a job while enforcing lease and version fencing."""
+    """Fail or schedule retry on a job while enforcing lease, version, and optional attempt fencing."""
     if error_class in FORBIDDEN_GENERIC_FAIL_CLASSES:
         raise AssertionError(
             f"fail_job() forbidden for special error_class={error_class!r}"
         )
+    att_id: int | None = None
+    if attempt_id is not None:
+        if isinstance(attempt_id, bool) or int(attempt_id) <= 0:
+            raise ValueError("fail_job() attempt_id must be a positive integer when provided")
+        att_id = int(attempt_id)
 
     with write_tx(c):
         lock_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
@@ -1099,6 +1395,31 @@ def fail_job(
             (job.job_id, job.worker_id, job.lease_token, lock_now_ms),
         ).fetchone()
         if sup_row is not None:
+            if att_id is not None:
+                c.execute(
+                    """UPDATE llm_attempts
+                       SET outcome = 'version_superseded',
+                           error_class = 'version_superseded',
+                           finished_at = ?,
+                           outcome_at = ?,
+                           consumed_at = ?
+                       WHERE attempt_id = ?
+                         AND job_id = ?
+                         AND worker_id = ?
+                         AND lease_token = ?
+                         AND source = 'consumer'
+                         AND outcome IS NULL
+                         AND consumed_at IS NULL""",
+                    (
+                        lock_now_ms,
+                        lock_now_ms,
+                        lock_now_ms,
+                        att_id,
+                        job.job_id,
+                        job.worker_id,
+                        job.lease_token,
+                    ),
+                )
             return str(sup_row["status"])
 
         if next_retry_at is not None:
@@ -1147,4 +1468,36 @@ def fail_job(
                 lock_now_ms,
             ),
         ).fetchone()
-        return str(row["status"]) if row is not None else None
+        if row is None:
+            return None
+        if att_id is not None:
+            cur_att = c.execute(
+                """UPDATE llm_attempts
+                   SET outcome = ?,
+                       error_class = ?,
+                       finished_at = ?,
+                       outcome_at = ?,
+                       consumed_at = ?
+                   WHERE attempt_id = ?
+                     AND job_id = ?
+                     AND worker_id = ?
+                     AND lease_token = ?
+                     AND source = 'consumer'
+                     AND outcome IS NULL
+                     AND consumed_at IS NULL""",
+                (
+                    error_class,
+                    error_class,
+                    lock_now_ms,
+                    lock_now_ms,
+                    lock_now_ms,
+                    att_id,
+                    job.job_id,
+                    job.worker_id,
+                    job.lease_token,
+                ),
+            )
+            if int(cur_att.rowcount or 0) != 1:
+                c.execute("ROLLBACK")
+                return None
+        return str(row["status"])

@@ -1653,3 +1653,168 @@ def test_prescribed_real_clock_heartbeat_timings_and_caller_discard(
         assert c_b2.execute("SELECT outcome, consumed_at FROM llm_attempts").fetchone()[:] == (None, None)
     finally:
         c_b2.close()
+
+
+def test_b26_journal_contention_launch_gate_zero_spawns_and_zero_charges(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B26: Journal write contention or pre-spawn deadline loss blocks launch with 0 charges; post-journal crash still charges."""
+    import consumer.consumer as cc
+    import consumer.heartbeat as chb
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    cfg = load_consumer_config(
+        focus_path=isolated_env["focus_file"],
+        job_lease_seconds=4,
+        lease_heartbeat_seconds=1,
+        heartbeat_safety_margin_seconds=2,
+        heartbeat_busy_retry_seconds=0.2,
+    )
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        now0 = int(time.time() * 1000)
+        _seed_paper(c, "2612.88001", latest_version=1, now_ms=now0)
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) "
+                "VALUES ('2612.88001', 1, ?, 'PENDING', ?)",
+                (cfg.analysis_profile, now0),
+            )
+    finally:
+        c.close()
+
+    # Case 1: Hold SQLite BEGIN IMMEDIATE for 4.15s AFTER synchronous renew_once() and BEFORE record_consumer_attempts()
+    orig_renew_once = chb.LeaseHeartbeat.renew_once
+    lock_held = {"done": False}
+    runner_calls: list[int] = []
+
+    def _renew_then_415s_hold(self: LeaseHeartbeat) -> bool:
+        ok = orig_renew_once(self)
+        if ok and not lock_held["done"]:
+            lock_held["done"] = True
+            ready = threading.Event()
+
+            def _writer() -> None:
+                bc = conn(db_path=db_path, store_dir=store_dir)
+                try:
+                    bc.execute("BEGIN IMMEDIATE")
+                    ready.set()
+                    time.sleep(4.15)
+                    bc.execute("COMMIT")
+                finally:
+                    bc.close()
+
+            threading.Thread(target=_writer, daemon=True).start()
+            assert ready.wait(timeout=3.0)
+        return ok
+
+    monkeypatch.setattr(chb.LeaseHeartbeat, "renew_once", _renew_then_415s_hold)
+    rep1 = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg,
+        runner=lambda jobs, _hb: runner_calls.append(len(jobs)) or [],
+    )
+    monkeypatch.undo()
+
+    assert rep1.status == "heartbeat_lost"
+    assert runner_calls == []
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j = c.execute(
+            "SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.88001'"
+        ).fetchone()
+        assert (j["status"], j["attempt_count"]) == ("PENDING", 0)
+        assert c.execute("SELECT COUNT(*) FROM llm_attempts").fetchone()[0] == 0
+    finally:
+        c.close()
+
+    # Case 2: Journal committed, then default Codex driver sees expired safety gate right before spawn -> 0 CLI spawns, 0 charges
+    codex_home = tmp_path / "b26_codex_home"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text('{"tokens": {"access_token": "dummy"}}', encoding="utf-8")
+    (codex_home / "config.toml").write_text(
+        'model = "gpt-6-luna"\nmodel_reasoning_effort = "max"\nmodel_provider = "openai_no_retry"\n\n'
+        '[model_providers.openai_no_retry]\nname = "OpenAI Zero Retry"\n'
+        'wire_api = "responses"\nrequires_openai_auth = true\n'
+        'request_max_retries = 0\nstream_max_retries = 0\n',
+        encoding="utf-8",
+    )
+    spawn_marker = tmp_path / "b26_spawned.txt"
+    fake_cli = tmp_path / "b26_fake_codex"
+    fake_cli.write_text(
+        f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(spawn_marker)!r}).write_text('SPAWNED')\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_cli, 0o755)
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setenv("LLM_CALL_TIMEOUT", "10")
+
+    orig_record = cc.record_consumer_attempts
+    orig_check = chb.LeaseHeartbeat.check_safety_deadline
+    journal_done = {"v": False}
+
+    def _record_then_stall(*args, **kwargs):
+        res = orig_record(*args, **kwargs)
+        journal_done["v"] = True
+        return res
+
+    def _stall_check(self: LeaseHeartbeat, *, trigger_loss: bool = True) -> bool:
+        if journal_done["v"]:
+            if trigger_loss:
+                self.mark_lost("Stalled past safety deadline right before spawn")
+            return False
+        return orig_check(self, trigger_loss=trigger_loss)
+
+    monkeypatch.setattr(cc, "record_consumer_attempts", _record_then_stall)
+    monkeypatch.setattr(chb.LeaseHeartbeat, "check_safety_deadline", _stall_check)
+
+    rep2 = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg)
+    monkeypatch.undo()
+
+    assert rep2.status == "heartbeat_lost"
+    assert not spawn_marker.exists()
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j2 = c.execute(
+            "SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.88001'"
+        ).fetchone()
+        assert (j2["status"], j2["attempt_count"]) == ("PENDING", 0)
+        att_rows = c.execute(
+            "SELECT outcome, consumed_at FROM llm_attempts ORDER BY attempt_id"
+        ).fetchall()
+        assert len(att_rows) == 1
+        assert att_rows[0]["outcome"] == "aborted_before_launch"
+        assert att_rows[0]["consumed_at"] is not None
+
+        # Case 3: Contrast with unexplained post-journal crash (open outcome IS NULL row remains) -> charges 1 attempt on expiry recovery
+        with write_tx(c):
+            now_c = int(time.time() * 1000)
+            c.execute(
+                "UPDATE analysis_jobs SET status='PROCESSING', attempt_count=1, worker_id='w_dead', lease_token=9, lease_until=? "
+                "WHERE arxiv_id='2612.88001'",
+                (now_c - 100,),
+            )
+            jid = c.execute("SELECT job_id FROM analysis_jobs WHERE arxiv_id='2612.88001'").fetchone()[0]
+            c.execute(
+                """INSERT INTO llm_attempts (
+                    batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                    run_id, worker_id, lease_token, started_at
+                ) VALUES ('b_dead', 'consumer', ?, '2612.88001', 1, ?, 'r_dead', 'w_dead', 9, ?)""",
+                (jid, cfg.analysis_profile, now_c - 5000),
+            )
+        st_rec = prepare_consumer_startup(c, current_profile=cfg.analysis_profile, now_ms=now_c + 10)
+        assert st_rec.recovered_leases == 1
+        j3 = c.execute(
+            "SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.88001'"
+        ).fetchone()
+        assert (j3["status"], j3["attempt_count"]) == ("RETRY_WAIT", 1)
+    finally:
+        c.close()

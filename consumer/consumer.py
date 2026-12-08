@@ -30,7 +30,9 @@ from ai.llm import (
 from consumer.config import ConsumerConfig, ConsumerConfigError, load_consumer_config
 from consumer.heartbeat import LeaseHeartbeat
 from consumer.queue import (
+    AttemptJournalAbortError,
     ClaimedJob,
+    abort_unlaunched_attempts_and_release_jobs,
     claim_jobs,
     close_batch_split_attempts,
     complete_job,
@@ -256,6 +258,7 @@ def _rollback_batch_on_account_error(
     jobs: Sequence[ClaimedJob],
     uncalled_siblings: Sequence[ClaimedJob] = (),
     attempt_map: dict[int, int],
+    batch_id: str | None = None,
     exc: CodexError,
     now_ms: int,
 ) -> int:
@@ -266,21 +269,26 @@ def _rollback_batch_on_account_error(
         retry_after_raw=exc.retry_after_raw,
         attempt_count=max_att,
         now_ms=now_ms,
+        conn=c,
+        exclude_batch_id=batch_id,
     )
     att_ids = [attempt_map[j.job_id] for j in jobs if j.job_id in attempt_map]
+    sib_att_ids: list[int] = []
     persist_attempt_outcome(
         c,
         att_ids,
         error_class=exc.error_class,
         retry_at=retry_at,
         now_ms=now_ms,
+        uncalled_siblings=uncalled_siblings,
+        sibling_ids_out=sib_att_ids,
     )
     finalize_account_error(
         c,
         error_class=exc.error_class,
         last_error=str(exc)[:500],
         jobs=jobs,
-        attempt_ids=att_ids,
+        attempt_ids=att_ids + sib_att_ids,
         retry_at=retry_at,
         now_ms=now_ms,
         schedule_source="consumer",
@@ -466,18 +474,51 @@ def _execute_subcall_in_session(
         return None, att_map, hb, None, True
 
     if not hb.renew_once() or hb.heartbeat_lost:
+        abort_unlaunched_attempts_and_release_jobs(
+            c,
+            attempt_ids=(),
+            jobs=active_lease_jobs,
+            error_class="heartbeat_lost",
+            reason=hb.lost_reason or "Lease renewal failed before attempt journal write",
+            now_ms=int(now_ms_fn()),
+        )
         return _lost_result({})
 
     batch_id = f"batch-{int(now_ms_fn())}-{uuid.uuid4().hex[:8]}"
-    attempt_map = record_consumer_attempts(
-        c,
-        jobs=sub_jobs,
-        batch_id=batch_id,
-        now_ms_fn=now_ms_fn,
-    )
-    report.batches_run += 1
+    try:
+        attempt_map = record_consumer_attempts(
+            c,
+            jobs=sub_jobs,
+            batch_id=batch_id,
+            now_ms_fn=now_ms_fn,
+            fenced_jobs=active_lease_jobs,
+            safety_deadline_ms=hb.safety_deadline_ms,
+            busy_retry_seconds=cfg.heartbeat_busy_retry_seconds,
+        )
+    except AttemptJournalAbortError as exc:
+        hb.mark_lost(str(exc))
+        abort_unlaunched_attempts_and_release_jobs(
+            c,
+            attempt_ids=(),
+            jobs=active_lease_jobs,
+            error_class="heartbeat_lost",
+            reason=str(exc),
+            now_ms=int(now_ms_fn()),
+        )
+        return _lost_result({})
 
     with hb:
+        if hb.heartbeat_lost or not hb.check_safety_deadline():
+            abort_unlaunched_attempts_and_release_jobs(
+                c,
+                attempt_ids=list(attempt_map.values()),
+                jobs=active_lease_jobs,
+                error_class="heartbeat_lost",
+                reason=hb.lost_reason or "Lease safety deadline expired before runner launch",
+                now_ms=int(now_ms_fn()),
+            )
+            return _lost_result(attempt_map)
+        report.batches_run += 1
         try:
             raw_outputs = eff_runner(sub_jobs, hb)
             if hb.heartbeat_lost:
@@ -491,16 +532,29 @@ def _execute_subcall_in_session(
             return enriched, attempt_map, hb, None, False
         except CodexError as exc:
             if hb.heartbeat_lost or exc.error_class == "heartbeat_lost":
+                if exc.error_class == "heartbeat_lost" and exc.pre_send:
+                    abort_unlaunched_attempts_and_release_jobs(
+                        c,
+                        attempt_ids=list(attempt_map.values()),
+                        jobs=active_lease_jobs,
+                        error_class="heartbeat_lost",
+                        reason=str(exc),
+                        now_ms=int(now_ms_fn()),
+                    )
                 return _lost_result(attempt_map)
+            if exc.error_class in _IMMEDIATE_PAPER_FAIL_CLASSES:
+                outs = [
+                    JobFailureOutput(
+                        job_id=j.job_id,
+                        error_class=exc.error_class,
+                        last_error=str(exc)[:500],
+                    )
+                    for j in sub_jobs
+                ]
+                return outs, attempt_map, hb, None, False
             if exc.error_class in _BATCH_SPLIT_CLASSES:
                 att_ids = [attempt_map[j.job_id] for j in sub_jobs if j.job_id in attempt_map]
-                close_batch_split_attempts(
-                    c,
-                    att_ids,
-                    error_class=exc.error_class,
-                    now_ms=int(now_ms_fn()),
-                )
-                if len(sub_jobs) <= 1 or depth >= MAX_BATCH_SPLIT_DEPTH:
+                if len(sub_jobs) <= 1:
                     paper_cls = (
                         "paper_context_limit"
                         if exc.error_class == "batch_context_limit"
@@ -515,6 +569,24 @@ def _execute_subcall_in_session(
                         for j in sub_jobs
                     ]
                     return outs, attempt_map, hb, None, False
+                close_batch_split_attempts(
+                    c,
+                    att_ids,
+                    error_class=exc.error_class,
+                    now_ms=int(now_ms_fn()),
+                )
+                if depth >= MAX_BATCH_SPLIT_DEPTH:
+                    release_unstarted_sibling_jobs(
+                        c,
+                        sub_jobs,
+                        outcome="split_depth_limit",
+                        last_error=(
+                            f"Batch split depth ceiling {MAX_BATCH_SPLIT_DEPTH} reached for "
+                            f"{len(sub_jobs)}-paper leaf: {exc}"
+                        )[:500],
+                        retry_at=None,
+                    )
+                    return None, attempt_map, hb, None, False
                 mid = len(sub_jobs) // 2
                 left = sub_jobs[:mid]
                 right = sub_jobs[mid:]
@@ -528,6 +600,7 @@ def _execute_subcall_in_session(
                     jobs=sub_jobs,
                     uncalled_siblings=uncalled,
                     attempt_map=attempt_map,
+                    batch_id=batch_id,
                     exc=exc,
                     now_ms=int(now_ms_fn()),
                 )
@@ -607,6 +680,7 @@ def _finalize_subcall_outputs(
                 job,
                 error_class=item.error_class,
                 last_error=item.last_error,
+                attempt_id=attempt_map.get(job.job_id),
                 next_retry_at=item.next_retry_at,
                 retry_delay_ms=eff_delay_ms,
                 now_ms_fn=now_ms_fn,
@@ -632,6 +706,7 @@ def _finalize_subcall_outputs(
                 j,
                 error_class="unknown",
                 last_error="Runner omitted job result",
+                attempt_id=attempt_map.get(j.job_id),
                 retry_delay_ms=eff_delay_ms,
                 now_ms_fn=now_ms_fn,
             )
@@ -649,25 +724,45 @@ def _finalize_subcall_outputs(
 def _fail_on_runner_exception(
     c: sqlite3.Connection,
     *,
-    jobs: Sequence[ClaimedJob],
+    active_jobs: Sequence[ClaimedJob],
+    attempt_map: dict[int, int],
+    uncalled_siblings: Sequence[ClaimedJob],
     runner_exc: Exception,
     cfg: ConsumerConfig,
+    report: ConsumerReport,
     now_ms_fn: Callable[[], int],
 ) -> None:
-    """Release or retry remaining jobs with exponential backoff before re-raising."""
+    """Fail only the active child's jobs with attempt fencing and release uncalled siblings uncharged."""
     msg = f"Consumer runner error: {runner_exc}"[:500]
-    for j in jobs:
-        fail_job(
+    for j in active_jobs:
+        st = fail_job(
             c,
             j,
             error_class="unknown",
             last_error=msg,
+            attempt_id=attempt_map.get(j.job_id),
             retry_delay_ms=compute_exponential_backoff_ms(
                 j.attempt_count,
                 base_seconds=cfg.retry_base_seconds,
                 max_seconds=cfg.retry_max_seconds,
             ),
             now_ms_fn=now_ms_fn,
+        )
+        if st == "FAILED":
+            report.jobs_failed += 1
+        elif st == "RETRY_WAIT":
+            report.jobs_retried += 1
+        elif st == "SUPERSEDED":
+            report.jobs_superseded += 1
+        else:
+            report.jobs_fenced += 1
+    if uncalled_siblings:
+        release_unstarted_sibling_jobs(
+            c,
+            uncalled_siblings,
+            outcome="pending",
+            last_error=f"Released uncalled sibling after active child error: {runner_exc}"[:500],
+            retry_at=None,
         )
     raise ConsumerRuntimeError(
         f"Consumer runner raised unexpected error: {runner_exc}"
@@ -853,9 +948,12 @@ def run_consumer_once(
                     if runner_exc is not None:
                         _fail_on_runner_exception(
                             c,
-                            jobs=sub_jobs + [rem for q_sub, _ in sub_queue for rem in q_sub],
+                            active_jobs=sub_jobs,
+                            attempt_map=attempt_map,
+                            uncalled_siblings=[rem for q_sub, _ in sub_queue for rem in q_sub],
                             runner_exc=runner_exc,
                             cfg=cfg,
+                            report=report,
                             now_ms_fn=now_ms_fn,
                         )
 
@@ -939,9 +1037,12 @@ def run_consumer_once(
                         if runner_exc is not None:
                             _fail_on_runner_exception(
                                 c,
-                                jobs=pending_all,
+                                active_jobs=sub_jobs,
+                                attempt_map=attempt_map,
+                                uncalled_siblings=[rem for q_sub, _ in sub_queue for rem in q_sub],
                                 runner_exc=runner_exc,
                                 cfg=cfg,
+                                report=report,
                                 now_ms_fn=now_ms_fn,
                             )
 

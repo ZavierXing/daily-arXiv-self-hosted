@@ -318,9 +318,33 @@ class LeaseHeartbeat:
         with self._lock:
             return self._renew_count
 
-    def _safety_deadline_ms(self) -> int:
+    @property
+    def safety_deadline_ms(self) -> int:
         margin_ms = int(self._safety_margin_seconds) * 1000
         return min(int(j.lease_until) for j in self._jobs) - margin_ms
+
+    def _safety_deadline_ms(self) -> int:
+        return self.safety_deadline_ms
+
+    def mark_lost(self, reason: str) -> None:
+        """Publicly trip lease loss and terminate any registered child process groups."""
+        self._trigger_loss(reason)
+
+    def check_safety_deadline(self, *, trigger_loss: bool = True) -> bool:
+        """Return True iff heartbeat has not lost lease and wall clock is strictly before safety deadline."""
+        if self._lost_event.is_set():
+            return False
+        if not self._jobs:
+            return True
+        now_ms = int(self._now_ms_fn())
+        deadline_ms = self.safety_deadline_ms
+        if now_ms >= deadline_ms:
+            if trigger_loss:
+                self._trigger_loss(
+                    f"Lease safety deadline reached before launch (now_ms={now_ms} >= safety_deadline_ms={deadline_ms})"
+                )
+            return False
+        return True
 
     def register_process(
         self,
