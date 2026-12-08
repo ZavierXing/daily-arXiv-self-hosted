@@ -13,7 +13,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from storage.config import ConfigError, get_analysis_profile, get_db_path, get_store_dir
+from storage.config import (
+    ConfigError,
+    get_analysis_profile,
+    get_db_path,
+    get_max_job_attempts,
+    get_store_dir,
+)
 from storage.db import (
     DatabaseNotInitializedError,
     configure_connection,
@@ -217,6 +223,7 @@ def enqueue_profile_backfill(
     eff_batch_size = _resolve_batch_size(batch_size)
     try:
         current_profile = get_analysis_profile(focus_path)
+        eff_max_attempts = get_max_job_attempts()
     except ConfigError as exc:
         raise BackfillError(str(exc)) from exc
 
@@ -293,7 +300,7 @@ def enqueue_profile_backfill(
                                 placeholders = ",".join("?" for _ in target_ids)
                                 returned = c.execute(
                                     f"""INSERT INTO analysis_jobs (
-                                            arxiv_id, version, analysis_profile, status, attempt_count, created_at
+                                            arxiv_id, version, analysis_profile, status, attempt_count, max_attempts, created_at
                                         )
                                         SELECT
                                             p.arxiv_id,
@@ -301,6 +308,7 @@ def enqueue_profile_backfill(
                                             ?,
                                             'PENDING',
                                             0,
+                                            ?,
                                             ?
                                         FROM papers p
                                         WHERE p.arxiv_id IN ({placeholders})
@@ -328,7 +336,7 @@ def enqueue_profile_backfill(
                                                 AND r.analysis_profile = analysis_jobs.analysis_profile
                                           )
                                         RETURNING arxiv_id""",
-                                    (current_profile, now_ms, *target_ids, current_profile),
+                                    (current_profile, eff_max_attempts, now_ms, *target_ids, current_profile),
                                 ).fetchall()
                                 for row in returned:
                                     aid = str(row["arxiv_id"])

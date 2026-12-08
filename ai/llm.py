@@ -55,6 +55,9 @@ _MARKER_LINE_RE = re.compile(r"(?m)^[ \t]*@@([A-Za-z0-9_ -]+)@@[ \t]*(.*)$")
 _ITEM_TAG_RE = re.compile(r"\AITEM\s+(-?\d+)\Z")
 _STATUS_IN_JSON_EVENT_RE = re.compile(r"\bstatus(?::|\s)+(\d{3})\b")
 _CODEX_CONTEXT_WINDOW_DIAG = "codex ran out of room in the model's context window"
+_CODEX_MAX_OUTPUT_TOKENS_DIAG = "incomplete response returned, reason: max_output_tokens"
+_LIMIT_REACHED_RE = re.compile(r"\blimit\s+reached\b", re.IGNORECASE)
+_EXPLICIT_QUOTA_RE = re.compile(r"\b(?:quota|usage[_\s]+limit)\b", re.IGNORECASE)
 _PRE_SEND_TRANSPORT_RE = re.compile(
     r"dns error|failed to lookup address|name or service not known|connection refused|"
     r"tls handshake|certificate verify failed|invalid peer certificate|could not connect|"
@@ -94,6 +97,7 @@ class CodexError(RuntimeError):
         error_code: str | None = None,
         retry_after_raw: str | None = None,
         returncode: int | None = None,
+        connectivity_proved: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.error_class = error_class
@@ -103,6 +107,21 @@ class CodexError(RuntimeError):
         self.error_code = error_code
         self.retry_after_raw = retry_after_raw
         self.returncode = returncode
+        if connectivity_proved is not None:
+            self.connectivity_proved = bool(connectivity_proved)
+        elif pre_send or error_class in ("network_pre_send", "heartbeat_lost", "timeout"):
+            self.connectivity_proved = False
+        else:
+            self.connectivity_proved = status_code is not None or error_class in (
+                "quota_exhausted",
+                "suspected_quota",
+                "rate_limited",
+                "batch_context_limit",
+                "batch_output_limit",
+                "paper_context_limit",
+                "paper_output_limit",
+                "network_post_send",
+            )
 
 
 @dataclass(frozen=True)
@@ -620,8 +639,12 @@ def _classify_json_events(
         if err_obj is not ev:
             _scan_fields(err_obj)
 
-    if error_code is None and _CODEX_CONTEXT_WINDOW_DIAG in err_msg.lower():
-        error_code = "context_length_exceeded"
+    if error_code is None:
+        lower_msg = err_msg.lower()
+        if _CODEX_CONTEXT_WINDOW_DIAG in lower_msg:
+            error_code = "context_length_exceeded"
+        elif _CODEX_MAX_OUTPUT_TOKENS_DIAG in lower_msg:
+            error_code = "max_tokens_exceeded"
 
     if status_code is None and err_msg:
         m_st = _STATUS_IN_JSON_EVENT_RE.search(err_msg)
@@ -639,6 +662,7 @@ def _classify_json_events(
             status_code=status_code,
             error_code=error_code,
             returncode=returncode,
+            connectivity_proved=False,
         )
 
     if error_code in ("insufficient_quota", "quota_exhausted", "usage_limit_reached"):
@@ -651,6 +675,24 @@ def _classify_json_events(
             error_code=error_code,
             retry_after_raw=retry_after_raw,
             returncode=returncode,
+            connectivity_proved=True,
+        )
+
+    if error_code == "suspected_quota" or (
+        error_code is None
+        and _LIMIT_REACHED_RE.search(err_msg)
+        and not _EXPLICIT_QUOTA_RE.search(err_msg)
+    ):
+        return CodexError(
+            diag,
+            error_class="suspected_quota",
+            account_level=True,
+            pre_send=False,
+            status_code=status_code or 429,
+            error_code=error_code,
+            retry_after_raw=retry_after_raw,
+            returncode=returncode,
+            connectivity_proved=True,
         )
 
     if error_code in ("invalid_api_key", "unauthorized", "authentication_failed") or status_code in (401, 403):
@@ -662,6 +704,7 @@ def _classify_json_events(
             status_code=status_code,
             error_code=error_code,
             returncode=returncode,
+            connectivity_proved=(status_code is not None and not pre_send),
         )
 
     if status_code == 429 or error_code == "rate_limit_exceeded":
@@ -674,6 +717,7 @@ def _classify_json_events(
             error_code=error_code,
             retry_after_raw=retry_after_raw,
             returncode=returncode,
+            connectivity_proved=True,
         )
 
     if status_code in (502, 503, 504) or error_code == "service_unavailable":
@@ -685,6 +729,7 @@ def _classify_json_events(
             status_code=status_code,
             error_code=error_code,
             returncode=returncode,
+            connectivity_proved=(status_code is not None and not pre_send),
         )
 
     if error_code == "context_length_exceeded":
@@ -697,6 +742,7 @@ def _classify_json_events(
             status_code=status_code,
             error_code=error_code,
             returncode=returncode,
+            connectivity_proved=True,
         )
 
     if error_code == "max_tokens_exceeded":
@@ -709,6 +755,7 @@ def _classify_json_events(
             status_code=status_code,
             error_code=error_code,
             returncode=returncode,
+            connectivity_proved=True,
         )
 
     if (
@@ -728,6 +775,7 @@ def _classify_json_events(
             status_code=status_code,
             error_code=error_code,
             returncode=returncode,
+            connectivity_proved=False,
         )
 
     if error_code in ("network_post_send", "stream_disconnected") or _POST_SEND_STREAM_RE.search(err_msg):
@@ -739,6 +787,7 @@ def _classify_json_events(
             status_code=status_code,
             error_code=error_code,
             returncode=returncode,
+            connectivity_proved=True,
         )
 
     return CodexError(
@@ -749,6 +798,7 @@ def _classify_json_events(
         status_code=status_code,
         error_code=error_code,
         returncode=returncode,
+        connectivity_proved=(status_code is not None and not pre_send),
     )
 
 

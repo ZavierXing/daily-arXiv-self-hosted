@@ -1816,5 +1816,181 @@ def test_b26_journal_contention_launch_gate_zero_spawns_and_zero_charges(
             "SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.88001'"
         ).fetchone()
         assert (j3["status"], j3["attempt_count"]) == ("RETRY_WAIT", 1)
+
+        # Case 4: Real journal commits, then a 19s SQLite write lock during driver setup stalls past 2s safety window
+        # and past 15s busy_timeout -> real run_codex_exec pre-spawn gate fires; contended abort retries and succeeds!
+        with write_tx(c):
+            c.execute("DELETE FROM llm_attempts")
+            c.execute(
+                "UPDATE analysis_jobs SET status='PENDING', attempt_count=0, worker_id=NULL, lease_until=NULL, next_retry_at=NULL "
+                "WHERE arxiv_id='2612.88001'"
+            )
+    finally:
+        c.close()
+
+    import ai.llm as allm
+
+    orig_env_fn = allm._build_explicit_codex_env
+    hold_started = threading.Event()
+    writer_done = threading.Event()
+    writer_triggered = {"v": False}
+
+    def _contend_during_driver_setup(cfg_arg):
+        env_out = orig_env_fn(cfg_arg)
+        if not writer_triggered["v"]:
+            writer_triggered["v"] = True
+
+            def _hold_19s() -> None:
+                bc = conn(db_path=db_path, store_dir=store_dir)
+                try:
+                    bc.execute("BEGIN IMMEDIATE")
+                    hold_started.set()
+                    time.sleep(19.0)
+                    bc.execute("COMMIT")
+                finally:
+                    bc.close()
+                    writer_done.set()
+
+            threading.Thread(target=_hold_19s, daemon=True).start()
+            assert hold_started.wait(timeout=3.0)
+            time.sleep(2.3)  # Exceeds 2s safety window on 4s/1s/2s lease before spawn gate!
+        return env_out
+
+    spawn_marker.unlink(missing_ok=True)
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setenv("LLM_CALL_TIMEOUT", "10")
+    monkeypatch.setattr(allm, "_build_explicit_codex_env", _contend_during_driver_setup)
+
+    rep4 = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg)
+    monkeypatch.undo()
+    assert writer_done.wait(timeout=25.0)
+    assert rep4.status == "heartbeat_lost"
+    assert not spawn_marker.exists()
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j4 = c.execute(
+            "SELECT status, attempt_count, error_class FROM analysis_jobs WHERE arxiv_id='2612.88001'"
+        ).fetchone()
+        assert (j4["status"], j4["attempt_count"], j4["error_class"]) == ("PENDING", 0, "heartbeat_lost")
+        att4 = c.execute("SELECT outcome, consumed_at FROM llm_attempts").fetchall()
+        assert len(att4) == 1
+        assert att4[0]["outcome"] == "aborted_before_launch"
+        assert att4[0]["consumed_at"] is not None
+    finally:
+        c.close()
+
+
+def test_b27_apply_once_and_review_expired_only_exclusion(
+    isolated_env: dict[str, Path],
+) -> None:
+    """B27: Apply account state at most once across expired_only recovery + live finalizer and exclude live api_review."""
+    from consumer.queue import finalize_account_error, persist_attempt_outcome
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        now_ms = int(time.time() * 1000)
+        for i in range(1, 5):
+            aid = f"2612.8900{i}"
+            _seed_paper(c, aid, latest_version=1, now_ms=now_ms)
+            with write_tx(c):
+                c.execute(
+                    """INSERT INTO analysis_jobs (
+                        arxiv_id, version, analysis_profile, status, attempt_count,
+                        worker_id, lease_token, lease_until, created_at
+                    ) VALUES (?, 1, ?, 'PROCESSING', 1, ?, ?, ?, ?)""",
+                    (
+                        aid,
+                        cfg.analysis_profile,
+                        f"w_{i}",
+                        1,
+                        (now_ms - 50 if i != 4 else now_ms + 60_000),
+                        now_ms + i,
+                    ),
+                )
+
+        def _claim_obj(idx: int, lease_u: int) -> ClaimedJob:
+            jid = int(c.execute("SELECT job_id FROM analysis_jobs WHERE arxiv_id=?", (f"2612.8900{idx}",)).fetchone()[0])
+            return ClaimedJob(
+                job_id=jid, arxiv_id=f"2612.8900{idx}", version=1,
+                analysis_profile=cfg.analysis_profile, attempt_count=1, max_attempts=3,
+                lease_token=1, lease_until=lease_u, worker_id=f"w_{idx}", run_id="r_b27", created_at=now_ms + idx,
+            )
+
+        j1 = _claim_obj(1, now_ms - 50)
+        j2 = _claim_obj(2, now_ms - 50)
+        amap1 = record_consumer_attempts(c, jobs=[j1, j2], batch_id="b27_1", now_ms=now_ms - 100)
+        persist_attempt_outcome(
+            c, [amap1[j1.job_id], amap1[j2.job_id]], error_class="service_unavailable",
+            retry_at=now_ms + 60_000, now_ms=now_ms, connectivity_proved=True,
+        )
+        # Seed baseline seq=3 as in probe
+        with write_tx(c):
+            c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+            c.execute("UPDATE consumer_state SET external_schedule_seq=3 WHERE id=1")
+
+        # 1. expired_only=True consumes b27_1 (seq 3->4), then late finalize_account_error does NOT apply state twice!
+        assert recover_pending_account_outcomes(c, now_ms=now_ms, expired_only=True) == 2
+        assert c.execute("SELECT external_schedule_seq FROM consumer_state WHERE id=1").fetchone()[0] == 4
+
+        finalize_account_error(
+            c,
+            error_class="service_unavailable",
+            last_error="late finalizer",
+            jobs=[j1, j2],
+            attempt_ids=[amap1[j1.job_id], amap1[j2.job_id]],
+            retry_at=now_ms + 60_000,
+            now_ms=now_ms + 10,
+        )
+        assert c.execute("SELECT external_schedule_seq FROM consumer_state WHERE id=1").fetchone()[0] == 4
+
+        # 2. Subset eligibility: j3 expired, j4 live. expired_only=True consumes j3 (seq 4->5, streak 0->1);
+        #    subsequent full recovery consumes j4 WITHOUT incrementing seq or streak again!
+        j3 = _claim_obj(3, now_ms - 50)
+        j4 = _claim_obj(4, now_ms + 60_000)
+        amap2 = record_consumer_attempts(c, jobs=[j3], batch_id="b27_2", now_ms=now_ms - 100)
+        sib_ids: list[int] = []
+        persist_attempt_outcome(
+            c, [amap2[j3.job_id]], error_class="network_pre_send",
+            retry_at=now_ms + 60_000, now_ms=now_ms, uncalled_siblings=[j4], sibling_ids_out=sib_ids,
+            connectivity_proved=False,
+        )
+        assert recover_pending_account_outcomes(c, now_ms=now_ms, expired_only=True) == 1
+        assert c.execute("SELECT external_schedule_seq FROM consumer_state WHERE id=1").fetchone()[0] == 5
+        assert c.execute("SELECT value FROM schema_meta WHERE key='consumer_pre_send_streak'").fetchone()[0] == "1"
+
+        assert recover_pending_account_outcomes(c, now_ms=now_ms + 5, expired_only=False) == 1
+        assert c.execute("SELECT external_schedule_seq FROM consumer_state WHERE id=1").fetchone()[0] == 5
+        assert c.execute("SELECT value FROM schema_meta WHERE key='consumer_pre_send_streak'").fetchone()[0] == "1"
+        assert c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.89004'").fetchone()[:] == ("RETRY_WAIT", 0)
+
+        # 3. expired_only=True ignores active api_review while consuming stale/replaced api_review
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at)
+                   VALUES ('u1', '2612.89001', 'normal', 'zh-CN', 'req_live', ?, ?)""",
+                (now_ms, now_ms + 120_000),
+            )
+            c.execute(
+                """INSERT INTO llm_attempts (
+                       batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                       run_id, worker_id, lease_token, started_at, finished_at, outcome, error_class, retry_at, outcome_at
+                   ) VALUES
+                   ('rev_live', 'api_review', NULL, '2612.89001', 1, 'review', 'req_live', 'req_live', NULL, ?, ?, 'quota_exhausted', 'quota_exhausted', ?, ?),
+                   ('rev_stale', 'api_review', NULL, '2612.89001', 1, 'review', 'req_stale', 'req_stale', NULL, ?, ?, 'rate_limited', 'rate_limited', ?, ?)""",
+                (now_ms, now_ms, now_ms + 18_600_000, now_ms, now_ms - 5000, now_ms - 5000, now_ms + 900_000, now_ms - 5000),
+            )
+        assert recover_pending_account_outcomes(c, now_ms=now_ms, expired_only=True) == 1
+        assert c.execute("SELECT consumed_at IS NULL FROM llm_attempts WHERE batch_id='rev_live'").fetchone()[0] == 1
+        assert c.execute("SELECT consumed_at IS NOT NULL FROM llm_attempts WHERE batch_id='rev_stale'").fetchone()[0] == 1
     finally:
         c.close()

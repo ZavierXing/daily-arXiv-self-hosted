@@ -18,8 +18,10 @@ from typing import Any, Callable, Iterator
 import arxiv
 
 from storage.config import (
+    ConfigError,
     get_analysis_profile,
     get_db_path,
+    get_max_job_attempts,
     get_repo_root,
     get_store_dir,
 )
@@ -853,6 +855,7 @@ def _process_one_paper_group(
     current_profile: str,
     now_ms: int,
     report: ProducerReport,
+    max_attempts: int = 3,
 ) -> None:
     existing_paper = c.execute(
         """SELECT arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
@@ -1018,10 +1021,10 @@ def _process_one_paper_group(
         if has_res is None:
             cur_job = c.execute(
                 """INSERT INTO analysis_jobs (
-                    arxiv_id, version, analysis_profile, status, created_at
-                ) VALUES (?,?,?,'PENDING',?)
+                    arxiv_id, version, analysis_profile, status, max_attempts, created_at
+                ) VALUES (?,?,?,'PENDING',?,?)
                 ON CONFLICT (arxiv_id, version, analysis_profile) DO NOTHING""",
-                (arxiv_id, final_latest_ver, current_profile, now_ms),
+                (arxiv_id, final_latest_ver, current_profile, max_attempts, now_ms),
             )
             if cur_job.rowcount == 1:
                 report.jobs_enqueued += 1
@@ -1045,6 +1048,7 @@ def _apply_staged_ingest(
     current_profile: str,
     now_ms: int,
     report: ProducerReport,
+    max_attempts: int = 3,
 ) -> None:
     """Stream staged rows in O(1) Python memory within one atomic transaction."""
     conflict_row = c.execute(
@@ -1095,7 +1099,8 @@ def _apply_staged_ingest(
                 row_id = row["arxiv_id"]
                 if current_id is not None and row_id != current_id:
                     _process_one_paper_group(
-                        c, current_id, current_ver_map, current_profile, now_ms, report
+                        c, current_id, current_ver_map, current_profile, now_ms, report,
+                        max_attempts=max_attempts,
                     )
                     current_ver_map = {}
                 current_id = row_id
@@ -1103,7 +1108,8 @@ def _apply_staged_ingest(
 
             if current_id is not None and current_ver_map:
                 _process_one_paper_group(
-                    c, current_id, current_ver_map, current_profile, now_ms, report
+                    c, current_id, current_ver_map, current_profile, now_ms, report,
+                    max_attempts=max_attempts,
                 )
         finally:
             cur_stage.close()
@@ -1148,8 +1154,12 @@ def run_producer(
     if backfill_days is not None and backfill_days <= 0:
         raise ProducerError(f"--days must be > 0, got {backfill_days}")
 
-    cfg = load_producer_config(categories=categories, update_strategy=update_strategy)
-    current_profile = get_analysis_profile(focus_path)
+    try:
+        cfg = load_producer_config(categories=categories, update_strategy=update_strategy)
+        current_profile = get_analysis_profile(focus_path)
+        max_attempts = get_max_job_attempts()
+    except ConfigError as exc:
+        raise ProducerError(str(exc)) from exc
 
     resolved_store_dir = get_store_dir(store_dir)
     resolved_db_path = get_db_path(db_path=db_path, store_dir=resolved_store_dir)
@@ -1237,7 +1247,8 @@ def run_producer(
                 commit_ms = _dt_to_ms(clock())
                 with file_lock("publish", store_dir=resolved_store_dir):
                     _apply_staged_ingest(
-                        c, run_id, category_watermarks_ms, current_profile, commit_ms, report
+                        c, run_id, category_watermarks_ms, current_profile, commit_ms, report,
+                        max_attempts=max_attempts,
                     )
             except BaseException as exc:
                 fail_ms = _dt_to_ms(clock())

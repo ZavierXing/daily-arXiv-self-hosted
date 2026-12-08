@@ -9,15 +9,17 @@ from storage.config import (
     DEFAULT_HEARTBEAT_SAFETY_MARGIN_SECONDS,
     DEFAULT_JOB_LEASE_SECONDS,
     DEFAULT_LEASE_HEARTBEAT_SECONDS,
+    DEFAULT_MAX_JOB_ATTEMPTS,
     DEFAULT_PROMPT_VERSION,
     ConfigError,
     capture_profile_snapshot,
+    get_max_job_attempts,
     validate_lease_config,
 )
 
 DEFAULT_HEARTBEAT_BUSY_RETRY_SECONDS = 2.0
 DEFAULT_LLM_BATCH_SIZE = 5
-DEFAULT_MAX_JOB_ATTEMPTS = 3
+DEFAULT_MAX_JOB_ATTEMPTS = DEFAULT_MAX_JOB_ATTEMPTS
 DEFAULT_RETRY_BASE_SECONDS = 60
 DEFAULT_RETRY_MAX_SECONDS = 900
 HEARTBEAT_SQLITE_TIMEOUT_SECONDS = 5.0
@@ -121,11 +123,14 @@ def load_consumer_config(
     if batch_sz <= 0:
         raise ConsumerConfigError(f"LLM_BATCH_SIZE must be > 0, got {batch_sz}")
 
-    max_att = (
-        max_job_attempts
-        if max_job_attempts is not None
-        else _parse_int_env("MAX_JOB_ATTEMPTS", DEFAULT_MAX_JOB_ATTEMPTS)
-    )
+    try:
+        max_att = (
+            int(max_job_attempts)
+            if max_job_attempts is not None
+            else get_max_job_attempts()
+        )
+    except ConfigError as exc:
+        raise ConsumerConfigError(str(exc)) from exc
     if max_att <= 0:
         raise ConsumerConfigError(f"MAX_JOB_ATTEMPTS must be > 0, got {max_att}")
 

@@ -113,6 +113,7 @@ class JobFailureOutput:
     last_error: str
     next_retry_at: int | None = None
     retry_delay_ms: int | None = None
+    connectivity_proved: bool | None = None
 
 
 @dataclass
@@ -282,6 +283,7 @@ def _rollback_batch_on_account_error(
         now_ms=now_ms,
         uncalled_siblings=uncalled_siblings,
         sibling_ids_out=sib_att_ids,
+        connectivity_proved=exc.connectivity_proved,
     )
     finalize_account_error(
         c,
@@ -293,6 +295,7 @@ def _rollback_batch_on_account_error(
         now_ms=now_ms,
         schedule_source="consumer",
         uncalled_siblings=uncalled_siblings,
+        connectivity_proved=exc.connectivity_proved,
     )
     return retry_at
 
@@ -411,6 +414,7 @@ def _make_default_codex_runner(
                     job_id=j.job_id,
                     error_class=exc.error_class,
                     last_error=str(exc)[:500],
+                    connectivity_proved=exc.connectivity_proved,
                 )
                 for j in jobs
             ]
@@ -420,6 +424,7 @@ def _make_default_codex_runner(
                     job_id=j.job_id,
                     error_class="json",
                     last_error=str(exc)[:500],
+                    connectivity_proved=True,
                 )
                 for j in jobs
             ]
@@ -548,6 +553,7 @@ def _execute_subcall_in_session(
                         job_id=j.job_id,
                         error_class=exc.error_class,
                         last_error=str(exc)[:500],
+                        connectivity_proved=exc.connectivity_proved,
                     )
                     for j in sub_jobs
                 ]
@@ -684,6 +690,7 @@ def _finalize_subcall_outputs(
                 next_retry_at=item.next_retry_at,
                 retry_delay_ms=eff_delay_ms,
                 now_ms_fn=now_ms_fn,
+                connectivity_proved=item.connectivity_proved,
             )
             if st == "FAILED":
                 report.jobs_failed += 1

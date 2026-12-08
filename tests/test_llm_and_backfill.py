@@ -906,21 +906,23 @@ def test_real_codex_cli_loopback_zero_retries_and_missing_credentials(
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     dead_port = sock.getsockname()[1]
-    sock.close()
-    dead_home = _setup_codex_home(
-        tmp_path / "home_dead_port",
-        requires_openai_auth=False,
-        env_key="CODEX_FIXTURE_TOKEN",
-        base_url=f"http://127.0.0.1:{dead_port}/v1",
-        write_auth_json=False,
-    )
-    monkeypatch.setenv("CODEX_HOME", str(dead_home))
-    monkeypatch.setenv("CODEX_FIXTURE_TOKEN", "fixture-dummy")
-    with pytest.raises(CodexError) as exc_dead:
-        run_codex_exec("Reply OK", timeout=2)
-    assert exc_dead.value.error_class == "timeout"
-    assert exc_dead.value.account_level is False
-    assert exc_dead.value.pre_send is False
+    try:
+        dead_home = _setup_codex_home(
+            tmp_path / "home_dead_port",
+            requires_openai_auth=False,
+            env_key="CODEX_FIXTURE_TOKEN",
+            base_url=f"http://127.0.0.1:{dead_port}/v1",
+            write_auth_json=False,
+        )
+        monkeypatch.setenv("CODEX_HOME", str(dead_home))
+        monkeypatch.setenv("CODEX_FIXTURE_TOKEN", "fixture-dummy")
+        with pytest.raises(CodexError) as exc_dead:
+            run_codex_exec("Reply OK", timeout=2)
+        assert exc_dead.value.error_class == "timeout"
+        assert exc_dead.value.account_level is False
+        assert exc_dead.value.pre_send is False
+    finally:
+        sock.close()
 
 
 def test_backfill_cold_baseline_dry_run_partial_failure_and_1000_papers(
@@ -1507,21 +1509,23 @@ def test_b22_transport_phase_and_exponential_retry_delays(
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     dead_port = sock.getsockname()[1]
-    sock.close()
-    dead_home = _setup_codex_home(
-        tmp_path / "home_dead_port",
-        requires_openai_auth=False,
-        env_key="CODEX_FIXTURE_TOKEN",
-        base_url=f"http://127.0.0.1:{dead_port}/v1",
-        write_auth_json=False,
-    )
-    monkeypatch.setenv("CODEX_HOME", str(dead_home))
-    monkeypatch.setenv("CODEX_FIXTURE_TOKEN", "fixture-dummy")
-    with pytest.raises(CodexError) as exc_dead:
-        run_codex_exec("Reply OK", timeout=2)
-    assert exc_dead.value.error_class == "timeout"
-    assert exc_dead.value.account_level is False
-    assert exc_dead.value.pre_send is False
+    try:
+        dead_home = _setup_codex_home(
+            tmp_path / "home_dead_port",
+            requires_openai_auth=False,
+            env_key="CODEX_FIXTURE_TOKEN",
+            base_url=f"http://127.0.0.1:{dead_port}/v1",
+            write_auth_json=False,
+        )
+        monkeypatch.setenv("CODEX_HOME", str(dead_home))
+        monkeypatch.setenv("CODEX_FIXTURE_TOKEN", "fixture-dummy")
+        with pytest.raises(CodexError) as exc_dead:
+            run_codex_exec("Reply OK", timeout=2)
+        assert exc_dead.value.error_class == "timeout"
+        assert exc_dead.value.account_level is False
+        assert exc_dead.value.pre_send is False
+    finally:
+        sock.close()
 
     # 2. Durable independent consecutive pre_send streak (60s -> 120s -> 240s -> 480s -> 900s default ceiling),
     #    idempotent SIGKILL recovery on journal retry_at, streak reset on connectivity call, plus timeout/json delays.
@@ -1687,6 +1691,127 @@ elif mode == "ok":
         assert j2_res["next_retry_at"] == reset_now + 60_000
     finally:
         c.close()
+
+    # HTTP 503 proves server connectivity and resets the streak -> 60s -> 60s (503) -> 60s (next pre_send),
+    # whereas local pre-spawn OSError (connectivity_proved=False) does NOT reset the streak (60s -> spawn_503 -> 120s)!
+    t_503 = reset_now + 60_001
+    rep_http503 = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        focus_path=isolated_env["focus_file"],
+        now_ms_fn=lambda: t_503,
+        runner=lambda _j, _hb: (_ for _ in ()).throw(
+            CodexError("unexpected status 503 Service Unavailable", error_class="service_unavailable", account_level=True, status_code=503)
+        ),
+    )
+    assert rep_http503.status == "account_error_service_unavailable"
+    t_after503 = t_503 + 60_001
+    rep_after503 = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        focus_path=isolated_env["focus_file"],
+        now_ms_fn=lambda: t_after503,
+    )
+    assert rep_after503.status == "account_error_network_pre_send"
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j2_http = c.execute("SELECT next_retry_at FROM analysis_jobs WHERE arxiv_id='2612.93002'").fetchone()
+        assert j2_http["next_retry_at"] == t_after503 + 60_000
+    finally:
+        c.close()
+
+    # Now streak == 1; local pre_send spawn failure leaves streak at 1 -> next pre_send schedules 120s!
+    t_spawn = t_after503 + 60_001
+    rep_spawn = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        focus_path=isolated_env["focus_file"],
+        now_ms_fn=lambda: t_spawn,
+        runner=lambda _j, _hb: (_ for _ in ()).throw(
+            CodexError("Failed to spawn Codex CLI", error_class="service_unavailable", account_level=True, pre_send=True)
+        ),
+    )
+    assert rep_spawn.status == "account_error_service_unavailable"
+    t_after_spawn = t_spawn + 60_001
+    rep_after_spawn = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        focus_path=isolated_env["focus_file"],
+        now_ms_fn=lambda: t_after_spawn,
+    )
+    assert rep_after_spawn.status == "account_error_network_pre_send"
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j2_sp = c.execute("SELECT next_retry_at FROM analysis_jobs WHERE arxiv_id='2612.93002'").fetchone()
+        assert j2_sp["next_retry_at"] == t_after_spawn + 120_000
+    finally:
+        c.close()
+
+    # Ambiguous "limit reached" without explicit quota semantics enters suspected_quota (60s probe),
+    # then explicit quota confirms 5h10m OR ordinary 429 falls back to 900s rate_limited!
+    probe_cli = _write_fake_codex(
+        tmp_path / "codex_probe",
+        f"""
+import json, sys
+from pathlib import Path
+mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+if mode == "suspected":
+    print(json.dumps({{"type": "error", "message": "Temporary limit reached, please try again soon"}}))
+    sys.exit(1)
+elif mode == "confirm_quota":
+    print(json.dumps({{"type": "turn.failed", "error": {{"code": "insufficient_quota", "status": 429, "message": "quota exhausted"}}}}))
+    sys.exit(1)
+elif mode == "fallback_429":
+    print(json.dumps({{"type": "error", "message": "exceeded retry limit, last status: 429 Too Many Requests"}}))
+    sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("CODEX_CLI_PATH", str(probe_cli))
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET quota_resume_at=NULL, rate_limit_until=NULL, next_run_at=? WHERE id=1", (t_after_spawn + 10_000_000,))
+            c.execute("UPDATE analysis_jobs SET status='PENDING', next_retry_at=NULL WHERE arxiv_id='2612.93002'")
+    finally:
+        c.close()
+
+    mode_file.write_text("suspected", encoding="utf-8")
+    t_sus = t_after_spawn + 200_000
+    rep_sus = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"], now_ms_fn=lambda: t_sus)
+    assert rep_sus.status == "account_error_suspected_quota"
+    assert rep_sus.cooldown_resume_at == t_sus + 60_000
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        st_sus = c.execute("SELECT quota_resume_at, next_run_at FROM consumer_state WHERE id=1").fetchone()
+        assert (st_sus["quota_resume_at"], st_sus["next_run_at"]) == (t_sus + 60_000, t_sus + 60_000)
+        j_sus = c.execute("SELECT status, attempt_count, next_retry_at FROM analysis_jobs WHERE arxiv_id='2612.93002'").fetchone()
+        assert (j_sus["status"], j_sus["attempt_count"], j_sus["next_retry_at"]) == ("DEFERRED_QUOTA", 0, t_sus + 60_000)
+    finally:
+        c.close()
+
+    # Probe 1: 61s later confirms ordinary 429 -> rate_limited (900s)
+    mode_file.write_text("fallback_429", encoding="utf-8")
+    t_p1 = t_sus + 61_000
+    rep_fb = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"], now_ms_fn=lambda: t_p1)
+    assert rep_fb.status == "account_error_rate_limited"
+    assert rep_fb.cooldown_resume_at == t_p1 + 900_000
+
+    # Reset and Probe 2: suspected_quota -> 61s later confirms explicit quota_exhausted -> 5h10m
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET quota_resume_at=NULL, rate_limit_until=NULL, next_run_at=? WHERE id=1", (t_p1 + 10_000_000,))
+            c.execute("UPDATE analysis_jobs SET status='PENDING', next_retry_at=NULL WHERE arxiv_id='2612.93002'")
+    finally:
+        c.close()
+    mode_file.write_text("suspected", encoding="utf-8")
+    rep_sus2 = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"], now_ms_fn=lambda: t_p1 + 1000)
+    assert rep_sus2.status == "account_error_suspected_quota"
+    mode_file.write_text("confirm_quota", encoding="utf-8")
+    t_p2 = t_p1 + 62_000
+    rep_q = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"], now_ms_fn=lambda: t_p2)
+    assert rep_q.status == "account_error_quota_exhausted"
+    assert rep_q.cooldown_resume_at == t_p2 + 18_600_000
 
 
 def test_b23_mixed_legacy_import_empty_abstract_isolated_without_attempt(
@@ -2225,6 +2350,40 @@ def test_b24_real_codex_limit_split_5_to_2_3_and_singleton(
         handler.wfile.write(sse_bytes)
         handler.wfile.flush()
 
+    def _send_sse_incomplete_max_output_tokens(handler: BaseHTTPRequestHandler) -> None:
+        item_obj = {
+            "id": "msg_inc",
+            "type": "message",
+            "role": "assistant",
+            "status": "incomplete",
+            "content": [{"type": "output_text", "text": "@@ITEM 0@@\n", "annotations": []}],
+        }
+        events = [
+            ("response.created", {"type": "response.created", "response": {"id": "resp_inc", "status": "in_progress"}}),
+            ("response.output_item.added", {"type": "response.output_item.added", "output_index": 0, "item": item_obj}),
+            (
+                "response.incomplete",
+                {
+                    "type": "response.incomplete",
+                    "response": {
+                        "id": "resp_inc",
+                        "status": "incomplete",
+                        "incomplete_details": {"reason": "max_output_tokens"},
+                        "output": [item_obj],
+                    },
+                },
+            ),
+        ]
+        sse_bytes = "".join(
+            f"event: {ev_name}\ndata: {json.dumps(ev_payload)}\n\n" for ev_name, ev_payload in events
+        ).encode("utf-8")
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream")
+        handler.send_header("Content-Length", str(len(sse_bytes)))
+        handler.end_headers()
+        handler.wfile.write(sse_bytes)
+        handler.wfile.flush()
+
     class _LimitHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             raw_len = int(self.headers.get("Content-Length", "0"))
@@ -2235,6 +2394,9 @@ def test_b24_real_codex_limit_split_5_to_2_3_and_singleton(
             m = state["mode"]
             fail_singleton = bool(state.get("fail_singleton", False))
             if n >= 5 or fail_singleton:
+                if m == "sse_max_output_tokens":
+                    _send_sse_incomplete_max_output_tokens(self)
+                    return
                 if m == "context_length_exceeded":
                     body = json.dumps(
                         {"error": {"message": "context limit exceeded", "type": "invalid_request_error", "code": "context_length_exceeded"}}
@@ -2286,6 +2448,7 @@ def test_b24_real_codex_limit_split_5_to_2_3_and_singleton(
             (
                 ("context_length_exceeded", "batch_context_limit"),
                 ("max_tokens_exceeded", "batch_output_limit"),
+                ("sse_max_output_tokens", "batch_output_limit"),
             )
         ):
             state["mode"] = limit_mode
@@ -2334,6 +2497,7 @@ def test_b24_real_codex_limit_split_5_to_2_3_and_singleton(
         for sing_mode, exp_status, exp_cls, aid in (
             ("context_length_exceeded", "FAILED", "paper_context_limit", "2612.81101"),
             ("max_tokens_exceeded", "FAILED", "paper_output_limit", "2612.81102"),
+            ("sse_max_output_tokens", "FAILED", "paper_output_limit", "2612.81104"),
             ("invalid_request_error", "RETRY_WAIT", "unknown", "2612.81103"),
         ):
             state["mode"] = sing_mode
@@ -2745,3 +2909,148 @@ def test_task10_split_sibling_sigkill_before_and_after_expiry_with_lock_contenti
             assert (r["status"], r["attempt_count"]) == ("RETRY_WAIT", 0)
     finally:
         c.close()
+
+
+def test_max_job_attempts_and_deprecated_alias_across_producer_backfill_and_consumer(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gap #1: MAX_JOB_ATTEMPTS & deprecated MAX_JOB_RETRIES wire into Producer, Backfill, and Consumer while preserving stored limits."""
+    import threading
+    from datetime import datetime, timezone
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from urllib.parse import parse_qs, urlparse
+    import arxiv
+    from producer.producer import run_producer
+    from consumer.consumer import JobFailureOutput
+    from consumer.queue import ClaimedJob
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    orig_focus = isolated_env["focus_file"].read_text(encoding="utf-8")
+    prof = get_analysis_profile(isolated_env["focus_file"])
+
+    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+
+    # 1. Deprecated MAX_JOB_RETRIES=2 emits DeprecationWarning and sets max_attempts=2 on Producer enqueue
+    monkeypatch.delenv("MAX_JOB_ATTEMPTS", raising=False)
+    monkeypatch.setenv("MAX_JOB_RETRIES", "2")
+    monkeypatch.setenv("CATEGORIES", "cs.LG")
+    monkeypatch.setenv("ARXIV_UPDATE_STRATEGY", "sort_fallback")
+
+    now_dt = datetime.now(timezone.utc)
+    iso_now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    single_atom = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<feed xmlns="http://www.w3.org/2005/Atom"\n'
+        '      xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"\n'
+        '      xmlns:arxiv="http://arxiv.org/schemas/atom">\n'
+        "  <title>arXiv Query</title>\n"
+        "  <opensearch:totalResults>1</opensearch:totalResults>\n"
+        "  <opensearch:startIndex>0</opensearch:startIndex>\n"
+        "  <opensearch:itemsPerPage>200</opensearch:itemsPerPage>\n"
+        "  <entry>\n"
+        "    <id>http://arxiv.org/abs/2612.87001v1</id>\n"
+        f"    <updated>{iso_now}</updated>\n"
+        f"    <published>{iso_now}</published>\n"
+        "    <title>Title 2612.87001</title>\n"
+        "    <summary>Summary 2612.87001</summary>\n"
+        "    <author><name>Alice</name></author>\n"
+        '    <arxiv:primary_category xmlns:arxiv="http://arxiv.org/schemas/atom" term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>\n'
+        '    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>\n'
+        '    <link href="http://arxiv.org/abs/2612.87001v1" rel="alternate" type="text/html"/>\n'
+        "  </entry>\n"
+        "</feed>\n"
+    ).encode("utf-8")
+    empty_atom = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<feed xmlns="http://www.w3.org/2005/Atom"\n'
+        '      xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"\n'
+        '      xmlns:arxiv="http://arxiv.org/schemas/atom">\n'
+        "  <title>arXiv Query</title>\n"
+        "  <opensearch:totalResults>0</opensearch:totalResults>\n"
+        "  <opensearch:startIndex>0</opensearch:startIndex>\n"
+        "  <opensearch:itemsPerPage>200</opensearch:itemsPerPage>\n"
+        "</feed>\n"
+    ).encode("utf-8")
+
+    class _AtomHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            qs = parse_qs(urlparse(self.path).query)
+            q = qs.get("search_query", [""])[0]
+            body = single_atom if "submittedDate" in q else empty_atom
+            self.send_response(200)
+            self.send_header("Content-Type", "application/atom+xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), _AtomHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        class _LocalArxivClient(arxiv.Client):
+            def _format_url(self, search: arxiv.Search, start: int, page_size: int) -> str:
+                base = super()._format_url(search, start, page_size)
+                return f"http://127.0.0.1:{srv.server_port}/api/query?" + urlparse(base).query
+
+        with pytest.warns(DeprecationWarning, match="MAX_JOB_RETRIES"):
+            rep_p = run_producer(
+                db_path=db_path,
+                store_dir=store_dir,
+                focus_path=isolated_env["focus_file"],
+                client_factory=lambda _cfg: _LocalArxivClient(page_size=200, delay_seconds=0.0, num_retries=1),
+            )
+        assert rep_p.jobs_enqueued == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. Switch focus & set MAX_JOB_ATTEMPTS=4 (overrides MAX_JOB_RETRIES=2) -> backfill sets 4 on new job,
+    #    while Producer's previously stored job keeps max_attempts=2!
+    isolated_env["focus_file"].write_text("Second focus for backfill\n", encoding="utf-8")
+    monkeypatch.setenv("MAX_JOB_ATTEMPTS", "4")
+    bf = enqueue_profile_backfill(
+        db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"]
+    )
+    assert bf.inserted == 1
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        rows = c.execute(
+            "SELECT analysis_profile, max_attempts FROM analysis_jobs WHERE arxiv_id='2612.87001' ORDER BY job_id"
+        ).fetchall()
+        assert [(r["analysis_profile"], r["max_attempts"]) for r in rows] == [(prof, 2), (get_analysis_profile(isolated_env["focus_file"]), 4)]
+        with write_tx(c):
+            # Mark newer-profile job SUCCEEDED so only older-profile doesn't run; actually revert focus back to original prof to test stored max_attempts=2!
+            c.execute("DELETE FROM analysis_jobs WHERE max_attempts=4")
+    finally:
+        c.close()
+
+    # Revert focus back to original -> Consumer fails 2612.87001 (max_attempts=2) at attempt 2 EVEN IF MAX_JOB_ATTEMPTS=4 in env!
+    isolated_env["focus_file"].write_text(orig_focus, encoding="utf-8")
+
+    def _fail_twice(_jobs: Sequence[ClaimedJob], _hb) -> list[JobFailureOutput]:
+        return [
+            JobFailureOutput(
+                job_id=j.job_id,
+                error_class="timeout",
+                last_error="timed out",
+                next_retry_at=int(time.time() * 1000) - 10,
+            )
+            for j in _jobs
+        ]
+
+    cfg_env4 = load_consumer_config(focus_path=isolated_env["focus_file"])
+    assert cfg_env4.max_job_attempts == 4
+    r1 = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg_env4, runner=_fail_twice)
+    assert r1.jobs_retried == 1
+    r2 = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg_env4, runner=_fail_twice)
+    assert r2.jobs_failed == 1
+    assert r2.jobs_retried == 0
+    r3 = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg_env4, runner=_fail_twice)
+    assert r3.claimed == 0 and r3.status == "idle"
