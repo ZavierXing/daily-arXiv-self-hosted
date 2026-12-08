@@ -101,7 +101,7 @@ def _resolve_safe_pgid(
         try:
             resolved = os.getpgid(proc.pid)
         except ProcessLookupError:
-            resolved = int(proc.pid)
+            resolved = None
         except Exception:
             resolved = None
 
