@@ -37,4 +37,4 @@ assets/trend-taxonomy.json
 
 # compose 的本机变量(各人的 docker 网桥地址不同)
 deploy/.env
-.humanize/
+.hmz/
