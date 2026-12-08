@@ -296,6 +296,7 @@ def _extract_result_record(result: Any) -> dict[str, Any]:
         "published_dt": pub_utc,
         "updated_dt": upd_utc,
         "primary_category": primary_cat,
+        "categories": cats,
         "categories_json": dumps_json_strict(cats),
     }
 
@@ -551,20 +552,8 @@ def _iter_validated_pages(
                 f"Short/mismatched page entry count={len(entries)}, expected {expected_count} ({ctx})"
             )
 
-        # In bounded date queries, total_results >= max_results_per_window proves window saturation immediately.
-        if date_field is not None and expected_total >= cfg.max_results_per_window:
-            yield (
-                {
-                    "cap_hit_only": True,
-                    "total_results": expected_total,
-                },
-                True,
-                expected_total,
-            )
-            return
-
-        # Parse and validate the entire fetched page (IDs, duplicates, bounds, and sort order)
-        # before yielding any record or accepting a fallback floor crossing.
+        # Parse and validate the entire fetched page (IDs, category membership, duplicates,
+        # date bounds, and sort order) before yielding any record or accepting a floor crossing.
         page_records: list[tuple[dict[str, Any], bool]] = []
         for idx_in_page, entry in enumerate(entries):
             try:
@@ -578,6 +567,11 @@ def _iter_validated_pages(
                 ) from exc
 
             key = (rec["arxiv_id"], rec["version"])
+            if category not in rec["categories"]:
+                raise CoverageError(
+                    f"Category mismatch for {key[0]}v{key[1]}: expected {category!r} "
+                    f"in categories={rec['categories']!r} ({ctx})"
+                )
             if key in seen_in_query:
                 raise CoverageError(
                     f"Duplicate/replayed entry {key[0]}v{key[1]} in paginated stream ({ctx})"
@@ -603,6 +597,18 @@ def _iter_validated_pages(
                 prev_updated = upd_dt
                 assert fallback_lower is not None
                 page_records.append((rec, upd_dt < fallback_lower))
+
+        # In bounded date queries, total_results >= max_results_per_window proves window saturation immediately.
+        if date_field is not None and expected_total >= cfg.max_results_per_window:
+            yield (
+                {
+                    "cap_hit_only": True,
+                    "total_results": expected_total,
+                },
+                True,
+                expected_total,
+            )
+            return
 
         for rec, is_crossing in page_records:
             yield rec, is_crossing, expected_total
@@ -1136,6 +1142,7 @@ def run_producer(
     focus_path: str | os.PathLike[str] | None = None,
     client_factory: Callable[[ProducerConfig], arxiv.Client] | None = None,
     now_fn: Callable[[], datetime] | None = None,
+    run_id: str | None = None,
 ) -> ProducerReport:
     """Execute one bounded Producer ingestion pass (--once or --backfill-category)."""
     if backfill_days is not None and backfill_days <= 0:
@@ -1151,7 +1158,13 @@ def run_producer(
     clock = now_fn or _now_utc
     end_dt = clock().astimezone(timezone.utc)
     end_ms = _dt_to_ms(end_dt)
-    run_id = f"prod-{end_ms}-{uuid.uuid4().hex[:8]}"
+    if run_id is not None:
+        effective_run_id = str(run_id).strip()
+        if not effective_run_id:
+            raise ProducerError("run_id must be non-empty when provided")
+    else:
+        effective_run_id = f"prod-{end_ms}-{uuid.uuid4().hex[:8]}"
+    run_id = effective_run_id
     report = ProducerReport(run_id=run_id, categories=list(cfg.categories))
 
     client = (

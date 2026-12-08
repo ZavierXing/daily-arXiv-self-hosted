@@ -820,7 +820,9 @@ def test_b9_repeated_staging_observations_conflict_and_category_union(
         assert merged_tie["primary_category"] == "cs.AI"
         assert json.loads(merged_tie["categories_json"]) == ["cs.AI", "cs.LG"]
 
-        # Staging TTL purge deletes >24h old runs while keeping <24h rows AND rows with recent source_fetched_at despite old primary_fetched_at
+        # Staging TTL purge deletes >24h old runs while keeping <24h rows,
+        # rows with recent source_fetched_at despite old primary_fetched_at,
+        # AND >24h rows belonging to the currently active run_id.
         now_ms = int((t_now + timedelta(hours=26)).timestamp() * 1000)
         ms_25h_ago = now_ms - 25 * 3600 * 1000
         ms_23h_ago = now_ms - 23 * 3600 * 1000
@@ -844,31 +846,53 @@ def test_b9_repeated_staging_observations_conflict_and_category_union(
                 )""",
                 (ms_23h_ago, ms_25h_ago),
             )
+            c.execute(
+                """INSERT INTO staging_papers VALUES (
+                    'active_ttl_run', 'cs.LG', '2612.00513', 1, 'T', 'S', '["A"]', 'h4', 100, 100, 'cs.LG', '["cs.LG"]', ?, ?
+                )""",
+                (ms_25h_ago, ms_25h_ago),
+            )
     finally:
         c.close()
 
     t_ttl_run = t_now + timedelta(hours=26)
-    run_producer(
-        db_path=db_path, store_dir=store_dir, categories=["cs.LG"],
-        client_factory=lambda _cfg: _make_atom_client(
-            lambda u: (
-                200,
-                _atom_feed_xml(
-                    total_results=0,
-                    start_index=_parse_query_params(u)[4],
-                    items_per_page=_parse_query_params(u)[5],
-                    entries_xml=[],
-                ),
-            )
-        )[0],
-        now_fn=lambda: t_ttl_run,
-    )
+    observed_mid_run_runs: list[set[str]] = []
+
+    def _ttl_probe_resp(url: str) -> tuple[int, bytes]:
+        if not observed_mid_run_runs:
+            c_mid = conn(db_path=db_path, store_dir=store_dir)
+            try:
+                observed_mid_run_runs.append(
+                    {r[0] for r in c_mid.execute("SELECT run_id FROM staging_papers").fetchall()}
+                )
+            finally:
+                c_mid.close()
+        return 200, _atom_feed_xml(
+            total_results=3,
+            start_index=_parse_query_params(url)[4],
+            items_per_page=_parse_query_params(url)[5],
+            entries_xml=[],
+        )
+
+    with pytest.raises(CoverageError, match="Empty page"):
+        run_producer(
+            db_path=db_path, store_dir=store_dir, categories=["cs.LG"],
+            client_factory=lambda _cfg: _make_atom_client(_ttl_probe_resp)[0],
+            now_fn=lambda: t_ttl_run,
+            run_id="active_ttl_run",
+        )
+    assert observed_mid_run_runs and observed_mid_run_runs[0] == {
+        "fresh_23h",
+        "mixed_23h",
+        "active_ttl_run",
+    }
     c = conn(db_path=db_path, store_dir=store_dir)
     try:
         remaining_runs = {r[0] for r in c.execute("SELECT run_id FROM staging_papers").fetchall()}
         assert "stale_25h" not in remaining_runs
         assert "fresh_23h" in remaining_runs
         assert "mixed_23h" in remaining_runs
+        assert "active_ttl_run" in remaining_runs
     finally:
         c.close()
 
@@ -957,6 +981,109 @@ def test_m4_minute_bucket_splitting_and_production_5000_cap_8000_backlog(
             )
         finally:
             c1b.close()
+
+    # 2b. End-to-end CLI 1-minute saturation after prior category stage flush -> exit 2, failed run, retained staging & watermarks
+    db_sat_e2e = tmp_path / "sat_1min_e2e" / "store.sqlite3"
+    initialize_database(db_path=db_sat_e2e, store_dir=db_sat_e2e.parent)
+    e2e_end = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+    e2e_wm_ai = int((e2e_end - timedelta(days=1)).timestamp() * 1000)
+    e2e_wm_lg = int((e2e_end - timedelta(days=1)).timestamp() * 1000)
+    sat_bucket_start = e2e_end - timedelta(minutes=1)
+    c_e2e = conn(db_path=db_sat_e2e, store_dir=db_sat_e2e.parent)
+    try:
+        with write_tx(c_e2e):
+            c_e2e.execute("INSERT INTO producer_state VALUES ('cs.AI', ?, ?, ?)", (e2e_wm_ai, e2e_wm_ai, e2e_wm_ai))
+            c_e2e.execute("INSERT INTO producer_state VALUES ('cs.LG', ?, ?, ?)", (e2e_wm_lg, e2e_wm_lg, e2e_wm_lg))
+    finally:
+        c_e2e.close()
+
+    sat_page_entries = [
+        _atom_entry_xml(f"2612.{95000 + i:05d}v1", f"Sat {i}", "S", ["cs.LG"], sat_bucket_start + timedelta(seconds=30), sat_bucket_start + timedelta(seconds=30))
+        for i in range(200)
+    ]
+
+    class _OneMinSatHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            cat, field_name, ws, we, start, ipp = _parse_query_params(self.path)
+            if cat == "cs.AI" and field_name == "submittedDate":
+                e = _atom_entry_xml("2612.94001v1", "Prior AI", "S", ["cs.AI"], ws, ws)
+                body = _atom_feed_xml(total_results=1, start_index=start, items_per_page=ipp, entries_xml=[e])
+            elif cat == "cs.LG" and field_name == "submittedDate" and ws <= sat_bucket_start and we >= e2e_end:
+                body = _atom_feed_xml(total_results=5000, start_index=start, items_per_page=ipp, entries_xml=sat_page_entries[:ipp])
+            else:
+                body = _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
+            self.send_response(200)
+            self.send_header("Content-Type", "application/atom+xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv_sat = HTTPServer(("127.0.0.1", 0), _OneMinSatHandler)
+    threading.Thread(target=srv_sat.serve_forever, daemon=True).start()
+    try:
+        repo_root = Path(__file__).resolve().parent.parent
+        sat_script = tmp_path / "run_cli_1min_sat.py"
+        sat_script.write_text(
+            (
+                "import arxiv, sys\n"
+                "from datetime import datetime, timezone\n"
+                f"sys.path.insert(0, {str(repo_root)!r})\n"
+                f"arxiv.Client.query_url_format = 'http://127.0.0.1:{srv_sat.server_port}/api/query?{{}}'\n"
+                "orig_init = arxiv.Client.__init__\n"
+                "def _fast_init(self, *a, **kw):\n"
+                "    kw['delay_seconds'] = 0.0\n"
+                "    return orig_init(self, *a, **kw)\n"
+                "arxiv.Client.__init__ = _fast_init\n"
+                "import producer.producer as pp\n"
+                "pp._now_utc = lambda: datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)\n"
+                "raise SystemExit(pp.main(sys.argv[1:]))\n"
+            ),
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            env.pop(k, None)
+        env["NO_PROXY"] = "127.0.0.1,localhost"
+        env["ARXIV_DELAY_SECONDS"] = "3.0"
+        env["CATEGORIES"] = "cs.AI,cs.LG"
+        env["MAX_WINDOW_SPLIT_DEPTH"] = "15"
+        proc_sat = subprocess.run(
+            [
+                sys.executable,
+                str(sat_script),
+                "--once",
+                "--update-strategy",
+                "range",
+                "--db-path",
+                str(db_sat_e2e),
+                "--store-dir",
+                str(db_sat_e2e.parent),
+            ],
+            cwd=str(repo_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc_sat.returncode == 2, proc_sat.stderr
+        assert "Window saturated" in proc_sat.stderr
+        assert "depth=12" in proc_sat.stderr or "depth=13" in proc_sat.stderr
+    finally:
+        srv_sat.shutdown()
+        srv_sat.server_close()
+
+    c_e2e = conn(db_path=db_sat_e2e, store_dir=db_sat_e2e.parent)
+    try:
+        assert c_e2e.execute("SELECT status FROM producer_runs ORDER BY started_at DESC LIMIT 1").fetchone()[0] == "failed"
+        wms_sat = {r["category"]: r["last_successful_watermark"] for r in c_e2e.execute("SELECT * FROM producer_state").fetchall()}
+        assert wms_sat == {"cs.AI": e2e_wm_ai, "cs.LG": e2e_wm_lg}
+        assert c_e2e.execute("SELECT COUNT(*) FROM staging_papers WHERE category='cs.AI'").fetchone()[0] == 1
+        assert c_e2e.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == 0
+    finally:
+        c_e2e.close()
 
     # 3. Depth-8 saturation on a 10-day range fails cleanly at depth 8 with failed run, preserved watermark & staging
     db_d8 = tmp_path / "sat_d8" / "store.sqlite3"
@@ -1538,5 +1665,116 @@ def test_b11_profile_switch_does_not_enqueue_unchanged_or_lower_versions(
             (prof_b,),
         ).fetchone()
         assert (j["version"], j["status"]) == (3, "PENDING")
+    finally:
+        c.close()
+
+
+def test_b12_wrong_category_atom_fails_both_strategies_preserving_crosslist(
+    isolated_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Wrong-category Atom entries fail CoverageError in both strategies without advancing watermarks."""
+    t_now = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    t_wm = t_now - timedelta(days=1)
+    wm_ms = int(t_wm.timestamp() * 1000)
+
+    # 1. Range strategy: valid submittedDate page stages 1 row, then lastUpdatedDate serves cs.NI-only entry
+    db_range = tmp_path / "b12_range" / "store.sqlite3"
+    initialize_database(db_path=db_range, store_dir=db_range.parent)
+    c = conn(db_path=db_range, store_dir=db_range.parent)
+    try:
+        with write_tx(c):
+            c.execute("INSERT INTO producer_state VALUES ('cs.LG', ?, ?, ?)", (wm_ms, wm_ms, wm_ms))
+    finally:
+        c.close()
+
+    def _resp_wrong_range(url: str) -> tuple[int, bytes]:
+        cat, field_name, _, _, start, ipp = _parse_query_params(url)
+        if field_name == "submittedDate":
+            e = _atom_entry_xml("2612.81001v1", "Valid LG", "S", ["cs.LG"], t_now - timedelta(hours=2), t_now - timedelta(hours=2))
+            return 200, _atom_feed_xml(total_results=1, start_index=start, items_per_page=ipp, entries_xml=[e])
+        if field_name == "lastUpdatedDate":
+            e_bad = _atom_entry_xml("2612.81002v1", "Wrong NI", "S", ["cs.NI"], t_now - timedelta(hours=1), t_now - timedelta(hours=1))
+            return 200, _atom_feed_xml(total_results=1, start_index=start, items_per_page=ipp, entries_xml=[e_bad])
+        return 200, _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
+
+    with pytest.raises(CoverageError) as exc_r:
+        run_producer(
+            db_path=db_range, store_dir=db_range.parent, categories=["cs.LG"], update_strategy="range",
+            client_factory=lambda _cfg: _make_atom_client(_resp_wrong_range)[0], now_fn=lambda: t_now,
+        )
+    msg_r = str(exc_r.value)
+    assert "2612.81002v1" in msg_r and "cs.NI" in msg_r and "offset=0" in msg_r and "query=" in msg_r
+
+    c = conn(db_path=db_range, store_dir=db_range.parent)
+    try:
+        assert c.execute("SELECT status FROM producer_runs ORDER BY started_at DESC LIMIT 1").fetchone()[0] == "failed"
+        assert c.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.LG'").fetchone()[0] == wm_ms
+        assert c.execute("SELECT COUNT(*) FROM staging_papers WHERE arxiv_id='2612.81001'").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM analysis_jobs").fetchone()[0] == 0
+    finally:
+        c.close()
+
+    # 2. sort_fallback strategy: valid submittedDate page stages 1 row, then crossing page has below-floor cs.NI-only entry
+    db_fb = tmp_path / "b12_fb" / "store.sqlite3"
+    initialize_database(db_path=db_fb, store_dir=db_fb.parent)
+    c = conn(db_path=db_fb, store_dir=db_fb.parent)
+    try:
+        with write_tx(c):
+            c.execute("INSERT INTO producer_state VALUES ('cs.LG', ?, ?, ?)", (wm_ms, wm_ms, wm_ms))
+    finally:
+        c.close()
+
+    def _resp_wrong_fb(url: str) -> tuple[int, bytes]:
+        cat, field_name, _, _, start, ipp = _parse_query_params(url)
+        if field_name == "submittedDate":
+            e = _atom_entry_xml("2612.81003v1", "Valid LG Sub", "S", ["cs.LG"], t_now - timedelta(hours=3), t_now - timedelta(hours=3))
+            return 200, _atom_feed_xml(total_results=1, start_index=start, items_per_page=ipp, entries_xml=[e])
+        e_ok = _atom_entry_xml("2612.81003v1", "Valid LG Sub", "S", ["cs.LG"], t_now - timedelta(hours=3), t_now - timedelta(hours=3))
+        e_bad_floor = _atom_entry_xml("2612.81004v1", "Wrong Floor NI", "S", ["cs.NI"], t_wm - timedelta(days=5), t_wm - timedelta(days=5))
+        return 200, _atom_feed_xml(total_results=2, start_index=start, items_per_page=ipp, entries_xml=[e_ok, e_bad_floor])
+
+    with pytest.raises(CoverageError) as exc_f:
+        run_producer(
+            db_path=db_fb, store_dir=db_fb.parent, categories=["cs.LG"], update_strategy="sort_fallback",
+            client_factory=lambda _cfg: _make_atom_client(_resp_wrong_fb)[0], now_fn=lambda: t_now,
+        )
+    msg_f = str(exc_f.value)
+    assert "2612.81004v1" in msg_f and "cs.NI" in msg_f and "offset=0" in msg_f and "query=" in msg_f
+
+    c = conn(db_path=db_fb, store_dir=db_fb.parent)
+    try:
+        assert c.execute("SELECT status FROM producer_runs ORDER BY started_at DESC LIMIT 1").fetchone()[0] == "failed"
+        assert c.execute("SELECT last_successful_watermark FROM producer_state WHERE category='cs.LG'").fetchone()[0] == wm_ms
+        assert c.execute("SELECT COUNT(*) FROM staging_papers WHERE arxiv_id='2612.81003'").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == 0
+        assert c.execute("SELECT COUNT(*) FROM analysis_jobs").fetchone()[0] == 0
+    finally:
+        c.close()
+
+    # 3. Valid cross-list (primary_category='cs.RO', categories=['cs.RO', 'cs.ET', 'cs.NI']) queried under cs.NI succeeds
+    db_xl = tmp_path / "b12_xl" / "store.sqlite3"
+    initialize_database(db_path=db_xl, store_dir=db_xl.parent)
+
+    def _resp_valid_xl(url: str) -> tuple[int, bytes]:
+        _, field_name, _, _, start, ipp = _parse_query_params(url)
+        if field_name is None:
+            e_xl = _atom_entry_xml(
+                "2612.81005v1", "Valid Crosslist", "S", ["cs.RO", "cs.ET", "cs.NI"],
+                t_now - timedelta(hours=2), t_now - timedelta(hours=2),
+            )
+            return 200, _atom_feed_xml(total_results=1, start_index=start, items_per_page=ipp, entries_xml=[e_xl])
+        return 200, _atom_feed_xml(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
+
+    rep_xl = run_producer(
+        db_path=db_xl, store_dir=db_xl.parent, categories=["cs.NI"], update_strategy="sort_fallback",
+        client_factory=lambda _cfg: _make_atom_client(_resp_valid_xl)[0], now_fn=lambda: t_now,
+    )
+    assert rep_xl.papers_inserted == 1
+    c = conn(db_path=db_xl, store_dir=db_xl.parent)
+    try:
+        row_xl = c.execute("SELECT primary_category, categories_json FROM papers WHERE arxiv_id='2612.81005'").fetchone()
+        assert row_xl["primary_category"] == "cs.RO"
+        assert json.loads(row_xl["categories_json"]) == ["cs.RO", "cs.ET", "cs.NI"]
     finally:
         c.close()
