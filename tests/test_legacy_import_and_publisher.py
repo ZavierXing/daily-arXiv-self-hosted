@@ -571,3 +571,241 @@ def test_publisher_fail_closed_on_malformed_managed_jsonl_and_impossible_date(
     manifest_lines = manifest.read_text(encoding="utf-8").splitlines()
     assert zh_name in manifest_lines
     assert "2026-09-01_AI_enhanced_English.jsonl" in manifest_lines
+
+
+def test_strict_json_nan_absent_ai_trailing_newline_and_bad_manifest_utf8(
+    isolated_env: dict[str, Path],
+) -> None:
+    from storage.schema import parse_managed_english_filename
+
+    data_dir = isolated_env["data_dir"]
+    assets_dir = isolated_env["assets_dir"]
+    db_path = isolated_env["db_path"]
+    initialize_database(db_path=db_path)
+
+    # 1. Trailing newline in basename must NOT match managed filename predicate or be pruned
+    assert parse_managed_english_filename("2026-09-09_AI_enhanced_English.jsonl\n") is None
+    with pytest.raises(PublisherError):
+        ensure_managed_english_filename("2026-09-09_AI_enhanced_English.jsonl\n")
+    nl_file = data_dir / "2026-09-09_AI_enhanced_English.jsonl\n"
+    nl_file.write_text('{"id":"2609.00010","categories":["cs.LG"]}\n', encoding="utf-8")
+
+    # 2. NaN inside nested AI must fail BOTH import (dry-run & real) AND existing-file validation
+    nan_file = data_dir / "2026-09-01_AI_enhanced_English.jsonl"
+    nan_file.write_text(
+        '{"id":"2609.00001","title":"T","summary":"S","categories":["cs.LG"],"AI":{"extra":NaN}}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(LegacyImportError, match="2609.00001"):
+        import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=True)
+    with pytest.raises(LegacyImportError, match="2609.00001"):
+        import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=False)
+    with pytest.raises(PublisherError, match="2609.00001"):
+        validate_existing_managed_jsonl(data_dir)
+
+    # 3. Historical row with absent AI is accepted by BOTH import and preflight, and rebuilds cleanly
+    nan_file.write_text(
+        '{"id":"2609.00001","title":"No AI Row","summary":"Abstract","categories":["cs.LG"]}\n',
+        encoding="utf-8",
+    )
+    assert validate_existing_managed_jsonl(data_dir) == 1
+    rep_imp = import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=False)
+    assert rep_imp.results_inserted == 1
+
+    # 4. Invalid UTF-8 in assets/file-list.txt aborts BEFORE modifying any public JSONL
+    manifest = assets_dir / "file-list.txt"
+    manifest.write_bytes(b"\xff\xfeinvalid-utf8\n")
+    original_01 = nan_file.read_text(encoding="utf-8")
+    with pytest.raises(PublisherError, match="Invalid UTF-8"):
+        rebuild_all_from_db(db_path=db_path, data_dir=data_dir, assets_dir=assets_dir)
+    assert nan_file.read_text(encoding="utf-8") == original_01
+    assert nl_file.exists()
+
+    # Valid manifest -> rebuild succeeds, emits valid AI object, and leaves trailing-newline file alone
+    manifest.write_text("", encoding="utf-8")
+    rep_pub = rebuild_all_from_db(db_path=db_path, data_dir=data_dir, assets_dir=assets_dir)
+    assert rep_pub.rows_written == 1
+    assert nl_file.exists()
+    rebuilt_obj = json.loads(nan_file.read_text(encoding="utf-8").strip())
+    assert rebuilt_obj["AI"]["tldr"] == ""
+
+
+def test_dry_run_unmigrated_baseline_wal_snapshot_checkpoint_retry_and_bounded_warnings(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    import subprocess
+    import sys
+    from storage.db import DatabaseNotInitializedError, copy_sqlite_snapshot_verified
+
+    data_dir = isolated_env["data_dir"]
+    store_dir = isolated_env["store_dir"]
+    db_path = isolated_env["db_path"]
+
+    # 1. Untouched tagged baseline DB: BOTH dry-run and real import must require explicit migration
+    baseline_src = subprocess.check_output(
+        ["git", "show", "refactor-baseline-022dc34:deploy/api/store.py"],
+        text=True,
+    )
+    bmod = tmp_path / "bstore_dry.py"
+    bmod.write_text(baseline_src, encoding="utf-8")
+    base_dir = tmp_path / "base_var"
+    base_dir.mkdir(parents=True)
+    subprocess.check_call(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import importlib.util, os; "
+                f"os.environ['ARXIV_STORE_DIR'] = {str(base_dir)!r}; "
+                f"spec = importlib.util.spec_from_file_location('bstore', {str(bmod)!r}); "
+                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                "m.mark_put('alice', '2609.00001', {'title':'Mark'})"
+            ),
+        ]
+    )
+    (data_dir / "2026-09-01_AI_enhanced_English.jsonl").write_text(
+        json.dumps(_make_legacy_row(1)) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(DatabaseNotInitializedError):
+        import_legacy_jsonl(
+            data_dir=data_dir, db_path=base_dir / "store.sqlite3", store_dir=base_dir, dry_run=True
+        )
+    with pytest.raises(DatabaseNotInitializedError):
+        import_legacy_jsonl(
+            data_dir=data_dir, db_path=base_dir / "store.sqlite3", store_dir=base_dir, dry_run=False
+        )
+
+    # 2. Active un-checkpointed WAL + missing -shm + concurrent checkpoint during copy
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    # Keep an idle reader connection attached so SQLite does not auto-checkpoint & unlink -wal on writer close
+    wal_holder = conn(db_path=db_path, store_dir=store_dir)
+    wal_holder.execute("SELECT 1 FROM schema_meta").fetchall()
+    try:
+        c = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            # Commit v0 paper into WAL without checkpointing so main DB file alone lacks it
+            with write_tx(c):
+                c.execute(
+                    """INSERT INTO papers (
+                        arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                        first_seen_at, latest_version_first_seen_at, latest_version,
+                        categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                    ) VALUES ('2609.00001', '2026-09-01', 1000, 1000, 1000, 1000, 0,
+                              '["cs.LG"]', 'cs.LG', 'https://arxiv.org/abs/2609.00001',
+                              'https://arxiv.org/pdf/2609.00001', 1000, 1000)"""
+                )
+                c.execute(
+                    """INSERT INTO paper_versions (
+                        arxiv_id, version, title, summary, authors_json,
+                        content_hash, content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+                    ) VALUES ('2609.00001', 0, 'Different WAL Title', 'S', '[]',
+                              'otherhash', 'legacy_inferred', 1000, 1000, 1000)"""
+                )
+        finally:
+            c.close()
+
+        # Delete -shm to simulate orphan/missing -shm while -wal holds the committed frame
+        shm_path = Path(f"{db_path}-shm")
+        if shm_path.exists():
+            shm_path.unlink()
+        wal_path = Path(f"{db_path}-wal")
+        assert wal_path.exists() and wal_path.stat().st_size > 0
+
+        # Inject a checkpoint-during-copy on the first copy attempt so stat verification retries cleanly
+        import shutil
+        import storage.db as db_mod
+
+        real_copy2 = shutil.copy2
+        copy_calls = 0
+
+        def _checkpoint_mid_copy(src, dst):
+            nonlocal copy_calls
+            copy_calls += 1
+            res = real_copy2(src, dst)
+            if copy_calls == 1 and str(src) == str(db_path):
+                chk = sqlite3.connect(str(db_path))
+                chk.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                chk.close()
+            return res
+
+        monkeypatch.setattr(db_mod.shutil, "copy2", _checkpoint_mid_copy)
+
+        snap_dir = tmp_path / "snap_retry"
+        copy_sqlite_snapshot_verified(db_path, snap_dir)
+        assert copy_calls >= 2
+        monkeypatch.undo()
+
+        # Re-seed un-checkpointed WAL frame and verify dry-run detects the WAL-only conflict with 0 live writes
+        c2 = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            with write_tx(c2):
+                c2.execute(
+                    """INSERT INTO papers (
+                        arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                        first_seen_at, latest_version_first_seen_at, latest_version,
+                        categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                    ) VALUES ('2609.00002', '2026-09-01', 1000, 1000, 1000, 1000, 0,
+                              '["cs.LG"]', 'cs.LG', 'https://arxiv.org/abs/2609.00002',
+                              'https://arxiv.org/pdf/2609.00002', 1000, 1000)"""
+                )
+                c2.execute(
+                    """INSERT INTO paper_versions (
+                        arxiv_id, version, title, summary, authors_json,
+                        content_hash, content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+                    ) VALUES ('2609.00002', 0, 'WAL Only Title', 'S', '[]',
+                              'walonlyhash', 'legacy_inferred', 1000, 1000, 1000)"""
+                )
+        finally:
+            c2.close()
+
+        (data_dir / "2026-09-01_AI_enhanced_English.jsonl").write_text(
+            json.dumps(_make_legacy_row(1))
+            + "\n"
+            + json.dumps(_make_legacy_row(2))
+            + "\n"
+            + json.dumps(_make_legacy_row(3))
+            + "\n"
+            + json.dumps(_make_legacy_row(3))
+            + "\n",
+            encoding="utf-8",
+        )
+
+        before_entries = sorted(p.name for p in store_dir.iterdir())
+        before_db_bytes = db_path.read_bytes()
+        before_wal_bytes = wal_path.read_bytes() if wal_path.exists() else b""
+        assert len(before_wal_bytes) > 0
+
+        dry = import_legacy_jsonl(
+            data_dir=data_dir, db_path=db_path, store_dir=store_dir, dry_run=True
+        )
+        assert sorted(p.name for p in store_dir.iterdir()) == before_entries
+        assert db_path.read_bytes() == before_db_bytes
+        assert (wal_path.read_bytes() if wal_path.exists() else b"") == before_wal_bytes
+    finally:
+        wal_holder.close()
+
+    real = import_legacy_jsonl(
+        data_dir=data_dir, db_path=db_path, store_dir=store_dir, dry_run=False
+    )
+    assert dry.hash_conflicts == real.hash_conflicts == 2
+    assert dry.duplicates_skipped == real.duplicates_skipped == 1
+    assert dry.papers_inserted == real.papers_inserted == 1
+    assert dry.results_inserted == real.results_inserted == 1
+
+    # 3. High-warning input (2,000 date mismatches) keeps report.warnings bounded
+    many_lines = []
+    for i in range(1, 2001):
+        r = _make_legacy_row(i + 5000)
+        r["date"] = "2026-08-01"  # conflicts with 2026-09-02 filename
+        many_lines.append(json.dumps(r))
+    (data_dir / "2026-09-02_AI_enhanced_English.jsonl").write_text(
+        "\n".join(many_lines) + "\n", encoding="utf-8"
+    )
+    rep_warn = import_legacy_jsonl(
+        data_dir=data_dir, db_path=db_path, store_dir=store_dir, dry_run=True
+    )
+    assert len(real.warnings) == 2
+    assert rep_warn.date_conflicts == 2000
+    assert len(rep_warn.warnings) == 50
+    assert rep_warn.warnings_suppressed == (2000 + len(real.warnings) - 50)

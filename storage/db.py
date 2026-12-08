@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sqlite3
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -119,3 +121,62 @@ def write_tx(c: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         if c.in_transaction:
             c.execute("ROLLBACK")
         raise
+
+
+def _stat_sig(p: Path) -> tuple[bool, int, int, int]:
+    try:
+        st = p.stat()
+        return (True, st.st_ino, st.st_size, st.st_mtime_ns)
+    except FileNotFoundError:
+        return (False, 0, 0, 0)
+
+
+def copy_sqlite_snapshot_verified(
+    src_db: str | os.PathLike[str],
+    dst_dir: str | os.PathLike[str],
+    *,
+    max_attempts: int = 8,
+) -> Path:
+    """Copy a SQLite DB and its WAL/SHM sidecars into dst_dir with pre/post stat verification."""
+    src_main = Path(src_db)
+    src_wal = Path(f"{src_main}-wal")
+    src_shm = Path(f"{src_main}-shm")
+    out_dir = Path(dst_dir)
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dst_main = out_dir / src_main.name
+    dst_wal = Path(f"{dst_main}-wal")
+    dst_shm = Path(f"{dst_main}-shm")
+
+    for attempt in range(1, max_attempts + 1):
+        for p in (dst_main, dst_wal, dst_shm):
+            if p.exists():
+                p.unlink()
+
+        pre_main = _stat_sig(src_main)
+        pre_wal = _stat_sig(src_wal)
+        pre_shm = _stat_sig(src_shm)
+        if not pre_main[0]:
+            raise FileNotFoundError(f"Source database does not exist: {src_main}")
+
+        shutil.copy2(src_main, dst_main)
+        if pre_wal[0]:
+            shutil.copy2(src_wal, dst_wal)
+        if pre_shm[0]:
+            shutil.copy2(src_shm, dst_shm)
+
+        post_main = _stat_sig(src_main)
+        post_wal = _stat_sig(src_wal)
+        post_shm = _stat_sig(src_shm)
+
+        if pre_main == post_main and pre_wal == post_wal and pre_shm == post_shm:
+            return dst_main
+
+        for p in (dst_main, dst_wal, dst_shm):
+            if p.exists():
+                p.unlink()
+        if attempt < max_attempts:
+            time.sleep(0.01 * attempt)
+
+    raise RuntimeError(
+        f"Failed to capture a consistent SQLite snapshot of {src_main} after {max_attempts} attempts"
+    )

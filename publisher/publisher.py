@@ -20,11 +20,18 @@ from storage.config import (
     get_store_dir,
 )
 from storage.db import conn as db_conn, read_tx, write_tx
+from storage.jsonl import StrictJsonlError, validate_and_parse_historical_line
 from storage.locks import file_lock
-from storage.schema import parse_managed_english_filename
+from storage.schema import (
+    dumps_json_strict,
+    is_valid_date_str,
+    parse_json_strict,
+    parse_managed_english_filename,
+)
 
-_MANAGED_ZH_RE = re.compile(r"^(?:data/)?(?P<name>\d{4}-\d{2}-\d{2}_AI_enhanced_Chinese\.jsonl)$")
-_FALLBACK_ID_RE = re.compile(r'"id"\s*:\s*"([^"]+)"')
+_MANAGED_ZH_RE = re.compile(
+    r"\A(?:data/)?(?P<name>(?P<date>\d{4}-\d{2}-\d{2})_AI_enhanced_Chinese\.jsonl)\Z"
+)
 _REQUIRED_CORE_AI_KEYS = ("tldr", "motivation", "method", "result", "conclusion")
 _TOP_LEVEL_META_KEYS = {"topic", "relevance_reason", "deep", "trend_tags"}
 
@@ -116,7 +123,7 @@ def ensure_managed_english_filename(filename: str) -> str:
 
 
 def validate_existing_managed_jsonl(data_dir: str | os.PathLike[str]) -> int:
-    """Stream and validate all existing managed English JSONL files fail-closed."""
+    """Stream and strictly validate all existing managed English JSONL files fail-closed."""
     resolved = Path(data_dir)
     if not resolved.is_dir():
         return 0
@@ -124,39 +131,24 @@ def validate_existing_managed_jsonl(data_dir: str | os.PathLike[str]) -> int:
     for entry in sorted(resolved.iterdir(), key=lambda p: p.name):
         if not entry.is_file():
             continue
-        if parse_managed_english_filename(entry.name) is None:
+        file_date = parse_managed_english_filename(entry.name)
+        if file_date is None:
             continue
         files_checked += 1
-        with entry.open("r", encoding="utf-8") as fh:
-            for line_no, raw_line in enumerate(fh, start=1):
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    m = _FALLBACK_ID_RE.search(line)
-                    hint_id = m.group(1) if m else "unknown"
-                    raise PublisherError(
-                        f"Malformed managed JSONL at {entry}:{line_no} (id={hint_id}): {exc}"
-                    ) from exc
-                if not isinstance(obj, dict):
-                    raise PublisherError(
-                        f"Malformed managed JSONL at {entry}:{line_no} (id=unknown): expected JSON object"
-                    )
-                paper_id = obj.get("id")
-                if not paper_id:
-                    raise PublisherError(
-                        f"Malformed managed JSONL at {entry}:{line_no} (id=missing): missing 'id'"
-                    )
-                if not isinstance(obj.get("categories"), list) or not obj["categories"]:
-                    raise PublisherError(
-                        f"Malformed managed JSONL at {entry}:{line_no} (id={paper_id}): invalid categories"
-                    )
-                if not isinstance(obj.get("AI"), dict):
-                    raise PublisherError(
-                        f"Malformed managed JSONL at {entry}:{line_no} (id={paper_id}): invalid AI object"
-                    )
+        try:
+            with entry.open("r", encoding="utf-8") as fh:
+                for line_no, raw_line in enumerate(fh, start=1):
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        validate_and_parse_historical_line(line, entry, line_no)
+                    except StrictJsonlError as exc:
+                        raise PublisherError(str(exc)) from exc
+        except UnicodeDecodeError as exc:
+            raise PublisherError(
+                f"Invalid UTF-8 encoding in managed JSONL {entry}: {exc}"
+            ) from exc
     return files_checked
 
 
@@ -174,14 +166,14 @@ def _validate_legacy_profiles(profiles: list[str]) -> list[str]:
 def format_jsonl_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     """Convert a selected SQLite row into the frontend JSONL contract dict."""
     try:
-        authors = json.loads(row["authors_json"])
+        authors = parse_json_strict(row["authors_json"])
     except Exception as exc:
         raise PublisherError(f"Invalid authors_json for {row['arxiv_id']}: {exc}") from exc
     if not isinstance(authors, list):
         authors = [str(authors)]
 
     try:
-        cats = json.loads(row["categories_json"])
+        cats = parse_json_strict(row["categories_json"])
     except Exception as exc:
         raise PublisherError(f"Invalid categories_json for {row['arxiv_id']}: {exc}") from exc
     if not isinstance(cats, list):
@@ -197,7 +189,7 @@ def format_jsonl_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         cats = [primary] + [c for c in cats if c != primary]
 
     try:
-        payload = json.loads(row["payload_json"])
+        payload = parse_json_strict(row["payload_json"])
     except Exception as exc:
         raise PublisherError(f"Invalid payload_json for {row['arxiv_id']}: {exc}") from exc
     if not isinstance(payload, dict):
@@ -326,11 +318,18 @@ def _atomic_replace_text(tmp_path: Path, target_path: Path) -> None:
 def _read_preserved_chinese_entries(file_list_path: Path, data_dir: Path) -> list[str]:
     if not file_list_path.is_file():
         return []
+    try:
+        raw_text = file_list_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise PublisherError(f"Invalid UTF-8 encoding in {file_list_path}: {exc}") from exc
+
     preserved: list[str] = []
     seen: set[str] = set()
-    for line in file_list_path.read_text(encoding="utf-8").splitlines():
+    for line in raw_text.splitlines():
         m = _MANAGED_ZH_RE.match(line.strip())
         if not m:
+            continue
+        if not is_valid_date_str(m.group("date")):
             continue
         name = m.group("name")
         if name not in seen and (data_dir / name).is_file():
@@ -369,13 +368,16 @@ def rebuild_all_from_db(
         resolved_data_dir.mkdir(parents=True, exist_ok=True)
         resolved_assets_dir.mkdir(parents=True, exist_ok=True)
 
-        # Fail closed on any malformed existing managed English JSONL before touching any output.
+        # Fail closed on malformed managed JSONLs or unreadable manifest before writing anything.
         validate_existing_managed_jsonl(resolved_data_dir)
+        file_list_path = resolved_assets_dir / "file-list.txt"
+        preserved_zh = _read_preserved_chinese_entries(file_list_path, resolved_data_dir)
 
         owns_conn = conn is None
-        c = conn if conn is not None else db_conn(db_path=resolved_db_path)
+        c = conn if conn is not None else db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir)
         report = RebuildReport()
         temp_files: list[tuple[str, Path, Path]] = []
+        tmp_manifest: Path | None = None
         observed_dirty: list[tuple[str, int]] = []
         active_fh = None
         current_date: str | None = None
@@ -414,7 +416,13 @@ def rebuild_all_from_db(
                         temp_files.append((pdate, tmp_path, target_path))
 
                     rec = format_jsonl_record(row)
-                    active_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    try:
+                        line_out = dumps_json_strict(rec)
+                    except ValueError as exc:
+                        raise PublisherError(
+                            f"Cannot serialize non-standard JSON for {row['arxiv_id']}: {exc}"
+                        ) from exc
+                    active_fh.write(line_out + "\n")
                     report.rows_written += 1
 
                 if active_fh is not None:
@@ -423,28 +431,26 @@ def rebuild_all_from_db(
                     active_fh.close()
                     active_fh = None
 
-            # Snapshot committed cleanly; now perform atomic replacements.
-            written_names: set[str] = set()
+            # Stage the manifest BEFORE the first public rename so any failure preserves public state.
+            written_names = {target_path.name for _, _, target_path in temp_files}
+            report.chinese_preserved = list(preserved_zh)
+            manifest_entries = sorted(set(preserved_zh) | written_names)
+            tmp_manifest = resolved_assets_dir / ".tmp-file-list.txt"
+            with tmp_manifest.open("w", encoding="utf-8") as mf:
+                mf.write(("\n".join(manifest_entries) + "\n") if manifest_entries else "")
+                mf.flush()
+                os.fsync(mf.fileno())
+
+            # Atomic commit sequence: JSONL -> manifest -> prune -> conditional dirty cleanup.
             for pdate, tmp_path, target_path in temp_files:
                 os.replace(tmp_path, target_path)
                 report.dates_written.append(pdate)
-                written_names.add(target_path.name)
             if temp_files:
                 _fsync_dir(resolved_data_dir)
 
-            file_list_path = resolved_assets_dir / "file-list.txt"
-            preserved_zh = _read_preserved_chinese_entries(file_list_path, resolved_data_dir)
-            report.chinese_preserved = list(preserved_zh)
-            manifest_entries = sorted(set(preserved_zh) | written_names)
-
-            tmp_manifest = resolved_assets_dir / ".tmp-file-list.txt"
-            tmp_manifest.write_text(
-                ("\n".join(manifest_entries) + "\n") if manifest_entries else "",
-                encoding="utf-8",
-            )
             _atomic_replace_text(tmp_manifest, file_list_path)
+            tmp_manifest = None
 
-            # Prune unreferenced managed English files only AFTER manifest replacement.
             for entry in sorted(resolved_data_dir.iterdir(), key=lambda p: p.name):
                 if (
                     entry.is_file()
@@ -454,7 +460,6 @@ def rebuild_all_from_db(
                     entry.unlink()
                     report.files_deleted.append(entry.name)
 
-            # Conditionally clear observed dirty rows and pending rebuild flag.
             with write_tx(c):
                 for pdate, obs_ts in observed_dirty:
                     c.execute(
@@ -478,6 +483,12 @@ def rebuild_all_from_db(
                         tmp_path.unlink()
                 except OSError:
                     pass
+            if tmp_manifest is not None:
+                try:
+                    if tmp_manifest.exists():
+                        tmp_manifest.unlink()
+                except OSError:
+                    pass
             raise
         finally:
             if owns_conn:
@@ -486,12 +497,7 @@ def rebuild_all_from_db(
     if assume_locked:
         return _run_with_lock()
 
-    lock_dir = (
-        resolved_db_path.parent
-        if db_path is not None and store_dir is None
-        else resolved_store_dir
-    )
-    with file_lock("publish", store_dir=lock_dir):
+    with file_lock("publish", store_dir=resolved_store_dir):
         return _run_with_lock()
 
 

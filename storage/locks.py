@@ -82,8 +82,12 @@ def file_lock(
     canonical = _canonical_lock_name(p)
     _check_lock_order(canonical)
 
-    p.parent.mkdir(parents=True, exist_ok=True)
+    created_parent = not p.parent.exists()
+    p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if created_parent:
+        os.chmod(p.parent, 0o700)
     fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
+    os.fchmod(fd, 0o600)
     acquired = False
     try:
         if not blocking:

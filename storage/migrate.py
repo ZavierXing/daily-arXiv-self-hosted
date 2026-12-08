@@ -304,29 +304,27 @@ def _plan_table_action(
     got_sql = _table_sql(c, name)
     exp_sql = _table_sql(ref, name)
 
-    exact_schema = (
+    table_matches = (
         got_cols == exp_cols
-        and got_idx == exp_idx
-        and got_idx_sqls == exp_idx_sqls
         and got_uniq == exp_uniq
         and got_fks == exp_fks
         and got_sql == exp_sql
     )
+    exact_schema = (
+        table_matches
+        and got_idx == exp_idx
+        and got_idx_sqls == exp_idx_sqls
+    )
 
-    if name == "marks" and (not exact_schema or _needs_marks_normalization(c)):
+    if name == "marks" and (not table_matches or _needs_marks_normalization(c)):
         return "REBUILD"
-    if name == "reviews" and (not exact_schema or _needs_reviews_cleanup(c)):
+    if name == "reviews" and (not table_matches or _needs_reviews_cleanup(c)):
         return "REBUILD"
     if exact_schema:
         return "UNCHANGED"
 
     # If only explicit indexes differ (missing, extra, or drifted predicate/sort/columns)
-    if (
-        got_cols == exp_cols
-        and got_uniq == exp_uniq
-        and got_fks == exp_fks
-        and got_sql == exp_sql
-    ):
+    if table_matches:
         return "ALTER"
 
     # Check if only trailing addable columns (plus possibly explicit indexes) differ
@@ -434,29 +432,78 @@ def _rebuild_analysis_jobs(c: sqlite3.Connection, spec: TableSpec) -> None:
     _ensure_sequence_at_least(c, "analysis_jobs", max(old_seq, old_max_id))
 
 
-def _rebuild_llm_attempts(
-    c: sqlite3.Connection, spec: TableSpec, report: MigrationReport
-) -> None:
+def _validate_and_capture_attempts(
+    c: sqlite3.Connection,
+) -> dict[int, int | None]:
+    """Validate every source attempt row has a unique non-null integer identity and capture job_id map."""
     existing_cols = {r["name"] for r in c.execute('PRAGMA table_info("llm_attempts")').fetchall()}
     has_id = "id" in existing_cols
     has_attempt_id = "attempt_id" in existing_cols
     if not has_id and not has_attempt_id:
         raise MigrationError("llm_attempts has neither id nor attempt_id column")
 
+    id_sel = "id" if has_id else "NULL AS id"
+    att_sel = "attempt_id" if has_attempt_id else "NULL AS attempt_id"
+    job_sel = "job_id" if "job_id" in existing_cols else "NULL AS job_id"
+    rows = c.execute(
+        f"SELECT rowid AS _rowid, {id_sel}, {att_sel}, {job_sel} FROM llm_attempts ORDER BY rowid ASC"
+    ).fetchall()
+
+    disagreeing: list[str] = []
+    missing_or_bad: list[str] = []
+    duplicates: list[str] = []
+    seen_rowids: dict[int, int] = {}
+    expected_pairs: dict[int, int | None] = {}
+
+    for r in rows:
+        rowid = int(r["_rowid"])
+        raw_id = r["id"]
+        raw_att = r["attempt_id"]
+        if raw_id is not None and raw_att is not None and raw_id != raw_att:
+            disagreeing.append(f"(rowid={rowid}, id={raw_id!r}, attempt_id={raw_att!r})")
+            continue
+
+        mapped = raw_att if raw_att is not None else raw_id
+        if mapped is None or isinstance(mapped, bool) or not isinstance(mapped, int):
+            missing_or_bad.append(f"(rowid={rowid}, id={raw_id!r}, attempt_id={raw_att!r})")
+            continue
+
+        if mapped in seen_rowids:
+            duplicates.append(
+                f"(rowid={rowid}, mapped={mapped}, conflicts_with_rowid={seen_rowids[mapped]}, "
+                f"id={raw_id!r}, attempt_id={raw_att!r})"
+            )
+            continue
+
+        seen_rowids[mapped] = rowid
+        job_val = r["job_id"]
+        expected_pairs[mapped] = int(job_val) if job_val is not None else None
+
+    if disagreeing:
+        raise MigrationError(
+            "llm_attempts has disagreeing id and attempt_id values: " + ", ".join(disagreeing[:10])
+        )
+    if missing_or_bad:
+        raise MigrationError(
+            "llm_attempts has null or non-integer attempt identities: "
+            + ", ".join(missing_or_bad[:10])
+        )
+    if duplicates:
+        raise MigrationError(
+            "llm_attempts has duplicate mapped attempt identities: " + ", ".join(duplicates[:10])
+        )
+    return expected_pairs
+
+
+def _rebuild_llm_attempts(
+    c: sqlite3.Connection, spec: TableSpec, report: MigrationReport
+) -> None:
+    existing_cols = {r["name"] for r in c.execute('PRAGMA table_info("llm_attempts")').fetchall()}
+    has_id = "id" in existing_cols
+    has_attempt_id = "attempt_id" in existing_cols
+    _validate_and_capture_attempts(c)
+
     if has_id and has_attempt_id:
-        conflict_rows = c.execute(
-            "SELECT rowid, id, attempt_id FROM llm_attempts "
-            "WHERE attempt_id IS NOT NULL AND id IS NOT NULL AND attempt_id != id "
-            "LIMIT 10"
-        ).fetchall()
-        if conflict_rows:
-            details = ", ".join(
-                f"(rowid={r['rowid']}, id={r['id']}, attempt_id={r['attempt_id']})"
-                for r in conflict_rows
-            )
-            raise MigrationError(
-                f"llm_attempts has conflicting id and attempt_id values: {details}"
-            )
         id_expr = "COALESCE(attempt_id, id)"
     elif has_attempt_id:
         id_expr = "attempt_id"
@@ -695,7 +742,7 @@ def _rebuild_review_inflight(c: sqlite3.Connection, spec: TableSpec) -> None:
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 r["user"],
-                normalize_arxiv_id(r["arxiv_id"]),
+                r["arxiv_id"],
                 r["mode"],
                 r["lang"],
                 req_id,
@@ -733,8 +780,6 @@ def _count_orphan_job_attempts(c: sqlite3.Connection, existing: set[str]) -> int
 def _enforce_private_permissions(store_dir: Path, db_path: Path) -> None:
     if store_dir.exists():
         os.chmod(store_dir, 0o700)
-    if db_path.parent.exists():
-        os.chmod(db_path.parent, 0o700)
     for candidate in (
         db_path,
         Path(f"{db_path}-wal"),
@@ -748,16 +793,18 @@ def verify_store_permissions(
     store_dir: str | os.PathLike[str] | None = None,
     db_path: str | os.PathLike[str] | None = None,
 ) -> None:
-    """Verify store directory (0700) and SQLite files (0600) have no group/world access."""
+    """Verify designated store directory has exact mode 0700 and DB/sidecars have exact mode 0600."""
     resolved_store_dir = get_store_dir(store_dir)
     resolved_db_path = get_db_path(db_path=db_path, store_dir=resolved_store_dir)
     if not resolved_store_dir.is_dir():
         raise MigrationError(f"Store directory does not exist: {resolved_store_dir}")
     dir_mode = stat.S_IMODE(resolved_store_dir.stat().st_mode)
-    if dir_mode & 0o077:
+    if dir_mode != 0o700:
         raise MigrationError(
-            f"Store directory {resolved_store_dir} has insecure mode {oct(dir_mode)}; expected 0o700"
+            f"Store directory {resolved_store_dir} has mode {oct(dir_mode)}; expected exact 0o700"
         )
+    if not resolved_db_path.is_file():
+        raise MigrationError(f"Database file does not exist: {resolved_db_path}")
     for candidate in (
         resolved_db_path,
         Path(f"{resolved_db_path}-wal"),
@@ -765,15 +812,49 @@ def verify_store_permissions(
     ):
         if candidate.exists():
             fmode = stat.S_IMODE(candidate.stat().st_mode)
-            if fmode & 0o177:
+            if fmode != 0o600:
                 raise MigrationError(
-                    f"Database file {candidate} has insecure mode {oct(fmode)}; expected 0o600"
+                    f"Database file {candidate} has mode {oct(fmode)}; expected exact 0o600"
                 )
+
+
+def _drop_displaced_or_drifted_indexes(
+    c: sqlite3.Connection,
+    ref: sqlite3.Connection,
+    planned: dict[str, str],
+) -> None:
+    """Drop displaced, drifted, or extraneous explicit indexes globally before creating targets."""
+    target_idx_owner_and_sql: dict[str, tuple[str, str]] = {}
+    for spec in TARGET_TABLES:
+        for idx_name, idx_sql in _table_index_sqls(ref, spec.name).items():
+            target_idx_owner_and_sql[idx_name] = (spec.name, idx_sql)
+
+    existing_indexes = c.execute(
+        "SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL"
+    ).fetchall()
+    for r in existing_indexes:
+        idx_name = r["name"]
+        tbl_name = r["tbl_name"]
+        idx_sql_norm = _normalize_sql(r["sql"])
+        if idx_name in target_idx_owner_and_sql:
+            exp_tbl, exp_sql = target_idx_owner_and_sql[idx_name]
+            if (
+                tbl_name != exp_tbl
+                or idx_sql_norm != exp_sql
+                or planned.get(exp_tbl) == "REBUILD"
+            ):
+                c.execute(f'DROP INDEX IF EXISTS "{idx_name}"')
+        elif tbl_name in TARGET_TABLE_MAP and planned.get(tbl_name) in ("ALTER", "REBUILD"):
+            c.execute(f'DROP INDEX IF EXISTS "{idx_name}"')
 
 
 def _capture_id_stats(
     c: sqlite3.Connection, existing: set[str]
-) -> tuple[tuple[int, int | None, int | None, int] | None, tuple[int, int | None, int | None, int] | None]:
+) -> tuple[
+    tuple[int, int | None, int | None, int] | None,
+    tuple[int, int | None, int | None, int] | None,
+    dict[int, int | None] | None,
+]:
     jobs_stats = None
     if "analysis_jobs" in existing:
         row = c.execute(
@@ -787,28 +868,27 @@ def _capture_id_stats(
         )
 
     attempts_stats = None
+    attempt_job_map = None
     if "llm_attempts" in existing:
+        attempt_job_map = _validate_and_capture_attempts(c)
         cols = {r["name"] for r in c.execute('PRAGMA table_info("llm_attempts")').fetchall()}
         if "attempt_id" in cols and "id" in cols:
             id_expr = "COALESCE(attempt_id, id)"
         elif "attempt_id" in cols:
             id_expr = "attempt_id"
-        elif "id" in cols:
-            id_expr = "id"
         else:
-            id_expr = None
-        if id_expr is not None:
-            row = c.execute(
-                f"SELECT COUNT(*) AS cnt, MIN({id_expr}) AS mn, MAX({id_expr}) AS mx FROM llm_attempts"
-            ).fetchone()
-            attempts_stats = (
-                int(row["cnt"]),
-                int(row["mn"]) if row["mn"] is not None else None,
-                int(row["mx"]) if row["mx"] is not None else None,
-                _read_sequence(c, "llm_attempts"),
-            )
+            id_expr = "id"
+        row = c.execute(
+            f"SELECT COUNT(*) AS cnt, MIN({id_expr}) AS mn, MAX({id_expr}) AS mx FROM llm_attempts"
+        ).fetchone()
+        attempts_stats = (
+            int(row["cnt"]),
+            int(row["mn"]) if row["mn"] is not None else None,
+            int(row["mx"]) if row["mx"] is not None else None,
+            _read_sequence(c, "llm_attempts"),
+        )
 
-    return jobs_stats, attempts_stats
+    return jobs_stats, attempts_stats, attempt_job_map
 
 
 def initialize_database(
@@ -822,10 +902,12 @@ def initialize_database(
     resolved_store_dir = get_store_dir(store_dir)
     resolved_db_path = get_db_path(db_path=db_path, store_dir=resolved_store_dir)
     resolved_store_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    resolved_db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    _enforce_private_permissions(resolved_store_dir, resolved_db_path)
+    os.chmod(resolved_store_dir, 0o700)
+    if resolved_db_path.parent != resolved_store_dir and not resolved_db_path.parent.exists():
+        resolved_db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(resolved_db_path.parent, 0o700)
 
-    lock_store_dir = resolved_db_path.parent if db_path is not None and store_dir is None else resolved_store_dir
+    lock_store_dir = resolved_store_dir
     report = MigrationReport()
     ref = _build_reference_db()
 
@@ -833,14 +915,15 @@ def initialize_database(
         with file_lock("schema_migration", store_dir=lock_store_dir):
             if not resolved_db_path.exists():
                 fd = os.open(resolved_db_path, os.O_CREAT | os.O_RDWR, 0o600)
+                os.fchmod(fd, 0o600)
                 os.close(fd)
-            _enforce_private_permissions(lock_store_dir, resolved_db_path)
+            _enforce_private_permissions(resolved_store_dir, resolved_db_path)
 
             c = sqlite3.connect(str(resolved_db_path), timeout=15.0, isolation_level=None)
             try:
                 c.execute("PRAGMA journal_mode=WAL")
                 configure_connection(c, busy_timeout_ms=15000, foreign_keys=True)
-                _enforce_private_permissions(lock_store_dir, resolved_db_path)
+                _enforce_private_permissions(resolved_store_dir, resolved_db_path)
                 existing = _existing_tables(c)
 
                 if "schema_meta" in existing:
@@ -859,12 +942,14 @@ def initialize_database(
                         c.execute("BEGIN IMMEDIATE")
                         c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
                         c.execute("COMMIT")
-                        _enforce_private_permissions(lock_store_dir, resolved_db_path)
+                        _enforce_private_permissions(resolved_store_dir, resolved_db_path)
                         report.actions = {spec.name: "UNCHANGED" for spec in TARGET_TABLES}
                         return report
 
                 report.orphan_job_attempts_before = _count_orphan_job_attempts(c, existing)
-                jobs_stats_before, attempts_stats_before = _capture_id_stats(c, existing)
+                jobs_stats_before, attempts_stats_before, attempt_job_map_before = _capture_id_stats(
+                    c, existing
+                )
 
                 planned = {
                     spec.name: _plan_table_action(c, ref, spec, existing)
@@ -875,6 +960,7 @@ def initialize_database(
                 c.execute("PRAGMA foreign_keys=OFF")
                 try:
                     c.execute("BEGIN IMMEDIATE")
+                    _drop_displaced_or_drifted_indexes(c, ref, planned)
                     for spec in TARGET_TABLES:
                         action = planned[spec.name]
                         if action == "UNCHANGED":
@@ -891,12 +977,6 @@ def initialize_database(
                                     if dflt is not None:
                                         parts.append(f"DEFAULT {dflt}")
                                     c.execute(" ".join(parts))
-
-                            got_idx_sqls = _table_index_sqls(c, spec.name)
-                            exp_idx_sqls = _table_index_sqls(ref, spec.name)
-                            for idx_name, idx_sql_norm in got_idx_sqls.items():
-                                if idx_name not in exp_idx_sqls or exp_idx_sqls[idx_name] != idx_sql_norm:
-                                    c.execute(f'DROP INDEX IF EXISTS "{idx_name}"')
 
                             current_idx_names = set(_table_index_sqls(c, spec.name).keys())
                             for idx_sql in spec.indexes_sql:
@@ -940,7 +1020,7 @@ def initialize_database(
                     if [r[0] for r in integrity] != ["ok"]:
                         raise MigrationError(f"PRAGMA integrity_check failed: {integrity}")
 
-                    # Verify primary-key identity & sqlite_sequence high-water preservation
+                    # Verify primary-key identity, job_id pairs & sqlite_sequence high-water preservation
                     if jobs_stats_before is not None:
                         cnt_b, min_b, max_b, seq_b = jobs_stats_before
                         row = c.execute(
@@ -975,6 +1055,12 @@ def initialize_database(
                             raise MigrationError(
                                 f"llm_attempts identity mismatch: before={(cnt_b, min_b, max_b)} after={after_a}"
                             )
+                        actual_attempt_job_map = {
+                            int(r["attempt_id"]): (int(r["job_id"]) if r["job_id"] is not None else None)
+                            for r in c.execute("SELECT attempt_id, job_id FROM llm_attempts").fetchall()
+                        }
+                        if actual_attempt_job_map != attempt_job_map_before:
+                            raise MigrationError("llm_attempts (attempt_id, job_id) mapping mismatch")
                         req_seq_a = max(seq_b, max_b or 0)
                         if req_seq_a > 0 and _read_sequence(c, "llm_attempts") < req_seq_a:
                             raise MigrationError(
@@ -996,7 +1082,7 @@ def initialize_database(
                         (TARGET_SCHEMA_VERSION,),
                     )
                     c.execute("COMMIT")
-                    _enforce_private_permissions(lock_store_dir, resolved_db_path)
+                    _enforce_private_permissions(resolved_store_dir, resolved_db_path)
                 except BaseException:
                     if c.in_transaction:
                         c.execute("ROLLBACK")

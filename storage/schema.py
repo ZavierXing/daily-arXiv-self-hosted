@@ -18,11 +18,11 @@ LEGACY_REC: dict[str, str] = {
     "拒稿": "reject",
 }
 
-_VERSION_SUFFIX_RE = re.compile(r"^(?P<base>.+?)v(?P<ver>\d+)$")
+_VERSION_SUFFIX_RE = re.compile(r"\A(?P<base>.+?)v(?P<ver>\d+)\Z")
 _BASE_ARXIV_ID_RE = re.compile(
-    r"^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})$"
+    r"\A(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})\Z"
 )
-_MANAGED_EN_RE = re.compile(r"^(?P<date>\d{4}-\d{2}-\d{2})_AI_enhanced_English\.jsonl$")
+_MANAGED_EN_RE = re.compile(r"\A(?P<date>\d{4}-\d{2}-\d{2})_AI_enhanced_English\.jsonl\Z")
 
 
 @dataclass(frozen=True)
@@ -347,13 +347,27 @@ def is_valid_arxiv_id(raw_id: str) -> bool:
 
 def is_valid_date_str(date_str: str) -> bool:
     """Return True iff date_str is a valid YYYY-MM-DD calendar date."""
-    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
+    if not re.match(r"\A\d{4}-\d{2}-\d{2}\Z", date_str):
         return False
     try:
         datetime.strptime(date_str, "%Y-%m-%d")
         return True
     except ValueError:
         return False
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Non-standard JSON constant {token!r} is forbidden")
+
+
+def parse_json_strict(raw: str):
+    """Parse JSON strictly, rejecting NaN, Infinity, and -Infinity constants."""
+    return json.loads(raw, parse_constant=_reject_json_constant)
+
+
+def dumps_json_strict(obj) -> str:
+    """Serialize JSON strictly with UTF-8 output and allow_nan=False."""
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False)
 
 
 def parse_managed_english_filename(filename: str) -> str | None:

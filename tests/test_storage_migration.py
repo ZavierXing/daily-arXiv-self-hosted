@@ -78,14 +78,50 @@ def test_private_store_permissions_under_umask_022(isolated_env: dict[str, Path]
             assert stat.S_IMODE(p.stat().st_mode) == 0o600
     verify_store_permissions(store_dir=store_dir, db_path=db_path)
 
-    os.chmod(db_path, 0o644)
-    with pytest.raises(MigrationError, match="insecure mode"):
+    # Verify exact modes: 0500 / 0400 must be rejected, and active WAL sidecars checked
+    os.chmod(db_path, 0o400)
+    with pytest.raises(MigrationError, match="expected exact 0o600"):
         verify_store_permissions(store_dir=store_dir, db_path=db_path)
 
     os.chmod(db_path, 0o600)
-    os.chmod(store_dir, 0o755)
-    with pytest.raises(MigrationError, match="insecure mode"):
+    os.chmod(store_dir, 0o500)
+    with pytest.raises(MigrationError, match="expected exact 0o700"):
         verify_store_permissions(store_dir=store_dir, db_path=db_path)
+
+    os.chmod(store_dir, 0o700)
+    c_wal = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        c_wal.execute("BEGIN IMMEDIATE")
+        c_wal.execute("INSERT INTO publisher_dirty_dates VALUES ('2026-09-01', 1)")
+        c_wal.execute("COMMIT")
+        verify_store_permissions(store_dir=store_dir, db_path=db_path)
+    finally:
+        c_wal.close()
+
+    # Separate --db-path inside 0750 dir must NOT alter the 0750 dir mode, and locks stay in store_dir
+    ext_dir = isolated_env["root"] / "ext_0750"
+    ext_dir.mkdir(mode=0o750)
+    os.chmod(ext_dir, 0o750)
+    ext_db = ext_dir / "external.sqlite3"
+    ext_store = isolated_env["root"] / "designated_store"
+    initialize_database(db_path=ext_db, store_dir=ext_store)
+    assert stat.S_IMODE(ext_dir.stat().st_mode) == 0o750
+    assert stat.S_IMODE(ext_store.stat().st_mode) == 0o700
+    assert stat.S_IMODE(ext_db.stat().st_mode) == 0o600
+    assert (ext_store / "schema_migration.lock").exists()
+    assert not (ext_dir / "schema_migration.lock").exists()
+
+    # Restrictive umask 0777: first and second startups must both succeed with usable 0600 locks
+    umask_store = isolated_env["root"] / "umask_777_store"
+    umask_db = umask_store / "store.sqlite3"
+    old_umask = os.umask(0o777)
+    try:
+        initialize_database(db_path=umask_db, store_dir=umask_store)
+        assert stat.S_IMODE((umask_store / "schema_migration.lock").stat().st_mode) == 0o600
+        initialize_database(db_path=umask_db, store_dir=umask_store)
+    finally:
+        os.umask(old_umask)
+    verify_store_permissions(store_dir=umask_store, db_path=umask_db)
 
 
 def test_lock_hierarchy_rejects_forbidden_nesting(isolated_env: dict[str, Path]) -> None:
@@ -319,6 +355,7 @@ def test_partial_queue_migration_preserves_ids_inflight_and_sequences(
             PRIMARY KEY (user, arxiv_id, mode, lang)
         );
         INSERT INTO review_inflight VALUES ('alice', '2401.00002v1', 'deep', 'en', 1000, 9000);
+        INSERT INTO review_inflight VALUES ('alice', '2401.00002v2', 'deep', 'en', 1002, 9002);
         INSERT INTO review_inflight VALUES ('bob', '2401.00003', 'quick', 'zh-CN', 1001, 9001);
 
         CREATE TABLE marks (
@@ -354,11 +391,11 @@ def test_partial_queue_migration_preserves_ids_inflight_and_sequences(
         assert _validate_target_schema(c, ref) == []
         assert c.execute("PRAGMA foreign_key_list(marks)").fetchall() == []
 
-        inflight = c.execute("SELECT * FROM review_inflight ORDER BY user").fetchall()
-        assert len(inflight) == 2
-        assert inflight[0]["arxiv_id"] == "2401.00002"
-        assert inflight[0]["request_id"] and inflight[1]["request_id"]
-        assert inflight[0]["request_id"] != inflight[1]["request_id"]
+        inflight = c.execute("SELECT * FROM review_inflight ORDER BY user, arxiv_id").fetchall()
+        assert len(inflight) == 3
+        assert [r["arxiv_id"] for r in inflight] == ["2401.00002v1", "2401.00002v2", "2401.00003"]
+        req_ids = [r["request_id"] for r in inflight]
+        assert all(req_ids) and len(set(req_ids)) == 3
         with pytest.raises(sqlite3.IntegrityError):
             c.execute(
                 """INSERT INTO review_inflight
@@ -393,21 +430,52 @@ def test_partial_queue_migration_preserves_ids_inflight_and_sequences(
         c.close()
 
 
-def test_drifted_indexes_detected_and_repaired(isolated_env: dict[str, Path]) -> None:
+def test_drifted_and_displaced_indexes_detected_and_repaired(
+    isolated_env: dict[str, Path], tmp_path: Path
+) -> None:
     db_path = isolated_env["db_path"]
     initialize_database(db_path=db_path)
 
+    # 1. Partial predicate drift + displaced index (idx_papers_date moved onto marks)
     raw = sqlite3.connect(str(db_path))
     raw.execute("DROP INDEX idx_papers_date")
-    raw.execute("CREATE INDEX idx_papers_date ON papers(paper_date) WHERE 0")
+    raw.execute("CREATE INDEX idx_papers_date ON marks(date)")
     raw.execute("DROP INDEX idx_marks_user_time")
-    raw.execute("CREATE INDEX idx_marks_user_time ON marks(user, id ASC)")
+    raw.execute("CREATE INDEX idx_marks_user_time ON marks(user, marked_at ASC)")
     raw.commit()
     raw.close()
 
     rep = initialize_database(db_path=db_path)
     assert rep.actions["papers"] == "ALTER"
-    assert rep.actions["marks"] == "REBUILD"
+    assert rep.actions["marks"] == "ALTER"
+
+    c = conn(db_path=db_path)
+    ref = _build_reference_db()
+    try:
+        assert _validate_target_schema(c, ref) == []
+    finally:
+        ref.close()
+        c.close()
+
+    # 2. Isolated wrong-column and predicate ALTER on papers
+    raw = sqlite3.connect(str(db_path))
+    raw.execute("DROP INDEX idx_papers_date")
+    raw.execute("CREATE INDEX idx_papers_date ON papers(arxiv_id)")
+    raw.commit()
+    raw.close()
+
+    rep2 = initialize_database(db_path=db_path)
+    assert rep2.actions["papers"] == "ALTER"
+
+    # 3. Isolated sort-order ALTER on marks
+    raw = sqlite3.connect(str(db_path))
+    raw.execute("DROP INDEX idx_marks_user_time")
+    raw.execute("CREATE INDEX idx_marks_user_time ON marks(user, marked_at ASC)")
+    raw.commit()
+    raw.close()
+
+    rep3 = initialize_database(db_path=db_path)
+    assert rep3.actions["marks"] == "ALTER"
 
     c = conn(db_path=db_path)
     ref = _build_reference_db()
@@ -419,7 +487,7 @@ def test_drifted_indexes_detected_and_repaired(isolated_env: dict[str, Path]) ->
 
 
 def test_migration_rollback_on_real_fk_violation_and_restores_fk(
-    isolated_env: dict[str, Path],
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db_path = isolated_env["db_path"]
     initialize_database(db_path=db_path)
@@ -437,8 +505,43 @@ def test_migration_rollback_on_real_fk_violation_and_restores_fk(
     raw.commit()
     raw.close()
 
+    # Spy on the exact migration connection before it closes to verify PRAGMA foreign_keys=ON in finally
+    import storage.migrate as mig_mod
+
+    observed_fk_before_close: list[int] = []
+    real_connect = sqlite3.connect
+
+    class _TrackingConnProxy:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            object.__setattr__(self, "_inner", inner)
+
+        def __getattr__(self, item: str):
+            return getattr(self._inner, item)
+
+        def __setattr__(self, name: str, value) -> None:
+            if name == "_inner":
+                object.__setattr__(self, name, value)
+            else:
+                setattr(self._inner, name, value)
+
+        def close(self) -> None:
+            observed_fk_before_close.append(
+                int(self._inner.execute("PRAGMA foreign_keys").fetchone()[0])
+            )
+            self._inner.close()
+
+    def _wrapped_connect(database, *args, **kwargs):
+        c_real = real_connect(database, *args, **kwargs)
+        if str(database) == str(db_path):
+            return _TrackingConnProxy(c_real)
+        return c_real
+
+    monkeypatch.setattr(mig_mod.sqlite3, "connect", _wrapped_connect)
+
     with pytest.raises(MigrationError, match="foreign_key_check failed"):
         initialize_database(db_path=db_path)
+
+    assert observed_fk_before_close == [1]
 
     check = sqlite3.connect(str(db_path))
     try:
@@ -456,32 +559,62 @@ def test_migration_rollback_on_real_fk_violation_and_restores_fk(
         check.close()
 
 
-def test_migration_rejects_conflicting_attempt_ids_with_details(
-    isolated_env: dict[str, Path],
+def test_migration_rejects_null_duplicate_and_conflicting_attempt_ids(
+    isolated_env: dict[str, Path], tmp_path: Path
 ) -> None:
+    # 1. Disagreeing id vs attempt_id
     db_path = isolated_env["db_path"]
     raw = sqlite3.connect(str(db_path))
     raw.executescript(
         """
         CREATE TABLE llm_attempts (
-            id INTEGER,
-            attempt_id INTEGER,
-            batch_id TEXT,
-            source TEXT,
-            job_id INTEGER,
-            arxiv_id TEXT NOT NULL,
-            version INTEGER NOT NULL,
-            analysis_profile TEXT NOT NULL,
-            started_at INTEGER NOT NULL
+            id INTEGER, attempt_id INTEGER, batch_id TEXT, source TEXT, job_id INTEGER,
+            arxiv_id TEXT NOT NULL, version INTEGER NOT NULL, analysis_profile TEXT NOT NULL, started_at INTEGER NOT NULL
         );
         INSERT INTO llm_attempts (id, attempt_id, batch_id, source, job_id, arxiv_id, version, analysis_profile, started_at)
         VALUES (10, 11, 'b1', 'consumer', NULL, '2401.00001', 1, 'p', 1000);
         """
     )
     raw.close()
-
     with pytest.raises(MigrationError, match=r"id=10, attempt_id=11"):
         initialize_database(db_path=db_path)
+
+    # 2. (1, NULL), (NULL, NULL), (10, NULL) must reject instead of inventing id=2
+    db_null = tmp_path / "null_att" / "store.sqlite3"
+    db_null.parent.mkdir(parents=True)
+    raw2 = sqlite3.connect(str(db_null))
+    raw2.executescript(
+        """
+        CREATE TABLE llm_attempts (
+            id INTEGER, attempt_id INTEGER, batch_id TEXT, source TEXT, job_id INTEGER,
+            arxiv_id TEXT NOT NULL, version INTEGER NOT NULL, analysis_profile TEXT NOT NULL, started_at INTEGER NOT NULL
+        );
+        INSERT INTO llm_attempts VALUES (1, NULL, 'b1', 'consumer', NULL, '2401.00001', 1, 'p', 1000);
+        INSERT INTO llm_attempts VALUES (NULL, NULL, 'b2', 'consumer', NULL, '2401.00002', 1, 'p', 1001);
+        INSERT INTO llm_attempts VALUES (10, NULL, 'b3', 'consumer', NULL, '2401.00003', 1, 'p', 1002);
+        """
+    )
+    raw2.close()
+    with pytest.raises(MigrationError, match=r"rowid=2.*id=None, attempt_id=None"):
+        initialize_database(db_path=db_null, store_dir=db_null.parent)
+
+    # 3. Duplicate mapped identity (4, NULL) and (NULL, 4) must identify both source rows
+    db_dup = tmp_path / "dup_att" / "store.sqlite3"
+    db_dup.parent.mkdir(parents=True)
+    raw3 = sqlite3.connect(str(db_dup))
+    raw3.executescript(
+        """
+        CREATE TABLE llm_attempts (
+            id INTEGER, attempt_id INTEGER, batch_id TEXT, source TEXT, job_id INTEGER,
+            arxiv_id TEXT NOT NULL, version INTEGER NOT NULL, analysis_profile TEXT NOT NULL, started_at INTEGER NOT NULL
+        );
+        INSERT INTO llm_attempts VALUES (4, NULL, 'b1', 'consumer', NULL, '2401.00001', 1, 'p', 1000);
+        INSERT INTO llm_attempts VALUES (NULL, 4, 'b2', 'consumer', NULL, '2401.00002', 1, 'p', 1001);
+        """
+    )
+    raw3.close()
+    with pytest.raises(MigrationError, match=r"rowid=2, mapped=4, conflicts_with_rowid=1"):
+        initialize_database(db_path=db_dup, store_dir=db_dup.parent)
 
 
 def test_config_validation_guards(

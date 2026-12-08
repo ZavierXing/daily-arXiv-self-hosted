@@ -45,6 +45,15 @@ MODE_RANK = {"quick": 1, "normal": 2, "deep": 3}
 MARK_FIELDS = ("title", "url", "date", "categories", "relevance_score", "topic")
 
 
+def _resolve_store_dir() -> str:
+    env_dir = os.environ.get("ARXIV_STORE_DIR", "").strip()
+    if env_dir:
+        return env_dir
+    if DB_PATH != _DEFAULT_DB_PATH:
+        return os.path.dirname(os.path.abspath(DB_PATH))
+    return STORE_DIR
+
+
 def _resolve_db_path() -> str:
     if DB_PATH != _DEFAULT_DB_PATH:
         return DB_PATH
@@ -56,7 +65,7 @@ def _resolve_db_path() -> str:
 
 def initialize_database():
     """Initialize or migrate the SQLite database once at process startup."""
-    return _init_db(db_path=_resolve_db_path())
+    return _init_db(db_path=_resolve_db_path(), store_dir=_resolve_store_dir())
 
 
 def migrate(c=None):
