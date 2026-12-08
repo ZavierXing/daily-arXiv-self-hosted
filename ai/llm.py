@@ -1,222 +1,741 @@
-#!/usr/bin/env python3
-"""
-LLM 提供方抽象层 —— 让本项目既能用 Claude Code,也能用 Codex,或你自己接的别的。
+"""Strict Codex CLI driver, marker-only prompt/parser, and canonical input hashing."""
 
-设计前提:本项目**不要任何第三方 API key**。它调用的是你本机上已经登录好的
-编码助手 CLI(Claude Code / Codex),用的是你自己的订阅额度。
-所以每个人跑这个项目,配的都是自己的账号,数据和花费都在自己这边。
+from __future__ import annotations
 
-用法:
-    import llm
-    text = llm.generate("你好", tier="fast", timeout=120)
-
-三档 tier(具体模型由环境变量决定,见下):
-    fast  —— 便宜快的,用于批量预筛、打标、选会议
-    mid   —— 中档,常规审稿
-    deep  —— 最强的,深度总结与深度审稿
-
-环境变量:
-    LLM_PROVIDER            claude | codex   (不设则按 PATH 里有谁自动挑,claude 优先)
-    LLM_TIMEOUT             单次调用超时秒数,默认 240
-    LLM_RETRIES             失败重试次数,默认 2
-    LLM_RETRY_BACKOFF       重试退避基数(秒),默认 8
-
-    # Claude Code
-    CLAUDE_BIN              claude 可执行文件路径(不设则用 PATH)
-    CLAUDE_MODEL_FAST       默认 haiku
-    CLAUDE_MODEL_MID        默认 sonnet
-    CLAUDE_MODEL_DEEP       默认 opus
-
-    # Codex
-    CODEX_BIN               codex 可执行文件路径(不设则用 PATH)
-    CODEX_MODEL_FAST        不设则不传 -m,用你 ~/.codex/config.toml 里的默认模型
-    CODEX_MODEL_MID         同上
-    CODEX_MODEL_DEEP        同上
-"""
+import hashlib
 import json
 import os
-import shutil
+import re
 import subprocess
 import sys
 import tempfile
 import threading
-import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Sequence
 
-TIERS = ("fast", "mid", "deep")
+from consumer.heartbeat import spawn_session_process, terminate_process_group
+from storage.config import (
+    ConfigError,
+    compute_research_focus_hash,
+    get_analysis_profile,
+    load_normalized_research_focus,
+)
+from storage.schema import dumps_json_strict
 
-DEFAULT_TIMEOUT = int(os.environ.get("LLM_TIMEOUT", "240"))
-RETRIES = int(os.environ.get("LLM_RETRIES", "2"))
-BACKOFF = int(os.environ.get("LLM_RETRY_BACKOFF", "8"))
+if TYPE_CHECKING:
+    from consumer.heartbeat import LeaseHeartbeat
+
+DEFAULT_CODEX_MODEL = "gpt-6-luna"
+DEFAULT_CODEX_REASONING_EFFORT = "max"
+DEFAULT_LLM_CALL_TIMEOUT = 1800
+
+REQUIRED_PAYLOAD_MARKERS: tuple[str, ...] = (
+    "TLDR",
+    "MOTIVATION",
+    "METHOD",
+    "RESULT",
+    "CONCLUSION",
+    "RELEVANCE",
+    "TOPICS",
+    "CORE_PROBLEM",
+    "APPROACH",
+    "PERFORMANCE",
+    "ENGINEERING_VALUE",
+    "RELEVANCE_REASON",
+)
+REQUIRED_ALL_MARKERS: tuple[str, ...] = ("DECISION",) + REQUIRED_PAYLOAD_MARKERS
+VALID_DECISIONS = frozenset({"INCLUDE", "EXCLUDE", "UNCERTAIN"})
+
+_MARKER_LINE_RE = re.compile(r"(?m)^[ \t]*@@([A-Za-z0-9_ -]+)@@[ \t]*(.*)$")
+_ITEM_TAG_RE = re.compile(r"\AITEM\s+(-?\d+)\Z")
+_STATUS_IN_JSON_EVENT_RE = re.compile(r"\bstatus(?::|\s)+(\d{3})\b")
 
 _stats_lock = threading.Lock()
-_stats = {"calls": 0, "cost_usd": 0.0}
+_stats: dict[str, int] = {"calls": 0}
 
 
-def log(msg):
-    print(f"[llm] {msg}", file=sys.stderr, flush=True)
+class CodexConfigError(ConfigError):
+    """Raised when strict Codex CLI configuration or profile validation fails."""
 
 
-def _which(env_name, exe):
-    return os.environ.get(env_name) or shutil.which(exe)
+class MarkerParseError(ValueError):
+    """Raised when Codex marker output violates the strict 12+1 marker schema."""
 
 
-def provider():
-    """当前使用的提供方。显式设置优先,否则按 PATH 里有谁来挑。"""
-    p = (os.environ.get("LLM_PROVIDER") or "").strip().lower()
-    if p in ("claude", "codex"):
-        return p
-    if _which("CLAUDE_BIN", "claude"):
-        return "claude"
-    if _which("CODEX_BIN", "codex"):
-        return "codex"
-    raise RuntimeError(
-        "找不到可用的 LLM CLI。请先安装并登录 Claude Code 或 Codex,"
-        "或用 LLM_PROVIDER / CLAUDE_BIN / CODEX_BIN 指定。"
+class CodexError(RuntimeError):
+    """Structured error raised on Codex CLI failure without falling back or retrying."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_class: str,
+        account_level: bool,
+        pre_send: bool = False,
+        status_code: int | None = None,
+        error_code: str | None = None,
+        retry_after_raw: str | None = None,
+        returncode: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_class = error_class
+        self.account_level = account_level
+        self.pre_send = pre_send
+        self.status_code = status_code
+        self.error_code = error_code
+        self.retry_after_raw = retry_after_raw
+        self.returncode = returncode
+
+
+@dataclass(frozen=True)
+class CodexConfig:
+    provider: str
+    cli_path: str
+    codex_home: str
+    model: str
+    reasoning_effort: str
+    timeout_seconds: int
+
+
+@dataclass(frozen=True)
+class ParsedPaperAnalysis:
+    item_index: int
+    decision: str
+    relevance: int
+    topics: list[str]
+    tldr: str
+    motivation: str
+    method: str
+    result: str
+    conclusion: str
+    core_problem: str
+    approach: str
+    performance: str
+    engineering_value: str
+    relevance_reason: str
+
+    def to_payload_dict(self) -> dict[str, Any]:
+        return {
+            "tldr": self.tldr,
+            "motivation": self.motivation,
+            "method": self.method,
+            "result": self.result,
+            "conclusion": self.conclusion,
+            "relevance": self.relevance,
+            "topics": list(self.topics),
+            "topic": "; ".join(self.topics),
+            "trend_tags": list(self.topics),
+            "deep": False,
+            "core_problem": self.core_problem,
+            "approach": self.approach,
+            "performance": self.performance,
+            "engineering_value": self.engineering_value,
+            "relevance_reason": self.relevance_reason,
+        }
+
+    def to_payload_json(self) -> str:
+        return dumps_json_strict(self.to_payload_dict())
+
+
+def load_codex_config() -> CodexConfig:
+    """Validate strict Codex-only driver environment configuration."""
+    prov = os.environ.get("LLM_PROVIDER", "codex").strip().lower()
+    if prov != "codex":
+        raise CodexConfigError(
+            f"Unsupported LLM_PROVIDER={prov!r}; strict driver requires 'codex'"
+        )
+
+    raw_cli = os.environ.get("CODEX_CLI_PATH", "").strip()
+    if not raw_cli:
+        raise CodexConfigError("CODEX_CLI_PATH must be explicitly pinned")
+    cli_p = Path(raw_cli)
+    if not cli_p.is_file() or not os.access(cli_p, os.X_OK):
+        raise CodexConfigError(
+            f"CODEX_CLI_PATH does not point to an executable file: {raw_cli!r}"
+        )
+
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    if not codex_home or not Path(codex_home).is_dir():
+        raise CodexConfigError(
+            f"CODEX_HOME must point to an existing directory, got {codex_home!r}"
+        )
+
+    model = os.environ.get("CODEX_MODEL", DEFAULT_CODEX_MODEL).strip()
+    if not model:
+        raise CodexConfigError("CODEX_MODEL must be non-empty")
+
+    effort = os.environ.get(
+        "CODEX_REASONING_EFFORT", DEFAULT_CODEX_REASONING_EFFORT
+    ).strip().lower()
+    if effort != DEFAULT_CODEX_REASONING_EFFORT:
+        raise CodexConfigError(
+            f"CODEX_REASONING_EFFORT must be {DEFAULT_CODEX_REASONING_EFFORT!r}, got {effort!r}"
+        )
+
+    raw_timeout = os.environ.get("LLM_CALL_TIMEOUT", "").strip()
+    if not raw_timeout:
+        timeout_s = DEFAULT_LLM_CALL_TIMEOUT
+    else:
+        try:
+            timeout_s = int(raw_timeout)
+        except ValueError as exc:
+            raise CodexConfigError(
+                f"Invalid LLM_CALL_TIMEOUT={raw_timeout!r}"
+            ) from exc
+        if timeout_s <= 0:
+            raise CodexConfigError(
+                f"LLM_CALL_TIMEOUT must be > 0, got {timeout_s}"
+            )
+
+    return CodexConfig(
+        provider="codex",
+        cli_path=str(cli_p),
+        codex_home=str(Path(codex_home)),
+        model=model,
+        reasoning_effort=effort,
+        timeout_seconds=timeout_s,
     )
 
 
-def model_for(tier, prov=None):
-    prov = prov or provider()
-    tier = tier if tier in TIERS else "mid"
-    if prov == "claude":
-        return {
-            "fast": os.environ.get("CLAUDE_MODEL_FAST", "haiku"),
-            "mid":  os.environ.get("CLAUDE_MODEL_MID", "sonnet"),
-            "deep": os.environ.get("CLAUDE_MODEL_DEEP", "opus"),
-        }[tier]
-    # Codex:不设就不传 -m,沿用用户 ~/.codex/config.toml 里的默认模型。
-    # 硬编码一个模型名反而容易过期。
-    return os.environ.get({"fast": "CODEX_MODEL_FAST",
-                           "mid":  "CODEX_MODEL_MID",
-                           "deep": "CODEX_MODEL_DEEP"}[tier]) or None
+def validate_startup_profile_and_focus(
+    focus_path: str | os.PathLike[str] | None = None,
+) -> tuple[str, str, str]:
+    """Validate ANALYSIS_PROFILE env override and return (profile, focus_text, focus_hash)."""
+    profile = get_analysis_profile(focus_path)
+    focus_text = load_normalized_research_focus(focus_path)
+    focus_hash = compute_research_focus_hash(focus_path)
+    return profile, focus_text, focus_hash
 
 
-# --------------------------------------------------------------------------- #
-# Claude Code
-# --------------------------------------------------------------------------- #
-
-def _run_claude(prompt, model, timeout, cwd):
-    args = [
-        _which("CLAUDE_BIN", "claude"), "-p", prompt,
-        "--output-format", "json",
-        "--model", model,
-        "--setting-sources", "",                                     # 不加载 settings,砍掉插件/skill 开销
-        "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',  # 不加载任何 MCP
-    ]
-    env = {
-        **os.environ,
-        # 关键:禁用自动更新。长批量运行中途换掉二进制会导致 FileNotFoundError
-        "DISABLE_AUTOUPDATER": "1",
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-    }
-    p = subprocess.run(args, capture_output=True, text=True, env=env,
-                       stdin=subprocess.DEVNULL, cwd=cwd, timeout=timeout)
-    if p.returncode != 0:
-        raise RuntimeError(f"claude rc={p.returncode}: {p.stderr[-300:]}")
-    outer = json.loads(p.stdout)
-    if outer.get("is_error"):
-        raise RuntimeError(f"claude is_error: {outer.get('subtype')}")
-    with _stats_lock:
-        _stats["calls"] += 1
-        _stats["cost_usd"] += float(outer.get("total_cost_usd") or 0.0)
-    return outer.get("result", "")
+def compute_analysis_input_hash(
+    *,
+    title: str,
+    summary: str,
+    research_focus_hash: str,
+    prompt_version: str,
+) -> str:
+    """Compute canonical SHA-256 input hash covering title, abstract, focus hash, and prompt version."""
+    canonical = dumps_json_strict(
+        {
+            "prompt_version": prompt_version,
+            "research_focus_hash": research_focus_hash,
+            "summary": summary,
+            "title": title,
+        }
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-# --------------------------------------------------------------------------- #
-# Codex
-# --------------------------------------------------------------------------- #
+def build_analysis_prompt(
+    papers: Sequence[dict[str, Any]],
+    *,
+    focus_text: str,
+) -> str:
+    """Build English marker-only prompt solely from SQLite title/abstract and normalized focus."""
+    if not papers:
+        raise ValueError("build_analysis_prompt() requires at least one paper")
+    if not focus_text or not focus_text.strip():
+        raise ValueError("build_analysis_prompt() requires non-empty focus_text")
 
-def _run_codex(prompt, model, timeout, cwd):
-    # codex exec 把过程日志打到 stdout,最终回答要用 -o 写到文件里取,
-    # 否则还得从一堆事件里扒。
+    blocks: list[str] = []
+    for idx, p in enumerate(papers):
+        title = str(p.get("title") or "").strip()
+        summary = str(p.get("summary") or "").strip()
+        if not title or not summary:
+            raise ValueError(f"Paper at item {idx} missing title or summary")
+        blocks.append(
+            f"ITEM {idx}\n"
+            f"Title: {title}\n"
+            f"Abstract: {summary}"
+        )
+
+    items_section = "\n\n".join(blocks)
+    n_items = len(papers)
+    return (
+        "You are an engineering-oriented AI/systems research analyst.\n"
+        "Analyze each paper below strictly from its Title and Abstract against the Research Focus.\n"
+        "Write every field in clear English. Do not invent metrics absent from the Abstract.\n"
+        "Output ONLY the marker blocks below for items 0 through "
+        f"{n_items - 1}, with no markdown code fences or extra commentary.\n"
+        "Every marker must be non-empty. If the Abstract gives no numeric performance data, "
+        "write `N/A` for @@PERFORMANCE@@.\n\n"
+        "<RESEARCH_FOCUS>\n"
+        f"{focus_text.strip()}\n"
+        "</RESEARCH_FOCUS>\n\n"
+        "<PAPERS>\n"
+        f"{items_section}\n"
+        "</PAPERS>\n\n"
+        "Required format per item (replace <i> with 0.."
+        f"{n_items - 1}):\n"
+        "@@ITEM <i>@@\n"
+        "@@RELEVANCE@@ <integer 0-10>\n"
+        "@@DECISION@@ <INCLUDE|EXCLUDE|UNCERTAIN>\n"
+        "@@TOPICS@@ <semicolon-separated English topic tags>\n"
+        "@@TLDR@@ <one-sentence summary>\n"
+        "@@MOTIVATION@@ <research motivation>\n"
+        "@@METHOD@@ <technical method>\n"
+        "@@RESULT@@ <key findings/results>\n"
+        "@@CONCLUSION@@ <conclusions>\n"
+        "@@CORE_PROBLEM@@ <core engineering problem>\n"
+        "@@APPROACH@@ <concise engineering approach>\n"
+        "@@PERFORMANCE@@ <reported metrics or N/A>\n"
+        "@@ENGINEERING_VALUE@@ <practical engineering value>\n"
+        "@@RELEVANCE_REASON@@ <why it matches or misses the Research Focus>\n"
+    )
+
+
+def parse_analysis_markers(
+    raw_text: str, *, expected_count: int
+) -> list[ParsedPaperAnalysis]:
+    """Strictly parse @@ITEM 0..N-1@@ and all 12+1 non-empty markers."""
+    if expected_count <= 0:
+        raise ValueError("expected_count must be > 0")
+    if not raw_text or not raw_text.strip():
+        raise MarkerParseError("Empty analysis output")
+
+    matches = list(_MARKER_LINE_RE.finditer(raw_text))
+    if not matches:
+        raise MarkerParseError("No marker headers found in output")
+
+    preamble = raw_text[: matches[0].start()].strip()
+    if preamble:
+        raise MarkerParseError(f"Unexpected text before @@ITEM 0@@: {preamble[:120]!r}")
+
+    items_raw: dict[int, dict[str, str]] = {}
+    current_item: int | None = None
+
+    for idx, m in enumerate(matches):
+        tag = m.group(1).strip()
+        first_rest = m.group(2).strip()
+        body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_text)
+        rest_block = raw_text[m.end() : body_end]
+        value_parts = [first_rest, rest_block.strip()]
+        value = "\n".join(part for part in value_parts if part).strip()
+
+        item_m = _ITEM_TAG_RE.match(tag)
+        if item_m:
+            if value:
+                raise MarkerParseError(
+                    f"Unexpected trailing text on @@{tag}@@ header: {value[:80]!r}"
+                )
+            item_num = int(item_m.group(1))
+            if item_num < 0 or item_num >= expected_count:
+                raise MarkerParseError(
+                    f"Out-of-range item index @@ITEM {item_num}@@ (expected 0..{expected_count - 1})"
+                )
+            if item_num in items_raw:
+                raise MarkerParseError(f"Duplicate item header @@ITEM {item_num}@@")
+            if item_num != len(items_raw):
+                raise MarkerParseError(
+                    f"Out-of-order item header @@ITEM {item_num}@@ (expected @@ITEM {len(items_raw)}@@)"
+                )
+            current_item = item_num
+            items_raw[item_num] = {}
+            continue
+
+        if current_item is None:
+            raise MarkerParseError(f"Marker @@{tag}@@ appeared before @@ITEM 0@@")
+        if tag not in REQUIRED_ALL_MARKERS:
+            raise MarkerParseError(f"Unknown marker @@{tag}@@ in item {current_item}")
+        if tag in items_raw[current_item]:
+            raise MarkerParseError(
+                f"Duplicate marker @@{tag}@@ in item {current_item}"
+            )
+        if not value:
+            raise MarkerParseError(
+                f"Empty value for marker @@{tag}@@ in item {current_item}"
+            )
+        items_raw[current_item][tag] = value
+
+    if len(items_raw) != expected_count:
+        raise MarkerParseError(
+            f"Expected {expected_count} items, parsed {len(items_raw)}"
+        )
+
+    results: list[ParsedPaperAnalysis] = []
+    for i in range(expected_count):
+        fields = items_raw[i]
+        missing = [k for k in REQUIRED_ALL_MARKERS if k not in fields]
+        if missing:
+            raise MarkerParseError(
+                f"Item {i} missing required markers: {', '.join(missing)}"
+            )
+
+        dec = fields["DECISION"].strip()
+        if dec not in VALID_DECISIONS:
+            raise MarkerParseError(
+                f"Item {i} invalid @@DECISION@@={dec!r}; expected INCLUDE|EXCLUDE|UNCERTAIN"
+            )
+
+        rel_str = fields["RELEVANCE"].strip()
+        if not re.fullmatch(r"-?\d+", rel_str):
+            raise MarkerParseError(
+                f"Item {i} invalid integer @@RELEVANCE@@={rel_str!r}"
+            )
+        rel_val = int(rel_str)
+        if rel_val < 0 or rel_val > 10:
+            raise MarkerParseError(
+                f"Item {i} @@RELEVANCE@@={rel_val} out of range 0..10"
+            )
+
+        topics = [t.strip() for t in fields["TOPICS"].split(";") if t.strip()]
+        if not topics:
+            raise MarkerParseError(f"Item {i} @@TOPICS@@ yielded no non-empty tags")
+
+        results.append(
+            ParsedPaperAnalysis(
+                item_index=i,
+                decision=dec,
+                relevance=rel_val,
+                topics=topics,
+                tldr=fields["TLDR"],
+                motivation=fields["MOTIVATION"],
+                method=fields["METHOD"],
+                result=fields["RESULT"],
+                conclusion=fields["CONCLUSION"],
+                core_problem=fields["CORE_PROBLEM"],
+                approach=fields["APPROACH"],
+                performance=fields["PERFORMANCE"],
+                engineering_value=fields["ENGINEERING_VALUE"],
+                relevance_reason=fields["RELEVANCE_REASON"],
+            )
+        )
+    return results
+
+
+def _build_explicit_codex_env(cfg: CodexConfig) -> dict[str, str]:
+    """Build deterministic environment for Codex CLI without leaking claude settings."""
+    env: dict[str, str] = {}
+    for key in (
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TMPDIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NO_PROXY",
+        "no_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "OPENAI_API_KEY",
+    ):
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    # Pass any explicit custom provider env var configured for fixture/local runs if present.
+    extra_env_var = os.environ.get("CODEX_PROVIDER_ENV_KEY", "").strip()
+    if extra_env_var and extra_env_var in os.environ:
+        env[extra_env_var] = os.environ[extra_env_var]
+    env["CODEX_HOME"] = cfg.codex_home
+    return env
+
+
+def _classify_json_events(
+    stdout_text: str, *, returncode: int, item_count: int = 1
+) -> CodexError:
+    """Classify structured --json event output into a CodexError without scraping free-form stderr."""
+    events: list[dict[str, Any]] = []
+    for raw_line in stdout_text.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            events.append(obj)
+
+    err_msg = ""
+    status_code: int | None = None
+    error_code: str | None = None
+    retry_after_raw: str | None = None
+    pre_send = False
+
+    for ev in events:
+        ev_type = ev.get("type")
+        if ev_type not in ("error", "turn.failed"):
+            continue
+        err_obj = ev.get("error") if isinstance(ev.get("error"), dict) else ev
+        msg_candidate = str(err_obj.get("message") or ev.get("message") or "").strip()
+        if msg_candidate:
+            err_msg = msg_candidate
+        sc = err_obj.get("status_code") or err_obj.get("status") or ev.get("status_code") or ev.get("status")
+        if isinstance(sc, int):
+            status_code = sc
+        elif isinstance(sc, str) and sc.isdigit():
+            status_code = int(sc)
+        ec = err_obj.get("code") or err_obj.get("error_code") or ev.get("code") or ev.get("error_code")
+        if isinstance(ec, str) and ec.strip():
+            error_code = ec.strip()
+        ra = err_obj.get("retry_after") or ev.get("retry_after")
+        if ra is not None and str(ra).strip():
+            retry_after_raw = str(ra).strip()
+        if err_obj.get("pre_send") is True or ev.get("pre_send") is True:
+            pre_send = True
+
+    if status_code is None and err_msg:
+        m_st = _STATUS_IN_JSON_EVENT_RE.search(err_msg)
+        if m_st:
+            status_code = int(m_st.group(1))
+
+    diag = err_msg or f"Codex CLI exited with rc={returncode}"
+
+    if "Missing environment variable:" in err_msg:
+        return CodexError(
+            diag,
+            error_class="auth",
+            account_level=True,
+            pre_send=True,
+            status_code=status_code,
+            error_code=error_code,
+            returncode=returncode,
+        )
+
+    if error_code in ("insufficient_quota", "quota_exhausted", "usage_limit_reached"):
+        return CodexError(
+            diag,
+            error_class="quota_exhausted",
+            account_level=True,
+            pre_send=False,
+            status_code=status_code or 429,
+            error_code=error_code,
+            retry_after_raw=retry_after_raw,
+            returncode=returncode,
+        )
+
+    if error_code in ("invalid_api_key", "unauthorized", "authentication_failed") or status_code in (401, 403):
+        return CodexError(
+            diag,
+            error_class="auth",
+            account_level=True,
+            pre_send=pre_send,
+            status_code=status_code,
+            error_code=error_code,
+            returncode=returncode,
+        )
+
+    if status_code == 429 or error_code == "rate_limit_exceeded":
+        return CodexError(
+            diag,
+            error_class="rate_limited",
+            account_level=True,
+            pre_send=False,
+            status_code=429,
+            error_code=error_code,
+            retry_after_raw=retry_after_raw,
+            returncode=returncode,
+        )
+
+    if status_code in (502, 503, 504) or error_code == "service_unavailable":
+        return CodexError(
+            diag,
+            error_class="service_unavailable",
+            account_level=True,
+            pre_send=pre_send,
+            status_code=status_code,
+            error_code=error_code,
+            returncode=returncode,
+        )
+
+    if error_code == "context_length_exceeded":
+        err_cls = "batch_context_limit" if item_count > 1 else "paper_context_limit"
+        return CodexError(
+            diag,
+            error_class=err_cls,
+            account_level=False,
+            pre_send=False,
+            status_code=status_code,
+            error_code=error_code,
+            returncode=returncode,
+        )
+
+    if error_code == "max_tokens_exceeded":
+        err_cls = "batch_output_limit" if item_count > 1 else "paper_output_limit"
+        return CodexError(
+            diag,
+            error_class=err_cls,
+            account_level=False,
+            pre_send=False,
+            status_code=status_code,
+            error_code=error_code,
+            returncode=returncode,
+        )
+
+    if pre_send:
+        return CodexError(
+            diag,
+            error_class="network_pre_send",
+            account_level=True,
+            pre_send=True,
+            status_code=status_code,
+            error_code=error_code,
+            returncode=returncode,
+        )
+
+    return CodexError(
+        diag,
+        error_class="unknown",
+        account_level=False,
+        pre_send=False,
+        status_code=status_code,
+        error_code=error_code,
+        returncode=returncode,
+    )
+
+
+def run_codex_exec(
+    prompt: str,
+    *,
+    config: CodexConfig | None = None,
+    timeout: int | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+    heartbeat: LeaseHeartbeat | None = None,
+    item_count: int = 1,
+) -> str:
+    """Invoke pinned Codex CLI exactly once in its own session with zero internal retries."""
+    cfg = config if config is not None else load_codex_config()
+    eff_timeout = int(timeout) if timeout is not None else cfg.timeout_seconds
+    work_dir = str(cwd) if cwd is not None else str(Path(__file__).resolve().parent.parent)
+
     fd, out_path = tempfile.mkstemp(prefix="codex-out-", suffix=".txt")
     os.close(fd)
+    proc: subprocess.Popen[Any] | None = None
+    pgid: int | None = None
     try:
         args = [
-            _which("CODEX_BIN", "codex"), "exec",
-            "--skip-git-repo-check",   # 允许在非 git 目录跑
-            "--sandbox", "read-only",  # 我们只要文本生成,不需要它动文件
-            "--color", "never",
-            "-o", out_path,
+            cfg.cli_path,
+            "exec",
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "--json",
+            "--sandbox",
+            "read-only",
+            "--color",
+            "never",
+            "-m",
+            cfg.model,
+            "-c",
+            f'model_reasoning_effort="{cfg.reasoning_effort}"',
+            "-o",
+            out_path,
+            "-",
         ]
-        if model:
-            args += ["-m", model]
-        args.append(prompt)
-
-        p = subprocess.run(args, capture_output=True, text=True,
-                           env={**os.environ}, stdin=subprocess.DEVNULL,
-                           cwd=cwd, timeout=timeout)
-        text = ""
+        env = _build_explicit_codex_env(cfg)
         try:
-            with open(out_path, "r", encoding="utf-8") as f:
-                text = f.read().strip()
-        except OSError:
-            pass
-        if p.returncode != 0 and not text:
-            tail = (p.stderr or p.stdout or "")[-300:]
-            raise RuntimeError(f"codex rc={p.returncode}: {tail}")
-        if not text:
-            raise RuntimeError("codex 没有产出最终回答(--output-last-message 为空)")
+            proc, pgid = spawn_session_process(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                cwd=work_dir,
+            )
+        except OSError as exc:
+            raise CodexError(
+                f"Failed to spawn Codex CLI {cfg.cli_path!r}: {exc}",
+                error_class="service_unavailable",
+                account_level=True,
+                pre_send=True,
+            ) from exc
+
+        if heartbeat is not None:
+            heartbeat.register_process(proc, pgid=pgid)
+
+        try:
+            stdout_text, _stderr_text = proc.communicate(input=prompt, timeout=eff_timeout)
+        except subprocess.TimeoutExpired as exc:
+            terminate_process_group(proc, pgid=pgid)
+            raise CodexError(
+                f"Codex CLI timed out after {eff_timeout}s",
+                error_class="timeout",
+                account_level=False,
+                pre_send=False,
+            ) from exc
+
+        if heartbeat is not None and heartbeat.heartbeat_lost:
+            raise CodexError(
+                f"Lease lost during Codex execution: {heartbeat.lost_reason}",
+                error_class="heartbeat_lost",
+                account_level=False,
+                pre_send=False,
+            )
+
+        if proc.returncode != 0:
+            raise _classify_json_events(
+                stdout_text or "",
+                returncode=int(proc.returncode),
+                item_count=item_count,
+            )
+
+        try:
+            output_text = Path(out_path).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise CodexError(
+                f"Failed to read Codex output file {out_path}: {exc}",
+                error_class="unknown",
+                account_level=False,
+            ) from exc
+
+        if not output_text:
+            classified = _classify_json_events(
+                stdout_text or "",
+                returncode=int(proc.returncode),
+                item_count=item_count,
+            )
+            if classified.error_class != "unknown" or "Codex CLI exited" not in str(classified):
+                raise classified
+            raise CodexError(
+                "Codex CLI returned exit 0 with empty output",
+                error_class="unknown",
+                account_level=False,
+            )
+
         with _stats_lock:
-            _stats["calls"] += 1     # codex 不回报成本,只计次数
-        return text
+            _stats["calls"] += 1
+        return output_text
     finally:
+        if proc is not None:
+            if heartbeat is not None:
+                heartbeat.unregister_process(proc)
+            if proc.poll() is None:
+                terminate_process_group(proc, pgid=pgid)
+            else:
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
         try:
             os.unlink(out_path)
         except OSError:
             pass
 
 
-# --------------------------------------------------------------------------- #
-# 对外接口
-# --------------------------------------------------------------------------- #
-
-def generate(prompt, tier="mid", timeout=None, cwd=None, retries=None):
-    """跑一次生成,返回纯文本。失败会重试,重试完仍失败则抛异常。"""
-    prov = provider()
-    model = model_for(tier, prov)
-    timeout = timeout or DEFAULT_TIMEOUT
-    retries = RETRIES if retries is None else retries
-    cwd = cwd or os.path.dirname(os.path.abspath(__file__))
-
-    last = ""
-    for attempt in range(retries + 1):
-        try:
-            if prov == "claude":
-                return _run_claude(prompt, model, timeout, cwd)
-            return _run_codex(prompt, model, timeout, cwd)
-        except subprocess.TimeoutExpired:
-            raise                                  # 超时不重试,重试只会更慢
-        except Exception as e:
-            last = f"{type(e).__name__}: {e}"
-            if attempt < retries:
-                # 退避也是为了熬过 CLI 自动更新 / 短时限流的窗口
-                time.sleep(BACKOFF * (attempt + 1))
-    raise RuntimeError(f"{prov} 调用失败({retries + 1} 次): {last}")
+def generate(
+    prompt: str,
+    tier: str = "deep",
+    timeout: int | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+    retries: int | None = None,
+) -> str:
+    """Strict Codex single-call entry point (no Claude fallback, no internal retries)."""
+    del tier, retries  # Fixed Luna + Max with zero internal retries
+    return run_codex_exec(prompt, timeout=timeout, cwd=cwd)
 
 
-def generate_or_none(prompt, tier="mid", timeout=None, cwd=None):
-    try:
-        return generate(prompt, tier, timeout, cwd)
-    except Exception as e:
-        log(f"⚠️ 调用失败: {e}")
-        return None
-
-
-def stats():
+def stats() -> dict[str, int]:
     with _stats_lock:
         return dict(_stats)
 
 
-def describe():
-    prov = provider()
-    return f"{prov}(fast={model_for('fast', prov) or '默认'}, " \
-           f"mid={model_for('mid', prov) or '默认'}, " \
-           f"deep={model_for('deep', prov) or '默认'})"
-
-
-if __name__ == "__main__":
-    # 自检:python3 ai/llm.py "你好"
-    print(f"provider: {describe()}", file=sys.stderr)
-    q = sys.argv[1] if len(sys.argv) > 1 else "reply with exactly: OK"
-    print(generate(q, tier="fast", timeout=120))
+def describe() -> str:
+    cfg = load_codex_config()
+    return f"codex(model={cfg.model}, reasoning={cfg.reasoning_effort})"

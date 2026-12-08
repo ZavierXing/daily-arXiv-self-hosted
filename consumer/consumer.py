@@ -14,6 +14,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from ai.llm import (
+    CodexConfig,
+    CodexConfigError,
+    CodexError,
+    MarkerParseError,
+    build_analysis_prompt,
+    compute_analysis_input_hash,
+    load_codex_config,
+    parse_analysis_markers,
+    run_codex_exec,
+    validate_startup_profile_and_focus,
+)
 from consumer.config import ConsumerConfig, ConsumerConfigError, load_consumer_config
 from consumer.heartbeat import LeaseHeartbeat
 from consumer.queue import (
@@ -25,7 +37,12 @@ from consumer.queue import (
     record_consumer_attempts,
     recover_pending_account_outcomes,
 )
-from storage.config import get_db_path, get_store_dir
+from storage.config import (
+    DEFAULT_PROMPT_VERSION,
+    ConfigError,
+    get_db_path,
+    get_store_dir,
+)
 from storage.db import conn as db_conn, write_tx
 from storage.locks import LockAcquisitionError, file_lock
 from storage.migrate import initialize_database
@@ -179,6 +196,183 @@ def claim_jobs_in_session(
     )
 
 
+def _release_unstarted_claim(
+    c: sqlite3.Connection, jobs: Sequence[ClaimedJob]
+) -> None:
+    if not jobs:
+        return
+    with write_tx(c):
+        for j in jobs:
+            c.execute(
+                """UPDATE analysis_jobs
+                   SET status = 'PENDING',
+                       attempt_count = MAX(attempt_count - 1, 0),
+                       worker_id = NULL,
+                       lease_until = NULL,
+                       lease_token = lease_token + 1
+                   WHERE job_id = ?
+                     AND status = 'PROCESSING'
+                     AND worker_id = ?
+                     AND lease_token = ?""",
+                (j.job_id, j.worker_id, j.lease_token),
+            )
+
+
+def _rollback_batch_on_account_error(
+    c: sqlite3.Connection,
+    *,
+    jobs: Sequence[ClaimedJob],
+    attempt_map: dict[int, int],
+    exc: CodexError,
+    now_ms: int,
+) -> None:
+    """Persist account-level outcome and roll back claimed PROCESSING jobs without consuming attempts."""
+    if exc.error_class == "auth":
+        new_status = "PENDING"
+        next_retry: int | None = None
+    elif exc.error_class in ("quota_exhausted", "suspected_quota"):
+        new_status = "DEFERRED_QUOTA"
+        next_retry = now_ms + 60_000
+    else:
+        new_status = "RETRY_WAIT"
+        next_retry = now_ms + 60_000
+
+    with write_tx(c):
+        for j in jobs:
+            att_id = attempt_map.get(j.job_id)
+            if att_id is not None:
+                c.execute(
+                    """UPDATE llm_attempts
+                       SET outcome = ?,
+                           error_class = ?,
+                           retry_at = ?,
+                           finished_at = ?,
+                           outcome_at = ?,
+                           consumed_at = ?
+                       WHERE attempt_id = ?
+                         AND consumed_at IS NULL""",
+                    (
+                        exc.error_class,
+                        exc.error_class,
+                        next_retry,
+                        now_ms,
+                        now_ms,
+                        now_ms,
+                        att_id,
+                    ),
+                )
+            c.execute(
+                """UPDATE analysis_jobs
+                   SET status = ?,
+                       attempt_count = MAX(attempt_count - 1, 0),
+                       last_error = ?,
+                       error_class = ?,
+                       lease_until = NULL,
+                       worker_id = NULL,
+                       next_retry_at = ?
+                   WHERE job_id = ?
+                     AND status = 'PROCESSING'
+                     AND worker_id = ?
+                     AND lease_token = ?""",
+                (
+                    new_status,
+                    str(exc)[:500],
+                    exc.error_class,
+                    next_retry,
+                    j.job_id,
+                    j.worker_id,
+                    j.lease_token,
+                ),
+            )
+
+
+def _make_default_codex_runner(
+    c: sqlite3.Connection,
+    *,
+    codex_cfg: CodexConfig,
+    focus_text: str,
+    focus_hash: str,
+    prompt_version: str,
+) -> Callable[[Sequence[ClaimedJob], LeaseHeartbeat], Sequence[JobSuccessOutput | JobFailureOutput]]:
+    def _runner(
+        jobs: Sequence[ClaimedJob], hb: LeaseHeartbeat
+    ) -> Sequence[JobSuccessOutput | JobFailureOutput]:
+        paper_inputs: list[dict[str, str]] = []
+        input_hashes: dict[int, str] = {}
+        for j in jobs:
+            row = c.execute(
+                "SELECT title, summary FROM paper_versions WHERE arxiv_id = ? AND version = ?",
+                (j.arxiv_id, j.version),
+            ).fetchone()
+            if row is None:
+                return [
+                    JobFailureOutput(
+                        job_id=job.job_id,
+                        error_class="unknown",
+                        last_error=f"Missing paper_versions row for {j.arxiv_id} v{j.version}",
+                    )
+                    for job in jobs
+                ]
+            title = str(row["title"])
+            summary = str(row["summary"])
+            paper_inputs.append({"title": title, "summary": summary})
+            input_hashes[j.job_id] = compute_analysis_input_hash(
+                title=title,
+                summary=summary,
+                research_focus_hash=focus_hash,
+                prompt_version=prompt_version,
+            )
+
+        prompt = build_analysis_prompt(paper_inputs, focus_text=focus_text)
+        try:
+            raw_text = run_codex_exec(
+                prompt,
+                config=codex_cfg,
+                heartbeat=hb,
+                item_count=len(jobs),
+            )
+            parsed = parse_analysis_markers(raw_text, expected_count=len(jobs))
+        except CodexError as exc:
+            if exc.error_class == "heartbeat_lost" or exc.account_level:
+                raise
+            mapped_cls = (
+                "unknown"
+                if exc.error_class in ("batch_context_limit", "batch_output_limit")
+                else exc.error_class
+            )
+            return [
+                JobFailureOutput(
+                    job_id=j.job_id,
+                    error_class=mapped_cls,
+                    last_error=str(exc)[:500],
+                )
+                for j in jobs
+            ]
+        except MarkerParseError as exc:
+            return [
+                JobFailureOutput(
+                    job_id=j.job_id,
+                    error_class="json",
+                    last_error=str(exc)[:500],
+                )
+                for j in jobs
+            ]
+
+        return [
+            JobSuccessOutput(
+                job_id=j.job_id,
+                input_hash=input_hashes[j.job_id],
+                prompt_version=prompt_version,
+                decision=item.decision,
+                relevance=item.relevance,
+                payload_json=item.to_payload_json(),
+            )
+            for j, item in zip(jobs, parsed)
+        ]
+
+    return _runner
+
+
 def run_consumer_once(
     *,
     db_path: str | os.PathLike[str] | None = None,
@@ -230,6 +424,7 @@ def run_consumer_once(
                     attempt_map: dict[int, int] = {}
                     batch_outputs: Sequence[JobSuccessOutput | JobFailureOutput] | None = None
                     hb: LeaseHeartbeat | None = None
+                    runner_exc: Exception | None = None
 
                     try:
                         with ConsumerAccountSession(
@@ -254,24 +449,21 @@ def run_consumer_once(
                                     report.status = "idle"
                                 break
 
-                            if runner is None:
-                                with write_tx(c):
-                                    for j in batch_jobs:
-                                        c.execute(
-                                            """UPDATE analysis_jobs
-                                               SET status = 'PENDING',
-                                                   attempt_count = MAX(attempt_count - 1, 0),
-                                                   worker_id = NULL,
-                                                   lease_until = NULL,
-                                                   lease_token = lease_token + 1
-                                               WHERE job_id = ?
-                                                 AND status = 'PROCESSING'
-                                                 AND worker_id = ?
-                                                 AND lease_token = ?""",
-                                            (j.job_id, j.worker_id, j.lease_token),
-                                        )
-                                raise ConsumerRuntimeError(
-                                    "No LLM runner configured for claimed jobs"
+                            eff_runner = runner
+                            if eff_runner is None:
+                                try:
+                                    codex_cfg = load_codex_config()
+                                    _prof, focus_text, focus_hash = validate_startup_profile_and_focus(focus_path)
+                                    prompt_ver = os.environ.get("PROMPT_VERSION", DEFAULT_PROMPT_VERSION).strip()
+                                except (CodexConfigError, ConfigError) as exc:
+                                    _release_unstarted_claim(c, batch_jobs)
+                                    raise ConsumerConfigError(str(exc)) from exc
+                                eff_runner = _make_default_codex_runner(
+                                    c,
+                                    codex_cfg=codex_cfg,
+                                    focus_text=focus_text,
+                                    focus_hash=focus_hash,
+                                    prompt_version=prompt_ver,
                                 )
 
                             report.claimed += len(batch_jobs)
@@ -305,14 +497,29 @@ def run_consumer_once(
                             report.batches_run += 1
                             with hb:
                                 try:
-                                    batch_outputs = runner(batch_jobs, hb)
+                                    batch_outputs = eff_runner(batch_jobs, hb)
+                                except CodexError as exc:
+                                    if hb.heartbeat_lost:
+                                        batch_outputs = None
+                                    elif exc.account_level:
+                                        _rollback_batch_on_account_error(
+                                            c,
+                                            jobs=batch_jobs,
+                                            attempt_map=attempt_map,
+                                            exc=exc,
+                                            now_ms=int(now_ms_fn()),
+                                        )
+                                        report.status = f"account_error_{exc.error_class}"
+                                        report.errors.append(str(exc))
+                                        batch_outputs = None
+                                        break
+                                    else:
+                                        runner_exc = exc
                                 except Exception as exc:
                                     if hb.heartbeat_lost:
                                         batch_outputs = None
                                     else:
-                                        raise ConsumerRuntimeError(
-                                            f"Consumer runner raised unexpected error: {exc}"
-                                        ) from exc
+                                        runner_exc = exc
                     except QuotaPausedError as exc:
                         report.status = "paused_quota"
                         report.cooldown_resume_at = exc.resume_at
@@ -333,11 +540,27 @@ def run_consumer_once(
                         report.status = "heartbeat_lost"
                         break
 
+                    if runner_exc is not None:
+                        for j in batch_jobs:
+                            fail_job(
+                                c,
+                                j,
+                                error_class="unknown",
+                                last_error=f"Consumer runner error: {runner_exc}"[:500],
+                                now_ms_fn=now_ms_fn,
+                            )
+                        raise ConsumerRuntimeError(
+                            f"Consumer runner raised unexpected error: {runner_exc}"
+                        ) from runner_exc
+
                     if batch_outputs is None:
+                        if report.status.startswith("account_error_"):
+                            break
                         continue
 
                     # Finalize outputs strictly outside codex-account.lock
                     jobs_by_id = {j.job_id: j for j in batch_jobs}
+                    handled_job_ids: set[int] = set()
                     for item in batch_outputs:
                         if hb is not None and hb.heartbeat_lost:
                             report.batches_lost += 1
@@ -346,6 +569,7 @@ def run_consumer_once(
                         job = jobs_by_id.get(item.job_id)
                         if job is None:
                             continue
+                        handled_job_ids.add(job.job_id)
                         if isinstance(item, JobSuccessOutput):
                             res = complete_job(
                                 c,
@@ -382,8 +606,27 @@ def run_consumer_once(
                                 report.jobs_superseded += 1
                             else:
                                 report.jobs_fenced += 1
+
                     if report.status == "heartbeat_lost":
                         break
+
+                    for j in batch_jobs:
+                        if j.job_id not in handled_job_ids:
+                            st = fail_job(
+                                c,
+                                j,
+                                error_class="unknown",
+                                last_error="Runner omitted job result",
+                                now_ms_fn=now_ms_fn,
+                            )
+                            if st == "FAILED":
+                                report.jobs_failed += 1
+                            elif st == "RETRY_WAIT":
+                                report.jobs_retried += 1
+                            elif st == "SUPERSEDED":
+                                report.jobs_superseded += 1
+                            else:
+                                report.jobs_fenced += 1
 
                 finish_ms = int(now_ms_fn())
                 with write_tx(c):
@@ -422,6 +665,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     print(json.dumps(rep.__dict__, ensure_ascii=False, indent=2))
+    if rep.status == "account_error_auth":
+        return 3
     return 0
 
 
