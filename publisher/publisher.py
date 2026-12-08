@@ -39,7 +39,7 @@ _MANAGED_ZH_RE = re.compile(
     r"\A(?:data/)?(?P<name>(?P<date>\d{4}-\d{2}-\d{2})_AI_enhanced_Chinese\.jsonl)\Z"
 )
 _REQUIRED_CORE_AI_KEYS = ("tldr", "motivation", "method", "result", "conclusion")
-_TOP_LEVEL_META_KEYS = {"topic", "relevance_reason", "deep", "trend_tags"}
+_TOP_LEVEL_META_KEYS = {"topic", "relevance_reason", "deep", "trend_tags", "legacy_relevance_exact"}
 
 _APPENDIX_C_BASE_SQL = """
 WITH candidates AS (
@@ -259,8 +259,15 @@ def format_jsonl_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         topic = "" if raw_topics is None else str(raw_topics)
 
     raw_rel = row["relevance"]
-    if raw_rel is None:
-        relevance_score: int | float | None = None
+    if "legacy_relevance_exact" in payload:
+        exact_rel = payload["legacy_relevance_exact"]
+        if exact_rel is not None and (isinstance(exact_rel, bool) or not isinstance(exact_rel, (int, float))):
+            raise PublisherError(
+                f"Invalid legacy_relevance_exact type for {row['arxiv_id']}: {type(exact_rel).__name__}"
+            )
+        relevance_score = exact_rel
+    elif raw_rel is None:
+        relevance_score = None
     elif isinstance(raw_rel, bool):
         raise PublisherError(f"Invalid boolean relevance for {row['arxiv_id']}")
     elif isinstance(raw_rel, (int, float)):

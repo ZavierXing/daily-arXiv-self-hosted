@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import secrets
 import threading
 import time
 from contextlib import contextmanager
@@ -94,6 +95,42 @@ def ensure_private_dir_tree(
     return resolved
 
 
+def _open_private_lock_file(p: Path) -> int:
+    """Open lock file with mode 0600, publishing new inodes atomically after fchmod."""
+    for _ in range(16):
+        try:
+            fd = os.open(p, os.O_RDWR)
+            try:
+                os.fchmod(fd, 0o600)
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd
+        except FileNotFoundError:
+            pass
+
+        tmp_path = p.parent / f".{p.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        tmp_fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        keep_fd = False
+        try:
+            os.fchmod(tmp_fd, 0o600)
+            try:
+                os.link(tmp_path, p)
+                keep_fd = True
+                return tmp_fd
+            except FileExistsError:
+                pass
+        finally:
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
+            if not keep_fd:
+                os.close(tmp_fd)
+
+    raise LockAcquisitionError(f"Failed to open or create lock file cleanly: {p}")
+
+
 @contextmanager
 def file_lock(
     lock_name_or_path: str | os.PathLike[str],
@@ -114,10 +151,9 @@ def file_lock(
     _check_lock_order(canonical)
 
     ensure_private_dir_tree(p.parent, dir_mode=0o700, chmod_final_existing=False)
-    fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = _open_private_lock_file(p)
     acquired = False
     try:
-        os.fchmod(fd, 0o600)
         if not blocking:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

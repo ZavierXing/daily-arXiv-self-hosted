@@ -146,22 +146,32 @@ def copy_sqlite_snapshot_verified(
     max_attempts: int = 8,
 ) -> Path:
     """Copy a SQLite DB and its WAL/SHM sidecars into dst_dir with pre/post stat verification."""
-    src_main = Path(src_db)
-    src_main_resolved = src_main.resolve()
+    supplied_main = Path(src_db)
+    supplied_parent_abs = Path(os.path.abspath(os.fspath(supplied_main))).parent
+    supplied_parent_resolved = supplied_main.parent.resolve()
+    src_main = supplied_main.resolve()
     out_dir = Path(dst_dir)
     out_dir_resolved = out_dir.resolve()
     dst_main = out_dir / src_main.name
+    dst_main_resolved = out_dir_resolved / src_main.name
+    dst_supplied_resolved = out_dir_resolved / supplied_main.name
 
     if (
-        out_dir_resolved == src_main_resolved.parent
-        or (out_dir_resolved / src_main.name) == src_main_resolved
+        out_dir_resolved == src_main.parent
+        or out_dir_resolved == supplied_parent_abs
+        or out_dir_resolved == supplied_parent_resolved
+        or dst_main_resolved == src_main
+        or dst_supplied_resolved == src_main
     ):
         raise ValueError(
-            f"Snapshot destination {out_dir} aliases source database location {src_main_resolved}"
+            f"Snapshot destination {out_dir} aliases source database location {src_main}"
         )
 
     src_wal = Path(f"{src_main}-wal")
     src_shm = Path(f"{src_main}-shm")
+    if not _stat_sig(src_main)[0]:
+        raise FileNotFoundError(f"Source database does not exist: {src_main}")
+
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     dst_wal = Path(f"{dst_main}-wal")
     dst_shm = Path(f"{dst_main}-shm")

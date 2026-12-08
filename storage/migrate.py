@@ -339,27 +339,43 @@ def _plan_table_action(
     return "REBUILD"
 
 
-def _rebuild_generic(
-    c: sqlite3.Connection, spec: TableSpec, defaults: dict[str, str] | None = None
-) -> None:
-    name = spec.name
-    tmp_name = f"{name}__new"
-    existing_cols = {r["name"] for r in c.execute(f'PRAGMA table_info("{name}")').fetchall()}
-
-    ref = sqlite3.connect(":memory:")
-    ref.execute(spec.create_sql)
-    target_cols = [r[1] for r in ref.execute(f'PRAGMA table_info("{name}")').fetchall()]
-    ref.close()
-
+def _create_staging_table(c: sqlite3.Connection, spec: TableSpec) -> str:
+    """Create staging table <name>__new, failing closed if the staging name is already taken."""
+    tmp_name = f"{spec.name}__new"
+    collision = c.execute(
+        "SELECT type, name FROM sqlite_master WHERE lower(name) = lower(?)",
+        (tmp_name,),
+    ).fetchone()
+    if collision is not None:
+        raise MigrationError(
+            f"Migration staging table collision: {collision['type']} {collision['name']!r} already exists"
+        )
     create_tmp_sql = re.sub(
-        rf"^\s*CREATE\s+TABLE\s+{re.escape(name)}\b",
+        rf"^\s*CREATE\s+TABLE\s+{re.escape(spec.name)}\b",
         f"CREATE TABLE {tmp_name}",
         spec.create_sql,
         count=1,
         flags=re.IGNORECASE,
     )
-    c.execute(f'DROP TABLE IF EXISTS "{tmp_name}"')
-    c.execute(create_tmp_sql)
+    try:
+        c.execute(create_tmp_sql)
+    except sqlite3.Error as exc:
+        raise MigrationError(f"Failed to create staging table {tmp_name!r}: {exc}") from exc
+    return tmp_name
+
+
+def _rebuild_generic(
+    c: sqlite3.Connection, spec: TableSpec, defaults: dict[str, str] | None = None
+) -> None:
+    name = spec.name
+    existing_cols = {r["name"] for r in c.execute(f"PRAGMA table_info({_quote_ident(name)})").fetchall()}
+
+    ref = sqlite3.connect(":memory:")
+    ref.execute(spec.create_sql)
+    target_cols = [r[1] for r in ref.execute(f"PRAGMA table_info({_quote_ident(name)})").fetchall()]
+    ref.close()
+
+    tmp_name = _create_staging_table(c, spec)
 
     select_exprs: list[str] = []
     insert_cols: list[str] = []
@@ -461,10 +477,9 @@ def _validate_and_capture_jobs(c: sqlite3.Connection) -> set[int]:
 
 
 def _rebuild_analysis_jobs(c: sqlite3.Connection, spec: TableSpec) -> None:
-    _validate_and_capture_jobs(c)
+    job_ids = _validate_and_capture_jobs(c)
     old_seq = _read_sequence(c, "analysis_jobs")
-    max_id_row = c.execute("SELECT COALESCE(MAX(job_id), 0) AS m FROM analysis_jobs").fetchone()
-    old_max_id = int(max_id_row["m"]) if max_id_row else 0
+    old_max_id = max(job_ids) if job_ids else 0
 
     _rebuild_generic(
         c,
@@ -480,8 +495,8 @@ def _rebuild_analysis_jobs(c: sqlite3.Connection, spec: TableSpec) -> None:
 
 def _validate_and_capture_attempts(
     c: sqlite3.Connection,
-) -> dict[int, tuple[type, Any] | None]:
-    """Validate every source attempt row has a unique non-null integer identity and exact job_id map."""
+) -> dict[int, tuple[int, tuple[type, Any] | None]]:
+    """Validate every source attempt row has a unique non-null integer identity and capture rowid + typed job_id."""
     existing_cols = {r["name"] for r in c.execute('PRAGMA table_info("llm_attempts")').fetchall()}
     has_id = "id" in existing_cols
     has_attempt_id = "attempt_id" in existing_cols
@@ -499,7 +514,7 @@ def _validate_and_capture_attempts(
     missing_or_bad: list[str] = []
     duplicates: list[str] = []
     seen_rowids: dict[int, int] = {}
-    expected_pairs: dict[int, tuple[type, Any] | None] = {}
+    expected_pairs: dict[int, tuple[int, tuple[type, Any] | None]] = {}
 
     for r in rows:
         rowid = int(r["_rowid"])
@@ -523,7 +538,7 @@ def _validate_and_capture_attempts(
 
         seen_rowids[mapped] = rowid
         job_val = r["job_id"]
-        expected_pairs[mapped] = None if job_val is None else (type(job_val), job_val)
+        expected_pairs[mapped] = (rowid, None if job_val is None else (type(job_val), job_val))
 
     if disagreeing:
         raise MigrationError(
@@ -576,23 +591,14 @@ def _rebuild_llm_attempts(
         bid_nulls = c.execute("SELECT COUNT(*) FROM llm_attempts").fetchone()[0]
     report.batch_id_backfilled = int(bid_nulls)
 
-    tmp_name = "llm_attempts__new"
-    create_tmp_sql = re.sub(
-        r"^\s*CREATE\s+TABLE\s+llm_attempts\b",
-        f"CREATE TABLE {tmp_name}",
-        spec.create_sql,
-        count=1,
-        flags=re.IGNORECASE,
-    )
-    c.execute(f'DROP TABLE IF EXISTS "{tmp_name}"')
-    c.execute(create_tmp_sql)
+    tmp_name = _create_staging_table(c, spec)
 
     def _col_or(col: str, fallback: str) -> str:
         return f'COALESCE("{col}", {fallback})' if col in existing_cols else fallback
 
-    source_expr = _col_or("source", "CASE WHEN job_id IS NOT NULL THEN 'consumer' ELSE 'api_review' END")
-    batch_expr = _col_or("batch_id", f"'legacy-' || {id_expr}")
     job_expr = '"job_id"' if "job_id" in existing_cols else "NULL"
+    source_expr = _col_or("source", f"CASE WHEN ({job_expr}) IS NOT NULL THEN 'consumer' ELSE 'api_review' END")
+    batch_expr = _col_or("batch_id", f"'legacy-' || {id_expr}")
     arxiv_expr = '"arxiv_id"' if "arxiv_id" in existing_cols else "''"
     version_expr = _col_or("version", "0")
     profile_expr = _col_or("analysis_profile", "'legacy_unknown'")
@@ -644,16 +650,7 @@ def _rebuild_marks(c: sqlite3.Connection, spec: TableSpec, report: MigrationRepo
             kept[key] = r
     report.marks_merged += len(rows) - len(kept)
 
-    tmp_name = "marks__new"
-    create_tmp_sql = re.sub(
-        r"^\s*CREATE\s+TABLE\s+marks\b",
-        f"CREATE TABLE {tmp_name}",
-        spec.create_sql,
-        count=1,
-        flags=re.IGNORECASE,
-    )
-    c.execute(f'DROP TABLE IF EXISTS "{tmp_name}"')
-    c.execute(create_tmp_sql)
+    tmp_name = _create_staging_table(c, spec)
     for (user, base_id), r in kept.items():
         c.execute(
             f'INSERT INTO "{tmp_name}" '
@@ -716,16 +713,7 @@ def _rebuild_reviews(c: sqlite3.Connection, spec: TableSpec, report: MigrationRe
             kept[key] = r
     report.reviews_merged += len(rows) - len(kept)
 
-    tmp_name = "reviews__new"
-    create_tmp_sql = re.sub(
-        r"^\s*CREATE\s+TABLE\s+reviews\b",
-        f"CREATE TABLE {tmp_name}",
-        spec.create_sql,
-        count=1,
-        flags=re.IGNORECASE,
-    )
-    c.execute(f'DROP TABLE IF EXISTS "{tmp_name}"')
-    c.execute(create_tmp_sql)
+    tmp_name = _create_staging_table(c, spec)
     for (user, base_id, mode, lang), r in kept.items():
         rec, sections = _normalize_review_recommend(r["recommend"], r["sections"])
         c.execute(
@@ -765,16 +753,7 @@ def _rebuild_review_inflight(c: sqlite3.Connection, spec: TableSpec) -> None:
         "FROM review_inflight"
     ).fetchall()
 
-    tmp_name = "review_inflight__new"
-    create_tmp_sql = re.sub(
-        r"^\s*CREATE\s+TABLE\s+review_inflight\b",
-        f"CREATE TABLE {tmp_name}",
-        spec.create_sql,
-        count=1,
-        flags=re.IGNORECASE,
-    )
-    c.execute(f'DROP TABLE IF EXISTS "{tmp_name}"')
-    c.execute(create_tmp_sql)
+    tmp_name = _create_staging_table(c, spec)
 
     seen_req_ids: set[str] = set()
     for r in rows:
@@ -901,18 +880,15 @@ def _capture_id_stats(
 ) -> tuple[
     tuple[set[int], int | None, int | None, int] | None,
     tuple[int, int | None, int | None, int] | None,
-    dict[int, tuple[type, Any] | None] | None,
+    dict[int, tuple[int, tuple[type, Any] | None]] | None,
 ]:
     jobs_stats = None
     if "analysis_jobs" in existing:
         job_ids_before = _validate_and_capture_jobs(c)
-        row = c.execute(
-            "SELECT MIN(job_id) AS mn, MAX(job_id) AS mx FROM analysis_jobs"
-        ).fetchone()
         jobs_stats = (
             job_ids_before,
-            int(row["mn"]) if row["mn"] is not None else None,
-            int(row["mx"]) if row["mx"] is not None else None,
+            min(job_ids_before) if job_ids_before else None,
+            max(job_ids_before) if job_ids_before else None,
             _read_sequence(c, "analysis_jobs"),
         )
 
@@ -1127,8 +1103,18 @@ def initialize_database(
                                 raise MigrationError(f"llm_attempts has non-integer target attempt_id: {att_val!r}")
                             j_val = r["job_id"]
                             actual_attempt_job_map[att_val] = None if j_val is None else (type(j_val), j_val)
-                        if actual_attempt_job_map != attempt_job_map_before:
-                            raise MigrationError("llm_attempts (attempt_id, job_id) mapping mismatch")
+                        assert attempt_job_map_before is not None
+                        if set(actual_attempt_job_map.keys()) != set(attempt_job_map_before.keys()):
+                            raise MigrationError(
+                                "llm_attempts identity set mismatch during (attempt_id, job_id) check"
+                            )
+                        for att_val, (src_rowid, exp_job) in attempt_job_map_before.items():
+                            act_job = actual_attempt_job_map[att_val]
+                            if act_job != exp_job:
+                                raise MigrationError(
+                                    f"llm_attempts (attempt_id, job_id) mapping mismatch at rowid={src_rowid} "
+                                    f"attempt_id={att_val}: expected={exp_job!r} actual={act_job!r}"
+                                )
                         req_seq_a = max(seq_b, max_b or 0)
                         if req_seq_a > 0 and _read_sequence(c, "llm_attempts") < req_seq_a:
                             raise MigrationError(

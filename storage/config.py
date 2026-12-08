@@ -41,7 +41,7 @@ def get_db_path(
 ) -> Path:
     if db_path is not None:
         return Path(db_path).resolve()
-    return get_store_dir(store_dir) / "store.sqlite3"
+    return (get_store_dir(store_dir) / "store.sqlite3").resolve()
 
 
 def get_data_dir(data_dir: str | os.PathLike[str] | None = None) -> Path:

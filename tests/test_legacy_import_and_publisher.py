@@ -873,7 +873,7 @@ def test_publisher_destination_dirs_u0085_whitespace_utf8_line_and_64bit_score_p
     db_path = isolated_env["db_path"]
     initialize_database(db_path=db_path)
 
-    # 1. Signed 64-bit integer (2^53 + 1), float 8.75, and None must round-trip losslessly
+    # 1. Signed 64-bit boundaries, numeric & string overflow, integral float 8.0, and signed -0.0
     row_i64 = _make_legacy_row(1)
     row_i64["relevance_score"] = 9007199254740993
     row_f = _make_legacy_row(2)
@@ -882,19 +882,47 @@ def test_publisher_destination_dirs_u0085_whitespace_utf8_line_and_64bit_score_p
     row_null = _make_legacy_row(3)
     row_null["date"] = "2026-09-02"
     row_null["relevance_score"] = None
+    row_int_float = _make_legacy_row(4)
+    row_int_float["date"] = "2026-09-02"
+    row_int_float["relevance_score"] = 8.0
+    row_neg_zero = _make_legacy_row(5)
+    row_neg_zero["date"] = "2026-09-02"
+    row_neg_zero["relevance_score"] = -0.0
+    row_max_str = _make_legacy_row(6)
+    row_max_str["date"] = "2026-09-02"
+    row_max_str["relevance_score"] = "9223372036854775807"
+    row_min_int = _make_legacy_row(7)
+    row_min_int["date"] = "2026-09-02"
+    row_min_int["relevance_score"] = -(1 << 63)
 
     f_01 = data_dir / "2026-09-01_AI_enhanced_English.jsonl"
     f_02 = data_dir / "2026-09-02_AI_enhanced_English.jsonl"
     f_01.write_text(json.dumps(row_i64) + "\n", encoding="utf-8")
-    f_02.write_text(json.dumps(row_f) + "\n" + json.dumps(row_null) + "\n", encoding="utf-8")
+    f_02.write_text(
+        "\n".join(
+            json.dumps(r)
+            for r in (row_f, row_null, row_int_float, row_neg_zero, row_max_str, row_min_int)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
-    # Reject out-of-range integer (> signed 64-bit max) with file, line, and ID
+    # Reject oversized integer (1 << 63) and oversized numeric string ("9223372036854775809", "-9223372036854775809")
     f_bad_int = data_dir / "2026-09-03_AI_enhanced_English.jsonl"
-    row_bad_int = _make_legacy_row(4)
-    row_bad_int["relevance_score"] = 1 << 63
-    f_bad_int.write_text(json.dumps(row_bad_int) + "\n", encoding="utf-8")
-    with pytest.raises(LegacyImportError, match=r"2026-09-03_AI_enhanced_English\.jsonl:1.*2609\.00004"):
-        import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=True)
+    for bad_idx, bad_score in enumerate(
+        (1 << 63, "9223372036854775809", "-9223372036854775809"), start=10
+    ):
+        row_bad = _make_legacy_row(bad_idx)
+        row_bad["relevance_score"] = bad_score
+        f_bad_int.write_text(json.dumps(row_bad) + "\n", encoding="utf-8")
+        with pytest.raises(
+            LegacyImportError, match=rf"2026-09-03_AI_enhanced_English\.jsonl:1.*2609\.000{bad_idx}"
+        ):
+            import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=True)
+        with pytest.raises(
+            LegacyImportError, match=rf"2026-09-03_AI_enhanced_English\.jsonl:1.*2609\.000{bad_idx}"
+        ):
+            import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=False)
     f_bad_int.unlink()
 
     import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=False)
@@ -909,15 +937,35 @@ def test_publisher_destination_dirs_u0085_whitespace_utf8_line_and_64bit_score_p
         assert stored["2609.00001"] == ("integer", 9007199254740993)
         assert stored["2609.00002"] == ("real", 8.75)
         assert stored["2609.00003"] == ("null", None)
+        assert stored["2609.00006"] == ("integer", 9223372036854775807)
+        assert stored["2609.00007"] == ("integer", -(1 << 63))
     finally:
         c.close()
 
     rebuild_all_from_db(db_path=db_path, data_dir=data_dir, assets_dir=assets_dir)
+    import math
+
     rebuilt_1 = json.loads(f_01.read_text(encoding="utf-8").splitlines()[0])
-    rebuilt_2, rebuilt_3 = [json.loads(line) for line in f_02.read_text(encoding="utf-8").splitlines()]
+    rebuilt_02_map = {
+        obj["id"]: obj for obj in (json.loads(line) for line in f_02.read_text(encoding="utf-8").splitlines())
+    }
     assert rebuilt_1["relevance_score"] == 9007199254740993 and type(rebuilt_1["relevance_score"]) is int
-    assert rebuilt_2["relevance_score"] == 8.75 and type(rebuilt_2["relevance_score"]) is float
-    assert rebuilt_3["relevance_score"] is None
+    assert rebuilt_02_map["2609.00002"]["relevance_score"] == 8.75 and type(rebuilt_02_map["2609.00002"]["relevance_score"]) is float
+    assert rebuilt_02_map["2609.00003"]["relevance_score"] is None
+    assert rebuilt_02_map["2609.00004"]["relevance_score"] == 8.0 and type(rebuilt_02_map["2609.00004"]["relevance_score"]) is float
+    assert (
+        rebuilt_02_map["2609.00005"]["relevance_score"] == 0.0
+        and type(rebuilt_02_map["2609.00005"]["relevance_score"]) is float
+        and math.copysign(1.0, rebuilt_02_map["2609.00005"]["relevance_score"]) == -1.0
+    )
+    assert rebuilt_02_map["2609.00006"]["relevance_score"] == 9223372036854775807 and type(rebuilt_02_map["2609.00006"]["relevance_score"]) is int
+    assert rebuilt_02_map["2609.00007"]["relevance_score"] == -(1 << 63) and type(rebuilt_02_map["2609.00007"]["relevance_score"]) is int
+
+    # File-leading UTF-8 BOM imports & validates cleanly (matching SPA parsers), while later-line BOM fails!
+    f_01.write_bytes(b"\xef\xbb\xbf" + f_01.read_bytes())
+    dry_bom = import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=True)
+    assert dry_bom.duplicates_skipped == 7
+    rebuild_all_from_db(db_path=db_path, data_dir=data_dir, assets_dir=assets_dir)
 
     # Seed dirty state & rebuild marker before testing fail-closed preservation
     c = conn(db_path=db_path)
@@ -965,16 +1013,19 @@ def test_publisher_destination_dirs_u0085_whitespace_utf8_line_and_64bit_score_p
     f_02.rmdir()
     f_02.write_bytes(orig_02)
 
-    # 4. Non-JSON U+0085 prefix on line 2 fails BOTH importer and Publisher preflight
-    f_02.write_text(
-        json.dumps(row_f) + "\n\u0085" + json.dumps(row_null) + "\n", encoding="utf-8"
-    )
-    saved_02_u85 = f_02.read_bytes()
-    with pytest.raises(LegacyImportError, match=r"2026-09-02_AI_enhanced_English\.jsonl:2.*2609\.00003"):
-        import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=True)
-    with pytest.raises(PublisherError, match=r"2026-09-02_AI_enhanced_English\.jsonl:2.*2609\.00003"):
-        rebuild_all_from_db(db_path=db_path, data_dir=data_dir, assets_dir=assets_dir)
-    assert f_01.read_bytes() == orig_01 and f_02.read_bytes() == saved_02_u85 and manifest.read_bytes() == orig_manifest
+    # 4. Non-JSON U+0085 prefix AND mid-file UTF-8 BOM on line 2 both fail importer and Publisher preflight
+    for bad_prefix in ("\u0085".encode("utf-8"), b"\xef\xbb\xbf"):
+        f_02.write_bytes(
+            (json.dumps(row_f) + "\n").encode("utf-8")
+            + bad_prefix
+            + (json.dumps(row_null) + "\n").encode("utf-8")
+        )
+        saved_02_bad_ws = f_02.read_bytes()
+        with pytest.raises(LegacyImportError, match=r"2026-09-02_AI_enhanced_English\.jsonl:2.*2609\.00003"):
+            import_legacy_jsonl(data_dir=data_dir, db_path=db_path, dry_run=True)
+        with pytest.raises(PublisherError, match=r"2026-09-02_AI_enhanced_English\.jsonl:2.*2609\.00003"):
+            rebuild_all_from_db(db_path=db_path, data_dir=data_dir, assets_dir=assets_dir)
+        assert f_01.read_bytes() == orig_01 and f_02.read_bytes() == saved_02_bad_ws and manifest.read_bytes() == orig_manifest
 
     # 5. Invalid UTF-8 bytes on line 2 report file, line number, and extractable ID
     f_02.write_bytes(
@@ -987,3 +1038,80 @@ def test_publisher_destination_dirs_u0085_whitespace_utf8_line_and_64bit_score_p
     with pytest.raises(PublisherError, match=r"2026-09-02_AI_enhanced_English\.jsonl:2.*2609\.00003"):
         rebuild_all_from_db(db_path=db_path, data_dir=data_dir, assets_dir=assets_dir)
     assert f_01.read_bytes() == orig_01 and f_02.read_bytes() == saved_02_bad and manifest.read_bytes() == orig_manifest
+
+
+def test_symlinked_db_wal_snapshot_alias_rejection_and_dry_run_parity(
+    isolated_env: dict[str, Path], tmp_path: Path
+) -> None:
+    from storage.db import copy_sqlite_snapshot_verified
+
+    actual_dir = tmp_path / "real_store"
+    actual_db = actual_dir / "actual.sqlite3"
+    initialize_database(db_path=actual_db, store_dir=actual_dir)
+
+    link_dir = actual_dir / "link-source"
+    link_dir.mkdir(mode=0o700)
+    link_db = link_dir / "alias.sqlite3"
+    link_db.symlink_to(actual_db)
+
+    holder = conn(db_path=actual_db, store_dir=actual_dir)
+    holder.execute("SELECT 1 FROM schema_meta").fetchall()
+    try:
+        c = conn(db_path=link_db, store_dir=link_dir)
+        try:
+            with write_tx(c):
+                c.execute(
+                    """INSERT INTO papers (
+                        arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                        first_seen_at, latest_version_first_seen_at, latest_version,
+                        categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                    ) VALUES ('2609.00007', '2026-09-01', 1000, 1000, 1000, 1000, 0,
+                              '["cs.LG"]', 'cs.LG', 'https://arxiv.org/abs/2609.00007',
+                              'https://arxiv.org/pdf/2609.00007', 1000, 1000)"""
+                )
+                c.execute(
+                    """INSERT INTO paper_versions (
+                        arxiv_id, version, title, summary, authors_json,
+                        content_hash, content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+                    ) VALUES ('2609.00007', 0, 'Symlink WAL Title', 'S', '[]',
+                              'symwalhash', 'legacy_inferred', 1000, 1000, 1000)"""
+                )
+        finally:
+            c.close()
+
+        # Passing either link_dir or actual_dir as destination must reject without deleting symlink or DB files
+        for bad_dst in (link_dir, actual_dir):
+            with pytest.raises(ValueError, match="aliases source database"):
+                copy_sqlite_snapshot_verified(link_db, bad_dst)
+        assert link_db.is_symlink() and link_db.resolve() == actual_db.resolve()
+        assert actual_db.exists() and Path(f"{actual_db}-wal").exists()
+
+        # Copying via symlink to a third dir captures committed WAL frames beside actual.sqlite3
+        snap_dir = tmp_path / "snap_sym"
+        snap_db = copy_sqlite_snapshot_verified(link_db, snap_dir)
+        sc = conn(db_path=snap_db, store_dir=snap_dir)
+        try:
+            assert (
+                sc.execute(
+                    "SELECT title FROM paper_versions WHERE arxiv_id='2609.00007' AND version=0"
+                ).fetchone()[0]
+                == "Symlink WAL Title"
+            )
+        finally:
+            sc.close()
+
+        # Conflicting legacy row sees identical hash_conflicts across dry-run and real import via symlink
+        data_dir = isolated_env["data_dir"]
+        (data_dir / "2026-09-01_AI_enhanced_English.jsonl").write_text(
+            json.dumps(_make_legacy_row(7)) + "\n", encoding="utf-8"
+        )
+        dry = import_legacy_jsonl(
+            data_dir=data_dir, db_path=link_db, store_dir=link_dir, dry_run=True
+        )
+        real = import_legacy_jsonl(
+            data_dir=data_dir, db_path=link_db, store_dir=link_dir, dry_run=False
+        )
+        assert dry.hash_conflicts == real.hash_conflicts == 1
+        assert dry.results_inserted == real.results_inserted == 0
+    finally:
+        holder.close()

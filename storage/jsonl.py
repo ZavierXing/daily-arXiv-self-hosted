@@ -59,6 +59,18 @@ def coerce_categories(raw_cats: Any, raw_primary: Any) -> tuple[list[str], str]:
     return cats, primary
 
 
+_MIN_SQLITE_I64 = -(1 << 63)
+_MAX_SQLITE_I64 = (1 << 63) - 1
+
+
+def _ensure_sqlite_i64(val: int, raw_rel: Any) -> int:
+    if val < _MIN_SQLITE_I64 or val > _MAX_SQLITE_I64:
+        raise ValueError(
+            f"relevance_score {raw_rel!r} exceeds signed 64-bit SQLite integer range"
+        )
+    return val
+
+
 def coerce_numeric_relevance(raw_rel: Any) -> int | float | None:
     import math
 
@@ -67,9 +79,7 @@ def coerce_numeric_relevance(raw_rel: Any) -> int | float | None:
     if isinstance(raw_rel, bool):
         raise ValueError("relevance_score must not be boolean")
     if isinstance(raw_rel, int):
-        if raw_rel < -(1 << 63) or raw_rel >= (1 << 63):
-            raise ValueError(f"relevance_score {raw_rel!r} exceeds signed 64-bit SQLite integer range")
-        return raw_rel
+        return _ensure_sqlite_i64(raw_rel, raw_rel)
     if isinstance(raw_rel, float):
         if math.isnan(raw_rel) or math.isinf(raw_rel):
             raise ValueError(f"relevance_score must be finite, got {raw_rel!r}")
@@ -80,17 +90,17 @@ def coerce_numeric_relevance(raw_rel: Any) -> int | float | None:
             return None
         try:
             ival = int(text)
-            if ival < -(1 << 63) or ival >= (1 << 63):
-                raise ValueError(f"relevance_score {raw_rel!r} exceeds signed 64-bit SQLite integer range")
-            return ival
         except ValueError:
-            try:
-                val = float(text)
-            except ValueError as exc:
-                raise ValueError(f"Invalid relevance_score {raw_rel!r}") from exc
-            if math.isnan(val) or math.isinf(val):
-                raise ValueError(f"relevance_score must be finite, got {raw_rel!r}")
-            return val
+            ival = None
+        if ival is not None:
+            return _ensure_sqlite_i64(ival, raw_rel)
+        try:
+            val = float(text)
+        except ValueError as exc:
+            raise ValueError(f"Invalid relevance_score {raw_rel!r}") from exc
+        if math.isnan(val) or math.isinf(val):
+            raise ValueError(f"relevance_score must be finite, got {raw_rel!r}")
+        return val
     raise ValueError(f"Invalid relevance_score type: {type(raw_rel).__name__}")
 
 
@@ -123,7 +133,7 @@ def build_legacy_payload(row: dict[str, Any]) -> tuple[int | float | None, str]:
     else:
         raise ValueError("trend_tags must be a list")
 
-    payload = {
+    payload: dict[str, Any] = {
         "AI": ai_preserved,
         "topic": "" if row.get("topic") is None else str(row.get("topic")),
         "relevance_reason": (
@@ -132,6 +142,8 @@ def build_legacy_payload(row: dict[str, Any]) -> tuple[int | float | None, str]:
         "deep": raw_deep,
         "trend_tags": trend_tags,
     }
+    if isinstance(relevance, float) and relevance.is_integer():
+        payload["legacy_relevance_exact"] = relevance
     return relevance, dumps_json_strict(payload)
 
 
@@ -228,10 +240,12 @@ def validate_and_parse_historical_line(
 
 
 def iter_jsonl_file_lines(file_path: Path) -> Iterator[tuple[int, str]]:
-    """Stream LF-delimited bytes, decode strict UTF-8 per line, and preserve non-JSON whitespace."""
+    """Stream LF-delimited bytes, strip one optional file-leading UTF-8 BOM, and preserve non-JSON whitespace."""
     with file_path.open("rb") as fh:
         for line_no, raw_bytes in enumerate(fh, start=1):
             line_bytes = raw_bytes[:-1] if raw_bytes.endswith(b"\n") else raw_bytes
+            if line_no == 1 and line_bytes.startswith(b"\xef\xbb\xbf"):
+                line_bytes = line_bytes[3:]
             try:
                 line_text = line_bytes.decode("utf-8", errors="strict")
             except UnicodeDecodeError as exc:

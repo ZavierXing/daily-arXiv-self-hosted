@@ -726,7 +726,7 @@ def test_migration_rejects_null_duplicate_and_conflicting_attempt_ids(
         """
     )
     raw5.close()
-    with pytest.raises(MigrationError, match="mapping mismatch"):
+    with pytest.raises(MigrationError, match=r"rowid=1.*attempt_id=1.*expected=\(<class 'str'>, '100'\).*actual=\(<class 'int'>, 100\)"):
         initialize_database(db_path=db_type_job, store_dir=db_type_job.parent)
     chk5 = sqlite3.connect(str(db_type_job))
     try:
@@ -735,6 +735,150 @@ def test_migration_rejects_null_duplicate_and_conflicting_attempt_ids(
         assert chk5.execute("SELECT value FROM schema_meta WHERE key='target_schema_version'").fetchone()[0] == "0"
     finally:
         chk5.close()
+
+    # 6. Duplicate job_id values must reject with source rowids and preserve rows
+    db_dup_job = tmp_path / "dup_job" / "store.sqlite3"
+    db_dup_job.parent.mkdir(parents=True)
+    raw6 = sqlite3.connect(str(db_dup_job))
+    raw6.executescript(
+        """
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta VALUES ('target_schema_version', '0');
+        CREATE TABLE analysis_jobs (
+            job_id INTEGER, arxiv_id TEXT NOT NULL, version INTEGER NOT NULL,
+            analysis_profile TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL
+        );
+        INSERT INTO analysis_jobs VALUES (7, '2401.00001', 1, 'p1', 'PENDING', 1000);
+        INSERT INTO analysis_jobs VALUES (7, '2401.00002', 1, 'p2', 'PENDING', 1001);
+        """
+    )
+    raw6.close()
+    with pytest.raises(MigrationError, match=r"rowid=2, job_id=7, conflicts_with_rowid=1"):
+        initialize_database(db_path=db_dup_job, store_dir=db_dup_job.parent)
+
+    # 7. Empty analysis_jobs without job_id column AND llm_attempts without job_id column both migrate cleanly
+    db_part_opt = tmp_path / "partial_opt" / "store.sqlite3"
+    db_part_opt.parent.mkdir(parents=True)
+    raw7 = sqlite3.connect(str(db_part_opt))
+    raw7.executescript(
+        """
+        CREATE TABLE analysis_jobs (
+            arxiv_id TEXT NOT NULL, version INTEGER NOT NULL,
+            analysis_profile TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL
+        );
+        CREATE TABLE llm_attempts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            arxiv_id TEXT NOT NULL, version INTEGER NOT NULL,
+            analysis_profile TEXT NOT NULL, started_at INTEGER NOT NULL
+        );
+        INSERT INTO llm_attempts (id, arxiv_id, version, analysis_profile, started_at)
+        VALUES (42, '2401.00009', 1, 'p1', 1000);
+        """
+    )
+    raw7.close()
+    initialize_database(db_path=db_part_opt, store_dir=db_part_opt.parent)
+    c7 = conn(db_path=db_part_opt, store_dir=db_part_opt.parent)
+    try:
+        att7 = c7.execute("SELECT attempt_id, job_id, source FROM llm_attempts").fetchone()
+        assert (att7["attempt_id"], att7["job_id"], att7["source"]) == (42, None, "api_review")
+        assert c7.execute("SELECT seq FROM sqlite_sequence WHERE name='llm_attempts'").fetchone()[0] >= 42
+    finally:
+        c7.close()
+
+
+def test_migration_staging_name_collision_rolls_back_and_concurrent_lock_race(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import storage.locks as locks_mod
+
+    # 1. Existing marks__new collision must abort without dropping marks__new or committing prior repairs
+    db_col = tmp_path / "collision" / "store.sqlite3"
+    initialize_database(db_path=db_col, store_dir=db_col.parent)
+    c = conn(db_path=db_col, store_dir=db_col.parent)
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            "INSERT INTO marks VALUES ('alice', '2401.00001v1', 'Title', NULL, NULL, NULL, NULL, NULL, 100)"
+        )
+        c.execute("COMMIT")
+    finally:
+        c.close()
+
+    raw = sqlite3.connect(str(db_col))
+    raw.executescript(
+        """
+        DROP INDEX idx_papers_date;
+        UPDATE schema_meta SET value='0' WHERE key='target_schema_version';
+        CREATE TABLE marks__new (note TEXT NOT NULL);
+        INSERT INTO marks__new VALUES ('preserve-me');
+        """
+    )
+    raw.close()
+
+    with pytest.raises(MigrationError, match="marks__new"):
+        initialize_database(db_path=db_col, store_dir=db_col.parent)
+
+    chk = sqlite3.connect(str(db_col))
+    try:
+        assert chk.execute("SELECT note FROM marks__new").fetchall() == [("preserve-me",)]
+        assert chk.execute("SELECT id FROM marks").fetchall() == [("2401.00001v1",)]
+        assert (
+            chk.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_papers_date'").fetchone()
+            is None
+        )
+        assert chk.execute("SELECT value FROM schema_meta WHERE key='target_schema_version'").fetchone()[0] == "0"
+    finally:
+        chk.close()
+
+    raw2 = sqlite3.connect(str(db_col))
+    raw2.execute("DROP TABLE marks__new")
+    raw2.close()
+    rep = initialize_database(db_path=db_col, store_dir=db_col.parent)
+    assert rep.actions["marks"] == "REBUILD"
+
+    # 2. Concurrent first startup under umask 0777 pausing before fchmod reaches shared flock inode
+    assert os.getuid() != 0
+    race_store = tmp_path / "race_umask" / "new" / "store"
+    race_db = race_store / "store.sqlite3"
+    real_fchmod = locks_mod.os.fchmod
+    caller2_err: list[BaseException] = []
+    caller2_done = threading.Event()
+    triggered = False
+
+    def _pause_before_first_fchmod(fd: int, mode: int) -> None:
+        nonlocal triggered
+        if not triggered:
+            triggered = True
+
+            def _run_second() -> None:
+                try:
+                    initialize_database(db_path=race_db, store_dir=race_store)
+                except BaseException as exc:  # pragma: no cover
+                    caller2_err.append(exc)
+                finally:
+                    caller2_done.set()
+
+            t = threading.Thread(target=_run_second)
+            t.start()
+            caller2_done.wait(timeout=10)
+            t.join(timeout=10)
+        real_fchmod(fd, mode)
+
+    monkeypatch.setattr(locks_mod.os, "fchmod", _pause_before_first_fchmod)
+    old_umask = os.umask(0o777)
+    try:
+        initialize_database(db_path=race_db, store_dir=race_store)
+    finally:
+        os.umask(old_umask)
+        monkeypatch.undo()
+
+    assert caller2_err == []
+    assert triggered
+    lock_file = race_store / "schema_migration.lock"
+    assert stat.S_IMODE(lock_file.stat().st_mode) == 0o600
+    assert [p.name for p in race_store.glob("*.tmp")] == []
+    verify_store_permissions(store_dir=race_store, db_path=race_db)
 
 
 def test_config_validation_guards(
