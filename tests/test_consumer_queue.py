@@ -21,7 +21,12 @@ from consumer.consumer import (
     claim_jobs_in_session,
     run_consumer_once,
 )
-from consumer.heartbeat import LeaseHeartbeat, renew_job_leases, terminate_process_group
+from consumer.heartbeat import (
+    LeaseHeartbeat,
+    renew_job_leases,
+    spawn_session_process,
+    terminate_process_group,
+)
 from consumer.queue import (
     ClaimedJob,
     CompleteResult,
@@ -1079,16 +1084,16 @@ def test_b14_connection_open_retry_deadline_and_descendant_pgid_cleanup(
 
     monkeypatch.setattr(chb, "db_conn", _always_locked)
 
-    # Leader spawns sleeping descendant in its own session and IMMEDIATELY EXITS (proc.poll() is not None!)
-    proc_leader = subprocess.Popen(
+    # Leader spawns sleeping descendant via spawn_session_process and IMMEDIATELY EXITS (proc.poll() is not None!)
+    proc_leader, leader_pgid = spawn_session_process(
         [
             sys.executable,
             "-c",
             "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])",
         ],
-        start_new_session=True,
     )
-    leader_pgid = os.getpgid(proc_leader.pid)
+    assert leader_pgid == proc_leader.pid
+    assert leader_pgid != os.getpgrp()
     # Wait until leader has exited while descendant remains alive in leader_pgid
     assert proc_leader.wait(timeout=3.0) == 0
     os.killpg(leader_pgid, 0)  # descendant is indeed alive!
@@ -1104,7 +1109,7 @@ def test_b14_connection_open_retry_deadline_and_descendant_pgid_cleanup(
             safety_margin_seconds=2,
             busy_retry_seconds=0.1,
         )
-        hb_fail.register_process(proc_leader, pgid=leader_pgid)
+        assert hb_fail.register_process(proc_leader, pgid=leader_pgid) == leader_pgid
         hb_fail.start()
         deadline = time.monotonic() + 3.0
         while not hb_fail.heartbeat_lost and time.monotonic() < deadline:
@@ -1124,6 +1129,57 @@ def test_b14_connection_open_retry_deadline_and_descendant_pgid_cleanup(
     finally:
         monkeypatch.undo()
         terminate_process_group(proc_leader, pgid=leader_pgid)
+
+
+def test_b16_same_group_child_guard_and_spawn_session_process(
+    isolated_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """B16: spawn_session_process enforces isolated session; same-group children never killpg caller."""
+    with pytest.raises(ValueError, match="preexec_fn"):
+        spawn_session_process([sys.executable, "-c", "pass"], preexec_fn=lambda: None)
+    with pytest.raises(ValueError, match="process_group"):
+        spawn_session_process([sys.executable, "-c", "pass"], process_group=0)
+    with pytest.raises(ValueError, match="start_new_session"):
+        spawn_session_process([sys.executable, "-c", "pass"], start_new_session=False)
+
+    # Run same-group child probe inside an isolated subprocess so any regression cannot SIGKILL pytest
+    repo_root = Path(__file__).resolve().parent.parent
+    probe_script = tmp_path / "b16_same_group_probe.py"
+    probe_script.write_text(
+        (
+            "import json, os, subprocess, sys\n"
+            f"sys.path.insert(0, {str(repo_root)!r})\n"
+            "from consumer.heartbeat import LeaseHeartbeat, terminate_process_group\n"
+            "from consumer.queue import ClaimedJob\n"
+            "os.setpgrp()\n"
+            "job = ClaimedJob(1, '2612.00001', 1, 'p', 1, 3, 1, 9999999999999, 'w', 'r', 1)\n"
+            "hb = LeaseHeartbeat(db_path=None, store_dir=None, jobs=[job], worker_id='w', lease_seconds=30, heartbeat_seconds=5, safety_margin_seconds=10)\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "assert os.getpgid(child.pid) == os.getpgrp()\n"
+            "reg = hb.register_process(child)\n"
+            "assert reg is None\n"
+            "hb._trigger_loss('b16_test_loss')\n"
+            "assert hb.heartbeat_lost is True\n"
+            "assert child.poll() is not None\n"
+            "child2 = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "terminate_process_group(child2)\n"
+            "assert child2.poll() is not None\n"
+            "print(json.dumps({'survived': True, 'reason': hb.lost_reason, 'child_rc': child.returncode, 'child2_rc': child2.returncode}))\n"
+        ),
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [sys.executable, str(probe_script)],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, f"B16 probe died or failed (rc={res.returncode}): {res.stderr}"
+    payload = json.loads(res.stdout)
+    assert payload["survived"] is True
+    assert payload["reason"] == "b16_test_loss"
+    assert payload["child_rc"] is not None and payload["child2_rc"] is not None
 
 
 def test_consumer_cli_exclusion_cooldown_session_gate_and_loss_discard(

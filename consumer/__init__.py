@@ -7,7 +7,7 @@ from consumer.config import (
     ConsumerConfigError,
     load_consumer_config,
 )
-from consumer.heartbeat import LeaseHeartbeat, renew_job_leases
+from consumer.heartbeat import LeaseHeartbeat, renew_job_leases, spawn_session_process
 from consumer.queue import (
     ClaimedJob,
     CompleteResult,
@@ -43,6 +43,7 @@ __all__ = [
     "recover_expired_leases",
     "recover_pending_account_outcomes",
     "renew_job_leases",
+    "spawn_session_process",
     "supersede_obsolete_versions",
     "supersede_stale_profiles",
 ]

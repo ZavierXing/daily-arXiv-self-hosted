@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable, Sequence
 
 from consumer.config import HEARTBEAT_SQLITE_TIMEOUT_SECONDS
 from consumer.queue import ClaimedJob
@@ -64,20 +64,64 @@ def _handle_sqlite_retry_error(
     return "retry"
 
 
+_UNSAFE_SAME_GROUP = -1
+
+
+def spawn_session_process(
+    args: Sequence[str] | str,
+    **popen_kwargs: Any,
+) -> tuple[subprocess.Popen[Any], int]:
+    """Spawn a subprocess in its own isolated session; returns (Popen, pgid == pid)."""
+    if popen_kwargs.get("preexec_fn") is not None:
+        raise ValueError("spawn_session_process() forbids preexec_fn alongside start_new_session=True")
+    if popen_kwargs.get("process_group") is not None:
+        raise ValueError("spawn_session_process() forbids process_group alongside start_new_session=True")
+    if "start_new_session" in popen_kwargs and popen_kwargs["start_new_session"] is not True:
+        raise ValueError("spawn_session_process() requires start_new_session=True")
+
+    kwargs = dict(popen_kwargs)
+    kwargs.pop("preexec_fn", None)
+    kwargs.pop("process_group", None)
+    kwargs["start_new_session"] = True
+    proc = subprocess.Popen(args, **kwargs)
+    return proc, int(proc.pid)
+
+
 def terminate_process_group(
     proc: subprocess.Popen[bytes] | subprocess.Popen[str],
     *,
     pgid: int | None = None,
 ) -> None:
-    """Terminate an external CLI process group (even if leader exited) and reap leader."""
-    target_pgid = pgid
-    if target_pgid is None:
+    """Terminate an external CLI process group (never caller's own group) and reap leader."""
+    caller_pgid = os.getpgrp()
+    if pgid == _UNSAFE_SAME_GROUP:
+        target_pgid: int | None = _UNSAFE_SAME_GROUP
+    elif pgid is not None:
+        target_pgid = int(pgid)
+    else:
         try:
             target_pgid = os.getpgid(proc.pid)
         except ProcessLookupError:
             target_pgid = proc.pid
         except Exception:
             target_pgid = None
+
+    if target_pgid == _UNSAFE_SAME_GROUP or target_pgid == caller_pgid:
+        logger.error(
+            "Refusing to killpg caller process group %s for child pid=%s; killing leader only",
+            caller_pgid,
+            proc.pid,
+        )
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass
+        return
 
     if target_pgid is not None:
         try:
@@ -283,22 +327,36 @@ class LeaseHeartbeat:
         proc: subprocess.Popen[bytes] | subprocess.Popen[str],
         *,
         pgid: int | None = None,
-    ) -> int:
-        target_pgid = pgid
-        if target_pgid is None:
+    ) -> int | None:
+        caller_pgid = os.getpgrp()
+        resolved_pgid: int | None
+        if pgid is not None:
+            resolved_pgid = int(pgid)
+        else:
             try:
-                target_pgid = os.getpgid(proc.pid)
+                resolved_pgid = os.getpgid(proc.pid)
             except ProcessLookupError:
-                target_pgid = proc.pid
+                resolved_pgid = proc.pid
             except Exception:
-                target_pgid = proc.pid
+                resolved_pgid = None
+
+        if resolved_pgid is None or resolved_pgid == caller_pgid:
+            logger.error(
+                "Child pid=%s shares caller process group %s; disabling killpg and signaling leader only",
+                proc.pid,
+                caller_pgid,
+            )
+            stored_pgid = _UNSAFE_SAME_GROUP
+        else:
+            stored_pgid = resolved_pgid
+
         with self._lock:
             already_lost = self._lost_event.is_set()
             if not already_lost:
-                self._procs[id(proc)] = (proc, target_pgid)
+                self._procs[id(proc)] = (proc, stored_pgid)
         if already_lost:
-            terminate_process_group(proc, pgid=target_pgid)
-        return target_pgid
+            terminate_process_group(proc, pgid=stored_pgid)
+        return None if stored_pgid == _UNSAFE_SAME_GROUP else stored_pgid
 
     def unregister_process(
         self, proc: subprocess.Popen[bytes] | subprocess.Popen[str]
