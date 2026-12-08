@@ -3,6 +3,8 @@
 from publisher.publisher import (
     PublisherError,
     RebuildReport,
+    build_appendix_c_sql,
+    drain_dirty_from_db,
     ensure_managed_english_filename,
     format_jsonl_record,
     rebuild_all_from_db,
@@ -12,6 +14,8 @@ from publisher.publisher import (
 __all__ = [
     "PublisherError",
     "RebuildReport",
+    "build_appendix_c_sql",
+    "drain_dirty_from_db",
     "ensure_managed_english_filename",
     "format_jsonl_record",
     "rebuild_all_from_db",

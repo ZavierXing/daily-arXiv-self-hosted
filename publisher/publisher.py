@@ -38,10 +38,33 @@ from storage.schema import (
 _MANAGED_ZH_RE = re.compile(
     r"\A(?:data/)?(?P<name>(?P<date>\d{4}-\d{2}-\d{2})_AI_enhanced_Chinese\.jsonl)\Z"
 )
+_MANAGED_EN_LINE_RE = re.compile(
+    r"\A(?:data/)?(?P<name>(?P<date>\d{4}-\d{2}-\d{2})_AI_enhanced_English\.jsonl)\Z"
+)
 _REQUIRED_CORE_AI_KEYS = ("tldr", "motivation", "method", "result", "conclusion")
 _TOP_LEVEL_META_KEYS = {"topic", "relevance_reason", "deep", "trend_tags", "legacy_relevance_exact"}
 
-_APPENDIX_C_BASE_SQL = """
+
+def build_appendix_c_sql(*, pushdown_date: bool = False) -> str:
+    """Return Appendix C selection SQL with optional indexed p.paper_date pushdown in candidates."""
+    if pushdown_date:
+        where_clause = (
+            "WHERE p.paper_date = :paper_date\n"
+            "      AND (\n"
+            "          r.analysis_profile = :current_profile\n"
+            "          OR r.analysis_profile IN (\n"
+            "               SELECT value FROM json_each(:legacy_profiles_json)\n"
+            "          )\n"
+            "      )"
+        )
+    else:
+        where_clause = (
+            "WHERE r.analysis_profile = :current_profile\n"
+            "       OR r.analysis_profile IN (\n"
+            "            SELECT value FROM json_each(:legacy_profiles_json)\n"
+            "       )"
+        )
+    return f"""
 WITH candidates AS (
     SELECT
         r.arxiv_id,
@@ -51,18 +74,22 @@ WITH candidates AS (
         r.relevance,
         r.payload_json,
         r.updated_at,
+        p.paper_date,
+        p.categories_json,
+        p.primary_category,
+        p.abs_url AS abs,
+        p.pdf_url AS pdf,
         CASE WHEN r.analysis_profile = :current_profile THEN 1 ELSE 0 END AS is_current,
         CASE
             WHEN r.analysis_profile = :current_profile THEN 0
             ELSE 1 + lp.key
         END AS profile_rank
-    FROM analysis_results r
+    FROM papers p
+    JOIN analysis_results r
+      ON r.arxiv_id = p.arxiv_id
     LEFT JOIN json_each(:legacy_profiles_json) lp
            ON lp.value = r.analysis_profile
-    WHERE r.analysis_profile = :current_profile
-       OR r.analysis_profile IN (
-            SELECT value FROM json_each(:legacy_profiles_json)
-       )
+    {where_clause}
 ),
 ranked AS (
     SELECT
@@ -80,31 +107,31 @@ ranked AS (
     FROM candidates c
 )
 SELECT
-    p.arxiv_id,
-    p.paper_date,
+    x.arxiv_id,
+    x.paper_date,
     pv.version,
     pv.title,
     pv.summary,
     pv.authors_json,
-    p.categories_json,
-    p.primary_category,
-    p.abs_url AS abs,
-    p.pdf_url AS pdf,
+    x.categories_json,
+    x.primary_category,
+    x.abs,
+    x.pdf,
     x.payload_json,
     x.decision,
     x.relevance,
     x.analysis_profile
 FROM ranked x
-JOIN papers p
-  ON p.arxiv_id = x.arxiv_id
 JOIN paper_versions pv
   ON pv.arxiv_id = x.arxiv_id
  AND pv.version = x.version
 WHERE x.rn = 1
   AND x.decision IN ('INCLUDE','UNCERTAIN')
-{date_filter}
-ORDER BY p.paper_date, x.relevance DESC, p.arxiv_id
+ORDER BY x.paper_date, x.relevance DESC, x.arxiv_id
 """
+
+
+_APPENDIX_C_BASE_SQL = build_appendix_c_sql(pushdown_date=False)
 
 
 class PublisherError(RuntimeError):
@@ -361,28 +388,215 @@ def _atomic_replace_text(tmp_path: Path, target_path: Path) -> None:
     _fsync_dir(target_path.parent)
 
 
-def _read_preserved_chinese_entries(file_list_path: Path, data_dir: Path) -> list[str]:
+def _read_existing_manifest(
+    file_list_path: Path, data_dir: Path
+) -> tuple[list[str], list[str]]:
+    """Read valid existing Chinese and English entries present in file-list.txt and on disk."""
     _ensure_valid_public_destination(file_list_path)
     if not file_list_path.exists():
-        return []
+        return [], []
     try:
         raw_text = file_list_path.read_bytes().decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
         raise PublisherError(f"Invalid UTF-8 encoding in {file_list_path}: {exc}") from exc
 
-    preserved: list[str] = []
-    seen: set[str] = set()
+    preserved_zh: list[str] = []
+    preserved_en: list[str] = []
+    seen_zh: set[str] = set()
+    seen_en: set[str] = set()
     for line in raw_text.splitlines():
-        m = _MANAGED_ZH_RE.match(line.strip())
-        if not m:
+        tok = line.strip()
+        m_zh = _MANAGED_ZH_RE.match(tok)
+        if m_zh and is_valid_date_str(m_zh.group("date")):
+            name = m_zh.group("name")
+            if name not in seen_zh and (data_dir / name).is_file():
+                seen_zh.add(name)
+                preserved_zh.append(name)
             continue
-        if not is_valid_date_str(m.group("date")):
-            continue
-        name = m.group("name")
-        if name not in seen and (data_dir / name).is_file():
-            seen.add(name)
-            preserved.append(name)
-    return preserved
+        m_en = _MANAGED_EN_LINE_RE.match(tok)
+        if m_en and is_valid_date_str(m_en.group("date")):
+            name = m_en.group("name")
+            if name not in seen_en and (data_dir / name).is_file():
+                seen_en.add(name)
+                preserved_en.append(name)
+    return preserved_zh, preserved_en
+
+
+def _read_preserved_chinese_entries(file_list_path: Path, data_dir: Path) -> list[str]:
+    preserved_zh, _ = _read_existing_manifest(file_list_path, data_dir)
+    return preserved_zh
+
+
+def _stream_rows_to_temp_files(
+    cur: sqlite3.Cursor,
+    *,
+    resolved_data_dir: Path,
+    temp_files: list[tuple[str, Path, Path]],
+    report: RebuildReport,
+) -> None:
+    """Stream sorted Appendix C rows grouped by paper_date into fsynced temp files."""
+    active_fh: TextIO | None = None
+    current_date: str | None = None
+    try:
+        for row in cur:
+            pdate = row["paper_date"]
+            if pdate != current_date:
+                if active_fh is not None:
+                    active_fh.flush()
+                    os.fsync(active_fh.fileno())
+                    active_fh.close()
+                    active_fh = None
+                current_date = pdate
+                target_name = ensure_managed_english_filename(
+                    f"{pdate}_AI_enhanced_English.jsonl"
+                )
+                target_path = resolved_data_dir / target_name
+                _ensure_valid_public_destination(target_path)
+                tmp_path, active_fh = _open_exclusive_temp(
+                    resolved_data_dir, f".tmp-{pdate}-", ".jsonl"
+                )
+                temp_files.append((pdate, tmp_path, target_path))
+
+            rec = format_jsonl_record(row)
+            try:
+                line_out = dumps_json_strict(rec)
+            except ValueError as exc:
+                raise PublisherError(
+                    f"Cannot serialize non-standard JSON for {row['arxiv_id']}: {exc}"
+                ) from exc
+            active_fh.write(line_out + "\n")
+            report.rows_written += 1
+
+        if active_fh is not None:
+            active_fh.flush()
+            os.fsync(active_fh.fileno())
+            active_fh.close()
+            active_fh = None
+    except BaseException:
+        if active_fh is not None:
+            try:
+                active_fh.close()
+            except OSError:
+                pass
+        raise
+
+
+def _commit_staged_publish(
+    c: sqlite3.Connection,
+    *,
+    resolved_data_dir: Path,
+    file_list_path: Path,
+    temp_files: list[tuple[str, Path, Path]],
+    manifest_entries: list[str],
+    prune_paths: list[Path],
+    observed_dirty: list[tuple[str, int]],
+    clear_rebuild_pending: bool,
+    report: RebuildReport,
+) -> None:
+    """Stage manifest, atomically swap files -> manifest -> prune -> dirty cleanup."""
+    tmp_manifest: Path | None = None
+    try:
+        tmp_manifest, mf = _open_exclusive_temp(
+            file_list_path.parent, ".tmp-file-list-", ".txt"
+        )
+        try:
+            mf.write(("\n".join(manifest_entries) + "\n") if manifest_entries else "")
+            mf.flush()
+            os.fsync(mf.fileno())
+        finally:
+            mf.close()
+
+        _ensure_valid_public_destination(file_list_path)
+        for _, _, target_path in temp_files:
+            _ensure_valid_public_destination(target_path)
+
+        for pdate, tmp_path, target_path in temp_files:
+            os.replace(tmp_path, target_path)
+            report.dates_written.append(pdate)
+        if temp_files:
+            _fsync_dir(resolved_data_dir)
+
+        _atomic_replace_text(tmp_manifest, file_list_path)
+        tmp_manifest = None
+
+        deleted_any = False
+        for entry in prune_paths:
+            if entry.is_file():
+                entry.unlink()
+                report.files_deleted.append(entry.name)
+                deleted_any = True
+        if deleted_any:
+            _fsync_dir(resolved_data_dir)
+
+        with write_tx(c):
+            for pdate, obs_ts in observed_dirty:
+                c.execute(
+                    "DELETE FROM publisher_dirty_dates WHERE paper_date=? AND updated_at=?",
+                    (pdate, obs_ts),
+                )
+            if clear_rebuild_pending:
+                c.execute(
+                    "DELETE FROM schema_meta WHERE key IN ('publisher_rebuild_pending', 'publisher_rebuild_pending_dates')"
+                )
+    finally:
+        if tmp_manifest is not None:
+            try:
+                if tmp_manifest.exists():
+                    tmp_manifest.unlink()
+            except OSError:
+                pass
+
+
+def _resolve_publish_context(
+    *,
+    db_path: str | os.PathLike[str] | None,
+    store_dir: str | os.PathLike[str] | None,
+    data_dir: str | os.PathLike[str] | None,
+    assets_dir: str | os.PathLike[str] | None,
+    current_profile: str | None,
+    legacy_profiles: list[str] | None,
+) -> tuple[Path, Path, Path, Path, str, list[str]]:
+    resolved_data_dir = get_data_dir(data_dir)
+    resolved_assets_dir = get_assets_dir(assets_dir)
+    resolved_store_dir = get_store_dir(store_dir)
+    resolved_db_path = get_db_path(db_path=db_path, store_dir=resolved_store_dir)
+    resolved_current = (
+        current_profile
+        or os.environ.get("PUBLISH_PROFILE", "").strip()
+        or get_analysis_profile()
+    )
+    resolved_legacy = _validate_legacy_profiles(
+        list(legacy_profiles) if legacy_profiles is not None else get_publish_legacy_profiles()
+    )
+    return (
+        resolved_data_dir,
+        resolved_assets_dir,
+        resolved_store_dir,
+        resolved_db_path,
+        resolved_current,
+        resolved_legacy,
+    )
+
+
+def _prepare_public_dirs(resolved_data_dir: Path, resolved_assets_dir: Path) -> Path:
+    if resolved_data_dir.exists() and not resolved_data_dir.is_dir():
+        raise PublisherError(f"Managed data path is not a directory: {resolved_data_dir}")
+    if resolved_assets_dir.exists() and not resolved_assets_dir.is_dir():
+        raise PublisherError(f"Managed assets path is not a directory: {resolved_assets_dir}")
+    resolved_data_dir.mkdir(parents=True, exist_ok=True)
+    resolved_assets_dir.mkdir(parents=True, exist_ok=True)
+    file_list_path = resolved_assets_dir / "file-list.txt"
+    validate_existing_managed_jsonl(resolved_data_dir)
+    return file_list_path
+
+
+def _cleanup_temp_files(temp_files: list[tuple[str, Path, Path]]) -> None:
+    for _, tmp_path, _ in temp_files:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
 
 
 def rebuild_all_from_db(
@@ -397,41 +611,31 @@ def rebuild_all_from_db(
     legacy_profiles: list[str] | None = None,
 ) -> RebuildReport:
     """Rebuild all managed English JSONL files and assets/file-list.txt from one snapshot."""
-    resolved_data_dir = get_data_dir(data_dir)
-    resolved_assets_dir = get_assets_dir(assets_dir)
-    resolved_store_dir = get_store_dir(store_dir)
-    resolved_db_path = get_db_path(db_path=db_path, store_dir=resolved_store_dir)
-
-    resolved_current = (
-        current_profile
-        or os.environ.get("PUBLISH_PROFILE", "").strip()
-        or get_analysis_profile()
-    )
-    resolved_legacy = _validate_legacy_profiles(
-        list(legacy_profiles) if legacy_profiles is not None else get_publish_legacy_profiles()
+    (
+        resolved_data_dir,
+        resolved_assets_dir,
+        resolved_store_dir,
+        resolved_db_path,
+        resolved_current,
+        resolved_legacy,
+    ) = _resolve_publish_context(
+        db_path=db_path,
+        store_dir=store_dir,
+        data_dir=data_dir,
+        assets_dir=assets_dir,
+        current_profile=current_profile,
+        legacy_profiles=legacy_profiles,
     )
 
     def _run_with_lock() -> RebuildReport:
-        if resolved_data_dir.exists() and not resolved_data_dir.is_dir():
-            raise PublisherError(f"Managed data path is not a directory: {resolved_data_dir}")
-        if resolved_assets_dir.exists() and not resolved_assets_dir.is_dir():
-            raise PublisherError(f"Managed assets path is not a directory: {resolved_assets_dir}")
-        resolved_data_dir.mkdir(parents=True, exist_ok=True)
-        resolved_assets_dir.mkdir(parents=True, exist_ok=True)
-
-        # Fail closed on non-regular destinations, malformed managed JSONLs, or unreadable manifest.
-        file_list_path = resolved_assets_dir / "file-list.txt"
-        preserved_zh = _read_preserved_chinese_entries(file_list_path, resolved_data_dir)
-        validate_existing_managed_jsonl(resolved_data_dir)
+        file_list_path = _prepare_public_dirs(resolved_data_dir, resolved_assets_dir)
+        preserved_zh, _ = _read_existing_manifest(file_list_path, resolved_data_dir)
 
         owns_conn = conn is None
         c = conn if conn is not None else db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir)
         report = RebuildReport()
         temp_files: list[tuple[str, Path, Path]] = []
-        tmp_manifest: Path | None = None
         observed_dirty: list[tuple[str, int]] = []
-        active_fh: TextIO | None = None
-        current_date: str | None = None
 
         try:
             with read_tx(c):
@@ -441,114 +645,46 @@ def rebuild_all_from_db(
                         "SELECT paper_date, updated_at FROM publisher_dirty_dates ORDER BY paper_date"
                     ).fetchall()
                 ]
-                sql = _APPENDIX_C_BASE_SQL.format(date_filter="")
                 cur = c.execute(
-                    sql,
+                    build_appendix_c_sql(pushdown_date=False),
                     {
                         "current_profile": resolved_current,
                         "legacy_profiles_json": json.dumps(resolved_legacy),
                     },
                 )
-                for row in cur:
-                    pdate = row["paper_date"]
-                    if pdate != current_date:
-                        if active_fh is not None:
-                            active_fh.flush()
-                            os.fsync(active_fh.fileno())
-                            active_fh.close()
-                            active_fh = None
-                        current_date = pdate
-                        target_name = ensure_managed_english_filename(
-                            f"{pdate}_AI_enhanced_English.jsonl"
-                        )
-                        target_path = resolved_data_dir / target_name
-                        _ensure_valid_public_destination(target_path)
-                        tmp_path, active_fh = _open_exclusive_temp(
-                            resolved_data_dir, f".tmp-{pdate}-", ".jsonl"
-                        )
-                        temp_files.append((pdate, tmp_path, target_path))
+                _stream_rows_to_temp_files(
+                    cur,
+                    resolved_data_dir=resolved_data_dir,
+                    temp_files=temp_files,
+                    report=report,
+                )
 
-                    rec = format_jsonl_record(row)
-                    try:
-                        line_out = dumps_json_strict(rec)
-                    except ValueError as exc:
-                        raise PublisherError(
-                            f"Cannot serialize non-standard JSON for {row['arxiv_id']}: {exc}"
-                        ) from exc
-                    active_fh.write(line_out + "\n")
-                    report.rows_written += 1
-
-                if active_fh is not None:
-                    active_fh.flush()
-                    os.fsync(active_fh.fileno())
-                    active_fh.close()
-                    active_fh = None
-
-            # Stage the manifest BEFORE pre-validating/replacing any public file.
             written_names = {target_path.name for _, _, target_path in temp_files}
             report.chinese_preserved = list(preserved_zh)
             manifest_entries = sorted(set(preserved_zh) | written_names)
-            tmp_manifest, mf = _open_exclusive_temp(resolved_assets_dir, ".tmp-file-list-", ".txt")
-            try:
-                mf.write(("\n".join(manifest_entries) + "\n") if manifest_entries else "")
-                mf.flush()
-                os.fsync(mf.fileno())
-            finally:
-                mf.close()
-
-            # Pre-validate all planned public destinations before the first replacement.
-            _ensure_valid_public_destination(file_list_path)
-            for _, _, target_path in temp_files:
-                _ensure_valid_public_destination(target_path)
-
-            # Atomic commit sequence: JSONL -> manifest -> prune -> conditional dirty cleanup.
-            for pdate, tmp_path, target_path in temp_files:
-                os.replace(tmp_path, target_path)
-                report.dates_written.append(pdate)
-            if temp_files:
-                _fsync_dir(resolved_data_dir)
-
-            _atomic_replace_text(tmp_manifest, file_list_path)
-            tmp_manifest = None
-
-            for entry in sorted(resolved_data_dir.iterdir(), key=lambda p: p.name):
+            prune_paths = [
+                entry
+                for entry in sorted(resolved_data_dir.iterdir(), key=lambda p: p.name)
                 if (
                     entry.is_file()
                     and parse_managed_english_filename(entry.name) is not None
                     and entry.name not in written_names
-                ):
-                    entry.unlink()
-                    report.files_deleted.append(entry.name)
-
-            with write_tx(c):
-                for pdate, obs_ts in observed_dirty:
-                    c.execute(
-                        "DELETE FROM publisher_dirty_dates WHERE paper_date=? AND updated_at=?",
-                        (pdate, obs_ts),
-                    )
-                c.execute(
-                    "DELETE FROM schema_meta WHERE key IN ('publisher_rebuild_pending', 'publisher_rebuild_pending_dates')"
                 )
-
+            ]
+            _commit_staged_publish(
+                c,
+                resolved_data_dir=resolved_data_dir,
+                file_list_path=file_list_path,
+                temp_files=temp_files,
+                manifest_entries=manifest_entries,
+                prune_paths=prune_paths,
+                observed_dirty=observed_dirty,
+                clear_rebuild_pending=True,
+                report=report,
+            )
             return report
         except BaseException:
-            if active_fh is not None:
-                try:
-                    active_fh.close()
-                except OSError:
-                    pass
-            for _, tmp_path, _ in temp_files:
-                try:
-                    if tmp_path.exists():
-                        tmp_path.unlink()
-                except OSError:
-                    pass
-            if tmp_manifest is not None:
-                try:
-                    if tmp_manifest.exists():
-                        tmp_manifest.unlink()
-                except OSError:
-                    pass
+            _cleanup_temp_files(temp_files)
             raise
         finally:
             if owns_conn:
@@ -561,21 +697,158 @@ def rebuild_all_from_db(
         return _run_with_lock()
 
 
-def main() -> int:
+def drain_dirty_from_db(
+    conn: sqlite3.Connection | None = None,
+    *,
+    db_path: str | os.PathLike[str] | None = None,
+    store_dir: str | os.PathLike[str] | None = None,
+    data_dir: str | os.PathLike[str] | None = None,
+    assets_dir: str | os.PathLike[str] | None = None,
+    assume_locked: bool = False,
+    current_profile: str | None = None,
+    legacy_profiles: list[str] | None = None,
+) -> RebuildReport:
+    """Publish dirty dates incrementally (or full rebuild if publisher_rebuild_pending is set)."""
+    (
+        resolved_data_dir,
+        resolved_assets_dir,
+        resolved_store_dir,
+        resolved_db_path,
+        resolved_current,
+        resolved_legacy,
+    ) = _resolve_publish_context(
+        db_path=db_path,
+        store_dir=store_dir,
+        data_dir=data_dir,
+        assets_dir=assets_dir,
+        current_profile=current_profile,
+        legacy_profiles=legacy_profiles,
+    )
+
+    def _run_with_lock() -> RebuildReport:
+        file_list_path = _prepare_public_dirs(resolved_data_dir, resolved_assets_dir)
+        preserved_zh, preserved_en = _read_existing_manifest(file_list_path, resolved_data_dir)
+
+        owns_conn = conn is None
+        c = conn if conn is not None else db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir)
+        report = RebuildReport(chinese_preserved=list(preserved_zh))
+        temp_files: list[tuple[str, Path, Path]] = []
+        observed_dirty: list[tuple[str, int]] = []
+        needs_full_rebuild = False
+
+        try:
+            with read_tx(c):
+                pend_row = c.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'publisher_rebuild_pending'"
+                ).fetchone()
+                if pend_row is not None and str(pend_row["value"]).strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                ):
+                    needs_full_rebuild = True
+                else:
+                    observed_dirty = [
+                        (r["paper_date"], int(r["updated_at"]))
+                        for r in c.execute(
+                            "SELECT paper_date, updated_at FROM publisher_dirty_dates ORDER BY paper_date"
+                        ).fetchall()
+                    ]
+                    if observed_dirty:
+                        pushdown_sql = build_appendix_c_sql(pushdown_date=True)
+                        legacy_json = json.dumps(resolved_legacy)
+                        for pdate, _ in observed_dirty:
+                            ensure_managed_english_filename(f"{pdate}_AI_enhanced_English.jsonl")
+                            cur = c.execute(
+                                pushdown_sql,
+                                {
+                                    "current_profile": resolved_current,
+                                    "legacy_profiles_json": legacy_json,
+                                    "paper_date": pdate,
+                                },
+                            )
+                            _stream_rows_to_temp_files(
+                                cur,
+                                resolved_data_dir=resolved_data_dir,
+                                temp_files=temp_files,
+                                report=report,
+                            )
+
+            if needs_full_rebuild:
+                return rebuild_all_from_db(
+                    c,
+                    db_path=resolved_db_path,
+                    store_dir=resolved_store_dir,
+                    data_dir=resolved_data_dir,
+                    assets_dir=resolved_assets_dir,
+                    assume_locked=True,
+                    current_profile=resolved_current,
+                    legacy_profiles=resolved_legacy,
+                )
+
+            if not observed_dirty:
+                return report
+
+            written_names = {target_path.name for _, _, target_path in temp_files}
+            dirty_filenames = {
+                ensure_managed_english_filename(f"{pdate}_AI_enhanced_English.jsonl")
+                for pdate, _ in observed_dirty
+            }
+            empty_dirty_paths = [
+                resolved_data_dir / fname
+                for fname in sorted(dirty_filenames)
+                if fname not in written_names
+            ]
+            unaffected_en = {
+                name for name in preserved_en if name not in dirty_filenames
+            }
+            manifest_entries = sorted(set(preserved_zh) | unaffected_en | written_names)
+
+            _commit_staged_publish(
+                c,
+                resolved_data_dir=resolved_data_dir,
+                file_list_path=file_list_path,
+                temp_files=temp_files,
+                manifest_entries=manifest_entries,
+                prune_paths=empty_dirty_paths,
+                observed_dirty=observed_dirty,
+                clear_rebuild_pending=False,
+                report=report,
+            )
+            return report
+        except BaseException:
+            _cleanup_temp_files(temp_files)
+            raise
+        finally:
+            if owns_conn:
+                c.close()
+
+    if assume_locked:
+        return _run_with_lock()
+
+    with file_lock("publish", store_dir=resolved_store_dir):
+        return _run_with_lock()
+
+
+def main(argv: list[str] | None = None) -> int:
     import argparse
 
     ap = argparse.ArgumentParser(description="Publish SQLite analysis results to static JSONL")
-    ap.add_argument("--rebuild-all", action="store_true", help="Full rebuild from SQLite")
+    group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--rebuild-all", action="store_true", help="Full rebuild from SQLite")
+    group.add_argument(
+        "--drain-dirty",
+        action="store_true",
+        help="Publish dirty dates incrementally (or full rebuild if rebuild pending)",
+    )
     ap.add_argument("--db-path", default=None, help="Path to store.sqlite3")
     ap.add_argument("--store-dir", default=None, help="Path to ARXIV_STORE_DIR")
     ap.add_argument("--data-dir", default=None, help="Path to data directory")
     ap.add_argument("--assets-dir", default=None, help="Path to assets directory")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
-    if not args.rebuild_all:
-        ap.error("Specify --rebuild-all")
-
-    rep = rebuild_all_from_db(
+    fn = rebuild_all_from_db if args.rebuild_all else drain_dirty_from_db
+    rep = fn(
         db_path=args.db_path,
         store_dir=args.store_dir,
         data_dir=args.data_dir,

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 class ConfigError(RuntimeError):
@@ -21,6 +25,7 @@ LEGACY_IMPORT_PROFILE = "legacy_import_v1"
 DEFAULT_JOB_LEASE_SECONDS = 2400
 DEFAULT_LEASE_HEARTBEAT_SECONDS = 300
 DEFAULT_HEARTBEAT_SAFETY_MARGIN_SECONDS = 600
+DEFAULT_MAX_JOB_ATTEMPTS = 3
 
 
 def get_repo_root() -> Path:
@@ -183,6 +188,50 @@ def get_publish_legacy_profiles(raw_value: str | None = None) -> list[str]:
                 f"{LEGACY_IMPORT_PROFILE!r} must be last so newer historical profiles take precedence"
             )
     return profiles
+
+
+def prepend_publish_legacy_profile(
+    old_profile: str, raw_value: str | None = None
+) -> list[str]:
+    """Prepend and deduplicate a prior profile ahead of existing PUBLISH_LEGACY_PROFILES."""
+    candidate = str(old_profile or "").strip()
+    if not candidate:
+        raise ConfigError("old_profile must be non-empty when updating PUBLISH_LEGACY_PROFILES")
+    existing = get_publish_legacy_profiles(raw_value)
+    updated = [candidate] + [p for p in existing if p != candidate]
+    if LEGACY_IMPORT_PROFILE in updated:
+        idx = updated.index(LEGACY_IMPORT_PROFILE)
+        if idx != len(updated) - 1:
+            raise ConfigError(
+                f"Invalid PUBLISH_LEGACY_PROFILES order {updated!r}: "
+                f"{LEGACY_IMPORT_PROFILE!r} must be last so newer historical profiles take precedence"
+            )
+    return updated
+
+
+def get_max_job_attempts(default: int = DEFAULT_MAX_JOB_ATTEMPTS) -> int:
+    """Resolve MAX_JOB_ATTEMPTS (> 0), mapping deprecated MAX_JOB_RETRIES with warning."""
+    raw = os.environ.get("MAX_JOB_ATTEMPTS")
+    if raw is not None and raw.strip():
+        name = "MAX_JOB_ATTEMPTS"
+        raw_val = raw.strip()
+    else:
+        legacy_raw = os.environ.get("MAX_JOB_RETRIES")
+        if legacy_raw is not None and legacy_raw.strip():
+            msg = "MAX_JOB_RETRIES is deprecated; use MAX_JOB_ATTEMPTS instead"
+            warnings.warn(msg, DeprecationWarning, stacklevel=2)
+            logger.warning(msg)
+            name = "MAX_JOB_RETRIES"
+            raw_val = legacy_raw.strip()
+        else:
+            return default
+    try:
+        val = int(raw_val)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be an integer, got {raw_val!r}") from exc
+    if val <= 0:
+        raise ConfigError(f"{name} must be > 0, got {val}")
+    return val
 
 
 def _parse_positive_int_env(name: str, default: int) -> int:
