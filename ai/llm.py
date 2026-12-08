@@ -6,21 +6,26 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from consumer.heartbeat import spawn_session_process, terminate_process_group
 from storage.config import (
     ConfigError,
     ProfileSnapshot,
     capture_profile_snapshot,
+    get_store_dir,
 )
+from storage.locks import ensure_private_dir_tree, file_lock
 from storage.schema import dumps_json_strict
 
 if TYPE_CHECKING:
@@ -678,23 +683,6 @@ def _classify_json_events(
             connectivity_proved=True,
         )
 
-    if error_code == "suspected_quota" or (
-        error_code is None
-        and _LIMIT_REACHED_RE.search(err_msg)
-        and not _EXPLICIT_QUOTA_RE.search(err_msg)
-    ):
-        return CodexError(
-            diag,
-            error_class="suspected_quota",
-            account_level=True,
-            pre_send=False,
-            status_code=status_code or 429,
-            error_code=error_code,
-            retry_after_raw=retry_after_raw,
-            returncode=returncode,
-            connectivity_proved=True,
-        )
-
     if error_code in ("invalid_api_key", "unauthorized", "authentication_failed") or status_code in (401, 403):
         return CodexError(
             diag,
@@ -754,6 +742,24 @@ def _classify_json_events(
             pre_send=False,
             status_code=status_code,
             error_code=error_code,
+            returncode=returncode,
+            connectivity_proved=True,
+        )
+
+    if error_code == "suspected_quota" or (
+        error_code is None
+        and status_code is None
+        and _LIMIT_REACHED_RE.search(err_msg)
+        and not _EXPLICIT_QUOTA_RE.search(err_msg)
+    ):
+        return CodexError(
+            diag,
+            error_class="suspected_quota",
+            account_level=True,
+            pre_send=False,
+            status_code=status_code,
+            error_code=error_code,
+            retry_after_raw=retry_after_raw,
             returncode=returncode,
             connectivity_proved=True,
         )
@@ -864,6 +870,11 @@ def run_codex_exec(
         args.extend(["-o", out_path, "-"])
         env = _build_explicit_codex_env(cfg)
         if heartbeat is not None and (heartbeat.heartbeat_lost or not heartbeat.check_safety_deadline()):
+            if hasattr(heartbeat, "record_pre_launch_abort"):
+                heartbeat.record_pre_launch_abort(
+                    heartbeat.lost_reason or "Lease safety gate blocked Codex spawn",
+                    error_class="heartbeat_lost",
+                )
             raise CodexError(
                 f"Lease safety gate blocked Codex spawn: {heartbeat.lost_reason}",
                 error_class="heartbeat_lost",
@@ -971,6 +982,252 @@ def run_codex_exec(
             os.unlink(out_path)
         except OSError:
             pass
+
+
+_LLM_RESPONSES_DIR = "llm_responses"
+_SAFE_RESPONSE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class AccountCooldownError(RuntimeError):
+    """Base error raised when account quota or rate-limit cooldown prevents claiming/calling."""
+
+    def __init__(self, message: str, *, resume_at: int) -> None:
+        super().__init__(message)
+        self.resume_at = int(resume_at)
+
+
+class QuotaPausedError(AccountCooldownError):
+    """Raised when consumer_state.quota_resume_at is still in the future."""
+
+    def __init__(self, resume_at: int) -> None:
+        super().__init__(f"Codex account quota paused until {resume_at}", resume_at=resume_at)
+
+
+class RateLimitedError(AccountCooldownError):
+    """Raised when consumer_state.rate_limit_until is still in the future."""
+
+    def __init__(self, retry_at: int) -> None:
+        super().__init__(f"Codex account rate-limited until {retry_at}", resume_at=retry_at)
+
+
+def resolve_confined_response_path(
+    store_dir: str | os.PathLike[str], rel_path: str
+) -> Path:
+    """Resolve rel_path strictly inside ARXIV_STORE_DIR/llm_responses/, rejecting traversal/symlinks."""
+    raw = str(rel_path or "").strip()
+    if not raw:
+        raise ValueError("Empty response_path")
+    p_rel = Path(raw)
+    if p_rel.is_absolute() or ".." in p_rel.parts:
+        raise ValueError(f"Unsafe response_path outside llm_responses: {rel_path!r}")
+    base_dir = (Path(store_dir) / _LLM_RESPONSES_DIR).resolve()
+    candidate = base_dir / p_rel
+    # Walk components before resolve to refuse intermediate symlinks escaping base_dir.
+    cur = base_dir
+    for part in p_rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            target = cur.resolve()
+            try:
+                target.relative_to(base_dir)
+            except ValueError as exc:
+                raise ValueError(f"Symlink escape in response_path {rel_path!r}") from exc
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(base_dir)
+    except ValueError as exc:
+        raise ValueError(f"Escaped response_path {rel_path!r}") from exc
+    return resolved
+
+
+def persist_raw_llm_response(
+    store_dir: str | os.PathLike[str],
+    *,
+    key_prefix: str,
+    raw_text: str,
+) -> str:
+    """Atomically save raw Codex response under ARXIV_STORE_DIR/llm_responses/ and return relative path."""
+    resp_dir = ensure_private_dir_tree(Path(store_dir) / _LLM_RESPONSES_DIR, dir_mode=0o700)
+    safe_stem = _SAFE_RESPONSE_NAME_RE.sub("_", str(key_prefix or "resp")).strip("._") or "resp"
+    rel_name = f"{safe_stem}-{secrets.token_hex(4)}.txt"
+    target = resolve_confined_response_path(store_dir, rel_name)
+    tmp_path = resp_dir / f".{rel_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    encoded = raw_text.encode("utf-8")
+    fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, encoded)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return rel_name
+
+
+def _default_session_now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+class CodexAccountSession:
+    """Shared context manager holding codex-account.lock, recovering journal, and guarding single CLI calls."""
+
+    def __init__(
+        self,
+        c: sqlite3.Connection,
+        *,
+        store_dir: str | os.PathLike[str] | None = None,
+        lock_timeout: float | None = 5.0,
+        busy_timeout_ms: int | None = None,
+        now_ms_fn: Callable[[], int] = _default_session_now_ms,
+        pending_jobs: Sequence[Any] = (),
+        recover_fn: Callable[[sqlite3.Connection, int], int] | None = None,
+    ) -> None:
+        self._conn = c
+        self._store_dir = get_store_dir(store_dir)
+        self._lock_timeout = lock_timeout
+        self._busy_timeout_ms = busy_timeout_ms
+        self._now_ms_fn = now_ms_fn
+        self._pending_jobs = tuple(pending_jobs)
+        self._recover_fn = recover_fn
+        self._lock_cm: Any = None
+        self.is_active = False
+        self.last_response_path: str | None = None
+
+    @property
+    def store_dir(self) -> Path:
+        return self._store_dir
+
+    def __enter__(self) -> CodexAccountSession:
+        from consumer.queue import (
+            recover_pending_account_outcomes,
+            release_unstarted_sibling_jobs,
+        )
+
+        cm = file_lock("codex-account", store_dir=self._store_dir, timeout=self._lock_timeout)
+        cm.__enter__()
+        self._lock_cm = cm
+        prev_busy: int | None = None
+        try:
+            if self._busy_timeout_ms is not None:
+                prev_busy = int(self._conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                self._conn.execute(f"PRAGMA busy_timeout={int(self._busy_timeout_ms)}")
+            now_ms = int(self._now_ms_fn())
+            if self._recover_fn is not None:
+                self._recover_fn(self._conn, now_ms)
+            else:
+                recover_pending_account_outcomes(self._conn, now_ms=now_ms, expired_only=False)
+            state = self._conn.execute(
+                "SELECT quota_resume_at, rate_limit_until FROM consumer_state WHERE id = 1"
+            ).fetchone()
+            if state is not None:
+                q_res = state["quota_resume_at"]
+                r_lim = state["rate_limit_until"]
+                if q_res is not None and int(q_res) > now_ms:
+                    if self._pending_jobs:
+                        release_unstarted_sibling_jobs(
+                            self._conn,
+                            self._pending_jobs,
+                            outcome="quota_exhausted",
+                            last_error=f"Codex account quota paused until {q_res}",
+                            retry_at=int(q_res),
+                        )
+                    raise QuotaPausedError(int(q_res))
+                if r_lim is not None and int(r_lim) > now_ms:
+                    if self._pending_jobs:
+                        release_unstarted_sibling_jobs(
+                            self._conn,
+                            self._pending_jobs,
+                            outcome="rate_limited",
+                            last_error=f"Codex account rate-limited until {r_lim}",
+                            retry_at=int(r_lim),
+                        )
+                    raise RateLimitedError(int(r_lim))
+            self.is_active = True
+            return self
+        except BaseException:
+            self.is_active = False
+            self._lock_cm = None
+            cm.__exit__(None, None, None)
+            raise
+        finally:
+            if prev_busy is not None:
+                try:
+                    self._conn.execute(f"PRAGMA busy_timeout={prev_busy}")
+                except sqlite3.Error:
+                    pass
+
+    def run(
+        self,
+        prompt: str,
+        *,
+        config: CodexConfig | None = None,
+        timeout: int | None = None,
+        cwd: str | os.PathLike[str] | None = None,
+        heartbeat: LeaseHeartbeat | None = None,
+        item_count: int = 1,
+        save_response_prefix: str | None = None,
+        attempt_ids: Sequence[int] = (),
+    ) -> str:
+        """Execute one strict Codex CLI call inside the active account lock session."""
+        if not self.is_active:
+            raise RuntimeError("CodexAccountSession.run() called outside an active codex_session()")
+        raw_text = run_codex_exec(
+            prompt,
+            config=config,
+            timeout=timeout,
+            cwd=cwd,
+            heartbeat=heartbeat,
+            item_count=item_count,
+        )
+        if save_response_prefix or attempt_ids:
+            from consumer.queue import attach_attempt_response_path
+
+            rel_path = persist_raw_llm_response(
+                self._store_dir,
+                key_prefix=(save_response_prefix or "codex"),
+                raw_text=raw_text,
+            )
+            self.last_response_path = rel_path
+            if attempt_ids:
+                attach_attempt_response_path(self._conn, attempt_ids, response_path=rel_path)
+        return raw_text
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.is_active = False
+        cm = self._lock_cm
+        self._lock_cm = None
+        if cm is not None:
+            cm.__exit__(exc_type, exc, tb)
+        return False
+
+
+def codex_session(
+    c: sqlite3.Connection,
+    *,
+    store_dir: str | os.PathLike[str] | None = None,
+    lock_timeout: float | None = 5.0,
+    busy_timeout_ms: int | None = None,
+    now_ms_fn: Callable[[], int] = _default_session_now_ms,
+    pending_jobs: Sequence[Any] = (),
+    recover_fn: Callable[[sqlite3.Connection, int], int] | None = None,
+) -> CodexAccountSession:
+    """Return the shared account-lock context manager wrapping recover -> cooldown check -> single CLI run."""
+    return CodexAccountSession(
+        c,
+        store_dir=store_dir,
+        lock_timeout=lock_timeout,
+        busy_timeout_ms=busy_timeout_ms,
+        now_ms_fn=now_ms_fn,
+        pending_jobs=pending_jobs,
+        recover_fn=recover_fn,
+    )
 
 
 def generate(

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
 from consumer.config import HEARTBEAT_SQLITE_TIMEOUT_SECONDS
-from consumer.queue import ClaimedJob
+from consumer.queue import ClaimedJob, record_pre_launch_abort_proof
 from storage.db import conn as db_conn
 
 logger = logging.getLogger(__name__)
@@ -304,6 +304,10 @@ class LeaseHeartbeat:
         self._lost_event = threading.Event()
         self._lost_reason: str | None = None
         self._renew_count = 0
+        self._pre_launch_batch_id: str | None = None
+        self._pre_launch_attempt_map: dict[int, int] = {}
+        self._pre_launch_jobs: tuple[ClaimedJob, ...] = ()
+        self._pre_launch_proof_path: Path | None = None
 
     @property
     def heartbeat_lost(self) -> bool:
@@ -329,6 +333,48 @@ class LeaseHeartbeat:
     def mark_lost(self, reason: str) -> None:
         """Publicly trip lease loss and terminate any registered child process groups."""
         self._trigger_loss(reason)
+
+    def set_pre_launch_context(
+        self,
+        *,
+        batch_id: str,
+        attempt_map: dict[int, int],
+        jobs: Sequence[ClaimedJob],
+    ) -> None:
+        """Bind committed attempt/job ownership tuples so pre-spawn gates can persist no-launch proof."""
+        with self._lock:
+            self._pre_launch_batch_id = batch_id
+            self._pre_launch_attempt_map = dict(attempt_map)
+            self._pre_launch_jobs = tuple(jobs)
+
+    def record_pre_launch_abort(
+        self,
+        reason: str,
+        *,
+        error_class: str = "heartbeat_lost",
+    ) -> Path | None:
+        """Persist durable pre-launch abort proof in the private store before SQLite abort retry."""
+        with self._lock:
+            if self._pre_launch_proof_path is not None and self._pre_launch_proof_path.is_file():
+                return self._pre_launch_proof_path
+            batch_id = self._pre_launch_batch_id
+            attempt_map = dict(self._pre_launch_attempt_map)
+            jobs = self._pre_launch_jobs or tuple(self._jobs)
+        if self._store_dir is None or not attempt_map:
+            return None
+        path = record_pre_launch_abort_proof(
+            self._store_dir,
+            batch_id=batch_id,
+            attempt_ids=list(attempt_map.values()),
+            jobs=jobs,
+            attempt_map=attempt_map,
+            error_class=error_class,
+            reason=reason,
+            now_ms=int(self._now_ms_fn()),
+        )
+        with self._lock:
+            self._pre_launch_proof_path = path
+        return path
 
     def check_safety_deadline(self, *, trigger_loss: bool = True) -> bool:
         """Return True iff heartbeat has not lost lease and wall clock is strictly before safety deadline."""

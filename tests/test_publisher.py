@@ -506,6 +506,7 @@ def test_publisher_frontend_three_parsers_and_100_paper_drain(
     rep_c = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg, runner=_complete_100)
     assert rep_c.jobs_succeeded == 100
 
+    # Consumer itself automatically drained all dirty dates! Subsequent --drain-dirty finds 0 pending dirty dates.
     env_cli = os.environ.copy()
     env_cli["ARXIV_STORE_DIR"] = str(store_dir)
     env_cli["DATA_DIR"] = str(data_dir)
@@ -521,8 +522,12 @@ def test_publisher_frontend_three_parsers_and_100_paper_drain(
     )
     assert p_drain.returncode == 0, p_drain.stderr
     pub_rep = json.loads(p_drain.stdout)
-    assert sorted(pub_rep["dates_written"]) == dates
-    assert pub_rep["rows_written"] == 100
+    assert pub_rep["dates_written"] == []
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT COUNT(*) FROM publisher_dirty_dates").fetchone()[0] == 0
+    finally:
+        c.close()
 
     # Verify all three frontend parser contracts (app.js, statistic.js, marked-page.js) across all 100 records
     manifest = (assets_dir / "file-list.txt").read_text(encoding="utf-8").splitlines()
@@ -553,3 +558,117 @@ def test_publisher_frontend_three_parsers_and_100_paper_drain(
     hist_no_primary = dict(hist_rec)
     hist_no_primary.pop("primary_category")
     assert hist_no_primary["categories"][0] == "cs.LG"
+
+
+def test_publisher_empty_queue_fast_path_and_consumer_split_quota_exit_drain(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """task11: Empty dirty queue skips file walking; Consumer publishes succeeded split child on quota exit and preserves dirty rows on failure."""
+    from ai.llm import CodexError
+    from publisher.publisher import PublisherError, drain_dirty_from_db
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    data_dir = isolated_env["data_dir"]
+    assets_dir = isolated_env["assets_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"], llm_batch_size=2)
+
+    # 1. Empty queue + no rebuild marker fast-paths BEFORE walking/validating managed files
+    corrupt_path = data_dir / "2026-12-05_AI_enhanced_English.jsonl"
+    corrupt_path.write_text('{"id": "2612.40001"}\nCORRUPT LINE\n', encoding="utf-8")
+    empty_rep = drain_dirty_from_db(
+        db_path=db_path,
+        store_dir=store_dir,
+        data_dir=data_dir,
+        assets_dir=assets_dir,
+        current_profile=cfg.analysis_profile,
+    )
+    assert empty_rep.dates_written == []
+
+    # 2. Seed two papers -> split 2 -> 1 + 1; child 1 succeeds while child 2 hits quota_exhausted!
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        now0 = int(time.time() * 1000)
+        for aid in ("2612.40001", "2612.40002"):
+            _seed_versioned_paper(c, aid, paper_date="2026-12-05", version=1, now_ms=now0)
+            with write_tx(c):
+                c.execute(
+                    "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) VALUES (?, 1, ?, 'PENDING', ?)",
+                    (aid, cfg.analysis_profile, now0),
+                )
+    finally:
+        c.close()
+
+    def _split_then_quota_runner(jobs: Sequence[ClaimedJob], _hb) -> list[JobSuccessOutput]:
+        if len(jobs) == 2:
+            raise CodexError("context exceeded", error_class="batch_context_limit", account_level=False)
+        if jobs[0].arxiv_id == "2612.40002":
+            raise CodexError(
+                "quota exhausted",
+                error_class="quota_exhausted",
+                account_level=True,
+                error_code="insufficient_quota",
+                status_code=429,
+            )
+        block = (
+            "@@ITEM 0@@\n@@DECISION@@ INCLUDE\n@@TLDR@@ Ok.\n@@MOTIVATION@@ M.\n"
+            "@@METHOD@@ M.\n@@RESULT@@ R.\n@@CONCLUSION@@ C.\n@@RELEVANCE@@ 8\n"
+            "@@TOPICS@@ Sys\n@@CORE_PROBLEM@@ P.\n@@APPROACH@@ A.\n"
+            "@@PERFORMANCE@@ N/A\n@@ENGINEERING_VALUE@@ V.\n@@RELEVANCE_REASON@@ R."
+        )
+        parsed = parse_analysis_markers(block, expected_count=1)[0]
+        return [
+            JobSuccessOutput(
+                job_id=jobs[0].job_id,
+                input_hash="ih_40001",
+                prompt_version=cfg.prompt_version,
+                decision=parsed.decision,
+                relevance=parsed.relevance,
+                payload_json=parsed.to_payload_json(),
+            )
+        ]
+
+    # While corrupt JSONL is present, fail-closed validation rejects publish AND keeps dirty date durable!
+    with pytest.raises(Exception):
+        run_consumer_once(
+            db_path=db_path,
+            store_dir=store_dir,
+            data_dir=data_dir,
+            assets_dir=assets_dir,
+            config=cfg,
+            runner=_split_then_quota_runner,
+        )
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT status FROM analysis_jobs WHERE arxiv_id='2612.40001'").fetchone()[0] == "SUCCEEDED"
+        assert c.execute("SELECT COUNT(*) FROM publisher_dirty_dates WHERE paper_date='2026-12-05'").fetchone()[0] == 1
+        # Remove corruption and reset 40001/40002 to replay full split-1-succeed + split-2-quota clean exit publish!
+        corrupt_path.unlink()
+        with write_tx(c):
+            c.execute("UPDATE analysis_jobs SET status='PENDING', attempt_count=0, next_retry_at=NULL WHERE arxiv_id IN ('2612.40001', '2612.40002')")
+            c.execute("DELETE FROM publisher_dirty_dates")
+    finally:
+        c.close()
+
+    rep_q = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        data_dir=data_dir,
+        assets_dir=assets_dir,
+        config=cfg,
+        runner=_split_then_quota_runner,
+    )
+    assert rep_q.status == "account_error_quota_exhausted"
+    assert rep_q.jobs_succeeded == 1
+    assert (assets_dir / "file-list.txt").read_text(encoding="utf-8").splitlines() == [
+        "2026-12-05_AI_enhanced_English.jsonl"
+    ]
+    rows_pub = [json.loads(line) for line in corrupt_path.read_text(encoding="utf-8").splitlines()]
+    assert [r["id"] for r in rows_pub] == ["2612.40001"]
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT COUNT(*) FROM publisher_dirty_dates").fetchone()[0] == 0
+        assert c.execute("SELECT status FROM analysis_jobs WHERE arxiv_id='2612.40002'").fetchone()[0] == "DEFERRED_QUOTA"
+    finally:
+        c.close()

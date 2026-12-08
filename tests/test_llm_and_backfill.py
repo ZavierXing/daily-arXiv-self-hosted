@@ -746,11 +746,22 @@ elif mode == "auth":
     c = conn(db_path=db_path, store_dir=store_dir)
     try:
         assert c.execute("SELECT status FROM analysis_jobs WHERE arxiv_id='2612.90001'").fetchone()[0] == "SUCCEEDED"
-        assert c.execute("SELECT outcome FROM llm_attempts WHERE arxiv_id='2612.90001'").fetchone()[0] == "success"
+        att_row = c.execute(
+            "SELECT outcome, response_path FROM llm_attempts WHERE arxiv_id='2612.90001'"
+        ).fetchone()
+        assert att_row["outcome"] == "success"
+        assert att_row["response_path"] and not Path(att_row["response_path"]).is_absolute()
+        saved_resp = store_dir / "llm_responses" / att_row["response_path"]
+        assert saved_resp.is_file() and "@@ITEM 0@@" in saved_resp.read_text(encoding="utf-8")
         res = c.execute("SELECT decision, relevance, payload_json FROM analysis_results WHERE arxiv_id='2612.90001'").fetchone()
         assert res["decision"] == "INCLUDE" and res["relevance"] == 8
         assert json.loads(res["payload_json"])["tldr"] == "Paper 0 improves checkpoint recovery."
-        assert c.execute("SELECT COUNT(*) FROM publisher_dirty_dates WHERE paper_date='2026-12-08'").fetchone()[0] == 1
+        assert c.execute("SELECT COUNT(*) FROM publisher_dirty_dates WHERE paper_date='2026-12-08'").fetchone()[0] == 0
+        published_file = isolated_env["data_dir"] / "2026-12-08_AI_enhanced_English.jsonl"
+        assert published_file.is_file() and "2612.90001" in published_file.read_text(encoding="utf-8")
+        assert (isolated_env["assets_dir"] / "file-list.txt").read_text(encoding="utf-8").splitlines() == [
+            "2026-12-08_AI_enhanced_English.jsonl"
+        ]
 
         # Test auth failure rolls back attempt_count & exits 3 cleanly without stranding PROCESSING
         with write_tx(c):
@@ -1812,6 +1823,148 @@ elif mode == "fallback_429":
     rep_q = run_consumer_once(db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"], now_ms_fn=lambda: t_p2)
     assert rep_q.status == "account_error_quota_exhausted"
     assert rep_q.cooldown_resume_at == t_p2 + 18_600_000
+
+    # B22: 1) Superseded response (v1 -> v2 while v1 runner is active inside codex-account.lock) MUST STILL reset streak!
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET quota_exhausted_at=NULL, quota_resume_at=NULL, rate_limit_until=NULL, next_run_at=? WHERE id=1", (t_p2 + 10_000,))
+            c.execute("INSERT INTO schema_meta (key, value) VALUES ('consumer_pre_send_streak', '1') ON CONFLICT (key) DO UPDATE SET value='1'")
+            c.execute("UPDATE analysis_jobs SET status='PENDING', attempt_count=0, next_retry_at=NULL WHERE arxiv_id='2612.93002'")
+    finally:
+        c.close()
+
+    def _runner_supersede_v1(jobs_in: Sequence[ClaimedJob], _hb) -> list[JobSuccessOutput]:
+        c_sup = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            with write_tx(c_sup):
+                c_sup.execute("UPDATE papers SET latest_version=2 WHERE arxiv_id='2612.93002'")
+                c_sup.execute(
+                    """INSERT INTO paper_versions (
+                           arxiv_id, version, title, summary, authors_json, content_hash,
+                           content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+                       ) VALUES ('2612.93002', 2, 'Title v2', 'Summary v2', '["Bob"]', 'ch_sup_v2', 'arxiv_api', ?, ?, ?)""",
+                    (t_p2 + 20_000, t_p2 + 20_000, t_p2 + 20_000),
+                )
+                c_sup.execute(
+                    "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) VALUES ('2612.93002', 2, ?, 'PENDING', ?)",
+                    (jobs_in[0].analysis_profile, t_p2 + 20_000),
+                )
+        finally:
+            c_sup.close()
+        return [
+            JobSuccessOutput(
+                job_id=jobs_in[0].job_id,
+                input_hash="ih_v1",
+                prompt_version=load_consumer_config(focus_path=isolated_env["focus_file"]).prompt_version,
+                decision="INCLUDE",
+                relevance=8,
+                payload_json='{"tldr":"v1","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+            )
+        ]
+
+    t_sup = t_p2 + 30_000
+    rep_sup = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        focus_path=isolated_env["focus_file"],
+        config=load_consumer_config(focus_path=isolated_env["focus_file"], llm_batch_size=1),
+        runner=_runner_supersede_v1,
+        now_ms_fn=lambda: t_sup,
+    )
+    assert rep_sup.jobs_superseded == 1 and rep_sup.jobs_succeeded == 0
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT value FROM schema_meta WHERE key='consumer_pre_send_streak'").fetchone()[0] == "0"
+    finally:
+        c.close()
+
+    # Next pre_send on v2 must calculate 60s (NOT 120s)!
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    mode_file.write_text("pre_send", encoding="utf-8")
+    t_v2_pre = t_sup + 5000
+    rep_v2_pre = run_consumer_once(
+        db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"], now_ms_fn=lambda: t_v2_pre
+    )
+    assert rep_v2_pre.status == "account_error_network_pre_send"
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        j_v2 = c.execute(
+            "SELECT next_retry_at FROM analysis_jobs WHERE arxiv_id='2612.93002' AND version=2"
+        ).fetchone()
+        assert j_v2["next_retry_at"] == t_v2_pre + 60_000
+    finally:
+        c.close()
+
+    # B22: 2) Older post-lock complete_job() MUST NOT overwrite a later codex-account.lock holder's pre_send failure!
+    import consumer.consumer as cc_mod
+    from ai.llm import codex_session
+    from consumer.queue import finalize_account_error, persist_attempt_outcome
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET rate_limit_until=NULL, quota_resume_at=NULL WHERE id=1")
+            c.execute("UPDATE analysis_jobs SET status='PENDING', attempt_count=0, next_retry_at=NULL WHERE arxiv_id='2612.93002' AND version=2")
+    finally:
+        c.close()
+
+    orig_fin_sub = cc_mod._finalize_subcall_outputs
+    interleaved_once = {"done": False}
+    t_inter = t_v2_pre + 100_000
+
+    def _interleave_review_pre_send_before_complete(c_conn, **kwargs):
+        if not interleaved_once["done"]:
+            interleaved_once["done"] = True
+            # Another caller acquires codex-account.lock AFTER batch 1 released it and hits network_pre_send!
+            c_other = conn(db_path=db_path, store_dir=store_dir)
+            try:
+                with codex_session(c_other, store_dir=store_dir, now_ms_fn=lambda: t_inter + 500):
+                    with write_tx(c_other):
+                        cur_r = c_other.execute(
+                            """INSERT INTO llm_attempts (
+                                   batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                                   run_id, worker_id, lease_token, started_at
+                               ) VALUES ('rev_inter', 'api_review', NULL, '2612.93002', 2, 'review', 'req_int', 'req_int', NULL, ?)
+                               RETURNING attempt_id""",
+                            (t_inter + 500,),
+                        ).fetchone()
+                        rev_aid = int(cur_r["attempt_id"])
+                    persist_attempt_outcome(
+                        c_other, [rev_aid], error_class="network_pre_send", retry_at=t_inter + 60_500, now_ms=t_inter + 500, connectivity_proved=False
+                    )
+                    finalize_account_error(
+                        c_other, error_class="network_pre_send", last_error="pre_send", jobs=(), attempt_ids=[rev_aid], retry_at=t_inter + 60_500, now_ms=t_inter + 500, schedule_source="api_review", connectivity_proved=False
+                    )
+            finally:
+                c_other.close()
+        return orig_fin_sub(c_conn, **kwargs)
+
+    monkeypatch.setattr(cc_mod, "_finalize_subcall_outputs", _interleave_review_pre_send_before_complete)
+    rep_int = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        focus_path=isolated_env["focus_file"],
+        now_ms_fn=lambda: t_inter,
+        runner=lambda js, _hb: [
+            JobSuccessOutput(
+                job_id=js[0].job_id,
+                input_hash="ih_v2",
+                prompt_version=load_consumer_config(focus_path=isolated_env["focus_file"]).prompt_version,
+                decision="INCLUDE",
+                relevance=9,
+                payload_json='{"tldr":"v2","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+            )
+        ],
+    )
+    monkeypatch.undo()
+    assert rep_int.jobs_succeeded == 1
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        # Older Consumer's complete_job MUST NOT wipe Review's newer streak=1 back to 0!
+        assert c.execute("SELECT value FROM schema_meta WHERE key='consumer_pre_send_streak'").fetchone()[0] == "1"
+    finally:
+        c.close()
 
 
 def test_b23_mixed_legacy_import_empty_abstract_isolated_without_attempt(
@@ -3054,3 +3207,267 @@ def test_max_job_attempts_and_deprecated_alias_across_producer_backfill_and_cons
     assert r2.jobs_retried == 0
     r3 = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg_env4, runner=_fail_twice)
     assert r3.claimed == 0 and r3.status == "idle"
+
+
+def test_b28_status_precedence_fresh_baseline_and_repeated_ambiguity(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B28: Structured 429/401/503 beat text fallback; fresh baseline schedules +60s probe; repeated ambiguity falls back to rate_limited."""
+    import email.utils
+    from ai.llm import _classify_json_events
+    from consumer.consumer import ConsumerReport, run_consumer_once
+    from consumer.config import load_consumer_config
+    from storage.config import get_analysis_profile
+    from storage.db import conn, write_tx
+    from storage.migrate import initialize_database
+
+    # 1. Classification precedence: structured status/code beats ambiguous "Rate limit reached" wording
+    ev_429 = json.dumps(
+        {
+            "type": "turn.failed",
+            "error": {
+                "status": 429,
+                "retry_after": "86400",
+                "message": "Rate limit reached for requests",
+            },
+        }
+    )
+    e429 = _classify_json_events(ev_429, returncode=1)
+    assert (e429.error_class, e429.status_code, e429.retry_after_raw) == ("rate_limited", 429, "86400")
+
+    ev_429_zero = json.dumps(
+        {
+            "type": "turn.failed",
+            "error": {"status": 429, "retry_after": "0", "message": "Rate limit reached"},
+        }
+    )
+    e429z = _classify_json_events(ev_429_zero, returncode=1)
+    assert (e429z.error_class, e429z.retry_after_raw) == ("rate_limited", "0")
+
+    fut_http_date = email.utils.formatdate(time.time() + 86_400, usegmt=True)
+    ev_429_dt = json.dumps(
+        {
+            "type": "turn.failed",
+            "error": {"status": 429, "retry_after": fut_http_date, "message": "Rate limit reached"},
+        }
+    )
+    assert _classify_json_events(ev_429_dt, returncode=1).error_class == "rate_limited"
+
+    ev_401 = json.dumps(
+        {"type": "error", "status": 401, "message": "Rate limit reached auth mismatch"}
+    )
+    assert _classify_json_events(ev_401, returncode=1).error_class == "auth"
+
+    ev_503 = json.dumps(
+        {"type": "error", "status": 503, "message": "Rate limit reached backend unavailable"}
+    )
+    assert _classify_json_events(ev_503, returncode=1).error_class == "service_unavailable"
+
+    # Untyped ambiguous "limit reached" without status/code enters suspected_quota
+    ev_amb = json.dumps({"type": "error", "message": "Temporary limit reached, try again shortly"})
+    assert _classify_json_events(ev_amb, returncode=1).error_class == "suspected_quota"
+
+    # 2. Fresh baseline (next_run_at=NULL) + repeated ambiguity after restart
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    prof = get_analysis_profile(isolated_env["focus_file"])
+    codex_home = _setup_codex_home(tmp_path / "b28_codex_home")
+    mode_file = tmp_path / "b28_mode.txt"
+    mode_file.write_text("ambiguous", encoding="utf-8")
+    fake_cli = _write_fake_codex(
+        tmp_path / "b28_codex",
+        f"""
+import json, sys
+from pathlib import Path
+m = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+if m == "ambiguous":
+    print(json.dumps({{"type": "error", "message": "Temporary limit reached, please wait"}}))
+    sys.exit(1)
+elif m == "ambiguous_with_ra_0":
+    print(json.dumps({{"type": "turn.failed", "error": {{"status": 429, "retry_after": "0", "message": "Rate limit reached"}}}}))
+    sys.exit(1)
+elif m == "quota":
+    print(json.dumps({{"type": "turn.failed", "error": {{"code": "insufficient_quota", "status": 429, "message": "Quota exhausted"}}}}))
+    sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        # Ensure fresh consumer_state has next_run_at=NULL
+        st0 = c.execute("SELECT next_run_at, last_run_finished_at FROM consumer_state WHERE id=1").fetchone()
+        assert st0 is not None and st0["next_run_at"] is None and st0["last_run_finished_at"] is None
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO papers (
+                    arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                    first_seen_at, latest_version_first_seen_at, latest_version,
+                    categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                ) VALUES ('2612.98001', '2026-12-08', 1000, 1000, 1000, 1000, 1, '["cs.LG"]', 'cs.LG', 'a', 'p', 1000, 1000)"""
+            )
+            c.execute(
+                """INSERT INTO paper_versions (
+                    arxiv_id, version, title, summary, authors_json, content_hash,
+                    content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+                ) VALUES ('2612.98001', 1, 'T28', 'A28', '["Bob"]', 'ch28', 'arxiv_api', 1000, 1000, 1000)"""
+            )
+            c.execute(
+                "INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at) "
+                "VALUES ('2612.98001', 1, ?, 'PENDING', 1000)",
+                (prof,),
+            )
+    finally:
+        c.close()
+
+    t0 = 1_765_200_000_000
+    rep1 = run_consumer_once(
+        db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"], now_ms_fn=lambda: t0
+    )
+    assert rep1.status == "account_error_suspected_quota"
+    assert rep1.cooldown_resume_at == t0 + 60_000
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        st1 = c.execute("SELECT quota_resume_at, next_run_at FROM consumer_state WHERE id=1").fetchone()
+        assert (st1["quota_resume_at"], st1["next_run_at"]) == (t0 + 60_000, t0 + 60_000)
+        assert c.execute("SELECT value FROM schema_meta WHERE key='consumer_suspected_quota_probe'").fetchone() is not None
+    finally:
+        c.close()
+
+    # Simulated restart 61s later returns ANOTHER ambiguous wording -> must route to ordinary rate_limited (900s fallback) and clear probe state!
+    t1 = t0 + 61_000
+    rep2 = run_consumer_once(
+        db_path=db_path, store_dir=store_dir, focus_path=isolated_env["focus_file"], now_ms_fn=lambda: t1
+    )
+    assert rep2.status == "account_error_rate_limited"
+    assert rep2.cooldown_resume_at == t1 + 900_000
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        st2 = c.execute("SELECT quota_resume_at, rate_limit_until, next_run_at FROM consumer_state WHERE id=1").fetchone()
+        assert st2["quota_resume_at"] is None
+        assert (st2["rate_limit_until"], st2["next_run_at"]) == (t1 + 900_000, t1 + 900_000)
+        assert c.execute("SELECT value FROM schema_meta WHERE key='consumer_suspected_quota_probe'").fetchone() is None
+        j2 = c.execute("SELECT status, attempt_count, error_class FROM analysis_jobs WHERE arxiv_id='2612.98001'").fetchone()
+        assert (j2["status"], j2["attempt_count"], j2["error_class"]) == ("RETRY_WAIT", 0, "rate_limited")
+    finally:
+        c.close()
+
+
+def test_task13_shared_codex_session_response_artifacts_and_retry_after_warnings(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """task13: Verify shared codex_session(), Retry-After parse/ceiling warnings, llm_responses confinement, and in-tx recovery."""
+    import email.utils
+    import logging
+    from ai.llm import (
+        MarkerParseError,
+        QuotaPausedError,
+        codex_session,
+        load_codex_config,
+        persist_raw_llm_response,
+        resolve_confined_response_path,
+    )
+    from consumer.queue import (
+        compute_account_error_retry_at,
+        parse_retry_after_ms,
+        recover_pending_account_outcomes_in_tx,
+    )
+    from storage.db import conn, write_tx
+    from storage.migrate import initialize_database
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+
+    # 1. Path confinement rejects traversal, absolute paths, and escaping symlinks
+    with pytest.raises(ValueError):
+        resolve_confined_response_path(store_dir, "/tmp/escape.txt")
+    with pytest.raises(ValueError):
+        resolve_confined_response_path(store_dir, "../escape.txt")
+    resp_dir = store_dir / "llm_responses"
+    resp_dir.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    (resp_dir / "sym_escape.txt").symlink_to(outside)
+    with pytest.raises(ValueError):
+        resolve_confined_response_path(store_dir, "sym_escape.txt")
+
+    rel = persist_raw_llm_response(store_dir, key_prefix="raw/test", raw_text="payload")
+    assert not Path(rel).is_absolute()
+    assert resolve_confined_response_path(store_dir, rel).read_text(encoding="utf-8") == "payload"
+
+    # 2. Retry-After parse warning & over-ceiling untruncated warning + literal 0 + 24h HTTP-date
+    now_ms = 1_765_300_000_000
+    with caplog.at_level(logging.WARNING):
+        assert parse_retry_after_ms("not-a-date", now_ms=now_ms) is None
+        assert parse_retry_after_ms("0", now_ms=now_ms) == now_ms
+        r_86400 = compute_account_error_retry_at("rate_limited", retry_after_raw="86400", now_ms=now_ms)
+        assert r_86400 == now_ms + 86_400_000
+        http_24h = email.utils.formatdate((now_ms + 86_400_000) / 1000.0, usegmt=True)
+        r_dt = compute_account_error_retry_at("rate_limited", retry_after_raw=http_24h, now_ms=now_ms)
+        assert abs(r_dt - (now_ms + 86_400_000)) <= 1000
+    assert any("Invalid Retry-After" in rec.message for rec in caplog.records)
+    assert any("RATE_LIMIT_MAX_BACKOFF_SECONDS" in rec.message for rec in caplog.records)
+
+    # 3. codex_session() releases lock cleanly on QuotaPausedError and saves raw response artifacts via session.run
+    codex_home = _setup_codex_home(tmp_path / "t13_codex_home")
+    fake_cli = _write_fake_codex(
+        tmp_path / "t13_codex",
+        """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+Path(out_path).write_text("UNPARSED RAW OUTPUT FOR AUDIT", encoding="utf-8")
+print(json.dumps({"type": "turn.completed"}))
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO llm_attempts (
+                       batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                       run_id, worker_id, lease_token, started_at, finished_at, outcome, error_class, retry_at, outcome_at
+                   ) VALUES ('b_in_tx', 'api_review', NULL, '2612.99001', 1, 'rev', 'rq1', 'rq1', NULL, ?, ?, 'quota_exhausted', 'quota_exhausted', ?, ?)""",
+                (now_ms, now_ms, now_ms + 60_000, now_ms),
+            )
+        # In-transaction recovery for Retention avoids nested BEGIN IMMEDIATE
+        with write_tx(c):
+            assert recover_pending_account_outcomes_in_tx(c, now_ms=now_ms + 100, expired_only=False) == 1
+
+        # Next codex_session() sees active quota_resume_at -> raises QuotaPausedError and releases codex-account.lock cleanly
+        with pytest.raises(QuotaPausedError):
+            with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 200):
+                pytest.fail("Unreachable")
+
+        # Subsequent codex_session() after cooldown expires runs and attaches confined response_path
+        with write_tx(c):
+            cur_att = c.execute(
+                """INSERT INTO llm_attempts (
+                       batch_id, source, job_id, arxiv_id, version, analysis_profile, started_at
+                   ) VALUES ('b_sess', 'api_review', NULL, '2612.99001', 1, 'rev', ?) RETURNING attempt_id""",
+                (now_ms + 70_000,),
+            ).fetchone()
+            sess_aid = int(cur_att["attempt_id"])
+        cfg = load_codex_config()
+        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 70_000) as sess:
+            raw = sess.run("Say hi", config=cfg, save_response_prefix="review_b_sess", attempt_ids=[sess_aid])
+            assert raw == "UNPARSED RAW OUTPUT FOR AUDIT"
+            assert sess.last_response_path is not None
+        row_rp = c.execute("SELECT response_path FROM llm_attempts WHERE attempt_id=?", (sess_aid,)).fetchone()[0]
+        assert row_rp == sess.last_response_path
+        assert resolve_confined_response_path(store_dir, row_rp).read_text(encoding="utf-8") == "UNPARSED RAW OUTPUT FOR AUDIT"
+    finally:
+        c.close()

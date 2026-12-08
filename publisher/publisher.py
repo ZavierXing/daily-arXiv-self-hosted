@@ -726,15 +726,15 @@ def drain_dirty_from_db(
     )
 
     def _run_with_lock() -> RebuildReport:
-        file_list_path = _prepare_public_dirs(resolved_data_dir, resolved_assets_dir)
-        preserved_zh, preserved_en = _read_existing_manifest(file_list_path, resolved_data_dir)
-
         owns_conn = conn is None
         c = conn if conn is not None else db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir)
-        report = RebuildReport(chinese_preserved=list(preserved_zh))
+        report = RebuildReport()
         temp_files: list[tuple[str, Path, Path]] = []
         observed_dirty: list[tuple[str, int]] = []
         needs_full_rebuild = False
+        file_list_path: Path | None = None
+        preserved_zh: list[str] = []
+        preserved_en: set[str] = set()
 
         try:
             with read_tx(c):
@@ -755,6 +755,13 @@ def drain_dirty_from_db(
                         ).fetchall()
                     ]
                     if observed_dirty:
+                        file_list_path = _prepare_public_dirs(
+                            resolved_data_dir, resolved_assets_dir
+                        )
+                        preserved_zh, preserved_en = _read_existing_manifest(
+                            file_list_path, resolved_data_dir
+                        )
+                        report.chinese_preserved = list(preserved_zh)
                         pushdown_sql = build_appendix_c_sql(pushdown_date=True)
                         legacy_json = json.dumps(resolved_legacy)
                         for pdate, _ in observed_dirty:
@@ -789,6 +796,7 @@ def drain_dirty_from_db(
             if not observed_dirty:
                 return report
 
+            assert file_list_path is not None
             written_names = {target_path.name for _, _, target_path in temp_files}
             dirty_filenames = {
                 ensure_managed_english_filename(f"{pdate}_AI_enhanced_English.jsonl")

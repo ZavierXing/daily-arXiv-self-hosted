@@ -16,14 +16,20 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from ai.llm import (
+    AccountCooldownError,
+    CodexAccountSession,
     CodexConfig,
     CodexConfigError,
     CodexError,
     MarkerParseError,
+    QuotaPausedError,
+    RateLimitedError,
     build_analysis_prompt,
+    codex_session,
     compute_analysis_input_hash,
     load_codex_config,
     parse_analysis_markers,
+    persist_raw_llm_response,
     run_codex_exec,
     validate_startup_profile_and_focus,
 )
@@ -33,19 +39,22 @@ from consumer.queue import (
     AttemptJournalAbortError,
     ClaimedJob,
     abort_unlaunched_attempts_and_release_jobs,
+    attach_attempt_response_path,
     claim_jobs,
     close_batch_split_attempts,
     complete_job,
-    compute_account_error_retry_at,
     compute_exponential_backoff_ms,
     fail_job,
     finalize_account_error,
     persist_attempt_outcome,
     prepare_consumer_startup,
+    record_account_connectivity_observation,
     record_consumer_attempts,
     recover_pending_account_outcomes,
     release_unstarted_sibling_jobs,
+    resolve_account_error_disposition,
 )
+from publisher.publisher import drain_dirty_from_db
 from storage.config import (
     DEFAULT_PROMPT_VERSION,
     ConfigError,
@@ -73,26 +82,7 @@ class ConsumerRuntimeError(RuntimeError):
     """Raised when Consumer runtime encounters an unrecoverable configuration or driver gap."""
 
 
-class AccountCooldownError(RuntimeError):
-    """Base error raised when account quota or rate-limit cooldown prevents claiming."""
-
-    def __init__(self, message: str, *, resume_at: int) -> None:
-        super().__init__(message)
-        self.resume_at = int(resume_at)
-
-
-class QuotaPausedError(AccountCooldownError):
-    """Raised when consumer_state.quota_resume_at is still in the future."""
-
-    def __init__(self, resume_at: int) -> None:
-        super().__init__(f"Codex account quota paused until {resume_at}", resume_at=resume_at)
-
-
-class RateLimitedError(AccountCooldownError):
-    """Raised when consumer_state.rate_limit_until is still in the future."""
-
-    def __init__(self, retry_at: int) -> None:
-        super().__init__(f"Codex account rate-limited until {retry_at}", resume_at=retry_at)
+ConsumerAccountSession = CodexAccountSession
 
 
 @dataclass(frozen=True)
@@ -130,76 +120,6 @@ class ConsumerReport:
     jobs_fenced: int = 0
     cooldown_resume_at: int | None = None
     errors: list[str] = field(default_factory=list)
-
-
-class ConsumerAccountSession:
-    """Acquires codex-account.lock, recovers outcomes, and verifies cooldowns before claim."""
-
-    def __init__(
-        self,
-        c: sqlite3.Connection,
-        *,
-        store_dir: Path,
-        lock_timeout: float | None = 5.0,
-        now_ms_fn: Callable[[], int] = _default_now_ms,
-        pending_jobs: Sequence[ClaimedJob] = (),
-    ) -> None:
-        self._conn = c
-        self._store_dir = store_dir
-        self._lock_timeout = lock_timeout
-        self._now_ms_fn = now_ms_fn
-        self._pending_jobs = tuple(pending_jobs)
-        self._lock_cm: Any = None
-        self.is_active = False
-
-    def __enter__(self) -> ConsumerAccountSession:
-        cm = file_lock("codex-account", store_dir=self._store_dir, timeout=self._lock_timeout)
-        cm.__enter__()
-        self._lock_cm = cm
-        try:
-            now_ms = int(self._now_ms_fn())
-            recover_pending_account_outcomes(self._conn, now_ms=now_ms, expired_only=False)
-            state = self._conn.execute(
-                "SELECT quota_resume_at, rate_limit_until FROM consumer_state WHERE id = 1"
-            ).fetchone()
-            if state is not None:
-                q_res = state["quota_resume_at"]
-                r_lim = state["rate_limit_until"]
-                if q_res is not None and int(q_res) > now_ms:
-                    if self._pending_jobs:
-                        release_unstarted_sibling_jobs(
-                            self._conn,
-                            self._pending_jobs,
-                            outcome="quota_exhausted",
-                            last_error=f"Codex account quota paused until {q_res}",
-                            retry_at=int(q_res),
-                        )
-                    raise QuotaPausedError(int(q_res))
-                if r_lim is not None and int(r_lim) > now_ms:
-                    if self._pending_jobs:
-                        release_unstarted_sibling_jobs(
-                            self._conn,
-                            self._pending_jobs,
-                            outcome="rate_limited",
-                            last_error=f"Codex account rate-limited until {r_lim}",
-                            retry_at=int(r_lim),
-                        )
-                    raise RateLimitedError(int(r_lim))
-            self.is_active = True
-            return self
-        except BaseException:
-            self.is_active = False
-            self._lock_cm = None
-            cm.__exit__(None, None, None)
-            raise
-
-    def __exit__(self, exc_type, exc, tb) -> bool:
-        self.is_active = False
-        cm = self._lock_cm
-        self._lock_cm = None
-        if cm is not None:
-            cm.__exit__(exc_type, exc, tb)
-        return False
 
 
 def claim_jobs_in_session(
@@ -262,15 +182,15 @@ def _rollback_batch_on_account_error(
     batch_id: str | None = None,
     exc: CodexError,
     now_ms: int,
-) -> int:
-    """Persist account-level outcome, apply cooldowns/schedule, and roll back fenced + uncalled jobs."""
+) -> tuple[str, int]:
+    """Resolve and persist account-level outcome, apply cooldowns/schedule, and roll back jobs."""
     max_att = max((j.attempt_count for j in jobs), default=1)
-    retry_at = compute_account_error_retry_at(
-        exc.error_class,
+    eff_error_class, retry_at = resolve_account_error_disposition(
+        c,
+        error_class=exc.error_class,
         retry_after_raw=exc.retry_after_raw,
         attempt_count=max_att,
         now_ms=now_ms,
-        conn=c,
         exclude_batch_id=batch_id,
     )
     att_ids = [attempt_map[j.job_id] for j in jobs if j.job_id in attempt_map]
@@ -278,7 +198,7 @@ def _rollback_batch_on_account_error(
     persist_attempt_outcome(
         c,
         att_ids,
-        error_class=exc.error_class,
+        error_class=eff_error_class,
         retry_at=retry_at,
         now_ms=now_ms,
         uncalled_siblings=uncalled_siblings,
@@ -287,7 +207,7 @@ def _rollback_batch_on_account_error(
     )
     finalize_account_error(
         c,
-        error_class=exc.error_class,
+        error_class=eff_error_class,
         last_error=str(exc)[:500],
         jobs=jobs,
         attempt_ids=att_ids + sib_att_ids,
@@ -297,7 +217,7 @@ def _rollback_batch_on_account_error(
         uncalled_siblings=uncalled_siblings,
         connectivity_proved=exc.connectivity_proved,
     )
-    return retry_at
+    return eff_error_class, retry_at
 
 
 def _prepare_batch_inputs(
@@ -341,6 +261,25 @@ def _prepare_batch_inputs(
     return valid_jobs, invalid_items, prepared_by_job_id
 
 
+def _outputs_proved_connectivity(
+    outputs: Sequence[JobSuccessOutput | JobFailureOutput],
+) -> bool:
+    for item in outputs:
+        if isinstance(item, JobSuccessOutput):
+            return True
+        if isinstance(item, JobFailureOutput):
+            if item.connectivity_proved is True:
+                return True
+            if item.connectivity_proved is None and item.error_class in (
+                "paper_context_limit",
+                "paper_output_limit",
+                "network_post_send",
+                "json",
+            ):
+                return True
+    return False
+
+
 def _make_default_codex_runner(
     c: sqlite3.Connection,
     *,
@@ -348,8 +287,21 @@ def _make_default_codex_runner(
     focus_text: str,
     focus_hash: str,
     prompt_version: str,
+    store_dir: Path | None = None,
     prepared_by_job_id: dict[int, tuple[str, str, str]] | None = None,
 ) -> Callable[[Sequence[ClaimedJob], LeaseHeartbeat], Sequence[JobSuccessOutput | JobFailureOutput]]:
+    ctx_state: dict[str, Any] = {"session": None, "batch_id": None, "attempt_ids": ()}
+
+    def _bind_context(
+        *,
+        session: CodexAccountSession | None,
+        batch_id: str,
+        attempt_ids: Sequence[int],
+    ) -> None:
+        ctx_state["session"] = session
+        ctx_state["batch_id"] = batch_id
+        ctx_state["attempt_ids"] = tuple(int(a) for a in attempt_ids)
+
     def _runner(
         jobs: Sequence[ClaimedJob], hb: LeaseHeartbeat
     ) -> Sequence[JobSuccessOutput | JobFailureOutput]:
@@ -394,13 +346,33 @@ def _make_default_codex_runner(
             input_hashes[j.job_id] = ih
 
         prompt = build_analysis_prompt(paper_inputs, focus_text=focus_text)
+        active_session: CodexAccountSession | None = ctx_state.get("session")
+        active_batch_id: str | None = ctx_state.get("batch_id")
+        active_att_ids: tuple[int, ...] = tuple(ctx_state.get("attempt_ids") or ())
         try:
-            raw_text = run_codex_exec(
-                prompt,
-                config=codex_cfg,
-                heartbeat=hb,
-                item_count=len(jobs),
-            )
+            if active_session is not None and active_session.is_active:
+                raw_text = active_session.run(
+                    prompt,
+                    config=codex_cfg,
+                    heartbeat=hb,
+                    item_count=len(jobs),
+                    save_response_prefix=(active_batch_id or f"cons-{jobs[0].job_id}"),
+                    attempt_ids=active_att_ids,
+                )
+            else:
+                raw_text = run_codex_exec(
+                    prompt,
+                    config=codex_cfg,
+                    heartbeat=hb,
+                    item_count=len(jobs),
+                )
+                if store_dir is not None and active_att_ids:
+                    rel_path = persist_raw_llm_response(
+                        store_dir,
+                        key_prefix=(active_batch_id or f"cons-{jobs[0].job_id}"),
+                        raw_text=raw_text,
+                    )
+                    attach_attempt_response_path(c, active_att_ids, response_path=rel_path)
             parsed = parse_analysis_markers(raw_text, expected_count=len(jobs))
         except CodexError as exc:
             if (
@@ -441,12 +413,14 @@ def _make_default_codex_runner(
             for j, item in zip(jobs, parsed)
         ]
 
+    _runner.bind_attempt_context = _bind_context  # type: ignore[attr-defined]
     return _runner
 
 
 def _execute_subcall_in_session(
     c: sqlite3.Connection,
     *,
+    session: CodexAccountSession,
     sub_jobs: list[ClaimedJob],
     depth: int,
     sub_queue: deque[tuple[list[ClaimedJob], int]],
@@ -471,6 +445,7 @@ def _execute_subcall_in_session(
         busy_retry_seconds=cfg.heartbeat_busy_retry_seconds,
         now_ms_fn=now_ms_fn,
     )
+
     def _lost_result(
         att_map: dict[int, int],
     ) -> tuple[None, dict[int, int], LeaseHeartbeat, None, bool]:
@@ -486,6 +461,7 @@ def _execute_subcall_in_session(
             error_class="heartbeat_lost",
             reason=hb.lost_reason or "Lease renewal failed before attempt journal write",
             now_ms=int(now_ms_fn()),
+            store_dir=resolved_store_dir,
         )
         return _lost_result({})
 
@@ -509,8 +485,21 @@ def _execute_subcall_in_session(
             error_class="heartbeat_lost",
             reason=str(exc),
             now_ms=int(now_ms_fn()),
+            store_dir=resolved_store_dir,
         )
         return _lost_result({})
+
+    hb.set_pre_launch_context(
+        batch_id=batch_id,
+        attempt_map=attempt_map,
+        jobs=active_lease_jobs,
+    )
+    if hasattr(eff_runner, "bind_attempt_context"):
+        eff_runner.bind_attempt_context(  # type: ignore[attr-defined]
+            session=session,
+            batch_id=batch_id,
+            attempt_ids=list(attempt_map.values()),
+        )
 
     with hb:
         if hb.heartbeat_lost or not hb.check_safety_deadline():
@@ -521,11 +510,22 @@ def _execute_subcall_in_session(
                 error_class="heartbeat_lost",
                 reason=hb.lost_reason or "Lease safety deadline expired before runner launch",
                 now_ms=int(now_ms_fn()),
+                store_dir=resolved_store_dir,
+                batch_id=batch_id,
+                attempt_map=attempt_map,
             )
             return _lost_result(attempt_map)
         report.batches_run += 1
         try:
             raw_outputs = eff_runner(sub_jobs, hb)
+            # Persist and apply connectivity proof strictly in call order while holding account lock.
+            proved = _outputs_proved_connectivity(raw_outputs)
+            record_account_connectivity_observation(
+                c,
+                batch_id=batch_id,
+                connectivity_proved=proved,
+                now_ms=int(now_ms_fn()),
+            )
             if hb.heartbeat_lost:
                 return _lost_result(attempt_map)
             enriched = [
@@ -545,9 +545,18 @@ def _execute_subcall_in_session(
                         error_class="heartbeat_lost",
                         reason=str(exc),
                         now_ms=int(now_ms_fn()),
+                        store_dir=resolved_store_dir,
+                        batch_id=batch_id,
+                        attempt_map=attempt_map,
                     )
                 return _lost_result(attempt_map)
             if exc.error_class in _IMMEDIATE_PAPER_FAIL_CLASSES:
+                record_account_connectivity_observation(
+                    c,
+                    batch_id=batch_id,
+                    connectivity_proved=bool(exc.connectivity_proved),
+                    now_ms=int(now_ms_fn()),
+                )
                 outs = [
                     JobFailureOutput(
                         job_id=j.job_id,
@@ -561,6 +570,12 @@ def _execute_subcall_in_session(
             if exc.error_class in _BATCH_SPLIT_CLASSES:
                 att_ids = [attempt_map[j.job_id] for j in sub_jobs if j.job_id in attempt_map]
                 if len(sub_jobs) <= 1:
+                    record_account_connectivity_observation(
+                        c,
+                        batch_id=batch_id,
+                        connectivity_proved=True,
+                        now_ms=int(now_ms_fn()),
+                    )
                     paper_cls = (
                         "paper_context_limit"
                         if exc.error_class == "batch_context_limit"
@@ -571,6 +586,7 @@ def _execute_subcall_in_session(
                             job_id=j.job_id,
                             error_class=paper_cls,
                             last_error=str(exc)[:500],
+                            connectivity_proved=True,
                         )
                         for j in sub_jobs
                     ]
@@ -601,7 +617,7 @@ def _execute_subcall_in_session(
                 return None, attempt_map, hb, None, False
             if exc.account_level:
                 uncalled = [j for q_sub, _ in sub_queue for j in q_sub]
-                cooldown_until = _rollback_batch_on_account_error(
+                eff_cls, cooldown_until = _rollback_batch_on_account_error(
                     c,
                     jobs=sub_jobs,
                     uncalled_siblings=uncalled,
@@ -611,8 +627,8 @@ def _execute_subcall_in_session(
                     now_ms=int(now_ms_fn()),
                 )
                 sub_queue.clear()
-                report.status = f"account_error_{exc.error_class}"
-                if exc.error_class in (
+                report.status = f"account_error_{eff_cls}"
+                if eff_cls in (
                     "quota_exhausted",
                     "suspected_quota",
                     "rate_limited",
@@ -780,6 +796,9 @@ def run_consumer_once(
     *,
     db_path: str | os.PathLike[str] | None = None,
     store_dir: str | os.PathLike[str] | None = None,
+    data_dir: str | os.PathLike[str] | None = None,
+    assets_dir: str | os.PathLike[str] | None = None,
+    legacy_profiles: list[str] | None = None,
     focus_path: str | os.PathLike[str] | None = None,
     worker_id: str | None = None,
     config: ConsumerConfig | None = None,
@@ -816,6 +835,17 @@ def run_consumer_once(
     effective_worker = worker_id or f"worker-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     report = ConsumerReport()
 
+    def _drain_dirty_outside_account_lock(conn_obj: sqlite3.Connection) -> None:
+        drain_dirty_from_db(
+            conn_obj,
+            db_path=resolved_db_path,
+            store_dir=resolved_store_dir,
+            data_dir=data_dir,
+            assets_dir=assets_dir,
+            current_profile=snap_profile,
+            legacy_profiles=legacy_profiles,
+        )
+
     try:
         lock_ctx = file_lock(
             "consumer",
@@ -824,11 +854,13 @@ def run_consumer_once(
         )
         with lock_ctx:
             c = db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir)
+            unwinding_exc = False
             try:
                 startup = prepare_consumer_startup(
                     c,
                     current_profile=snap_profile,
                     now_ms=int(now_ms_fn()),
+                    store_dir=resolved_store_dir,
                 )
                 report.run_id = startup.run_id
                 remaining = cfg.max_papers_per_trigger
@@ -854,7 +886,7 @@ def run_consumer_once(
                     stop_trigger = False
 
                     try:
-                        with ConsumerAccountSession(
+                        with codex_session(
                             c,
                             store_dir=resolved_store_dir,
                             lock_timeout=account_lock_timeout,
@@ -890,6 +922,7 @@ def run_consumer_once(
                                     focus_text=snap_focus_text,
                                     focus_hash=snap_focus_hash,
                                     prompt_version=snap_prompt_ver,
+                                    store_dir=resolved_store_dir,
                                     prepared_by_job_id=prepared_map,
                                 )
                             else:
@@ -911,6 +944,7 @@ def run_consumer_once(
                                     stop_trigger,
                                 ) = _execute_subcall_in_session(
                                     c,
+                                    session=session,
                                     sub_jobs=sub_jobs,
                                     depth=depth,
                                     sub_queue=sub_queue,
@@ -965,6 +999,7 @@ def run_consumer_once(
                         )
 
                     if sub_outputs is not None:
+                        prev_succeeded = report.jobs_succeeded
                         ok_fin = _finalize_subcall_outputs(
                             c,
                             sub_jobs=sub_jobs,
@@ -977,6 +1012,8 @@ def run_consumer_once(
                         )
                         if not ok_fin:
                             stop_trigger = True
+                        if report.jobs_succeeded > prev_succeeded:
+                            _drain_dirty_outside_account_lock(c)
 
                     if stop_trigger:
                         break
@@ -990,13 +1027,13 @@ def run_consumer_once(
                         hb = None
                         runner_exc = None
                         try:
-                            with ConsumerAccountSession(
+                            with codex_session(
                                 c,
                                 store_dir=resolved_store_dir,
                                 lock_timeout=account_lock_timeout,
                                 now_ms_fn=now_ms_fn,
                                 pending_jobs=pending_all,
-                            ):
+                            ) as sub_session:
                                 assert call_runner is not None
                                 (
                                     sub_outputs,
@@ -1006,6 +1043,7 @@ def run_consumer_once(
                                     stop_trigger,
                                 ) = _execute_subcall_in_session(
                                     c,
+                                    session=sub_session,
                                     sub_jobs=sub_jobs,
                                     depth=depth,
                                     sub_queue=sub_queue,
@@ -1054,6 +1092,7 @@ def run_consumer_once(
                             )
 
                         if sub_outputs is not None:
+                            prev_succeeded = report.jobs_succeeded
                             ok_fin = _finalize_subcall_outputs(
                                 c,
                                 sub_jobs=sub_jobs,
@@ -1066,6 +1105,8 @@ def run_consumer_once(
                             )
                             if not ok_fin:
                                 stop_trigger = True
+                            if report.jobs_succeeded > prev_succeeded:
+                                _drain_dirty_outside_account_lock(c)
 
                     if stop_trigger:
                         break
@@ -1079,8 +1120,21 @@ def run_consumer_once(
                            WHERE id = 1""",
                         (finish_ms, finish_ms),
                     )
+            except BaseException:
+                unwinding_exc = True
+                raise
             finally:
-                c.close()
+                try:
+                    _drain_dirty_outside_account_lock(c)
+                except Exception as pub_exc:
+                    if not unwinding_exc:
+                        raise
+                    logger.warning(
+                        "Consumer exit dirty drain failed while unwinding primary error: %s",
+                        pub_exc,
+                    )
+                finally:
+                    c.close()
     except LockAcquisitionError:
         report.status = "skipped_busy"
         return report

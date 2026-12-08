@@ -1881,8 +1881,110 @@ def test_b26_journal_contention_launch_gate_zero_spawns_and_zero_charges(
         assert len(att4) == 1
         assert att4[0]["outcome"] == "aborted_before_launch"
         assert att4[0]["consumed_at"] is not None
+
+        # Case 5: Real 65s SQLite write-lock hold outlasts the 60s abort retry budget AT max_attempts.
+        # run_codex_exec gate blocks launch -> durable proof persists -> 60s abort retry raises database is locked
+        # -> restart recovery replays proof before ordinary expiry, avoiding FAILED and completing cleanly next run.
+        with write_tx(c):
+            c.execute("DELETE FROM llm_attempts")
+            c.execute(
+                "UPDATE analysis_jobs SET status='RETRY_WAIT', attempt_count=2, max_attempts=3, "
+                "worker_id=NULL, lease_until=NULL, next_retry_at=NULL WHERE arxiv_id='2612.88001'"
+            )
     finally:
         c.close()
+
+    hold65_started = threading.Event()
+    hold65_done = threading.Event()
+    triggered65 = {"v": False}
+
+    def _contend_65s(cfg_arg):
+        env_out = orig_env_fn(cfg_arg)
+        if not triggered65["v"]:
+            triggered65["v"] = True
+
+            def _hold_65s() -> None:
+                bc = conn(db_path=db_path, store_dir=store_dir)
+                try:
+                    bc.execute("BEGIN IMMEDIATE")
+                    hold65_started.set()
+                    time.sleep(65.0)
+                    bc.execute("COMMIT")
+                finally:
+                    bc.close()
+                    hold65_done.set()
+
+            threading.Thread(target=_hold_65s, daemon=True).start()
+            assert hold65_started.wait(timeout=3.0)
+            time.sleep(2.3)  # Exceeds 2s safety window on 4s/1s/2s lease before spawn gate!
+        return env_out
+
+    spawn_marker.unlink(missing_ok=True)
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setenv("LLM_CALL_TIMEOUT", "10")
+    monkeypatch.setattr(allm, "_build_explicit_codex_env", _contend_65s)
+
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg)
+    monkeypatch.undo()
+    assert not spawn_marker.exists()
+    # Durable pre-launch abort proof must still be present while writer was holding the lock!
+    proof_files = list((store_dir / "pre_launch_aborts").glob("*.json"))
+    assert len(proof_files) == 1
+    assert hold65_done.wait(timeout=15.0)
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        # Before restart recovery, job is still PROCESSING at attempt_count=3 (== max_attempts) with open attempt
+        j5_pre = c.execute(
+            "SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.88001'"
+        ).fetchone()
+        assert (j5_pre["status"], j5_pre["attempt_count"]) == ("PROCESSING", 3)
+        st5 = prepare_consumer_startup(
+            c,
+            current_profile=cfg.analysis_profile,
+            now_ms=int(time.time() * 1000) + 10_000,
+            store_dir=store_dir,
+        )
+        assert st5.recovered_leases >= 1
+        j5_post = c.execute(
+            "SELECT status, attempt_count, error_class FROM analysis_jobs WHERE arxiv_id='2612.88001'"
+        ).fetchone()
+        assert (j5_post["status"], j5_post["attempt_count"], j5_post["error_class"]) == (
+            "PENDING",
+            2,
+            "heartbeat_lost",
+        )
+        att5 = c.execute("SELECT outcome, consumed_at FROM llm_attempts").fetchall()
+        assert len(att5) == 1
+        assert att5[0]["outcome"] == "aborted_before_launch"
+        assert att5[0]["consumed_at"] is not None
+        assert list((store_dir / "pre_launch_aborts").glob("*.json")) == []
+    finally:
+        c.close()
+
+    # Subsequent run still has 1 remaining attempt (< max_attempts=3) and succeeds!
+    rep5_ok = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg,
+        runner=lambda js, _hb: [
+            JobSuccessOutput(
+                job_id=j.job_id,
+                input_hash="ih5",
+                prompt_version=cfg.prompt_version,
+                decision="INCLUDE",
+                relevance=8,
+                payload_json='{"tldr":"ok","motivation":"ok","method":"ok","result":"ok","conclusion":"ok"}',
+            )
+            for j in js
+        ],
+    )
+    assert rep5_ok.jobs_succeeded == 1
 
 
 def test_b27_apply_once_and_review_expired_only_exclusion(
@@ -1992,5 +2094,76 @@ def test_b27_apply_once_and_review_expired_only_exclusion(
         assert recover_pending_account_outcomes(c, now_ms=now_ms, expired_only=True) == 1
         assert c.execute("SELECT consumed_at IS NULL FROM llm_attempts WHERE batch_id='rev_live'").fetchone()[0] == 1
         assert c.execute("SELECT consumed_at IS NOT NULL FROM llm_attempts WHERE batch_id='rev_stale'").fetchone()[0] == 1
+
+        # 4. B27 call-order preservation across older Review replay vs newer 86,400s rate_limited deadline:
+        #    (a) Newer committed via helper: older stale Review recovery consumes row WITHOUT lowering rate_limit_until/next_run_at/bumping seq
+        t_base = now_ms + 500_000
+        with write_tx(c):
+            c.execute("UPDATE llm_attempts SET consumed_at=? WHERE consumed_at IS NULL", (t_base,))
+            c.execute("UPDATE consumer_state SET quota_exhausted_at=NULL, quota_resume_at=NULL, rate_limit_until=NULL, next_run_at=NULL, external_schedule_seq=1, updated_at=? WHERE id=1", (t_base,))
+            c.execute("DELETE FROM schema_meta WHERE key IN ('consumer_account_watermarks', 'consumer_account_call_seq', 'consumer_suspected_quota_probe')")
+            c.execute(
+                """INSERT INTO llm_attempts (
+                       batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                       run_id, worker_id, lease_token, started_at
+                   ) VALUES
+                   ('rev_old_900', 'api_review', NULL, '2612.89001', 1, 'review', 'req_old_900', 'req_old_900', NULL, ?),
+                   ('rev_new_24h', 'api_review', NULL, '2612.89001', 1, 'review', 'req_new_24h', 'req_new_24h', NULL, ?)""",
+                (t_base, t_base + 100),
+            )
+        old_aid = int(c.execute("SELECT attempt_id FROM llm_attempts WHERE batch_id='rev_old_900'").fetchone()[0])
+        new_aid = int(c.execute("SELECT attempt_id FROM llm_attempts WHERE batch_id='rev_new_24h'").fetchone()[0])
+        persist_attempt_outcome(c, [old_aid], error_class="rate_limited", retry_at=t_base + 900_000, now_ms=t_base)
+        persist_attempt_outcome(c, [new_aid], error_class="rate_limited", retry_at=t_base + 86_400_000, now_ms=t_base + 1000)
+        finalize_account_error(
+            c,
+            error_class="rate_limited",
+            last_error="newer 24h rate limit",
+            jobs=(),
+            attempt_ids=[new_aid],
+            retry_at=t_base + 86_400_000,
+            now_ms=t_base + 1000,
+            schedule_source="api_review",
+        )
+        # Note: external_schedule_seq is now 2, rate_limit_until == next_run_at == t_base + 86_400_000
+        assert recover_pending_account_outcomes(c, now_ms=t_base + 2000, expired_only=False) == 1
+        st_b27 = c.execute(
+            "SELECT rate_limit_until, next_run_at, external_schedule_seq FROM consumer_state WHERE id=1"
+        ).fetchone()
+        assert (st_b27["rate_limit_until"], st_b27["next_run_at"], st_b27["external_schedule_seq"]) == (
+            t_base + 86_400_000,
+            t_base + 86_400_000,
+            2,
+        )
+        assert c.execute("SELECT consumed_at IS NOT NULL FROM llm_attempts WHERE attempt_id=?", (old_aid,)).fetchone()[0] == 1
+
+        # (b) Recovery-first vs live-first when older recovers first and newer recovers second: newer MUST win!
+        t_pair = t_base + 100_000
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET quota_resume_at=NULL, rate_limit_until=NULL, next_run_at=NULL, updated_at=? WHERE id=1", (t_pair,))
+            c.execute(
+                """INSERT INTO llm_attempts (
+                       batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                       run_id, worker_id, lease_token, started_at
+                   ) VALUES
+                   ('rev_first', 'api_review', NULL, '2612.89001', 1, 'review', 'req_1', 'req_1', NULL, ?),
+                   ('rev_second', 'api_review', NULL, '2612.89001', 1, 'review', 'req_2', 'req_2', NULL, ?)""",
+                (t_pair, t_pair + 10),
+            )
+            c.execute(
+                """INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at)
+                   VALUES ('u2', '2612.89002', 'normal', 'en', 'req_2', ?, ?)""",
+                (t_pair, t_pair + 120_000),
+            )
+        a_1 = int(c.execute("SELECT attempt_id FROM llm_attempts WHERE batch_id='rev_first'").fetchone()[0])
+        a_2 = int(c.execute("SELECT attempt_id FROM llm_attempts WHERE batch_id='rev_second'").fetchone()[0])
+        persist_attempt_outcome(c, [a_1], error_class="rate_limited", retry_at=t_pair + 900_000, now_ms=t_pair + 10)
+        persist_attempt_outcome(c, [a_2], error_class="rate_limited", retry_at=t_pair + 86_400_000, now_ms=t_pair + 20)
+        # expired_only=True recovers rev_first (req_1 has no live inflight) while keeping rev_second (req_2 live)
+        assert recover_pending_account_outcomes(c, now_ms=t_pair + 30, expired_only=True) == 1
+        assert c.execute("SELECT rate_limit_until FROM consumer_state WHERE id=1").fetchone()[0] == t_pair + 900_000
+        # Later when rev_second recovers, newer call_seq/outcome wins -> 86_400_000!
+        assert recover_pending_account_outcomes(c, now_ms=t_pair + 40, expired_only=False) == 1
+        assert c.execute("SELECT rate_limit_until FROM consumer_state WHERE id=1").fetchone()[0] == t_pair + 86_400_000
     finally:
         c.close()
