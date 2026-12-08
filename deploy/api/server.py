@@ -45,9 +45,11 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 
 # 复用 ai/ 下的 LLM 抽象层,避免两处各写一份 CLI 调用。
 # 必须排在 REPO 定义之后 —— 它要用 REPO 拼 sys.path。
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
 sys.path.insert(0, os.path.join(REPO, "ai"))
 import llm          # noqa: E402
-import store        # noqa: E402
+from deploy.api import store  # noqa: E402
 
 DATA_DIR    = os.environ.get("REVIEW_DATA_DIR", os.path.join(REPO, "data"))
 PORT        = int(os.environ.get("REVIEW_PORT", "8801"))
@@ -476,7 +478,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def _cli():
+def _cli(argv=None):
     """一次性迁移入口:把旧的 JSON 存储导进 sqlite。幂等,重复跑不会重复插。"""
     import argparse
     ap = argparse.ArgumentParser()
@@ -486,9 +488,10 @@ def _cli():
     ap.add_argument("--rekey", nargs=2, metavar=("FROM", "TO"),
                     help="把 FROM 用户名下的数据整体挪到 TO(迁移后对齐 basic auth 的用户名)")
     ap.add_argument("--users", action="store_true", help="列出库里现有的用户")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     if not (a.import_marks or a.import_reviews or a.rekey or a.users):
         return False
+    store.initialize_database()
     if a.users:
         for u, n in store.users():
             log(f"  user={u!r} 行数={n}")
@@ -501,14 +504,27 @@ def _cli():
         log(f"导入标记 {a.import_marks} → user={a.user}: {store.import_marks_json(a.import_marks, a.user)} 条")
     if a.import_reviews:
         log(f"导入审稿 {a.import_reviews} → user={a.user}: {store.import_reviews_json(a.import_reviews, a.user)} 条")
-    log(f"库位置: {store.DB_PATH}")
+    log(f"库位置: {store._resolve_db_path()}")
     return True
 
 
+def create_http_server(bind=BIND, port=PORT):
+    """Initialize database once at startup and return a bound HTTP server."""
+    store.initialize_database()
+    return ThreadingHTTPServer((bind, port), Handler)
+
+
+def main(argv=None):
+    if _cli(argv):
+        return 0
+    srv = create_http_server(BIND, PORT)
+    log(f"listening on {BIND}:{PORT}")
+    log(f"  data={DATA_DIR}")
+    log(f"  store={store._resolve_db_path()}")
+    log(f"  llm={llm.describe()}")
+    srv.serve_forever()
+    return 0
+
+
 if __name__ == "__main__":
-    if not _cli():
-        log(f"listening on {BIND}:{PORT}")
-        log(f"  data={DATA_DIR}")
-        log(f"  store={store.DB_PATH}")
-        log(f"  llm={llm.describe()}")
-        ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
+    raise SystemExit(main())

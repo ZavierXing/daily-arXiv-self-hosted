@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Iterable
 
 TARGET_SCHEMA_VERSION = "1"
@@ -21,6 +22,7 @@ _VERSION_SUFFIX_RE = re.compile(r"^(?P<base>.+?)v(?P<ver>\d+)$")
 _BASE_ARXIV_ID_RE = re.compile(
     r"^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})$"
 )
+_MANAGED_EN_RE = re.compile(r"^(?P<date>\d{4}-\d{2}-\d{2})_AI_enhanced_English\.jsonl$")
 
 
 @dataclass(frozen=True)
@@ -207,7 +209,8 @@ CREATE TABLE review_inflight (
     request_id TEXT NOT NULL,
     started_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
-    PRIMARY KEY (user, arxiv_id, mode, lang)
+    PRIMARY KEY (user, arxiv_id, mode, lang),
+    UNIQUE (request_id)
 )""".strip(),
         indexes_sql=(
             "CREATE INDEX idx_review_inflight_exp ON review_inflight(expires_at)",
@@ -340,6 +343,28 @@ def normalize_arxiv_id(raw_id: str) -> str:
 def is_valid_arxiv_id(raw_id: str) -> bool:
     base = normalize_arxiv_id(raw_id)
     return bool(_BASE_ARXIV_ID_RE.match(base))
+
+
+def is_valid_date_str(date_str: str) -> bool:
+    """Return True iff date_str is a valid YYYY-MM-DD calendar date."""
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date_str):
+        return False
+    try:
+        datetime.strptime(date_str, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
+def parse_managed_english_filename(filename: str) -> str | None:
+    """Return YYYY-MM-DD if filename is a calendar-valid managed English JSONL name."""
+    if "/" in filename or "\\" in filename:
+        return None
+    m = _MANAGED_EN_RE.match(filename)
+    if not m:
+        return None
+    d = m.group("date")
+    return d if is_valid_date_str(d) else None
 
 
 def compute_content_hash(title: str, summary: str, authors: Iterable[str]) -> str:

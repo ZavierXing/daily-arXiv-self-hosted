@@ -21,9 +21,10 @@ from storage.config import (
 )
 from storage.db import conn as db_conn, read_tx, write_tx
 from storage.locks import file_lock
+from storage.schema import parse_managed_english_filename
 
-_MANAGED_EN_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_AI_enhanced_English\.jsonl$")
 _MANAGED_ZH_RE = re.compile(r"^(?:data/)?(?P<name>\d{4}-\d{2}-\d{2}_AI_enhanced_Chinese\.jsonl)$")
+_FALLBACK_ID_RE = re.compile(r'"id"\s*:\s*"([^"]+)"')
 _REQUIRED_CORE_AI_KEYS = ("tldr", "motivation", "method", "result", "conclusion")
 _TOP_LEVEL_META_KEYS = {"topic", "relevance_reason", "deep", "trend_tags"}
 
@@ -106,12 +107,57 @@ class RebuildReport:
 
 
 def ensure_managed_english_filename(filename: str) -> str:
-    """Validate that target filename is strictly a managed English daily JSONL file."""
-    if "/" in filename or "\\" in filename or not _MANAGED_EN_RE.match(filename):
+    """Validate that target filename is strictly a calendar-valid managed English JSONL file."""
+    if parse_managed_english_filename(filename) is None:
         raise PublisherError(
-            f"Refusing unmanaged filename {filename!r}; expected YYYY-MM-DD_AI_enhanced_English.jsonl"
+            f"Refusing unmanaged filename {filename!r}; expected calendar-valid YYYY-MM-DD_AI_enhanced_English.jsonl"
         )
     return filename
+
+
+def validate_existing_managed_jsonl(data_dir: str | os.PathLike[str]) -> int:
+    """Stream and validate all existing managed English JSONL files fail-closed."""
+    resolved = Path(data_dir)
+    if not resolved.is_dir():
+        return 0
+    files_checked = 0
+    for entry in sorted(resolved.iterdir(), key=lambda p: p.name):
+        if not entry.is_file():
+            continue
+        if parse_managed_english_filename(entry.name) is None:
+            continue
+        files_checked += 1
+        with entry.open("r", encoding="utf-8") as fh:
+            for line_no, raw_line in enumerate(fh, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    m = _FALLBACK_ID_RE.search(line)
+                    hint_id = m.group(1) if m else "unknown"
+                    raise PublisherError(
+                        f"Malformed managed JSONL at {entry}:{line_no} (id={hint_id}): {exc}"
+                    ) from exc
+                if not isinstance(obj, dict):
+                    raise PublisherError(
+                        f"Malformed managed JSONL at {entry}:{line_no} (id=unknown): expected JSON object"
+                    )
+                paper_id = obj.get("id")
+                if not paper_id:
+                    raise PublisherError(
+                        f"Malformed managed JSONL at {entry}:{line_no} (id=missing): missing 'id'"
+                    )
+                if not isinstance(obj.get("categories"), list) or not obj["categories"]:
+                    raise PublisherError(
+                        f"Malformed managed JSONL at {entry}:{line_no} (id={paper_id}): invalid categories"
+                    )
+                if not isinstance(obj.get("AI"), dict):
+                    raise PublisherError(
+                        f"Malformed managed JSONL at {entry}:{line_no} (id={paper_id}): invalid AI object"
+                    )
+    return files_checked
 
 
 def _validate_legacy_profiles(profiles: list[str]) -> list[str]:
@@ -157,13 +203,21 @@ def format_jsonl_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise PublisherError(f"payload_json must be an object for {row['arxiv_id']}")
 
-    ai_obj = {
-        k: str(payload.get(k) or "")
-        for k in _REQUIRED_CORE_AI_KEYS
-    }
-    for k, v in payload.items():
-        if k not in _REQUIRED_CORE_AI_KEYS and k not in _TOP_LEVEL_META_KEYS and k != "relevance":
-            ai_obj[k] = v
+    if isinstance(payload.get("AI"), dict):
+        ai_obj = dict(payload["AI"])
+        for k in _REQUIRED_CORE_AI_KEYS:
+            if k not in ai_obj or ai_obj[k] is None:
+                ai_obj[k] = ""
+            else:
+                ai_obj[k] = str(ai_obj[k])
+    else:
+        ai_obj = {
+            k: str(payload.get(k) or "")
+            for k in _REQUIRED_CORE_AI_KEYS
+        }
+        for k, v in payload.items():
+            if k not in _REQUIRED_CORE_AI_KEYS and k not in _TOP_LEVEL_META_KEYS and k != "relevance":
+                ai_obj[k] = v
 
     raw_topics = payload.get("topic")
     if raw_topics is None and isinstance(payload.get("topics"), list):
@@ -175,9 +229,13 @@ def format_jsonl_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
 
     raw_rel = row["relevance"]
     if raw_rel is None:
-        relevance_score: int | None = None
+        relevance_score: int | float | None = None
+    elif isinstance(raw_rel, bool):
+        raise PublisherError(f"Invalid boolean relevance for {row['arxiv_id']}")
+    elif isinstance(raw_rel, (int, float)):
+        relevance_score = raw_rel
     else:
-        relevance_score = int(raw_rel)
+        raise PublisherError(f"Invalid relevance type for {row['arxiv_id']}: {type(raw_rel).__name__}")
 
     relevance_reason = str(payload.get("relevance_reason") or "")
     deep = bool(payload.get("deep", False))
@@ -241,6 +299,9 @@ def validate_jsonl_record(record: dict[str, Any]) -> dict[str, Any]:
         raise PublisherError("deep must be a boolean")
     if not isinstance(record["trend_tags"], list):
         raise PublisherError("trend_tags must be a list")
+    rel = record["relevance_score"]
+    if rel is not None and (isinstance(rel, bool) or not isinstance(rel, (int, float))):
+        raise PublisherError("relevance_score must be int, float, or null")
     return record
 
 
@@ -307,6 +368,9 @@ def rebuild_all_from_db(
     def _run_with_lock() -> RebuildReport:
         resolved_data_dir.mkdir(parents=True, exist_ok=True)
         resolved_assets_dir.mkdir(parents=True, exist_ok=True)
+
+        # Fail closed on any malformed existing managed English JSONL before touching any output.
+        validate_existing_managed_jsonl(resolved_data_dir)
 
         owns_conn = conn is None
         c = conn if conn is not None else db_conn(db_path=resolved_db_path)
@@ -384,7 +448,7 @@ def rebuild_all_from_db(
             for entry in sorted(resolved_data_dir.iterdir(), key=lambda p: p.name):
                 if (
                     entry.is_file()
-                    and _MANAGED_EN_RE.match(entry.name)
+                    and parse_managed_english_filename(entry.name) is not None
                     and entry.name not in written_names
                 ):
                     entry.unlink()

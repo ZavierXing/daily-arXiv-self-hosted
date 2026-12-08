@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,15 +20,14 @@ from storage.migrate import (
     _build_reference_db,
     _validate_target_schema,
     initialize_database,
+    verify_store_permissions,
 )
-from storage.schema import TARGET_SCHEMA_VERSION
 
 
 def test_sqlite_capabilities_and_conn_pragmas(isolated_env: dict[str, Path]) -> None:
     assert_sqlite_capabilities()
     db_path = isolated_env["db_path"]
 
-    # Negative: conn() fails before initialize_database()
     with pytest.raises(DatabaseNotInitializedError):
         conn(db_path=db_path)
 
@@ -41,7 +44,6 @@ def test_sqlite_capabilities_and_conn_pragmas(isolated_env: dict[str, Path]) -> 
         assert c.execute("PRAGMA temp_store").fetchone()[0] == 1  # FILE=1
         assert c.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
 
-        # Negative: invalid analysis_jobs status raises IntegrityError
         with pytest.raises(sqlite3.IntegrityError):
             c.execute(
                 """INSERT INTO analysis_jobs
@@ -49,7 +51,6 @@ def test_sqlite_capabilities_and_conn_pragmas(isolated_env: dict[str, Path]) -> 
                    VALUES ('2401.00001', 1, 'prof', 'BOGUS_STATUS', 1000)"""
             )
 
-        # Negative: NULL llm_attempts.batch_id raises IntegrityError
         with pytest.raises(sqlite3.IntegrityError):
             c.execute(
                 """INSERT INTO llm_attempts
@@ -58,6 +59,33 @@ def test_sqlite_capabilities_and_conn_pragmas(isolated_env: dict[str, Path]) -> 
             )
     finally:
         c.close()
+
+
+def test_private_store_permissions_under_umask_022(isolated_env: dict[str, Path]) -> None:
+    store_dir = isolated_env["root"] / "private_var"
+    db_path = store_dir / "store.sqlite3"
+    old_umask = os.umask(0o022)
+    try:
+        initialize_database(db_path=db_path, store_dir=store_dir)
+    finally:
+        os.umask(old_umask)
+
+    assert stat.S_IMODE(store_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+    for suffix in ("-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        if p.exists():
+            assert stat.S_IMODE(p.stat().st_mode) == 0o600
+    verify_store_permissions(store_dir=store_dir, db_path=db_path)
+
+    os.chmod(db_path, 0o644)
+    with pytest.raises(MigrationError, match="insecure mode"):
+        verify_store_permissions(store_dir=store_dir, db_path=db_path)
+
+    os.chmod(db_path, 0o600)
+    os.chmod(store_dir, 0o755)
+    with pytest.raises(MigrationError, match="insecure mode"):
+        verify_store_permissions(store_dir=store_dir, db_path=db_path)
 
 
 def test_lock_hierarchy_rejects_forbidden_nesting(isolated_env: dict[str, Path]) -> None:
@@ -77,17 +105,79 @@ def test_lock_hierarchy_rejects_forbidden_nesting(isolated_env: dict[str, Path])
             pass
 
 
-def test_shadow_migration_from_baseline_022dc34(isolated_env: dict[str, Path]) -> None:
+def test_tagged_baseline_022dc34_shadow_migration(
+    isolated_env: dict[str, Path], tmp_path: Path
+) -> None:
+    """Create a real DB using the exact tagged 022dc34 store.py code, back it up, and migrate."""
+    baseline_store_src = subprocess.check_output(
+        ["git", "show", "refactor-baseline-022dc34:deploy/api/store.py"],
+        text=True,
+    )
+    baseline_mod_path = tmp_path / "baseline_store.py"
+    baseline_mod_path.write_text(baseline_store_src, encoding="utf-8")
+
+    baseline_dir = tmp_path / "baseline_var"
+    baseline_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.check_call(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import importlib.util, os; "
+                f"os.environ['ARXIV_STORE_DIR'] = {str(baseline_dir)!r}; "
+                f"spec = importlib.util.spec_from_file_location('bstore', {str(baseline_mod_path)!r}); "
+                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                "m.mark_put('alice', '2401.00001v1', {'title':'Old','date':'2026-09-01','categories':['cs.LG']}); "
+                "m.mark_put('alice', '2401.00001v2', {'title':'New','date':'2026-09-01','categories':['cs.LG']}); "
+                "m.review_put('alice', '2401.00001v1', 'normal', 'en', "
+                "{'venue':'ICML','model':'opus','title':'Old','elapsed':5.0,"
+                "'sections':{'summary':'s','rating':7,'recommend':'接收','confidence':4}}); "
+                "m.review_put('alice', '2401.00001v2', 'normal', 'en', "
+                "{'venue':'NeurIPS','model':'opus','title':'New','elapsed':8.0,"
+                "'sections':{'summary':'s2','rating':9,'recommend':'accept','confidence':5}})"
+            ),
+        ]
+    )
+
+    shadow_db = isolated_env["db_path"]
+    src_conn = sqlite3.connect(str(baseline_dir / "store.sqlite3"))
+    dst_conn = sqlite3.connect(str(shadow_db))
+    with dst_conn:
+        src_conn.backup(dst_conn)
+    src_conn.close()
+    dst_conn.close()
+
+    rep = initialize_database(db_path=shadow_db)
+    assert rep.marks_merged == 1
+    assert rep.reviews_merged == 1
+
+    fresh_db = tmp_path / "fresh" / "store.sqlite3"
+    initialize_database(db_path=fresh_db, store_dir=fresh_db.parent)
+
+    c = conn(db_path=shadow_db)
+    fresh = conn(db_path=fresh_db)
+    ref = _build_reference_db()
+    try:
+        assert _validate_target_schema(c, ref) == []
+        assert _validate_target_schema(c, fresh) == []
+        assert c.execute("PRAGMA foreign_key_list(marks)").fetchall() == []
+        m = c.execute("SELECT * FROM marks WHERE user='alice'").fetchone()
+        assert m["id"] == "2401.00001"
+        r = c.execute("SELECT * FROM reviews WHERE user='alice'").fetchone()
+        assert r["id"] == "2401.00001"
+        assert r["lang"] == "en"
+        assert r["recommend"] == "accept"
+    finally:
+        ref.close()
+        fresh.close()
+        c.close()
+
+
+def test_older_handwritten_schema_migration(isolated_env: dict[str, Path]) -> None:
     db_path = isolated_env["db_path"]
     raw = sqlite3.connect(str(db_path))
-    # Simulate baseline 022dc34 schema (pre-lang reviews + marks with forbidden FK to papers)
     raw.executescript(
         """
-        CREATE TABLE papers (
-            arxiv_id TEXT PRIMARY KEY
-        );
-        INSERT INTO papers (arxiv_id) VALUES ('2401.00001');
-
         CREATE TABLE marks (
             user TEXT NOT NULL,
             id TEXT NOT NULL,
@@ -98,8 +188,7 @@ def test_shadow_migration_from_baseline_022dc34(isolated_env: dict[str, Path]) -
             relevance_score INTEGER,
             topic TEXT,
             marked_at INTEGER NOT NULL,
-            PRIMARY KEY (user, id),
-            FOREIGN KEY (id) REFERENCES papers(arxiv_id) ON DELETE CASCADE
+            PRIMARY KEY (user, id)
         );
         INSERT INTO marks VALUES ('alice', '2401.00001v1', 'Old Title', NULL, '2026-09-01', '["cs.LG"]', 8, 'ML', 1000);
         INSERT INTO marks VALUES ('alice', '2401.00001v2', 'New Title', NULL, '2026-09-01', '["cs.LG"]', 9, 'ML', 2000);
@@ -131,16 +220,6 @@ def test_shadow_migration_from_baseline_022dc34(isolated_env: dict[str, Path]) -
     )
     raw.close()
 
-    # Partially-upgraded papers schema missing columns -> rebuild cleanly; let's drop minimal papers stub
-    # so papers gets CREATE/REBUILD cleanly, wait: baseline 022dc34 actually only had marks + reviews!
-    # Remove the test stub papers table? Better: keep marks FK referencing papers or remove stub first:
-    # Actually let's test BOTH: first baseline marks+reviews only, and separately marks FK + partially upgraded tables!
-    raw = sqlite3.connect(str(db_path))
-    raw.execute("PRAGMA foreign_keys=OFF")
-    raw.execute("DROP TABLE papers")
-    raw.commit()
-    raw.close()
-
     rep = initialize_database(db_path=db_path)
     assert rep.marks_merged == 1
     assert rep.reviews_merged == 1
@@ -152,15 +231,13 @@ def test_shadow_migration_from_baseline_022dc34(isolated_env: dict[str, Path]) -
     try:
         assert _validate_target_schema(c, ref) == []
         assert c.execute("PRAGMA foreign_key_list(marks)").fetchall() == []
-
         mark = c.execute("SELECT * FROM marks WHERE user='alice'").fetchone()
         assert mark["id"] == "2401.00001"
-        assert mark["marked_at"] == 1000  # earliest marked_at preserved
-
+        assert mark["marked_at"] == 1000
         rev = c.execute("SELECT * FROM reviews WHERE user='alice'").fetchone()
         assert rev["id"] == "2401.00001"
         assert rev["lang"] == "zh-CN"
-        assert rev["created_at"] == 2000  # latest created_at preserved
+        assert rev["created_at"] == 2000
         assert rev["recommend"] == "accept"
         assert json.loads(rev["sections"])["recommend"] == "accept"
     finally:
@@ -168,7 +245,7 @@ def test_shadow_migration_from_baseline_022dc34(isolated_env: dict[str, Path]) -
         c.close()
 
 
-def test_partial_queue_migration_preserves_ids_and_sqlite_sequence(
+def test_partial_queue_migration_preserves_ids_inflight_and_sequences(
     isolated_env: dict[str, Path],
 ) -> None:
     db_path = isolated_env["db_path"]
@@ -222,12 +299,27 @@ def test_partial_queue_migration_preserves_ids_and_sqlite_sequence(
         VALUES (500, 100, '2401.00002', 1, 'old_prof', 6000);
         INSERT INTO llm_attempts (id, job_id, arxiv_id, version, analysis_profile, started_at)
         VALUES (501, 9999, '2401.99999', 1, 'old_prof', 6001);
+        INSERT INTO llm_attempts (id, job_id, arxiv_id, version, analysis_profile, started_at)
+        VALUES (550, 100, '2401.00002', 1, 'old_prof', 6002);
+        DELETE FROM llm_attempts WHERE id = 550;
 
         CREATE TABLE consumer_state (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
+            id INTEGER PRIMARY KEY,
             last_run_started_at INTEGER
         );
         INSERT INTO consumer_state (id, last_run_started_at) VALUES (1, 1000);
+
+        CREATE TABLE review_inflight (
+            user TEXT NOT NULL,
+            arxiv_id TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            lang TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            PRIMARY KEY (user, arxiv_id, mode, lang)
+        );
+        INSERT INTO review_inflight VALUES ('alice', '2401.00002v1', 'deep', 'en', 1000, 9000);
+        INSERT INTO review_inflight VALUES ('bob', '2401.00003', 'quick', 'zh-CN', 1001, 9001);
 
         CREATE TABLE marks (
             user TEXT NOT NULL,
@@ -253,6 +345,8 @@ def test_partial_queue_migration_preserves_ids_and_sqlite_sequence(
     assert rep.batch_id_backfilled == 2
     assert rep.orphan_job_attempts_before == 1
     assert rep.orphan_job_attempts_after == 1
+    assert rep.actions["consumer_state"] == "REBUILD"
+    assert rep.actions["review_inflight"] == "REBUILD"
 
     c = conn(db_path=db_path)
     ref = _build_reference_db()
@@ -260,20 +354,35 @@ def test_partial_queue_migration_preserves_ids_and_sqlite_sequence(
         assert _validate_target_schema(c, ref) == []
         assert c.execute("PRAGMA foreign_key_list(marks)").fetchall() == []
 
-        p = c.execute("SELECT latest_version_first_seen_at FROM papers WHERE arxiv_id='2401.00002'").fetchone()
-        assert p["latest_version_first_seen_at"] == 5555
+        inflight = c.execute("SELECT * FROM review_inflight ORDER BY user").fetchall()
+        assert len(inflight) == 2
+        assert inflight[0]["arxiv_id"] == "2401.00002"
+        assert inflight[0]["request_id"] and inflight[1]["request_id"]
+        assert inflight[0]["request_id"] != inflight[1]["request_id"]
+        with pytest.raises(sqlite3.IntegrityError):
+            c.execute(
+                """INSERT INTO review_inflight
+                   (user, arxiv_id, mode, lang, request_id, started_at, expires_at)
+                   VALUES ('carol', '2401.00009', 'deep', 'en', ?, 1000, 9000)""",
+                (inflight[0]["request_id"],),
+            )
 
-        # High-water sequence preserved at >= 120 even though surviving max job_id is 100
-        seq_row = c.execute(
-            "SELECT seq FROM sqlite_sequence WHERE name='analysis_jobs'"
-        ).fetchone()
-        assert seq_row["seq"] >= 120
+        job_seq = c.execute("SELECT seq FROM sqlite_sequence WHERE name='analysis_jobs'").fetchone()["seq"]
+        att_seq = c.execute("SELECT seq FROM sqlite_sequence WHERE name='llm_attempts'").fetchone()["seq"]
+        assert job_seq >= 120
+        assert att_seq >= 550
 
-        cur = c.execute(
+        cur_j = c.execute(
             """INSERT INTO analysis_jobs (arxiv_id, version, analysis_profile, status, created_at)
                VALUES ('2401.00002', 2, 'new_prof', 'DEFERRED_QUOTA', 7000) RETURNING job_id"""
         ).fetchone()
-        assert cur["job_id"] >= 121
+        assert cur_j["job_id"] >= 121
+
+        cur_a = c.execute(
+            """INSERT INTO llm_attempts (batch_id, source, arxiv_id, version, analysis_profile, started_at)
+               VALUES ('b-next', 'consumer', '2401.00002', 2, 'new_prof', 7001) RETURNING attempt_id"""
+        ).fetchone()
+        assert cur_a["attempt_id"] >= 551
 
         att = c.execute("SELECT * FROM llm_attempts WHERE attempt_id=500").fetchone()
         assert att["job_id"] == 100
@@ -284,37 +393,52 @@ def test_partial_queue_migration_preserves_ids_and_sqlite_sequence(
         c.close()
 
 
-def test_migration_rollback_on_validation_failure_and_restores_fk(
+def test_drifted_indexes_detected_and_repaired(isolated_env: dict[str, Path]) -> None:
+    db_path = isolated_env["db_path"]
+    initialize_database(db_path=db_path)
+
+    raw = sqlite3.connect(str(db_path))
+    raw.execute("DROP INDEX idx_papers_date")
+    raw.execute("CREATE INDEX idx_papers_date ON papers(paper_date) WHERE 0")
+    raw.execute("DROP INDEX idx_marks_user_time")
+    raw.execute("CREATE INDEX idx_marks_user_time ON marks(user, id ASC)")
+    raw.commit()
+    raw.close()
+
+    rep = initialize_database(db_path=db_path)
+    assert rep.actions["papers"] == "ALTER"
+    assert rep.actions["marks"] == "REBUILD"
+
+    c = conn(db_path=db_path)
+    ref = _build_reference_db()
+    try:
+        assert _validate_target_schema(c, ref) == []
+    finally:
+        ref.close()
+        c.close()
+
+
+def test_migration_rollback_on_real_fk_violation_and_restores_fk(
     isolated_env: dict[str, Path],
 ) -> None:
     db_path = isolated_env["db_path"]
+    initialize_database(db_path=db_path)
+
     raw = sqlite3.connect(str(db_path))
-    raw.executescript(
-        """
-        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        INSERT INTO schema_meta VALUES ('target_schema_version', '0');
-        CREATE TABLE marks (
-            user TEXT NOT NULL,
-            id TEXT NOT NULL,
-            title TEXT,
-            url TEXT,
-            date TEXT,
-            categories TEXT,
-            relevance_score INTEGER,
-            topic TEXT,
-            marked_at INTEGER NOT NULL,
-            PRIMARY KEY (user, id)
-        );
-        INSERT INTO marks VALUES ('u', '2401.00001v1', 'T', NULL, NULL, NULL, NULL, NULL, 100);
-        """
+    raw.execute("PRAGMA foreign_keys=OFF")
+    raw.execute("UPDATE schema_meta SET value='0' WHERE key='target_schema_version'")
+    raw.execute(
+        """INSERT INTO paper_versions
+           (arxiv_id, version, title, summary, authors_json, content_hash,
+            content_source, arxiv_published_at, arxiv_updated_at, first_seen_at)
+           VALUES ('9999.99999', 1, 'Orphan', 'S', '[]', 'h', 'arxiv_api', 1, 1, 1)"""
     )
+    raw.execute("DROP INDEX idx_papers_date")
+    raw.commit()
     raw.close()
 
-    def _boom(_c: sqlite3.Connection) -> None:
-        raise MigrationError("injected validation failure")
-
-    with pytest.raises(MigrationError, match="injected validation failure"):
-        initialize_database(db_path=db_path, _test_fail_hook=_boom)
+    with pytest.raises(MigrationError, match="foreign_key_check failed"):
+        initialize_database(db_path=db_path)
 
     check = sqlite3.connect(str(db_path))
     try:
@@ -322,16 +446,17 @@ def test_migration_rollback_on_validation_failure_and_restores_fk(
             "SELECT value FROM schema_meta WHERE key='target_schema_version'"
         ).fetchone()[0]
         assert ver == "0"
-        # Un-migrated row was rolled back
-        mid = check.execute("SELECT id FROM marks").fetchone()[0]
-        assert mid == "2401.00001v1"
+        idx = check.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_papers_date'"
+        ).fetchone()
+        assert idx is None
         with pytest.raises(DatabaseNotInitializedError):
             conn(db_path=db_path)
     finally:
         check.close()
 
 
-def test_migration_rejects_conflicting_attempt_ids_and_restores_fk(
+def test_migration_rejects_conflicting_attempt_ids_with_details(
     isolated_env: dict[str, Path],
 ) -> None:
     db_path = isolated_env["db_path"]
@@ -355,7 +480,7 @@ def test_migration_rejects_conflicting_attempt_ids_and_restores_fk(
     )
     raw.close()
 
-    with pytest.raises(MigrationError, match="conflicting id and attempt_id"):
+    with pytest.raises(MigrationError, match=r"id=10, attempt_id=11"):
         initialize_database(db_path=db_path)
 
 
@@ -370,7 +495,6 @@ def test_config_validation_guards(
         get_analysis_profile()
     monkeypatch.delenv("ANALYSIS_PROFILE")
 
-    # Default lease config passes
     assert validate_lease_config() == (2400, 300, 600)
 
     monkeypatch.setenv("HEARTBEAT_SAFETY_MARGIN_SECONDS", "60")

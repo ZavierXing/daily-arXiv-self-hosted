@@ -21,13 +21,20 @@ from storage.db import (
     write_tx,
 )
 from storage.locks import LockAcquisitionError, LockOrderError, file_lock
-from storage.migrate import MigrationError, MigrationReport, initialize_database
+from storage.migrate import (
+    MigrationError,
+    MigrationReport,
+    initialize_database,
+    verify_store_permissions,
+)
 from storage.schema import (
     LEGACY_REC,
     TARGET_SCHEMA_VERSION,
     compute_content_hash,
+    is_valid_date_str,
     normalize_arxiv_id,
     parse_arxiv_id_version,
+    parse_managed_english_filename,
 )
 
 __all__ = [
@@ -53,9 +60,12 @@ __all__ = [
     "get_repo_root",
     "get_store_dir",
     "initialize_database",
+    "is_valid_date_str",
     "normalize_arxiv_id",
     "parse_arxiv_id_version",
+    "parse_managed_english_filename",
     "read_tx",
     "validate_lease_config",
+    "verify_store_permissions",
     "write_tx",
 ]
