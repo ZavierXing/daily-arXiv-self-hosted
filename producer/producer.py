@@ -1,9 +1,8 @@
-"""Official arXiv API Producer with bounded staging, window splitting, and atomic WAL ingest."""
+"""Official arXiv API Producer with validated paging, bounded staging, and atomic WAL ingest."""
 
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import math
 import os
@@ -13,8 +12,7 @@ import sys
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterator
 
 import arxiv
 
@@ -57,6 +55,7 @@ DEFAULT_MAX_WINDOW_SPLIT_DEPTH = 8
 DEFAULT_STAGING_TTL_HOURS = 24
 STAGING_PAGE_SIZE = 200
 MIN_ARXIV_DELAY_SECONDS = 3.0
+MAX_PRODUCER_WARNINGS = 50
 
 
 class ProducerError(RuntimeError):
@@ -94,7 +93,17 @@ class ProducerReport:
     dirty_dates_marked: int = 0
     windows_queried: int = 0
     windows_split: int = 0
+    pages_fetched: int = 0
+    warnings_suppressed: int = 0
     warnings: list[str] = field(default_factory=list)
+
+
+def _record_warning(report: ProducerReport, msg: str) -> None:
+    logger.warning(msg)
+    if len(report.warnings) < MAX_PRODUCER_WARNINGS:
+        report.warnings.append(msg)
+    else:
+        report.warnings_suppressed += 1
 
 
 def _now_utc() -> datetime:
@@ -220,8 +229,8 @@ def load_producer_config(
     )
 
 
-def _format_arxiv_minute_bounds(start_dt: datetime, end_dt: datetime) -> tuple[str, str]:
-    """Convert UTC datetimes into inclusive arXiv minute bounds covering sub-minute endpoints."""
+def _round_window_to_utc_minutes(start_dt: datetime, end_dt: datetime) -> tuple[datetime, datetime]:
+    """Round arbitrary UTC bounds outward to whole-minute UTC endpoints."""
     s_utc = start_dt.replace(tzinfo=timezone.utc) if start_dt.tzinfo is None else start_dt.astimezone(timezone.utc)
     e_utc = end_dt.replace(tzinfo=timezone.utc) if end_dt.tzinfo is None else end_dt.astimezone(timezone.utc)
 
@@ -232,6 +241,12 @@ def _format_arxiv_minute_bounds(start_dt: datetime, end_dt: datetime) -> tuple[s
         end_min = e_utc.replace(second=0, microsecond=0)
     if end_min <= start_min:
         end_min = start_min + timedelta(minutes=1)
+    return start_min, end_min
+
+
+def _format_arxiv_minute_bounds(start_dt: datetime, end_dt: datetime) -> tuple[str, str]:
+    """Convert UTC datetimes into inclusive arXiv minute bounds covering sub-minute endpoints."""
+    start_min, end_min = _round_window_to_utc_minutes(start_dt, end_dt)
     return start_min.strftime("%Y%m%d%H%M"), end_min.strftime("%Y%m%d%H%M")
 
 
@@ -239,7 +254,7 @@ def _extract_result_record(result: Any) -> dict[str, Any]:
     raw_id = result.get_short_id() if callable(getattr(result, "get_short_id", None)) else getattr(result, "entry_id", "")
     base_id, version, has_explicit = parse_arxiv_id_version(str(raw_id))
     if not has_explicit or version < 1:
-        raise ProducerError(f"Expected explicit version >= 1 in arXiv result id {raw_id!r}")
+        raise CoverageError(f"Expected explicit version >= 1 in arXiv result id {raw_id!r}")
 
     title = _collapse_ws(getattr(result, "title", ""))
     summary = _collapse_ws(getattr(result, "summary", ""))
@@ -254,13 +269,16 @@ def _extract_result_record(result: Any) -> dict[str, Any]:
     if not primary_cat and raw_cats:
         primary_cat = raw_cats[0]
     if not primary_cat:
-        raise ProducerError(f"Result {raw_id!r} missing primary_category and categories")
+        raise CoverageError(f"Result {raw_id!r} missing primary_category and categories")
     cats = [primary_cat] + [c for c in raw_cats if c != primary_cat]
 
     pub_dt = getattr(result, "published", None)
     upd_dt = getattr(result, "updated", None) or pub_dt
     if not isinstance(pub_dt, datetime) or not isinstance(upd_dt, datetime):
-        raise ProducerError(f"Result {raw_id!r} missing published/updated datetime")
+        raise CoverageError(f"Result {raw_id!r} missing published/updated datetime")
+
+    pub_utc = pub_dt.replace(tzinfo=timezone.utc) if pub_dt.tzinfo is None else pub_dt.astimezone(timezone.utc)
+    upd_utc = upd_dt.replace(tzinfo=timezone.utc) if upd_dt.tzinfo is None else upd_dt.astimezone(timezone.utc)
 
     return {
         "arxiv_id": base_id,
@@ -269,12 +287,49 @@ def _extract_result_record(result: Any) -> dict[str, Any]:
         "summary": summary,
         "authors_json": dumps_json_strict(authors),
         "content_hash": compute_content_hash(title, summary, authors),
-        "arxiv_published_at": _dt_to_ms(pub_dt),
-        "arxiv_updated_at": _dt_to_ms(upd_dt),
-        "updated_dt": upd_dt.replace(tzinfo=timezone.utc) if upd_dt.tzinfo is None else upd_dt.astimezone(timezone.utc),
+        "arxiv_published_at": _dt_to_ms(pub_utc),
+        "arxiv_updated_at": _dt_to_ms(upd_utc),
+        "published_dt": pub_utc,
+        "updated_dt": upd_utc,
         "primary_category": primary_cat,
         "categories_json": dumps_json_strict(cats),
     }
+
+
+def _parse_int_field(mapping: Any, key: str, *, context: str) -> int:
+    raw = mapping.get(key) if hasattr(mapping, "get") else getattr(mapping, key, None)
+    if raw is None or isinstance(raw, bool):
+        raise CoverageError(f"Missing OpenSearch field {key!r} in {context}")
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise CoverageError(f"Invalid integer OpenSearch field {key!r}={raw!r} in {context}") from exc
+
+
+def _union_category_lists(
+    existing_primary: str,
+    existing_cats: list[str],
+    existing_rank: tuple[int, int],
+    incoming_primary: str,
+    incoming_cats: list[str],
+    incoming_rank: tuple[int, int],
+) -> tuple[str, list[str]]:
+    chosen_primary = existing_primary
+    if incoming_rank > existing_rank and incoming_primary:
+        chosen_primary = incoming_primary
+    elif not chosen_primary:
+        chosen_primary = incoming_primary
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for c_item in existing_cats + incoming_cats:
+        cs = str(c_item).strip()
+        if cs and cs not in seen:
+            seen.add(cs)
+            ordered.append(cs)
+    if chosen_primary:
+        ordered = [chosen_primary] + [c for c in ordered if c != chosen_primary]
+    return chosen_primary, ordered
 
 
 def _flush_staging_batch(
@@ -286,49 +341,250 @@ def _flush_staging_batch(
 ) -> int:
     if not batch:
         return 0
-    rows = [
-        (
-            run_id,
-            category,
-            item["arxiv_id"],
-            item["version"],
-            item["title"],
-            item["summary"],
-            item["authors_json"],
-            item["content_hash"],
-            item["arxiv_published_at"],
-            item["arxiv_updated_at"],
+
+    deduped: dict[tuple[str, int], dict[str, Any]] = {}
+    for item in batch:
+        k = (item["arxiv_id"], item["version"])
+        prev = deduped.get(k)
+        if prev is None:
+            deduped[k] = dict(item)
+            deduped[k]["fetched_ms"] = fetched_ms
+            continue
+        if prev["content_hash"] != item["content_hash"]:
+            raise ProducerError(
+                f"Conflicting staged content_hash within batch for {k[0]} v{k[1]} "
+                f"(category={category}): existing={prev['content_hash']} title={prev['title']!r} "
+                f"vs incoming={item['content_hash']} title={item['title']!r}"
+            )
+        prev_cats = parse_json_strict(prev["categories_json"])
+        inc_cats = parse_json_strict(item["categories_json"])
+        win_pri, union_cats = _union_category_lists(
+            prev["primary_category"],
+            prev_cats,
+            (int(prev["arxiv_updated_at"]), int(prev["fetched_ms"])),
             item["primary_category"],
-            item["categories_json"],
-            fetched_ms,
+            inc_cats,
+            (int(item["arxiv_updated_at"]), fetched_ms),
         )
-        for item in batch
-    ]
+        prev["primary_category"] = win_pri
+        prev["categories_json"] = dumps_json_strict(union_cats)
+        prev["arxiv_published_at"] = min(int(prev["arxiv_published_at"]), int(item["arxiv_published_at"]))
+        if int(item["arxiv_updated_at"]) > int(prev["arxiv_updated_at"]):
+            prev["arxiv_updated_at"] = int(item["arxiv_updated_at"])
+        prev["fetched_ms"] = max(int(prev["fetched_ms"]), fetched_ms)
+
+    inserted_or_updated = 0
     with write_tx(c):
-        c.executemany(
-            """INSERT INTO staging_papers (
-                run_id, category, arxiv_id, version, title, summary, authors_json,
-                content_hash, arxiv_published_at, arxiv_updated_at,
-                primary_category, categories_json, source_fetched_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT (run_id, category, arxiv_id, version) DO UPDATE SET
-                title = excluded.title,
-                summary = excluded.summary,
-                authors_json = excluded.authors_json,
-                content_hash = excluded.content_hash,
-                arxiv_published_at = excluded.arxiv_published_at,
-                arxiv_updated_at = excluded.arxiv_updated_at,
-                primary_category = excluded.primary_category,
-                categories_json = excluded.categories_json,
-                source_fetched_at = excluded.source_fetched_at""",
-            rows,
-        )
-    return len(rows)
+        for (arxiv_id, ver), item in deduped.items():
+            existing = c.execute(
+                """SELECT title, content_hash, arxiv_published_at, arxiv_updated_at,
+                          primary_category, categories_json, source_fetched_at
+                   FROM staging_papers
+                   WHERE run_id=? AND category=? AND arxiv_id=? AND version=?""",
+                (run_id, category, arxiv_id, ver),
+            ).fetchone()
+            if existing is None:
+                c.execute(
+                    """INSERT INTO staging_papers (
+                        run_id, category, arxiv_id, version, title, summary, authors_json,
+                        content_hash, arxiv_published_at, arxiv_updated_at,
+                        primary_category, categories_json, source_fetched_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        run_id,
+                        category,
+                        arxiv_id,
+                        ver,
+                        item["title"],
+                        item["summary"],
+                        item["authors_json"],
+                        item["content_hash"],
+                        item["arxiv_published_at"],
+                        item["arxiv_updated_at"],
+                        item["primary_category"],
+                        item["categories_json"],
+                        item["fetched_ms"],
+                    ),
+                )
+            else:
+                if existing["content_hash"] != item["content_hash"]:
+                    raise ProducerError(
+                        f"Conflicting repeated staging observation for {arxiv_id} v{ver} "
+                        f"(category={category}): existing hash={existing['content_hash']} "
+                        f"title={existing['title']!r} vs incoming hash={item['content_hash']} "
+                        f"title={item['title']!r}"
+                    )
+                ex_cats = parse_json_strict(existing["categories_json"])
+                inc_cats = parse_json_strict(item["categories_json"])
+                win_pri, union_cats = _union_category_lists(
+                    existing["primary_category"],
+                    ex_cats,
+                    (int(existing["arxiv_updated_at"]), int(existing["source_fetched_at"])),
+                    item["primary_category"],
+                    inc_cats,
+                    (int(item["arxiv_updated_at"]), item["fetched_ms"]),
+                )
+                c.execute(
+                    """UPDATE staging_papers
+                       SET arxiv_published_at = MIN(arxiv_published_at, ?),
+                           arxiv_updated_at = MAX(arxiv_updated_at, ?),
+                           primary_category = ?,
+                           categories_json = ?,
+                           source_fetched_at = MAX(source_fetched_at, ?)
+                       WHERE run_id=? AND category=? AND arxiv_id=? AND version=?""",
+                    (
+                        item["arxiv_published_at"],
+                        item["arxiv_updated_at"],
+                        win_pri,
+                        dumps_json_strict(union_cats),
+                        item["fetched_ms"],
+                        run_id,
+                        category,
+                        arxiv_id,
+                        ver,
+                    ),
+                )
+            inserted_or_updated += 1
+    return inserted_or_updated
+
+
+def _iter_validated_pages(
+    client: arxiv.Client,
+    search: arxiv.Search,
+    cfg: ProducerConfig,
+    report: ProducerReport,
+    *,
+    category: str,
+    date_field: str | None,
+    query_start: datetime | None,
+    query_end: datetime | None,
+    fallback_lower: datetime | None = None,
+) -> Iterator[tuple[dict[str, Any], bool, int]]:
+    """Fetch and strictly validate Atom/OpenSearch pages using the pinned arxiv.Client."""
+    page_size = max(1, int(getattr(client, "page_size", STAGING_PAGE_SIZE) or STAGING_PAGE_SIZE))
+    offset = 0
+    seen_in_query: set[tuple[str, int]] = set()
+    prev_updated: datetime | None = None
+
+    while True:
+        page_url = client._format_url(search, offset, page_size)
+        ctx = f"category={category} query={search.query!r} offset={offset}"
+        try:
+            feed = client._parse_feed(page_url, first_page=(offset == 0))
+        except ProducerError:
+            raise
+        except Exception as exc:
+            raise CoverageError(f"arXiv HTTP/feed fetch failed ({ctx}): {exc}") from exc
+
+        report.pages_fetched += 1
+        if getattr(feed, "bozo", False):
+            bozo_exc = getattr(feed, "bozo_exception", None)
+            raise CoverageError(f"Malformed Atom feed ({ctx}): {bozo_exc}")
+
+        feed_meta = getattr(feed, "feed", None)
+        entries = getattr(feed, "entries", None)
+        if feed_meta is None or entries is None:
+            raise CoverageError(f"Missing Atom feed metadata/entries ({ctx})")
+
+        total_results = _parse_int_field(feed_meta, "opensearch_totalresults", context=ctx)
+        start_index = _parse_int_field(feed_meta, "opensearch_startindex", context=ctx)
+        items_per_page = _parse_int_field(feed_meta, "opensearch_itemsperpage", context=ctx)
+
+        if total_results < 0:
+            raise CoverageError(f"Negative totalResults={total_results} ({ctx})")
+        if start_index != offset:
+            raise CoverageError(
+                f"Mismatched OpenSearch startIndex={start_index}, expected {offset} ({ctx})"
+            )
+        if items_per_page != page_size:
+            raise CoverageError(
+                f"Mismatched OpenSearch itemsPerPage={items_per_page}, expected {page_size} ({ctx})"
+            )
+
+        if total_results == 0:
+            if len(entries) != 0:
+                raise CoverageError(
+                    f"Inconsistent feed: totalResults=0 but returned {len(entries)} entries ({ctx})"
+                )
+            return
+
+        if offset >= total_results:
+            raise CoverageError(
+                f"Unexpected offset={offset} >= totalResults={total_results} ({ctx})"
+            )
+
+        expected_count = min(page_size, total_results - offset)
+        if len(entries) == 0:
+            raise CoverageError(
+                f"Empty page when remaining totalResults={total_results - offset} ({ctx})"
+            )
+        if len(entries) != expected_count:
+            raise CoverageError(
+                f"Short/mismatched page entry count={len(entries)}, expected {expected_count} ({ctx})"
+            )
+
+        # In bounded date queries, total_results >= max_results_per_window proves window saturation immediately.
+        if date_field is not None and total_results >= cfg.max_results_per_window:
+            yield (
+                {
+                    "cap_hit_only": True,
+                    "total_results": total_results,
+                },
+                True,
+                total_results,
+            )
+            return
+
+        for idx_in_page, entry in enumerate(entries):
+            try:
+                res = arxiv.Result._from_feed_entry(entry)
+            except Exception as exc:
+                raise CoverageError(
+                    f"Malformed Atom entry #{idx_in_page} ({ctx}): {exc}"
+                ) from exc
+
+            rec = _extract_result_record(res)
+            key = (rec["arxiv_id"], rec["version"])
+            if key in seen_in_query:
+                raise CoverageError(
+                    f"Duplicate/replayed entry {key[0]}v{key[1]} in paginated stream ({ctx})"
+                )
+            seen_in_query.add(key)
+
+            if date_field is not None:
+                ts_check = rec["published_dt"] if date_field == "submittedDate" else rec["updated_dt"]
+                assert query_start is not None and query_end is not None
+                if ts_check < query_start or ts_check > query_end:
+                    raise CoverageError(
+                        f"Out-of-range {date_field} record {key[0]}v{key[1]} "
+                        f"ts={ts_check.isoformat()} outside [{query_start.isoformat()}, {query_end.isoformat()}] ({ctx})"
+                    )
+                yield rec, False, total_results
+            else:
+                upd_dt = rec["updated_dt"]
+                if prev_updated is not None and upd_dt > prev_updated:
+                    raise CoverageError(
+                        f"Non-descending LastUpdatedDate order in fallback: "
+                        f"{upd_dt.isoformat()} > {prev_updated.isoformat()} ({ctx})"
+                    )
+                prev_updated = upd_dt
+                assert fallback_lower is not None
+                if upd_dt < fallback_lower:
+                    yield rec, True, total_results
+                    return
+                yield rec, False, total_results
+
+            if len(seen_in_query) >= cfg.max_results_per_window:
+                return
+
+        offset += len(entries)
+        if offset >= total_results:
+            return
 
 
 def _fetch_date_window(
     c: sqlite3.Connection,
-    client: Any,
+    client: arxiv.Client,
     run_id: str,
     category: str,
     date_field: str,
@@ -337,10 +593,15 @@ def _fetch_date_window(
     cfg: ProducerConfig,
     report: ProducerReport,
     *,
+    now_fn: Callable[[], datetime] = _now_utc,
     depth: int = 0,
 ) -> None:
-    """Recursively fetch one splittable date-range window with bounded staging commits."""
-    start_str, end_str = _format_arxiv_minute_bounds(start_dt, end_dt)
+    """Recursively fetch one UTC minute-aligned date-range window with validated Atom pages."""
+    s_min, e_min = _round_window_to_utc_minutes(start_dt, end_dt)
+    total_mins = int((e_min - s_min).total_seconds() // 60)
+    start_str = s_min.strftime("%Y%m%d%H%M")
+    end_str = e_min.strftime("%Y%m%d%H%M")
+
     sort_by = (
         arxiv.SortCriterion.SubmittedDate
         if date_field == "submittedDate"
@@ -358,75 +619,75 @@ def _fetch_date_window(
     batch: list[dict[str, Any]] = []
     cap_hit = False
 
-    try:
-        for res in client.results(search):
-            rec = _extract_result_record(res)
-            count += 1
-            batch.append(rec)
-            if len(batch) >= STAGING_PAGE_SIZE:
-                report.staged_rows += _flush_staging_batch(
-                    c, run_id, category, batch, _dt_to_ms(_now_utc())
-                )
-                batch.clear()
-            if count >= cfg.max_results_per_window:
-                cap_hit = True
-                break
-        if batch and not cap_hit:
+    for rec, hit_cap, total_results in _iter_validated_pages(
+        client,
+        search,
+        cfg,
+        report,
+        category=category,
+        date_field=date_field,
+        query_start=s_min,
+        query_end=e_min,
+    ):
+        if rec.get("cap_hit_only"):
+            cap_hit = True
+            count = total_results
+            break
+        count += 1
+        batch.append(rec)
+        if len(batch) >= STAGING_PAGE_SIZE:
             report.staged_rows += _flush_staging_batch(
-                c, run_id, category, batch, _dt_to_ms(_now_utc())
+                c, run_id, category, batch, _dt_to_ms(now_fn())
             )
             batch.clear()
-        elif batch and cap_hit:
-            # Do not discard valid already-read rows, or wait to stage from split windows cleanly.
-            report.staged_rows += _flush_staging_batch(
-                c, run_id, category, batch, _dt_to_ms(_now_utc())
-            )
-            batch.clear()
-    except ProducerError:
-        raise
-    except Exception as exc:
-        raise CoverageError(
-            f"arXiv {date_field} fetch failed for category={category} "
-            f"[{start_dt.isoformat()}, {end_dt.isoformat()}] after {count} item(s): {exc}"
-        ) from exc
+        if hit_cap or count >= cfg.max_results_per_window:
+            cap_hit = True
+            break
+
+    if batch:
+        report.staged_rows += _flush_staging_batch(
+            c, run_id, category, batch, _dt_to_ms(now_fn())
+        )
+        batch.clear()
 
     if not cap_hit:
         return
 
-    span = end_dt - start_dt
-    if depth >= cfg.max_window_split_depth or span <= timedelta(minutes=1):
+    if depth >= cfg.max_window_split_depth or total_mins <= 1:
         raise CoverageError(
             f"Window saturated (>= {cfg.max_results_per_window}) for category={category} "
-            f"{date_field} at depth={depth} [{start_dt.isoformat()}, {end_dt.isoformat()}]"
+            f"{date_field} at depth={depth} [{s_min.isoformat()}, {e_min.isoformat()}]"
         )
 
-    mid_dt = start_dt + (span / 2)
-    left_end = min(end_dt, mid_dt + timedelta(seconds=cfg.window_overlap_seconds))
-    if (left_end - start_dt) >= span:
-        left_end = mid_dt
-    if left_end <= start_dt or mid_dt >= end_dt:
-        raise CoverageError(
-            f"Unsplittable window for category={category} {date_field} "
-            f"at depth={depth} [{start_dt.isoformat()}, {end_dt.isoformat()}]"
-        )
+    half_mins = total_mins // 2
+    mid_min = s_min + timedelta(minutes=half_mins)
+    if total_mins == 2:
+        # Query the two adjacent individually representable minute buckets cleanly.
+        left_end = mid_min
+    else:
+        overlap_mins = (cfg.window_overlap_seconds + 59) // 60
+        max_left = e_min - timedelta(minutes=1)
+        left_end = min(max_left, mid_min + timedelta(minutes=overlap_mins))
 
     report.windows_split += 1
     _fetch_date_window(
-        c, client, run_id, category, date_field, start_dt, left_end, cfg, report, depth=depth + 1
+        c, client, run_id, category, date_field, s_min, left_end, cfg, report, now_fn=now_fn, depth=depth + 1
     )
     _fetch_date_window(
-        c, client, run_id, category, date_field, mid_dt, end_dt, cfg, report, depth=depth + 1
+        c, client, run_id, category, date_field, mid_min, e_min, cfg, report, now_fn=now_fn, depth=depth + 1
     )
 
 
 def _fetch_descending_update_fallback(
     c: sqlite3.Connection,
-    client: Any,
+    client: arxiv.Client,
     run_id: str,
     category: str,
     target_lower_bound: datetime,
     cfg: ProducerConfig,
     report: ProducerReport,
+    *,
+    now_fn: Callable[[], datetime] = _now_utc,
 ) -> None:
     """Scan cat:<category> sorted descending by LastUpdatedDate; MUST NOT time-split on cap."""
     lower_utc = (
@@ -446,43 +707,46 @@ def _fetch_descending_update_fallback(
     batch: list[dict[str, Any]] = []
     oldest_updated: datetime | None = None
     crossed_below_bound = False
+    exhausted_eof = False
+    total_results = 0
 
-    try:
-        for res in client.results(search):
-            rec = _extract_result_record(res)
-            count += 1
-            upd_dt = rec["updated_dt"]
-            if oldest_updated is None or upd_dt < oldest_updated:
-                oldest_updated = upd_dt
+    for rec, is_crossing, tot in _iter_validated_pages(
+        client,
+        search,
+        cfg,
+        report,
+        category=category,
+        date_field=None,
+        query_start=None,
+        query_end=None,
+        fallback_lower=lower_utc,
+    ):
+        total_results = tot
+        count += 1
+        upd_dt = rec["updated_dt"]
+        if oldest_updated is None or upd_dt < oldest_updated:
+            oldest_updated = upd_dt
+        if is_crossing:
+            crossed_below_bound = True
+            break
 
-            if upd_dt < lower_utc:
-                crossed_below_bound = True
-                break
-
-            batch.append(rec)
-            if len(batch) >= STAGING_PAGE_SIZE:
-                report.staged_rows += _flush_staging_batch(
-                    c, run_id, category, batch, _dt_to_ms(_now_utc())
-                )
-                batch.clear()
-
-            if count >= cfg.max_results_per_window:
-                break
-
-        if batch:
+        batch.append(rec)
+        if len(batch) >= STAGING_PAGE_SIZE:
             report.staged_rows += _flush_staging_batch(
-                c, run_id, category, batch, _dt_to_ms(_now_utc())
+                c, run_id, category, batch, _dt_to_ms(now_fn())
             )
             batch.clear()
-    except ProducerError:
-        raise
-    except Exception as exc:
-        raise CoverageError(
-            f"arXiv fallback update scan failed for category={category} "
-            f"target_lower_bound={lower_utc.isoformat()} after {count} item(s): {exc}"
-        ) from exc
 
-    if crossed_below_bound or count < cfg.max_results_per_window:
+    if batch:
+        report.staged_rows += _flush_staging_batch(
+            c, run_id, category, batch, _dt_to_ms(now_fn())
+        )
+        batch.clear()
+
+    if not crossed_below_bound and count < cfg.max_results_per_window and (total_results == 0 or count == total_results):
+        exhausted_eof = True
+
+    if crossed_below_bound or exhausted_eof:
         return
 
     oldest_iso = oldest_updated.isoformat() if oldest_updated is not None else "none"
@@ -493,38 +757,238 @@ def _fetch_descending_update_fallback(
     )
 
 
-def _merge_categories_union(rows: list[sqlite3.Row]) -> tuple[str, str]:
-    """Combine primary and secondary categories deterministically across staged category rows."""
-    primary = ""
-    ordered_cats: list[str] = []
-    seen: set[str] = set()
-    for r in rows:
-        p = str(r["primary_category"] or "").strip()
-        if not primary and p:
-            primary = p
-        cats = parse_json_strict(r["categories_json"])
-        for c_item in cats:
-            cs = str(c_item).strip()
-            if cs and cs not in seen:
-                seen.add(cs)
-                ordered_cats.append(cs)
-    if primary:
-        final_cats = [primary] + [c for c in ordered_cats if c != primary]
-    else:
-        final_cats = ordered_cats
-        primary = final_cats[0] if final_cats else ""
-    return primary, dumps_json_strict(final_cats)
+def _merge_paper_version_group(rows: list[sqlite3.Row]) -> dict[str, Any]:
+    """Merge staged category rows for one (arxiv_id, version) deterministically."""
+    # Sort descending by (arxiv_updated_at, source_fetched_at), ascending by category.
+    ordered_rows = sorted(
+        rows,
+        key=lambda r: (-int(r["arxiv_updated_at"]), -int(r["source_fetched_at"]), str(r["category"])),
+    )
+    winner = ordered_rows[0]
+    chosen_primary = str(winner["primary_category"] or "").strip()
+    seen_cats: set[str] = set()
+    union_cats: list[str] = []
+    for r in ordered_rows:
+        for cs in parse_json_strict(r["categories_json"]):
+            c_str = str(cs).strip()
+            if c_str and c_str not in seen_cats:
+                seen_cats.add(c_str)
+                union_cats.append(c_str)
+    if chosen_primary:
+        union_cats = [chosen_primary] + [c for c in union_cats if c != chosen_primary]
+    elif union_cats:
+        chosen_primary = union_cats[0]
+
+    return {
+        "title": winner["title"],
+        "summary": winner["summary"],
+        "authors_json": winner["authors_json"],
+        "content_hash": winner["content_hash"],
+        "arxiv_published_at": min(int(r["arxiv_published_at"]) for r in ordered_rows),
+        "arxiv_updated_at": max(int(r["arxiv_updated_at"]) for r in ordered_rows),
+        "primary_category": chosen_primary,
+        "categories_json": dumps_json_strict(union_cats),
+    }
 
 
-def _upsert_dirty_date(c: sqlite3.Connection, paper_date: str, now_ms: int) -> bool:
-    cur = c.execute(
+def _upsert_dirty_date(c: sqlite3.Connection, paper_date: str, now_ms: int) -> None:
+    c.execute(
         """INSERT INTO publisher_dirty_dates (paper_date, updated_at)
            VALUES (?, ?)
            ON CONFLICT (paper_date) DO UPDATE SET
                updated_at = MAX(excluded.updated_at, publisher_dirty_dates.updated_at + 1)""",
         (paper_date, now_ms),
     )
-    return cur.rowcount > 0
+
+
+def _process_one_paper_group(
+    c: sqlite3.Connection,
+    arxiv_id: str,
+    ver_map: dict[int, list[sqlite3.Row]],
+    current_profile: str,
+    now_ms: int,
+    report: ProducerReport,
+) -> None:
+    existing_paper = c.execute(
+        """SELECT arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                  first_seen_at, latest_version_first_seen_at, latest_version,
+                  categories_json, primary_category, abs_url, pdf_url, updated_at
+           FROM papers WHERE arxiv_id = ?""",
+        (arxiv_id,),
+    ).fetchone()
+
+    best_nonconflicted_ver: int | None = None
+    latest_ver_in_run = max(ver_map.keys())
+    merged_by_ver: dict[int, dict[str, Any]] = {}
+    conflicted_versions: set[int] = set()
+
+    for ver in sorted(ver_map.keys()):
+        merged = _merge_paper_version_group(ver_map[ver])
+        merged_by_ver[ver] = merged
+        existing_ver = c.execute(
+            "SELECT content_hash, content_source FROM paper_versions WHERE arxiv_id=? AND version=?",
+            (arxiv_id, ver),
+        ).fetchone()
+        if existing_ver is not None and existing_ver["content_hash"] != merged["content_hash"]:
+            conflicted_versions.add(ver)
+            report.version_conflicts += 1
+            _record_warning(
+                report,
+                f"Confirmed paper_versions content_hash mismatch for {arxiv_id} v{ver} "
+                f"(source={existing_ver['content_source']}); keeping existing version",
+            )
+            continue
+
+        if best_nonconflicted_ver is None or ver > best_nonconflicted_ver:
+            best_nonconflicted_ver = ver
+
+    if best_nonconflicted_ver is None:
+        return
+
+    meta_ver = (
+        latest_ver_in_run
+        if latest_ver_in_run not in conflicted_versions
+        else best_nonconflicted_ver
+    )
+    meta = merged_by_ver[meta_ver]
+    abs_url = f"https://arxiv.org/abs/{arxiv_id}"
+    pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
+    paper_date = _ms_to_dt(meta["arxiv_published_at"]).strftime("%Y-%m-%d")
+
+    if existing_paper is None:
+        c.execute(
+            """INSERT INTO papers (
+                arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                first_seen_at, latest_version_first_seen_at, latest_version,
+                categories_json, primary_category, abs_url, pdf_url,
+                created_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                arxiv_id,
+                paper_date,
+                meta["arxiv_published_at"],
+                meta["arxiv_updated_at"],
+                now_ms,
+                now_ms,
+                best_nonconflicted_ver,
+                meta["categories_json"],
+                meta["primary_category"],
+                abs_url,
+                pdf_url,
+                now_ms,
+                now_ms,
+            ),
+        )
+        report.papers_inserted += 1
+        final_latest_ver = best_nonconflicted_ver
+    else:
+        old_latest = int(existing_paper["latest_version"])
+        final_latest_ver = max(old_latest, best_nonconflicted_ver)
+        apply_meta = best_nonconflicted_ver >= old_latest
+        new_cats_json = meta["categories_json"] if apply_meta else existing_paper["categories_json"]
+        new_primary = meta["primary_category"] if apply_meta else existing_paper["primary_category"]
+        visible_changed = (final_latest_ver > old_latest) or (
+            apply_meta
+            and (
+                existing_paper["categories_json"] != new_cats_json
+                or existing_paper["primary_category"] != new_primary
+                or existing_paper["abs_url"] != abs_url
+                or existing_paper["pdf_url"] != pdf_url
+            )
+        )
+        updated_paper = (
+            visible_changed
+            or int(existing_paper["arxiv_updated_at"]) != meta["arxiv_updated_at"]
+        )
+        c.execute(
+            """UPDATE papers
+               SET arxiv_updated_at = MAX(arxiv_updated_at, ?),
+                   latest_version = MAX(latest_version, ?),
+                   latest_version_first_seen_at = CASE
+                       WHEN ? > latest_version THEN ?
+                       ELSE latest_version_first_seen_at
+                   END,
+                   categories_json = ?,
+                   primary_category = ?,
+                   abs_url = ?,
+                   pdf_url = ?,
+                   updated_at = ?
+               WHERE arxiv_id = ?""",
+            (
+                meta["arxiv_updated_at"],
+                best_nonconflicted_ver,
+                best_nonconflicted_ver,
+                now_ms,
+                new_cats_json,
+                new_primary,
+                abs_url if apply_meta else existing_paper["abs_url"],
+                pdf_url if apply_meta else existing_paper["pdf_url"],
+                now_ms if updated_paper else existing_paper["updated_at"],
+                arxiv_id,
+            ),
+        )
+        if updated_paper:
+            report.papers_updated += 1
+        if visible_changed:
+            cur_d = c.execute(
+                "INSERT OR IGNORE INTO _run_dirty_dates(paper_date) VALUES (?)",
+                (existing_paper["paper_date"],),
+            )
+            if cur_d.rowcount == 1:
+                _upsert_dirty_date(c, existing_paper["paper_date"], now_ms)
+                report.dirty_dates_marked += 1
+
+    for ver, m in merged_by_ver.items():
+        if ver in conflicted_versions:
+            continue
+        cur_pv = c.execute(
+            """INSERT INTO paper_versions (
+                arxiv_id, version, title, summary, authors_json, content_hash,
+                content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+            ) VALUES (?,?,?,?,?,?,'arxiv_api',?,?,?)
+            ON CONFLICT (arxiv_id, version) DO NOTHING""",
+            (
+                arxiv_id,
+                ver,
+                m["title"],
+                m["summary"],
+                m["authors_json"],
+                m["content_hash"],
+                m["arxiv_published_at"],
+                m["arxiv_updated_at"],
+                now_ms,
+            ),
+        )
+        if cur_pv.rowcount == 1:
+            report.versions_inserted += 1
+
+    if final_latest_ver not in conflicted_versions:
+        has_res = c.execute(
+            """SELECT 1 FROM analysis_results
+               WHERE arxiv_id=? AND version=? AND analysis_profile=?""",
+            (arxiv_id, final_latest_ver, current_profile),
+        ).fetchone()
+        if has_res is None:
+            cur_job = c.execute(
+                """INSERT INTO analysis_jobs (
+                    arxiv_id, version, analysis_profile, status, created_at
+                ) VALUES (?,?,?,'PENDING',?)
+                ON CONFLICT (arxiv_id, version, analysis_profile) DO NOTHING""",
+                (arxiv_id, final_latest_ver, current_profile, now_ms),
+            )
+            if cur_job.rowcount == 1:
+                report.jobs_enqueued += 1
+
+    cur_sup = c.execute(
+        """UPDATE analysis_jobs
+           SET status = 'SUPERSEDED',
+               completed_at = COALESCE(completed_at, ?)
+           WHERE arxiv_id = ?
+             AND version < ?
+             AND status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')""",
+        (now_ms, arxiv_id, final_latest_ver),
+    )
+    report.jobs_superseded += int(cur_sup.rowcount or 0)
 
 
 def _apply_staged_ingest(
@@ -535,217 +999,69 @@ def _apply_staged_ingest(
     now_ms: int,
     report: ProducerReport,
 ) -> None:
-    """Atomically apply staged versions/metadata, jobs, superseding, dirty dates, and watermarks."""
-    staged_rows = c.execute(
-        """SELECT * FROM staging_papers
+    """Stream staged rows in O(1) Python memory within one atomic transaction."""
+    conflict_row = c.execute(
+        """SELECT arxiv_id, version, COUNT(DISTINCT content_hash) AS n_hashes
+           FROM staging_papers
            WHERE run_id = ?
-           ORDER BY arxiv_id ASC, version ASC, category ASC""",
+           GROUP BY arxiv_id, version
+           HAVING n_hashes > 1
+           LIMIT 1""",
         (run_id,),
-    ).fetchall()
-
-    # Aggregate cross-listed rows per (arxiv_id, version).
-    by_paper: dict[str, dict[int, list[sqlite3.Row]]] = {}
-    for r in staged_rows:
-        by_paper.setdefault(r["arxiv_id"], {}).setdefault(int(r["version"]), []).append(r)
-
-    dirty_dates_seen: set[str] = set()
+    ).fetchone()
+    if conflict_row is not None:
+        details = [
+            f"(category={r['category']}, hash={r['content_hash']}, title={r['title']!r})"
+            for r in c.execute(
+                """SELECT category, content_hash, title FROM staging_papers
+                   WHERE run_id=? AND arxiv_id=? AND version=?
+                   ORDER BY category ASC LIMIT 10""",
+                (run_id, conflict_row["arxiv_id"], conflict_row["version"]),
+            ).fetchall()
+        ]
+        msg = (
+            f"Conflicting staged observations across categories for "
+            f"{conflict_row['arxiv_id']} v{conflict_row['version']}: " + ", ".join(details)
+        )
+        logger.error(msg)
+        raise ProducerError(msg)
 
     with write_tx(c):
-        for arxiv_id, ver_map in by_paper.items():
-            existing_paper = c.execute(
-                """SELECT arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
-                          first_seen_at, latest_version_first_seen_at, latest_version,
-                          categories_json, primary_category, abs_url, pdf_url, updated_at
-                   FROM papers WHERE arxiv_id = ?""",
-                (arxiv_id,),
-            ).fetchone()
+        c.execute("CREATE TEMP TABLE IF NOT EXISTS _run_dirty_dates (paper_date TEXT PRIMARY KEY)")
+        c.execute("DELETE FROM _run_dirty_dates")
 
-            best_nonconflicted_ver: int | None = None
-            latest_ver_in_run = max(ver_map.keys())
-            merged_by_ver: dict[int, dict[str, Any]] = {}
-            conflicted_versions: set[int] = set()
-
-            for ver in sorted(ver_map.keys()):
-                rows_for_ver = ver_map[ver]
-                hashes = {r["content_hash"] for r in rows_for_ver}
-                if len(hashes) > 1:
-                    raise ProducerError(
-                        f"Inconsistent staged content hashes for {arxiv_id} v{ver}: {sorted(hashes)}"
-                    )
-                rep_row = rows_for_ver[0]
-                primary_cat, cats_json = _merge_categories_union(rows_for_ver)
-                merged_by_ver[ver] = {
-                    "title": rep_row["title"],
-                    "summary": rep_row["summary"],
-                    "authors_json": rep_row["authors_json"],
-                    "content_hash": rep_row["content_hash"],
-                    "arxiv_published_at": min(int(x["arxiv_published_at"]) for x in rows_for_ver),
-                    "arxiv_updated_at": max(int(x["arxiv_updated_at"]) for x in rows_for_ver),
-                    "primary_category": primary_cat,
-                    "categories_json": cats_json,
-                }
-
-                existing_ver = c.execute(
-                    "SELECT content_hash, content_source FROM paper_versions WHERE arxiv_id=? AND version=?",
-                    (arxiv_id, ver),
-                ).fetchone()
-                if existing_ver is not None and existing_ver["content_hash"] != rep_row["content_hash"]:
-                    conflicted_versions.add(ver)
-                    report.version_conflicts += 1
-                    msg = (
-                        f"Confirmed paper_versions content_hash mismatch for {arxiv_id} v{ver} "
-                        f"(source={existing_ver['content_source']}); keeping existing version"
-                    )
-                    logger.warning(msg)
-                    report.warnings.append(msg)
-                    continue
-
-                if best_nonconflicted_ver is None or ver > best_nonconflicted_ver:
-                    best_nonconflicted_ver = ver
-
-            if best_nonconflicted_ver is None:
-                # Every staged version for this paper conflicted with an existing version row.
-                continue
-
-            meta_ver = (
-                latest_ver_in_run
-                if latest_ver_in_run not in conflicted_versions
-                else best_nonconflicted_ver
+        cur_stage = c.cursor()
+        try:
+            cur_stage.execute(
+                """SELECT * FROM staging_papers
+                   WHERE run_id = ?
+                   ORDER BY arxiv_id ASC, version ASC, category ASC""",
+                (run_id,),
             )
-            meta = merged_by_ver[meta_ver]
-            abs_url = f"https://arxiv.org/abs/{arxiv_id}"
-            pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
-            paper_date = _ms_to_dt(meta["arxiv_published_at"]).strftime("%Y-%m-%d")
+            current_id: str | None = None
+            current_ver_map: dict[int, list[sqlite3.Row]] = {}
 
-            if existing_paper is None:
-                c.execute(
-                    """INSERT INTO papers (
-                        arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
-                        first_seen_at, latest_version_first_seen_at, latest_version,
-                        categories_json, primary_category, abs_url, pdf_url,
-                        created_at, updated_at
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (
-                        arxiv_id,
-                        paper_date,
-                        meta["arxiv_published_at"],
-                        meta["arxiv_updated_at"],
-                        now_ms,
-                        now_ms,
-                        best_nonconflicted_ver,
-                        meta["categories_json"],
-                        meta["primary_category"],
-                        abs_url,
-                        pdf_url,
-                        now_ms,
-                        now_ms,
-                    ),
-                )
-                report.papers_inserted += 1
-                final_latest_ver = best_nonconflicted_ver
-            else:
-                old_latest = int(existing_paper["latest_version"])
-                final_latest_ver = max(old_latest, best_nonconflicted_ver)
-                apply_meta = best_nonconflicted_ver >= old_latest
-                new_cats_json = meta["categories_json"] if apply_meta else existing_paper["categories_json"]
-                new_primary = meta["primary_category"] if apply_meta else existing_paper["primary_category"]
-                visible_changed = apply_meta and (
-                    existing_paper["categories_json"] != new_cats_json
-                    or existing_paper["primary_category"] != new_primary
-                    or existing_paper["abs_url"] != abs_url
-                    or existing_paper["pdf_url"] != pdf_url
-                )
-                updated_paper = (
-                    visible_changed
-                    or final_latest_ver > old_latest
-                    or int(existing_paper["arxiv_updated_at"]) != meta["arxiv_updated_at"]
-                )
-                c.execute(
-                    """UPDATE papers
-                       SET arxiv_updated_at = MAX(arxiv_updated_at, ?),
-                           latest_version = MAX(latest_version, ?),
-                           latest_version_first_seen_at = CASE
-                               WHEN ? > latest_version THEN ?
-                               ELSE latest_version_first_seen_at
-                           END,
-                           categories_json = ?,
-                           primary_category = ?,
-                           abs_url = ?,
-                           pdf_url = ?,
-                           updated_at = ?
-                       WHERE arxiv_id = ?""",
-                    (
-                        meta["arxiv_updated_at"],
-                        best_nonconflicted_ver,
-                        best_nonconflicted_ver,
-                        now_ms,
-                        new_cats_json,
-                        new_primary,
-                        abs_url if apply_meta else existing_paper["abs_url"],
-                        pdf_url if apply_meta else existing_paper["pdf_url"],
-                        now_ms if updated_paper else existing_paper["updated_at"],
-                        arxiv_id,
-                    ),
-                )
-                if updated_paper:
-                    report.papers_updated += 1
-                if visible_changed and existing_paper["paper_date"] not in dirty_dates_seen:
-                    _upsert_dirty_date(c, existing_paper["paper_date"], now_ms)
-                    dirty_dates_seen.add(existing_paper["paper_date"])
-                    report.dirty_dates_marked += 1
-
-            for ver, m in merged_by_ver.items():
-                if ver in conflicted_versions:
-                    continue
-                cur_pv = c.execute(
-                    """INSERT INTO paper_versions (
-                        arxiv_id, version, title, summary, authors_json, content_hash,
-                        content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
-                    ) VALUES (?,?,?,?,?,?,'arxiv_api',?,?,?)
-                    ON CONFLICT (arxiv_id, version) DO NOTHING""",
-                    (
-                        arxiv_id,
-                        ver,
-                        m["title"],
-                        m["summary"],
-                        m["authors_json"],
-                        m["content_hash"],
-                        m["arxiv_published_at"],
-                        m["arxiv_updated_at"],
-                        now_ms,
-                    ),
-                )
-                if cur_pv.rowcount == 1:
-                    report.versions_inserted += 1
-
-            # Enqueue job ONLY for final_latest_version when not already solved for current_profile.
-            if final_latest_ver not in conflicted_versions:
-                has_res = c.execute(
-                    """SELECT 1 FROM analysis_results
-                       WHERE arxiv_id=? AND version=? AND analysis_profile=?""",
-                    (arxiv_id, final_latest_ver, current_profile),
-                ).fetchone()
-                if has_res is None:
-                    cur_job = c.execute(
-                        """INSERT INTO analysis_jobs (
-                            arxiv_id, version, analysis_profile, status, created_at
-                        ) VALUES (?,?,?,'PENDING',?)
-                        ON CONFLICT (arxiv_id, version, analysis_profile) DO NOTHING""",
-                        (arxiv_id, final_latest_ver, current_profile, now_ms),
+            while True:
+                row = cur_stage.fetchone()
+                if row is None:
+                    break
+                row_id = row["arxiv_id"]
+                if current_id is not None and row_id != current_id:
+                    _process_one_paper_group(
+                        c, current_id, current_ver_map, current_profile, now_ms, report
                     )
-                    if cur_job.rowcount == 1:
-                        report.jobs_enqueued += 1
+                    current_ver_map = {}
+                current_id = row_id
+                current_ver_map.setdefault(int(row["version"]), []).append(row)
 
-            cur_sup = c.execute(
-                """UPDATE analysis_jobs
-                   SET status = 'SUPERSEDED',
-                       completed_at = COALESCE(completed_at, ?)
-                   WHERE arxiv_id = ?
-                     AND version < ?
-                     AND status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')""",
-                (now_ms, arxiv_id, final_latest_ver),
-            )
-            report.jobs_superseded += int(cur_sup.rowcount or 0)
+            if current_id is not None and current_ver_map:
+                _process_one_paper_group(
+                    c, current_id, current_ver_map, current_profile, now_ms, report
+                )
+        finally:
+            cur_stage.close()
+
+        c.execute("DROP TABLE IF EXISTS temp._run_dirty_dates")
 
         for cat, new_wm_ms in category_watermarks_ms.items():
             c.execute(
@@ -777,7 +1093,7 @@ def run_producer(
     backfill_days: int | None = None,
     update_strategy: str | None = None,
     focus_path: str | os.PathLike[str] | None = None,
-    client_factory: Callable[[ProducerConfig], Any] | None = None,
+    client_factory: Callable[[ProducerConfig], arxiv.Client] | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> ProducerReport:
     """Execute one bounded Producer ingestion pass (--once or --backfill-category)."""
@@ -822,21 +1138,27 @@ def run_producer(
             category_watermarks_ms: dict[str, int] = {}
             try:
                 for category in cfg.categories:
+                    row = c.execute(
+                        "SELECT last_successful_watermark FROM producer_state WHERE category = ?",
+                        (category,),
+                    ).fetchone()
+                    wm_ms = row["last_successful_watermark"] if row else None
+
                     if backfill_days is not None:
-                        start_dt = end_dt - timedelta(days=backfill_days)
+                        req_start = end_dt - timedelta(days=backfill_days)
+                        if wm_ms is not None:
+                            wm_start = _ms_to_dt(int(wm_ms)) - timedelta(days=cfg.overlap_days)
+                            start_dt = min(req_start, wm_start)
+                        else:
+                            start_dt = req_start
                     else:
-                        row = c.execute(
-                            "SELECT last_successful_watermark FROM producer_state WHERE category = ?",
-                            (category,),
-                        ).fetchone()
-                        wm_ms = row["last_successful_watermark"] if row else None
                         if wm_ms is None:
                             start_dt = end_dt - timedelta(days=cfg.initial_lookback_days)
                         else:
                             start_dt = _ms_to_dt(int(wm_ms)) - timedelta(days=cfg.overlap_days)
 
                     _fetch_date_window(
-                        c, client, run_id, category, "submittedDate", start_dt, end_dt, cfg, report
+                        c, client, run_id, category, "submittedDate", start_dt, end_dt, cfg, report, now_fn=clock
                     )
                     if cfg.update_strategy == "range":
                         _fetch_date_window(
@@ -849,10 +1171,11 @@ def run_producer(
                             end_dt,
                             cfg,
                             report,
+                            now_fn=clock,
                         )
                     else:
                         _fetch_descending_update_fallback(
-                            c, client, run_id, category, start_dt, cfg, report
+                            c, client, run_id, category, start_dt, cfg, report, now_fn=clock
                         )
 
                     category_watermarks_ms[category] = end_ms
