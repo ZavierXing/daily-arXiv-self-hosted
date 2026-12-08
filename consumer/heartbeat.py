@@ -87,45 +87,45 @@ def spawn_session_process(
     return proc, int(proc.pid)
 
 
+def _resolve_safe_pgid(
+    proc: subprocess.Popen[bytes] | subprocess.Popen[str],
+    pgid: int | None,
+) -> int | None:
+    """Resolve a safe positive process-group ID distinct from caller's group, or None if unsafe."""
+    caller_pgid = os.getpgrp()
+    if pgid == _UNSAFE_SAME_GROUP:
+        return None
+    if pgid is not None:
+        resolved: int | None = int(pgid)
+    else:
+        try:
+            resolved = os.getpgid(proc.pid)
+        except ProcessLookupError:
+            resolved = int(proc.pid)
+        except Exception:
+            resolved = None
+
+    if resolved is None or resolved <= 0 or resolved == caller_pgid:
+        logger.error(
+            "Unsafe process group %r (caller_pgid=%s) for child pid=%s; refusing killpg and signaling leader only",
+            resolved,
+            caller_pgid,
+            proc.pid,
+        )
+        return None
+    return resolved
+
+
 def terminate_process_group(
     proc: subprocess.Popen[bytes] | subprocess.Popen[str],
     *,
     pgid: int | None = None,
 ) -> None:
-    """Terminate an external CLI process group (never caller's own group) and reap leader."""
-    caller_pgid = os.getpgrp()
-    if pgid == _UNSAFE_SAME_GROUP:
-        target_pgid: int | None = _UNSAFE_SAME_GROUP
-    elif pgid is not None:
-        target_pgid = int(pgid)
-    else:
+    """Terminate an external CLI process group (never caller's own or <=0 group) and reap leader."""
+    safe_pgid = _resolve_safe_pgid(proc, pgid)
+    if safe_pgid is not None:
         try:
-            target_pgid = os.getpgid(proc.pid)
-        except ProcessLookupError:
-            target_pgid = proc.pid
-        except Exception:
-            target_pgid = None
-
-    if target_pgid == _UNSAFE_SAME_GROUP or target_pgid == caller_pgid:
-        logger.error(
-            "Refusing to killpg caller process group %s for child pid=%s; killing leader only",
-            caller_pgid,
-            proc.pid,
-        )
-        try:
-            if proc.poll() is None:
-                proc.kill()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=5.0)
-        except Exception:
-            pass
-        return
-
-    if target_pgid is not None:
-        try:
-            os.killpg(target_pgid, signal.SIGKILL)
+            os.killpg(safe_pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         except Exception:
@@ -328,27 +328,8 @@ class LeaseHeartbeat:
         *,
         pgid: int | None = None,
     ) -> int | None:
-        caller_pgid = os.getpgrp()
-        resolved_pgid: int | None
-        if pgid is not None:
-            resolved_pgid = int(pgid)
-        else:
-            try:
-                resolved_pgid = os.getpgid(proc.pid)
-            except ProcessLookupError:
-                resolved_pgid = proc.pid
-            except Exception:
-                resolved_pgid = None
-
-        if resolved_pgid is None or resolved_pgid == caller_pgid:
-            logger.error(
-                "Child pid=%s shares caller process group %s; disabling killpg and signaling leader only",
-                proc.pid,
-                caller_pgid,
-            )
-            stored_pgid = _UNSAFE_SAME_GROUP
-        else:
-            stored_pgid = resolved_pgid
+        safe_pgid = _resolve_safe_pgid(proc, pgid)
+        stored_pgid = safe_pgid if safe_pgid is not None else _UNSAFE_SAME_GROUP
 
         with self._lock:
             already_lost = self._lost_event.is_set()
@@ -356,7 +337,7 @@ class LeaseHeartbeat:
                 self._procs[id(proc)] = (proc, stored_pgid)
         if already_lost:
             terminate_process_group(proc, pgid=stored_pgid)
-        return None if stored_pgid == _UNSAFE_SAME_GROUP else stored_pgid
+        return safe_pgid
 
     def unregister_process(
         self, proc: subprocess.Popen[bytes] | subprocess.Popen[str]
