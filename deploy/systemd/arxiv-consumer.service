@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily arXiv Consumer Queue Worker
+
+[Service]
+Type=oneshot
+Slice=daily-arxiv.slice
+WorkingDirectory=%h/daily-arXiv-self-hosted
+EnvironmentFile=-%h/daily-arXiv-self-hosted/.env.local
+TimeoutStartSec=infinity
+ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh
+ExecStart=%h/daily-arXiv-self-hosted/scripts/consumer-wrapper.sh

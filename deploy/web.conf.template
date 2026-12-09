@@ -15,6 +15,16 @@ server {
     location ~* \.(sh|py|toml|lock|cfg)$ {
         deny all;
     }
+    # 拒绝访问日志、测试目录、运行时存储与后端源码
+    location ^~ /logs/ {
+        deny all;
+    }
+    location ~* \.log$ {
+        deny all;
+    }
+    location ^~ /tests/ {
+        deny all;
+    }
     # 整个仓库就是站点根,所以运行时数据目录必须显式挡掉 ——
     # var/store.sqlite3 里是标记和审稿意见,不能让人直接下载走。
     location ^~ /var/ {
@@ -29,7 +39,7 @@ server {
     }
 
     # 后端 API(已标记 + 一键审稿)→ 跑在**宿主机**上的 arxiv-api。
-    # 它要调用你本机已登录的 Claude Code / Codex CLI,塞进容器还得装 node + 挂凭据,
+    # 它要调用宿主机已登录的 Codex CLI,塞进容器还得装 node + 挂凭据,
     # 不值当。所以这里代理到 docker 网桥上的宿主地址。
     #
     # ⚠️ 地址由 compose 的 API_UPSTREAM 注入(nginx 官方镜像会用 envsubst 把
@@ -42,9 +52,9 @@ server {
         # 用户身份由网关那层的 basic auth 决定,这里只做透传。
         # 客户端自己带的 X-Auth-User 在网关already被 $remote_user 覆盖掉了。
         proxy_set_header X-Auth-User $http_x_auth_user;
-        # 深度模式走 Opus,单次可能几分钟
-        proxy_read_timeout 900s;
-        proxy_send_timeout 900s;
+        # 深度审稿最长允许 1800s，代理超时必须 >= 1860s
+        proxy_read_timeout 1860s;
+        proxy_send_timeout 1860s;
     }
 
     # PWA manifest 正确 MIME

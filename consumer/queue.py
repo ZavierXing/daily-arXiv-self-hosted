@@ -3165,45 +3165,55 @@ def recover_pending_account_outcomes(
     return consumed
 
 
+def supersede_stale_profiles_in_tx(c: sqlite3.Connection, *, current_profile: str) -> int:
+    """Supersede unstarted jobs whose analysis_profile differs from current_profile inside write_tx."""
+    cur = c.execute(
+        """UPDATE analysis_jobs
+           SET status = 'SUPERSEDED',
+               last_error = 'profile_superseded',
+               error_class = 'profile_superseded',
+               lease_until = NULL,
+               lease_token = lease_token + 1,
+               worker_id = NULL,
+               next_retry_at = NULL
+           WHERE analysis_profile <> ?
+             AND status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')""",
+        (current_profile,),
+    )
+    return int(cur.rowcount or 0)
+
+
 def supersede_stale_profiles(c: sqlite3.Connection, *, current_profile: str) -> int:
     """Supersede unstarted jobs whose analysis_profile differs from current_profile."""
     with write_tx(c):
-        cur = c.execute(
-            """UPDATE analysis_jobs
-               SET status = 'SUPERSEDED',
-                   last_error = 'profile_superseded',
-                   error_class = 'profile_superseded',
-                   lease_until = NULL,
-                   lease_token = lease_token + 1,
-                   worker_id = NULL,
-                   next_retry_at = NULL
-               WHERE analysis_profile <> ?
-                 AND status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')""",
-            (current_profile,),
-        )
-        return int(cur.rowcount or 0)
+        return supersede_stale_profiles_in_tx(c, current_profile=current_profile)
+
+
+def supersede_obsolete_versions_in_tx(c: sqlite3.Connection) -> int:
+    """Supersede unstarted jobs targeting a version strictly older than papers.latest_version inside write_tx."""
+    cur = c.execute(
+        """UPDATE analysis_jobs
+           SET status = 'SUPERSEDED',
+               last_error = 'version_superseded',
+               error_class = 'version_superseded',
+               lease_until = NULL,
+               lease_token = lease_token + 1,
+               worker_id = NULL,
+               next_retry_at = NULL
+           WHERE status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')
+             AND version < (
+                 SELECT p.latest_version
+                 FROM papers p
+                 WHERE p.arxiv_id = analysis_jobs.arxiv_id
+             )"""
+    )
+    return int(cur.rowcount or 0)
 
 
 def supersede_obsolete_versions(c: sqlite3.Connection) -> int:
     """Supersede unstarted jobs targeting a version strictly older than papers.latest_version."""
     with write_tx(c):
-        cur = c.execute(
-            """UPDATE analysis_jobs
-               SET status = 'SUPERSEDED',
-                   last_error = 'version_superseded',
-                   error_class = 'version_superseded',
-                   lease_until = NULL,
-                   lease_token = lease_token + 1,
-                   worker_id = NULL,
-                   next_retry_at = NULL
-               WHERE status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')
-                 AND version < (
-                     SELECT p.latest_version
-                     FROM papers p
-                     WHERE p.arxiv_id = analysis_jobs.arxiv_id
-                 )"""
-        )
-        return int(cur.rowcount or 0)
+        return supersede_obsolete_versions_in_tx(c)
 
 
 def _collect_unresolved_account_job_ids_in_tx(

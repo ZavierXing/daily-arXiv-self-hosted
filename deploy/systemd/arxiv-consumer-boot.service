@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily arXiv Consumer Boot Schedule Reconcile
+
+[Service]
+Type=oneshot
+Slice=daily-arxiv.slice
+WorkingDirectory=%h/daily-arXiv-self-hosted
+EnvironmentFile=-%h/daily-arXiv-self-hosted/.env.local
+ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh
+ExecStart=%h/daily-arXiv-self-hosted/.venv/bin/python -m consumer.scheduler reconcile

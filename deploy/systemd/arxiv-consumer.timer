@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily arXiv Consumer Periodic Trigger
+
+[Timer]
+OnUnitInactiveSec=5h10min
+Unit=arxiv-consumer.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily arXiv Consumer Scheduler Watchdog Timer
+
+[Timer]
+OnUnitActiveSec=60s
+Unit=arxiv-consumer-scheduler.service
+
+[Install]
+WantedBy=timers.target

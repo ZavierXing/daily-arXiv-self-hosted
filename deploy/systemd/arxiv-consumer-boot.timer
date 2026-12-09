@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily arXiv Consumer Boot Reconcile Timer
+
+[Timer]
+OnStartupSec=1min
+Unit=arxiv-consumer-boot.service
+
+[Install]
+WantedBy=timers.target

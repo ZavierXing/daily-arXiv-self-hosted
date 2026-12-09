@@ -1,0 +1,6 @@
+[Unit]
+Description=Daily arXiv Self-Hosted Resource Slice
+
+[Slice]
+MemoryAccounting=yes
+CPUAccounting=yes

@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily arXiv Static Publisher Drain
+
+[Service]
+Type=oneshot
+Slice=daily-arxiv.slice
+WorkingDirectory=%h/daily-arXiv-self-hosted
+EnvironmentFile=-%h/daily-arXiv-self-hosted/.env.local
+TimeoutStartSec=30min
+ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh
+ExecStart=%h/daily-arXiv-self-hosted/scripts/publisher-wrapper.sh --drain-dirty

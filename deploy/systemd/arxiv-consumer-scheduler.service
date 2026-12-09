@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily arXiv Consumer Scheduler Watchdog Reconcile
+
+[Service]
+Type=oneshot
+Slice=daily-arxiv.slice
+WorkingDirectory=%h/daily-arXiv-self-hosted
+EnvironmentFile=-%h/daily-arXiv-self-hosted/.env.local
+ExecStart=%h/daily-arXiv-self-hosted/.venv/bin/python -m consumer.scheduler reconcile

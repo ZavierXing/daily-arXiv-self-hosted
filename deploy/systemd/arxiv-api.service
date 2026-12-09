@@ -1,0 +1,15 @@
+[Unit]
+Description=Daily arXiv Backend API (Marks and Codex Review)
+
+[Service]
+Type=simple
+Slice=daily-arxiv.slice
+WorkingDirectory=%h/daily-arXiv-self-hosted
+EnvironmentFile=-%h/daily-arXiv-self-hosted/.env.local
+ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh
+ExecStart=%h/daily-arXiv-self-hosted/.venv/bin/python %h/daily-arXiv-self-hosted/deploy/api/server.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

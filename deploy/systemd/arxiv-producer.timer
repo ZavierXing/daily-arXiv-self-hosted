@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily arXiv Producer Timer
+
+[Timer]
+OnCalendar=*-*-* 09:00:00
+Persistent=true
+Unit=arxiv-producer.service
+
+[Install]
+WantedBy=timers.target

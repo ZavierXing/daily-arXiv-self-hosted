@@ -14,15 +14,15 @@ services:
       - ./web.conf.template:/etc/nginx/templates/default.conf.template:ro
     environment:
       # 宿主机上 arxiv-api 的地址。`docker network inspect <网络名>` 看 Gateway,
-      # 常见 172.17.0.1(默认 bridge)。要和 arxiv-api 的 REVIEW_BIND 一致。
-      API_UPSTREAM: "${API_UPSTREAM:-172.17.0.1:8801}"
+      # 常见 172.17.0.1(默认 bridge)。要和 arxiv-api 的 REVIEW_BIND / REVIEW_PORT 一致。
+      API_UPSTREAM: "${API_UPSTREAM:-172.17.0.1:${REVIEW_PORT:-8801}}"
       # 只替换这一个变量,别把 nginx 自己的 $host/$remote_addr 也换掉
       NGINX_ENVSUBST_FILTER: "API_UPSTREAM"
     networks:
       - gateway
 
   # 「已标记」+「一键审稿」的后端不在这里 —— 它跑在宿主机上(deploy/api/server.py,
-  # systemd 用户级单元 arxiv-api.service),因为要用本机已登录的 claude CLI。
+  # systemd 用户级单元 arxiv-api.service),因为要用宿主机已登录的 Codex CLI。
   # web 容器把 /api/ 反代到宿主机(见 web.conf 里的 proxy_pass,IP 按你的 docker 网桥改)。
 
 networks:

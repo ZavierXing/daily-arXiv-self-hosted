@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily arXiv Retention Cleanup
+
+[Service]
+Type=oneshot
+Slice=daily-arxiv.slice
+WorkingDirectory=%h/daily-arXiv-self-hosted
+EnvironmentFile=-%h/daily-arXiv-self-hosted/.env.local
+CPUWeight=50
+Nice=10
+TimeoutStartSec=6h
+ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh
+ExecStart=%h/daily-arXiv-self-hosted/scripts/retention-wrapper.sh
