@@ -66,6 +66,23 @@ def _parse_optional_positive_int(name: str) -> int | None:
     return val
 
 
+def _parse_optional_non_negative_zero_disabled_int(name: str) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return None
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ConsumerConfigError(
+            f"Invalid {name}={raw!r}; expected non-negative integer or unset/empty"
+        ) from exc
+    if val < 0:
+        raise ConsumerConfigError(
+            f"Invalid {name}={val}; expected integer >= 0 (0 disables limit)"
+        )
+    return None if val == 0 else val
+
+
 @dataclass(frozen=True)
 class ConsumerConfig:
     analysis_profile: str
@@ -144,14 +161,16 @@ def load_consumer_config(
     if max_papers is not None and max_papers <= 0:
         raise ConsumerConfigError(f"MAX_PAPERS_PER_TRIGGER must be > 0, got {max_papers}")
 
-    max_runtime = (
-        int(max_runtime_seconds)
-        if max_runtime_seconds is not None
-        else _parse_optional_positive_int("CONSUMER_MAX_RUNTIME_SECONDS")
-    )
-    if max_runtime is not None and max_runtime <= 0:
-        raise ConsumerConfigError(
-            f"CONSUMER_MAX_RUNTIME_SECONDS must be > 0, got {max_runtime}"
+    if max_runtime_seconds is not None:
+        val_rt = int(max_runtime_seconds)
+        if val_rt < 0:
+            raise ConsumerConfigError(
+                f"CONSUMER_MAX_RUNTIME_SECONDS must be >= 0, got {val_rt}"
+            )
+        max_runtime: int | None = None if val_rt == 0 else val_rt
+    else:
+        max_runtime = _parse_optional_non_negative_zero_disabled_int(
+            "CONSUMER_MAX_RUNTIME_SECONDS"
         )
 
     retry_base = _parse_int_env("RETRY_BASE_SECONDS", DEFAULT_RETRY_BASE_SECONDS)

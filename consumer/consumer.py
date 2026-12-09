@@ -1109,12 +1109,17 @@ def run_consumer_once(
                         break
 
                 finish_ms = int(now_ms_fn())
+                was_capped = (
+                    (remaining is not None and remaining <= 0)
+                    or _runtime_budget_exceeded()
+                )
                 finalize_consumer_run_exit(
                     c,
                     current_profile=snap_profile,
                     baseline_ext_seq=startup.baseline_ext_seq,
                     finish_ms=finish_ms,
                     queue_status=report.status,
+                    capped=was_capped,
                 )
             except BaseException:
                 unwinding_exc = True

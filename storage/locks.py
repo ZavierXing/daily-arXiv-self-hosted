@@ -270,9 +270,9 @@ def list_confined_files(
 ) -> list[str]:
     """List non-symlink regular file names inside a verified store_dir/subdir_name."""
     try:
-        with open_confined_private_subdir(store_dir, subdir_name, create=False) as (base_dir, dir_fd):
+        with open_confined_private_subdir(store_dir, subdir_name, create=False) as (_base_dir, dir_fd):
             names: list[str] = []
-            for entry in os.scandir(base_dir):
+            for entry in os.scandir(dir_fd):
                 name = entry.name
                 if name.startswith("."):
                     continue

@@ -276,6 +276,20 @@ def test_ac6_reconcile_states_tolerance_noblock_and_failure(
     assert res_tol.ok and res_tol.action == "noop_within_tolerance"
     assert not any(c_args[0] == "systemd-run" for c_args in within_cmds)
 
+    # Real systemd outputs NextElapseUSecMonotonic as a timespan BEFORE ActiveState
+    real_fmt_cmds: list[list[str]] = []
+    # target_us = 620_000_000 us (620s = 10min 20s); 10min 21.000000s is 621_000_000 us (within +-2s)
+    def _real_systemd_timespan(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        real_fmt_cmds.append(list(cmd))
+        if "NextElapseUSecMonotonic" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "10min 21.000000s\nactive\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "inactive\n", "")
+
+    res_real_fmt = reconcile_consumer_schedule(
+        db_path=db_path, store_dir=store_dir, now_ms_fn=lambda: now_ms, mono_ns_fn=lambda: mono_ns, run_cmd=_real_systemd_timespan
+    )
+    assert res_real_fmt.ok and res_real_fmt.action == "noop_within_tolerance"
+
     rep_cmds: list[list[str]] = []
 
     def _outside_tol(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
@@ -410,7 +424,9 @@ def test_ac6_max_runtime_seconds_outer_and_split_boundaries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Validate CONSUMER_MAX_RUNTIME_SECONDS config and outer + split-subbatch stopping without charging siblings."""
-    for bad in ("0", "-5", "abc"):
+    monkeypatch.setenv("CONSUMER_MAX_RUNTIME_SECONDS", "0")
+    assert load_consumer_config(focus_path=isolated_env["focus_file"]).max_runtime_seconds is None
+    for bad in ("-1", "-5", "abc"):
         monkeypatch.setenv("CONSUMER_MAX_RUNTIME_SECONDS", bad)
         with pytest.raises(ConsumerConfigError):
             load_consumer_config(focus_path=isolated_env["focus_file"])
@@ -456,8 +472,8 @@ def test_ac6_max_runtime_seconds_outer_and_split_boundaries(
     try:
         j2_outer = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.60102'").fetchone()
         assert (j2_outer["status"], j2_outer["attempt_count"]) == ("PENDING", 0)
-        # Due PENDING paper triggers immediate resume (next_run_at == finish_ms) instead of 5h10m stall
-        assert c.execute("SELECT next_run_at FROM consumer_state WHERE id=1").fetchone()[0] == now_ms
+        # Capped exit must NOT spin-loop at delta=0; schedules 5h10m baseline instead
+        assert c.execute("SELECT next_run_at FROM consumer_state WHERE id=1").fetchone()[0] == now_ms + 18_600_000
     finally:
         c.close()
 
@@ -504,5 +520,168 @@ def test_ac6_max_runtime_seconds_outer_and_split_boundaries(
     try:
         right_row = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id='2612.60202'").fetchone()
         assert (right_row["status"], right_row["attempt_count"]) == ("PENDING", 0)
+    finally:
+        c.close()
+
+
+def test_due_trigger_probes_cooldown_preservation_and_short_retry(
+    isolated_env: dict[str, Path],
+) -> None:
+    """Due next_run_at never pulls +60s probe/backoff to delta=0; short cooldowns & RETRY_WAIT survive exit."""
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    profile = cfg.analysis_profile
+    t_prev = 1_765_650_000_000
+    t_due = t_prev + 18_600_000  # 5h10m later: previous trigger is now DUE
+
+    _seed_pending_papers(db_path, store_dir, profile, ["2612.60301", "2612.60302"], t_due)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO consumer_state (id, last_run_finished_at, next_run_at, updated_at) VALUES (1, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET last_run_finished_at = ?, next_run_at = ?, updated_at = ?",
+                (t_prev, t_due, t_prev, t_prev, t_due, t_prev),
+            )
+    finally:
+        c.close()
+
+    # 1. Triggered at t_due + 500ms while next_run_at == t_due (already due) -> suspected_quota schedules +60s, NOT t_due!
+    def _suspected_runner(_jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
+        raise CodexError("Temporary limit reached", error_class="suspected_quota", account_level=True, connectivity_proved=True)
+
+    rep_sq = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg,
+        runner=_suspected_runner,
+        now_ms_fn=lambda: t_due + 500,
+    )
+    assert rep_sq.status == "account_error_suspected_quota"
+    assert rep_sq.cooldown_resume_at == t_due + 60_500
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        st_sq = c.execute("SELECT next_run_at, quota_resume_at FROM consumer_state WHERE id=1").fetchone()
+        assert (st_sq["next_run_at"], st_sq["quota_resume_at"]) == (t_due + 60_500, t_due + 60_500)
+    finally:
+        c.close()
+
+    # 2. Early re-trigger at t_due + 10_000ms during suspected_quota probe preserves +60s probe (does NOT expand to 5h10m!)
+    rep_sq_early = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg,
+        runner=lambda _j, _h: [],
+        now_ms_fn=lambda: t_due + 10_000,
+    )
+    assert rep_sq_early.status == "paused_quota"
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT next_run_at FROM consumer_state WHERE id=1").fetchone()[0] == t_due + 60_500
+        # 3. Active rate_limited (15min) triggered early must preserve rate_limit_until instead of 5h10m!
+        r_until = t_due + 900_000
+        with write_tx(c):
+            c.execute("DELETE FROM schema_meta WHERE key = 'consumer_suspected_quota_probe'")
+            c.execute(
+                "UPDATE consumer_state SET quota_exhausted_at=NULL, quota_resume_at=NULL, rate_limit_until=?, next_run_at=? WHERE id=1",
+                (r_until, r_until),
+            )
+    finally:
+        c.close()
+
+    rep_rl_early = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg,
+        runner=lambda _j, _h: [],
+        now_ms_fn=lambda: t_due + 20_000,
+    )
+    assert rep_rl_early.status == "paused_rate_limit"
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT next_run_at FROM consumer_state WHERE id=1").fetchone()[0] == t_due + 900_000
+        # 4. Due next_run_at with network_pre_send schedules +60s backoff, NOT immediate restart;
+        #    and normal exit with earliest RETRY_WAIT schedules earliest_due < 5h10m;
+        #    and MAX_PAPERS_PER_TRIGGER=1 with remaining PENDING advances to 5h10m without delta=0 spin.
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET quota_resume_at=NULL, rate_limit_until=NULL, next_run_at=?, updated_at=? WHERE id=1", (t_due, t_prev))
+            c.execute("UPDATE analysis_jobs SET status='PENDING', next_retry_at=NULL, attempt_count=0")
+    finally:
+        c.close()
+
+    def _presend_runner(_jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
+        raise CodexError("connect error", error_class="network_pre_send", account_level=True, pre_send=True, connectivity_proved=False)
+
+    rep_ps = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg,
+        runner=_presend_runner,
+        now_ms_fn=lambda: t_due + 30_000,
+    )
+    assert rep_ps.status == "account_error_network_pre_send"
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT next_run_at FROM consumer_state WHERE id=1").fetchone()[0] == t_due + 30_000 + 60_000
+        # Short RETRY_WAIT (next_retry_at = t_due + 150_000) beats 5h10m baseline on normal exit
+        with write_tx(c):
+            c.execute("UPDATE analysis_jobs SET status='RETRY_WAIT', next_retry_at=? WHERE arxiv_id='2612.60301'", (t_due + 150_000,))
+            c.execute("UPDATE analysis_jobs SET status='PENDING', next_retry_at=NULL WHERE arxiv_id='2612.60302'")
+    finally:
+        c.close()
+
+    cfg_cap1 = type(cfg)(**{**cfg.__dict__, "llm_batch_size": 1, "max_papers_per_trigger": 1})
+    rep_cap1 = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg_cap1,
+        runner=lambda js, _h: [
+            JobSuccessOutput(
+                job_id=j.job_id,
+                input_hash="ih_c",
+                prompt_version=cfg.prompt_version,
+                decision="INCLUDE",
+                relevance=7,
+                payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+            )
+            for j in js
+        ],
+        now_ms_fn=lambda: t_due + 100_000,
+    )
+    assert rep_cap1.jobs_succeeded == 1
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        # 2612.60301 is in RETRY_WAIT at t_due + 150_000 (< 5h10m), so next_run_at == t_due + 150_000
+        assert c.execute("SELECT next_run_at FROM consumer_state WHERE id=1").fetchone()[0] == t_due + 150_000
+        with write_tx(c):
+            c.execute("UPDATE analysis_jobs SET status='PENDING', next_retry_at=NULL")
+    finally:
+        c.close()
+
+    # With only PENDING remaining and MAX_PAPERS_PER_TRIGGER=1, next_run_at advances to 5h10m (no spin)
+    rep_cap2 = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=cfg_cap1,
+        runner=lambda js, _h: [
+            JobSuccessOutput(
+                job_id=j.job_id,
+                input_hash="ih_c2",
+                prompt_version=cfg.prompt_version,
+                decision="INCLUDE",
+                relevance=7,
+                payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+            )
+            for j in js
+        ],
+        now_ms_fn=lambda: t_due + 200_000,
+    )
+    assert rep_cap2.jobs_succeeded == 1
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT next_run_at FROM consumer_state WHERE id=1").fetchone()[0] == t_due + 200_000 + 18_600_000
     finally:
         c.close()

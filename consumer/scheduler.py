@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -22,7 +23,44 @@ DEFAULT_SCHEDULER_LOCK_TIMEOUT_SECONDS = 30.0
 RESUME_UNIT_NAME = "arxiv-consumer-resume"
 CONSUMER_SERVICE_UNIT = "arxiv-consumer.service"
 _ACTIVE_SYSTEMD_STATES = frozenset({"active", "activating", "reloading"})
+_KNOWN_SYSTEMD_STATES = frozenset(
+    {"active", "activating", "reloading", "inactive", "deactivating", "failed", "maintenance"}
+)
 _MONOTONIC_TOLERANCE_US = 2_000_000
+_TIMESPAN_TOKEN_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(usec|us|μs|msec|ms|seconds|second|sec|s|minutes|minute|min|m|hours|hour|hr|h|days|day|d|weeks|week|w|months|month|M|years|year|y)(?=\s|$)"
+)
+_TIMESPAN_UNIT_US: dict[str, int] = {
+    "usec": 1,
+    "us": 1,
+    "μs": 1,
+    "msec": 1_000,
+    "ms": 1_000,
+    "seconds": 1_000_000,
+    "second": 1_000_000,
+    "sec": 1_000_000,
+    "s": 1_000_000,
+    "minutes": 60_000_000,
+    "minute": 60_000_000,
+    "min": 60_000_000,
+    "m": 60_000_000,
+    "hours": 3_600_000_000,
+    "hour": 3_600_000_000,
+    "hr": 3_600_000_000,
+    "h": 3_600_000_000,
+    "days": 86_400_000_000,
+    "day": 86_400_000_000,
+    "d": 86_400_000_000,
+    "weeks": 7 * 86_400_000_000,
+    "week": 7 * 86_400_000_000,
+    "w": 7 * 86_400_000_000,
+    "months": 2_629_800_000_000,
+    "month": 2_629_800_000_000,
+    "M": 2_629_800_000_000,
+    "years": 31_557_600_000_000,
+    "year": 31_557_600_000_000,
+    "y": 31_557_600_000_000,
+}
 
 
 def _default_now_ms() -> int:
@@ -52,6 +90,35 @@ class ScheduleReconcileResult:
     error: str | None = None
 
 
+def _parse_systemd_timespan_us(raw: str) -> int | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    low = text.lower()
+    if low in ("infinity", "[not set]", "n/a"):
+        return None
+    if text.isdigit():
+        return int(text)
+    pos = 0
+    total_us = 0
+    matched_any = False
+    for m in _TIMESPAN_TOKEN_RE.finditer(text):
+        if text[pos : m.start()].strip():
+            return None
+        num_s, unit = m.group(1), m.group(2)
+        mult = _TIMESPAN_UNIT_US.get(unit)
+        if mult is None:
+            mult = _TIMESPAN_UNIT_US.get(unit.lower())
+        if mult is None:
+            return None
+        total_us += int(round(float(num_s) * mult))
+        pos = m.end()
+        matched_any = True
+    if not matched_any or text[pos:].strip():
+        return None
+    return total_us
+
+
 def _parse_timer_show_output(stdout: str) -> tuple[str | None, int | None]:
     lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
     if not lines:
@@ -59,12 +126,28 @@ def _parse_timer_show_output(stdout: str) -> tuple[str | None, int | None]:
     active_state: str | None = None
     pending_us: int | None = None
     for val in lines:
+        if "=" in val:
+            key, rhs = val.split("=", 1)
+            k_norm = key.strip()
+            v_norm = rhs.strip()
+            if k_norm == "ActiveState" and v_norm:
+                active_state = v_norm.lower()
+            elif k_norm == "NextElapseUSecMonotonic":
+                parsed = _parse_systemd_timespan_us(v_norm)
+                if parsed is not None:
+                    pending_us = parsed
+            continue
         low = val.lower()
         if low in ("infinity", "[not set]", "n/a"):
             continue
-        if val.isdigit():
-            pending_us = int(val)
-        elif active_state is None:
+        if low in _KNOWN_SYSTEMD_STATES and active_state is None:
+            active_state = low
+            continue
+        parsed = _parse_systemd_timespan_us(val)
+        if parsed is not None:
+            pending_us = parsed
+            continue
+        if active_state is None:
             active_state = low
     return active_state, pending_us
 

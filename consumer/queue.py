@@ -467,7 +467,9 @@ def compute_schedule_after_outcome(
 ) -> int:
     """Shared schedule merge rule between account outcomes and the baseline next run time."""
     target = int(retry_at) if retry_at is not None else now_ms
-    if baseline is None:
+    # A due/past baseline (<= now_ms, e.g. the trigger that started this run) must not
+    # pull a new +60s probe or short backoff back to immediate restart.
+    if baseline is None or int(baseline) <= int(now_ms):
         return target
     base_val = int(baseline)
 
@@ -570,10 +572,23 @@ def _apply_consumer_state_outcome_in_tx(
     """Apply outcome cooldown, suspected_quota probe tracking, and computed next_run_at in write_tx."""
     c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
     state = c.execute(
-        "SELECT next_run_at, quota_exhausted_at, quota_resume_at, rate_limit_until, external_schedule_seq "
+        "SELECT next_run_at, last_run_finished_at, quota_exhausted_at, quota_resume_at, rate_limit_until, external_schedule_seq "
         "FROM consumer_state WHERE id = 1"
     ).fetchone()
-    baseline = state["next_run_at"] if state is not None else None
+    raw_next = state["next_run_at"] if state is not None else None
+    raw_last_fin = state["last_run_finished_at"] if state is not None else None
+    baseline: int | None = int(raw_next) if raw_next is not None else None
+    if baseline is None or baseline <= int(now_ms):
+        if raw_last_fin is not None:
+            cooldown_ms = (
+                _parse_duration_seconds(
+                    os.environ.get("QUOTA_COOLDOWN"), DEFAULT_QUOTA_COOLDOWN_SECONDS
+                )
+                * 1000
+            )
+            fin_base = int(raw_last_fin) + cooldown_ms
+            if fin_base > int(now_ms):
+                baseline = fin_base
     cur_q_ex = state["quota_exhausted_at"] if state is not None else None
     cur_q_res = state["quota_resume_at"] if state is not None else None
     cur_rate = state["rate_limit_until"] if state is not None else None
@@ -1955,6 +1970,7 @@ def finalize_consumer_run_exit(
     baseline_ext_seq: int,
     finish_ms: int,
     queue_status: str = "completed",
+    capped: bool = False,
 ) -> int:
     """Merge exit next_run_at cleanly inside BEGIN IMMEDIATE while honoring run-start external_schedule_seq."""
     cooldown_s = _parse_duration_seconds(
@@ -1974,59 +1990,58 @@ def finalize_consumer_run_exit(
 
         q_active = int(q_res) if q_res is not None and int(q_res) > int(finish_ms) else None
         r_active = int(r_lim) if r_lim is not None and int(r_lim) > int(finish_ms) else None
-        active_gate = max(v for v in (q_active, r_active) if v is not None) if (q_active or r_active) else None
+        probe = _read_suspected_quota_probe(c)
+        is_suspected_probe = (
+            q_active is not None
+            and probe is not None
+            and probe.get("probe_at") is not None
+            and q_active == int(probe["probe_at"])
+        )
+        confirmed_quota_active = q_active if (q_active is not None and not is_suspected_probe) else None
 
-        retry_row = c.execute(
-            """SELECT MIN(aj.next_retry_at) AS min_retry
-               FROM analysis_jobs aj
-               JOIN papers p ON p.arxiv_id = aj.arxiv_id
-               WHERE aj.status IN ('RETRY_WAIT', 'DEFERRED_QUOTA')
-                 AND aj.analysis_profile = ?
-                 AND aj.version = p.latest_version
-                 AND aj.next_retry_at IS NOT NULL
-                 AND aj.next_retry_at > ?""",
-            (current_profile, int(finish_ms)),
-        ).fetchone()
-        future_retry = int(retry_row["min_retry"]) if retry_row is not None and retry_row["min_retry"] is not None else None
-
-        due_row = None
-        if queue_status == "completed" and active_gate is None:
-            due_row = c.execute(
-                """SELECT 1
-                   FROM analysis_jobs aj
-                   JOIN papers p ON p.arxiv_id = aj.arxiv_id
-                   WHERE aj.analysis_profile = ?
-                     AND aj.version = p.latest_version
-                     AND (
-                         aj.status = 'PENDING'
-                         OR (
-                             aj.status IN ('RETRY_WAIT', 'DEFERRED_QUOTA')
-                             AND (aj.next_retry_at IS NULL OR aj.next_retry_at <= ?)
-                         )
-                     )
-                   LIMIT 1""",
-                (current_profile, int(finish_ms)),
-            ).fetchone()
+        retry_sql = """SELECT MIN(aj.next_retry_at) AS min_retry
+                       FROM analysis_jobs aj
+                       JOIN papers p ON p.arxiv_id = aj.arxiv_id
+                       WHERE aj.status IN ('RETRY_WAIT', 'DEFERRED_QUOTA')
+                         AND aj.analysis_profile = ?
+                         AND aj.version = p.latest_version
+                         AND aj.next_retry_at IS NOT NULL"""
+        retry_params: list[object] = [current_profile]
+        if capped:
+            retry_sql += " AND aj.next_retry_at > ?"
+            retry_params.append(int(finish_ms))
+        retry_row = c.execute(retry_sql, tuple(retry_params)).fetchone()
+        earliest_retry: int | None = None
+        if retry_row is not None and retry_row["min_retry"] is not None:
+            earliest_retry = max(int(finish_ms), int(retry_row["min_retry"]))
 
         short_candidates: list[int] = []
-        if due_row is not None:
-            short_candidates.append(int(finish_ms))
-        if future_retry is not None:
-            short_candidates.append(future_retry)
+        if earliest_retry is not None:
+            short_candidates.append(earliest_retry)
         if queue_status == "codex_busy":
             short_candidates.append(int(finish_ms) + DEFAULT_SHORT_ACCOUNT_BACKOFF_SECONDS * 1000)
 
-        if cur_ext_seq != int(baseline_ext_seq) and cur_next is not None:
+        if queue_status.startswith("account_error_") and cur_next is not None:
+            eff_next = int(cur_next)
+        elif cur_ext_seq != int(baseline_ext_seq) and cur_next is not None:
             ext_next = int(cur_next)
-            if active_gate is not None:
-                eff_next = max(ext_next, active_gate) if q_active is not None else ext_next
+            if confirmed_quota_active is not None:
+                eff_next = max(ext_next, confirmed_quota_active)
+            elif is_suspected_probe and q_active is not None:
+                eff_next = min(ext_next, q_active)
+            elif r_active is not None:
+                eff_next = ext_next
             elif short_candidates:
                 eff_next = min(ext_next, *short_candidates)
             else:
                 eff_next = ext_next
         else:
-            if active_gate is not None:
-                eff_next = max(baseline_next, active_gate)
+            if confirmed_quota_active is not None:
+                eff_next = max(baseline_next, confirmed_quota_active)
+            elif is_suspected_probe and q_active is not None:
+                eff_next = min(baseline_next, q_active)
+            elif r_active is not None:
+                eff_next = r_active
             elif short_candidates:
                 eff_next = min(baseline_next, *short_candidates)
             else:
