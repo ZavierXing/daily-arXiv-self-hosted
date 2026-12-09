@@ -25,11 +25,14 @@ from storage.locks import (
     BoundedIOTimeoutError,
     LockAcquisitionError,
     LockOrderError,
+    acquire_handoff_lock_fd,
     file_lock,
     is_lock_held,
     list_confined_files,
     read_confined_file_bytes,
+    release_handoff_lock_fd,
     unlink_confined_file,
+    wait_handoff_lock_released,
     write_confined_file,
 )
 
@@ -530,8 +533,30 @@ def _intake_event_digest(
         "call_seq": int(call_seq) if call_seq is not None and int(call_seq) > 0 else None,
         "request_id": str(request_id) if request_id else None,
         "attempt_ids": sorted(int(a) for a in attempt_ids),
-        "jobs": sorted([int(j["job_id"]), str(j["worker_id"]), int(j["lease_token"]), str(j.get("run_id") or "")] for j in jobs_spec),
-        "sibs": sorted([int(s["job_id"]), str(s["worker_id"]), int(s["lease_token"]), str(s.get("run_id") or "")] for s in sibs_spec),
+        "jobs": sorted(
+            [
+                int(j["job_id"]),
+                str(j["worker_id"]),
+                int(j["lease_token"]),
+                str(j.get("run_id") or ""),
+                str(j.get("arxiv_id") or ""),
+                int(j.get("version") or 0),
+                str(j.get("analysis_profile") or ""),
+            ]
+            for j in jobs_spec
+        ),
+        "sibs": sorted(
+            [
+                int(s["job_id"]),
+                str(s["worker_id"]),
+                int(s["lease_token"]),
+                str(s.get("run_id") or ""),
+                str(s.get("arxiv_id") or ""),
+                int(s.get("version") or 0),
+                str(s.get("analysis_profile") or ""),
+            ]
+            for s in sibs_spec
+        ),
         "error_class": str(err_cls),
         "retry_at": int(retry_at),
         "outcome_at": int(outcome_at),
@@ -561,6 +586,9 @@ def _write_batch_roster_in_tx(
             str(j.worker_id or ""),
             int(j.lease_token),
             str(getattr(j, "run_id", "") or ""),
+            str(getattr(j, "arxiv_id", "") or ""),
+            int(getattr(j, "version", 0) or 0),
+            str(getattr(j, "analysis_profile", "") or ""),
         ]
         for j in jobs
     ]
@@ -570,6 +598,9 @@ def _write_batch_roster_in_tx(
             str(s.worker_id or ""),
             int(s.lease_token),
             str(getattr(s, "run_id", "") or ""),
+            str(getattr(s, "arxiv_id", "") or ""),
+            int(getattr(s, "version", 0) or 0),
+            str(getattr(s, "analysis_profile", "") or ""),
         ]
         for s in siblings
     ]
@@ -660,14 +691,12 @@ def await_inflight_account_handoffs(
     deadline_mono: float | None = None,
     mono_fn: Callable[[], float] = time.monotonic,
 ) -> None:
-    """Await completion of any previously timed-out account durability handoffs for store_dir."""
+    """Await completion of any in-process or cross-process account durability handoffs for store_dir."""
     if store_dir is None:
         return
     canon = str(Path(store_dir).resolve())
     with _INFLIGHT_HANDOFFS_LOCK:
         pending = list(_INFLIGHT_ACCOUNT_HANDOFFS.get(canon, []))
-    if not pending:
-        return
     for handle, _jids in pending:
         if handle.done():
             continue
@@ -677,13 +706,20 @@ def await_inflight_account_handoffs(
             raise
         except Exception:
             pass
-    with _INFLIGHT_HANDOFFS_LOCK:
-        cur = _INFLIGHT_ACCOUNT_HANDOFFS.get(canon, [])
-        rem = [(h, j) for h, j in cur if not h.done()]
-        if rem:
-            _INFLIGHT_ACCOUNT_HANDOFFS[canon] = rem
-        else:
-            _INFLIGHT_ACCOUNT_HANDOFFS.pop(canon, None)
+    if pending:
+        with _INFLIGHT_HANDOFFS_LOCK:
+            cur = _INFLIGHT_ACCOUNT_HANDOFFS.get(canon, [])
+            rem = [(h, j) for h, j in cur if not h.done()]
+            if rem:
+                _INFLIGHT_ACCOUNT_HANDOFFS[canon] = rem
+            else:
+                _INFLIGHT_ACCOUNT_HANDOFFS.pop(canon, None)
+    wait_handoff_lock_released(
+        "account-handoff",
+        store_dir=store_dir,
+        deadline_mono=deadline_mono,
+        mono_fn=mono_fn,
+    )
 
 
 def _read_account_watermarks(c: sqlite3.Connection) -> dict[str, Any]:
@@ -2127,6 +2163,18 @@ def _serialize_job_ref(job: Any) -> dict[str, Any]:
     }
 
 
+def _is_valid_intake_text(val: Any, *, require_nonempty: bool = False) -> bool:
+    if not isinstance(val, str) or "\x00" in val:
+        return False
+    if require_nonempty and not val.strip():
+        return False
+    try:
+        val.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _validate_job_ref(obj: Any, *, require_full_sibling: bool = False) -> dict[str, Any] | None:
     if not isinstance(obj, dict):
         return None
@@ -2135,7 +2183,7 @@ def _validate_job_ref(obj: Any, *, require_full_sibling: bool = False) -> dict[s
     ltok = obj.get("lease_token")
     if isinstance(jid, bool) or not isinstance(jid, int) or jid <= 0 or jid > 2**63 - 1:
         return None
-    if not isinstance(wid, str) or not wid or "\x00" in wid:
+    if not _is_valid_intake_text(wid, require_nonempty=True):
         return None
     if isinstance(ltok, bool) or not isinstance(ltok, int) or ltok < 0 or ltok > 2**63 - 1:
         return None
@@ -2143,15 +2191,20 @@ def _validate_job_ref(obj: Any, *, require_full_sibling: bool = False) -> dict[s
     ver = obj.get("version")
     prof = obj.get("analysis_profile")
     rid = obj.get("run_id")
-    if aid is not None and (not isinstance(aid, str) or "\x00" in aid):
+    if aid is not None and not _is_valid_intake_text(aid):
         return None
     if ver is not None and (isinstance(ver, bool) or not isinstance(ver, int) or ver < 0 or ver > 2**63 - 1):
         return None
-    if prof is not None and (not isinstance(prof, str) or "\x00" in prof):
+    if prof is not None and not _is_valid_intake_text(prof):
         return None
-    if rid is not None and (not isinstance(rid, str) or "\x00" in rid):
+    if rid is not None and not _is_valid_intake_text(rid):
         return None
-    if require_full_sibling and (not aid or ver is None or not prof):
+    if require_full_sibling and (
+        not _is_valid_intake_text(aid, require_nonempty=True)
+        or ver is None
+        or int(ver) <= 0
+        or not _is_valid_intake_text(prof, require_nonempty=True)
+    ):
         return None
     return {
         "job_id": int(jid),
@@ -2252,6 +2305,13 @@ def _consume_open_consumer_attempts_and_rollback_jobs_in_tx(
             retry_at=int(eff_retry_at),
         )
         if rb_cnt > 0:
+            aj_db = c.execute(
+                """SELECT arxiv_id, version, analysis_profile, run_id
+                   FROM analysis_jobs WHERE job_id = ?""",
+                (int(sib["job_id"]),),
+            ).fetchone()
+            if aj_db is None:
+                continue
             c.execute(
                 """INSERT INTO llm_attempts (
                        batch_id, source, job_id, arxiv_id, version, analysis_profile,
@@ -2261,10 +2321,10 @@ def _consume_open_consumer_attempts_and_rollback_jobs_in_tx(
                 (
                     sib_batch_id,
                     int(sib["job_id"]),
-                    str(sib["arxiv_id"]),
-                    int(sib["version"]),
-                    str(sib["analysis_profile"]),
-                    sib["run_id"],
+                    str(aj_db["arxiv_id"]),
+                    int(aj_db["version"]),
+                    str(aj_db["analysis_profile"]),
+                    aj_db["run_id"],
                     str(sib["worker_id"]),
                     int(sib["lease_token"]),
                     int(outcome_at),
@@ -2351,17 +2411,31 @@ def persist_pending_account_intake(
         if register_inflight:
             _register_inflight_account_handoff(store_dir, handle, frozenset(protected_jids))
 
-    write_confined_file(
-        store_dir,
-        _ACCOUNT_INTAKE_DIR,
-        rel_name,
-        raw_bytes,
-        dir_mode=0o700,
-        file_mode=0o600,
+    handoff_fd = acquire_handoff_lock_fd(
+        "account-handoff",
+        store_dir=store_dir,
         deadline_mono=deadline_mono,
         mono_fn=mono_fn,
-        on_timeout=_on_timeout if register_inflight else None,
     )
+    transferred = False
+    try:
+        transferred = True
+        write_confined_file(
+            store_dir,
+            _ACCOUNT_INTAKE_DIR,
+            rel_name,
+            raw_bytes,
+            dir_mode=0o700,
+            file_mode=0o600,
+            deadline_mono=deadline_mono,
+            mono_fn=mono_fn,
+            on_timeout=_on_timeout if register_inflight else None,
+            handoff_lock_fd=handoff_fd,
+        )
+    except BaseException:
+        if not transferred:
+            release_handoff_lock_fd(handoff_fd)
+        raise
     return rel_name
 
 
@@ -2449,7 +2523,7 @@ def _validate_and_parse_account_intake_record(
     kind = rec.get("kind")
     if kind == "connectivity":
         batch_id = rec.get("batch_id")
-        if batch_id is not None and (not isinstance(batch_id, str) or "\x00" in batch_id):
+        if batch_id is not None and not _is_valid_intake_text(batch_id):
             return None
         call_seq = rec.get("call_seq")
         if call_seq is not None and (
@@ -2488,9 +2562,8 @@ def _validate_and_parse_account_intake_record(
     raw_sibs = rec.get("uncalled_siblings") if rec.get("uncalled_siblings") is not None else []
     if (
         eff_source not in ("api_review", "consumer")
-        or not isinstance(batch_id, str)
+        or not _is_valid_intake_text(batch_id, require_nonempty=True)
         or not _root_batch_id(batch_id.strip())
-        or "\x00" in batch_id
         or err_cls not in ACCOUNT_RECOVERY_OUTCOMES
         or not isinstance(att_ids, list)
         or not all(isinstance(a, int) and not isinstance(a, bool) and 1 <= a <= 2**63 - 1 for a in att_ids)
@@ -2505,7 +2578,8 @@ def _validate_and_parse_account_intake_record(
         or outcome_at > 2**63 - 1
         or (call_seq is not None and (isinstance(call_seq, bool) or not isinstance(call_seq, int) or call_seq <= 0 or call_seq > 2**63 - 1))
         or (conn_proved is not None and not isinstance(conn_proved, bool))
-        or (last_err_raw is not None and (not isinstance(last_err_raw, str) or "\x00" in last_err_raw))
+        or (last_err_raw is not None and not _is_valid_intake_text(last_err_raw))
+        or (req_id is not None and not _is_valid_intake_text(req_id))
         or not isinstance(raw_jobs, list)
         or not isinstance(raw_sibs, list)
     ):
@@ -2515,7 +2589,7 @@ def _validate_and_parse_account_intake_record(
     jobs_spec: list[dict[str, Any]] = []
     sibs_spec: list[dict[str, Any]] = []
     if eff_source == "api_review":
-        if not isinstance(req_id, str) or not req_id.strip() or "\x00" in req_id or not att_ids or raw_jobs or raw_sibs:
+        if not _is_valid_intake_text(req_id, require_nonempty=True) or not att_ids or raw_jobs or raw_sibs:
             return None
         req_id = req_id.strip()
     else:
@@ -2571,12 +2645,19 @@ def _validate_and_parse_account_intake_record(
                 logger.warning("Refusing intake %r: request_id mismatch against batch roster", fname)
                 return None
         else:
+            def _roster_meta(entry: Any) -> tuple[str, str, int, str]:
+                r_run = str(entry[3] or "") if len(entry) > 3 else ""
+                r_aid = str(entry[4] or "") if len(entry) > 4 else ""
+                r_ver = int(entry[5] or 0) if len(entry) > 5 else 0
+                r_prof = str(entry[6] or "") if len(entry) > 6 else ""
+                return (r_run, r_aid, r_ver, r_prof)
+
             r_job_map = {
-                (int(k[0]), str(k[1]), int(k[2])): str(k[3] or "")
+                (int(k[0]), str(k[1]), int(k[2])): _roster_meta(k)
                 for k in roster.get("job_keys", [])
             }
             r_sib_map = {
-                (int(k[0]), str(k[1]), int(k[2])): str(k[3] or "")
+                (int(k[0]), str(k[1]), int(k[2])): _roster_meta(k)
                 for k in roster.get("sibling_keys", [])
             }
             got_j_keys = [(int(j["job_id"]), str(j["worker_id"]), int(j["lease_token"])) for j in jobs_spec]
@@ -2585,17 +2666,31 @@ def _validate_and_parse_account_intake_record(
                 logger.warning("Refusing intake %r: extra or mismatched jobs against batch roster", fname)
                 return None
             for j in jobs_spec:
-                exp_run = r_job_map[(int(j["job_id"]), str(j["worker_id"]), int(j["lease_token"]))]
+                exp_run, exp_aid, exp_ver, exp_prof = r_job_map[(int(j["job_id"]), str(j["worker_id"]), int(j["lease_token"]))]
                 if j.get("run_id") is not None and str(j["run_id"] or "") != exp_run:
                     logger.warning("Refusing intake %r: job run_id mismatch against batch roster", fname)
+                    return None
+                if (
+                    (exp_aid and j["arxiv_id"] and str(j["arxiv_id"]) != exp_aid)
+                    or (exp_ver > 0 and int(j["version"] or 0) > 0 and int(j["version"]) != exp_ver)
+                    or (exp_prof and j["analysis_profile"] and str(j["analysis_profile"]) != exp_prof)
+                ):
+                    logger.warning("Refusing intake %r: job identity mismatch against batch roster", fname)
                     return None
             if len(got_s_keys) != len(set(got_s_keys)) or not (set(got_s_keys) <= set(r_sib_map.keys())):
                 logger.warning("Refusing intake %r: extra or mismatched uncalled_siblings against batch roster", fname)
                 return None
             for s in sibs_spec:
-                exp_run = r_sib_map[(int(s["job_id"]), str(s["worker_id"]), int(s["lease_token"]))]
+                exp_run, exp_aid, exp_ver, exp_prof = r_sib_map[(int(s["job_id"]), str(s["worker_id"]), int(s["lease_token"]))]
                 if s.get("run_id") is not None and str(s["run_id"] or "") != exp_run:
                     logger.warning("Refusing intake %r: sibling run_id mismatch against batch roster", fname)
+                    return None
+                if (
+                    (exp_aid and str(s["arxiv_id"]) != exp_aid)
+                    or (exp_ver > 0 and int(s["version"]) != exp_ver)
+                    or (exp_prof and str(s["analysis_profile"]) != exp_prof)
+                ):
+                    logger.warning("Refusing intake %r: sibling identity mismatch against batch roster", fname)
                     return None
     else:
         wm = _read_account_watermarks(c)
@@ -2625,6 +2720,46 @@ def _validate_and_parse_account_intake_record(
             if eff_source == "consumer":
                 got_j_keys = {(int(j["job_id"]), str(j["worker_id"]), int(j["lease_token"])) for j in jobs_spec}
                 if len(jobs_spec) != len(got_j_keys) or got_j_keys != found_job_keys:
+                    return None
+
+    # Validate consumer sibling and job metadata against committed analysis_jobs state.
+    if eff_source == "consumer" and not already_applied:
+        for s in sibs_spec:
+            aj_row = c.execute(
+                """SELECT arxiv_id, version, analysis_profile, status, worker_id, lease_token, run_id
+                   FROM analysis_jobs WHERE job_id = ?""",
+                (int(s["job_id"]),),
+            ).fetchone()
+            if aj_row is not None:
+                if (
+                    str(aj_row["arxiv_id"] or "") != str(s["arxiv_id"])
+                    or int(aj_row["version"]) != int(s["version"])
+                    or str(aj_row["analysis_profile"] or "") != str(s["analysis_profile"])
+                ):
+                    logger.warning("Refusing intake %r: sibling metadata mismatch against analysis_jobs", fname)
+                    return None
+                if (
+                    aj_row["status"] == "PROCESSING"
+                    and aj_row["worker_id"] == s["worker_id"]
+                    and int(aj_row["lease_token"] or 0) == int(s["lease_token"])
+                    and s.get("run_id") is not None
+                    and str(aj_row["run_id"] or "") != str(s["run_id"] or "")
+                ):
+                    logger.warning("Refusing intake %r: sibling run_id mismatch against live analysis_jobs", fname)
+                    return None
+        for j in jobs_spec:
+            if j["arxiv_id"] or int(j["version"] or 0) > 0 or j["analysis_profile"]:
+                aj_row = c.execute(
+                    """SELECT arxiv_id, version, analysis_profile
+                       FROM analysis_jobs WHERE job_id = ?""",
+                    (int(j["job_id"]),),
+                ).fetchone()
+                if aj_row is not None and (
+                    (j["arxiv_id"] and str(aj_row["arxiv_id"] or "") != str(j["arxiv_id"]))
+                    or (int(j["version"] or 0) > 0 and int(aj_row["version"]) != int(j["version"]))
+                    or (j["analysis_profile"] and str(aj_row["analysis_profile"] or "") != str(j["analysis_profile"]))
+                ):
+                    logger.warning("Refusing intake %r: job metadata mismatch against analysis_jobs", fname)
                     return None
 
     # Ownership fence against any still-present llm_attempts rows before applying or mutating anything.
@@ -2718,7 +2853,11 @@ def _replay_confined_account_intake_in_tx(
             logger.warning("Skipping malformed non-dict account intake record %r", fname)
             continue
 
-        validated = _validate_and_parse_account_intake_record(c, fname=fname, rec=rec)
+        try:
+            validated = _validate_and_parse_account_intake_record(c, fname=fname, rec=rec)
+        except (UnicodeError, ValueError, TypeError) as exc:
+            logger.warning("Skipping invalid account intake record %r: %s", fname, exc)
+            continue
         if validated is None:
             logger.warning("Skipping malformed or mismatched account intake record %r", fname)
             continue
@@ -3093,7 +3232,10 @@ def _collect_unresolved_account_job_ids_in_tx(
                 continue
             if not isinstance(rec, dict) or rec.get("kind") != "account_error":
                 continue
-            validated = _validate_and_parse_account_intake_record(c, fname=fname, rec=rec)
+            try:
+                validated = _validate_and_parse_account_intake_record(c, fname=fname, rec=rec)
+            except (UnicodeError, ValueError, TypeError):
+                continue
             if validated is None:
                 continue
             _ev_k, evt = validated
@@ -3329,6 +3471,7 @@ def finalize_consumer_run_exit(
     queue_status: str = "completed",
     capped: bool = False,
     fallback_next_run_at: int | None = None,
+    fallback_outcome_at: int | None = None,
 ) -> int:
     """Merge exit next_run_at cleanly inside BEGIN IMMEDIATE while honoring run-start external_schedule_seq."""
     cooldown_s = _parse_duration_seconds(
@@ -3338,13 +3481,18 @@ def finalize_consumer_run_exit(
     with write_tx(c):
         c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
         st = c.execute(
-            "SELECT next_run_at, quota_resume_at, rate_limit_until, external_schedule_seq "
+            "SELECT next_run_at, quota_resume_at, rate_limit_until, external_schedule_seq, updated_at "
             "FROM consumer_state WHERE id = 1"
         ).fetchone()
         cur_next = st["next_run_at"] if st is not None else None
         q_res = st["quota_resume_at"] if st is not None else None
         r_lim = st["rate_limit_until"] if st is not None else None
         cur_ext_seq = int(st["external_schedule_seq"] or 0) if st is not None else 0
+        cur_updated_at = (
+            int(st["updated_at"])
+            if st is not None and st["updated_at"] is not None
+            else None
+        )
 
         q_active = int(q_res) if q_res is not None and int(q_res) > int(finish_ms) else None
         r_active = int(r_lim) if r_lim is not None and int(r_lim) > int(finish_ms) else None
@@ -3382,8 +3530,23 @@ def finalize_consumer_run_exit(
 
         if queue_status.startswith("account_error_"):
             err_outcome = queue_status[len("account_error_"):]
-            if cur_ext_seq != int(baseline_ext_seq) and cur_next is not None:
+            ext_changed = cur_ext_seq != int(baseline_ext_seq) and cur_next is not None
+            ext_is_older_than_fallback = (
+                ext_changed
+                and fallback_outcome_at is not None
+                and cur_updated_at is not None
+                and cur_updated_at < int(fallback_outcome_at)
+            )
+            if ext_changed and not ext_is_older_than_fallback:
                 eff_next = max(int(cur_next), int(confirmed_quota_active or 0))
+            elif ext_is_older_than_fallback and fallback_next_run_at is not None:
+                cand = compute_schedule_after_outcome(
+                    outcome=err_outcome,
+                    baseline=cur_next,
+                    retry_at=int(fallback_next_run_at),
+                    now_ms=int(finish_ms),
+                )
+                eff_next = max(cand, int(confirmed_quota_active or 0))
             elif confirmed_quota_active is not None:
                 eff_next = confirmed_quota_active
             elif is_suspected_probe and q_active is not None:

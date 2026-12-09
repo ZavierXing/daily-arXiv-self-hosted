@@ -509,7 +509,7 @@ def _complete_review_attempt_in_tx(
         else None
     )
     inflight_row = c.execute(
-        """SELECT request_id FROM review_inflight
+        """SELECT request_id, expires_at FROM review_inflight
            WHERE user = ? AND arxiv_id = ? AND mode = ? AND lang = ?""",
         (user, base_id, mode, lang),
     ).fetchone()
@@ -520,6 +520,36 @@ def _complete_review_attempt_in_tx(
 
     if attempt_id is not None:
         if att_row is None:
+            known_attempt_row = c.execute(
+                """SELECT attempt_id FROM llm_attempts
+                   WHERE source = 'api_review'
+                     AND arxiv_id = ?
+                     AND run_id = ?
+                     AND worker_id = ?
+                   LIMIT 1""",
+                (base_id, request_id, request_id),
+            ).fetchone()
+            live_reservation_for_req = (
+                paper_row is not None
+                and inflight_row is not None
+                and inflight_row["request_id"] == request_id
+                and int(inflight_row["expires_at"]) >= eff_ts
+            )
+            if not live_reservation_for_req and paper_row is not None:
+                req_inflight = c.execute(
+                    "SELECT expires_at FROM review_inflight WHERE request_id = ?",
+                    (request_id,),
+                ).fetchone()
+                if req_inflight is not None and int(req_inflight["expires_at"]) >= eff_ts:
+                    live_reservation_for_req = True
+            if paper_row is not None and (known_attempt_row is not None or live_reservation_for_req):
+                logger.warning(
+                    "Refusing review attempt cleanup for nonexistent attempt_id=%s because request_id=%s owns a known attempt or live reservation (paper=%s)",
+                    attempt_id,
+                    request_id,
+                    base_id,
+                )
+                return "attempt_mismatch"
             logger.warning(
                 "Late review completion discarded because attempt_id=%s was already removed (paper=%s, request_id=%s)",
                 attempt_id,

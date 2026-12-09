@@ -39,6 +39,7 @@ from consumer.queue import (
     AttemptJournalAbortError,
     ClaimedJob,
     abort_unlaunched_attempts_and_release_jobs,
+    await_inflight_account_handoffs,
     claim_jobs,
     close_batch_split_attempts,
     complete_job,
@@ -444,6 +445,7 @@ def _execute_subcall_in_session(
     runtime_deadline_mono: float | None = None,
     runtime_mono_fn: Callable[[], float] = time.monotonic,
     account_fallback_out: list[int] | None = None,
+    account_fallback_at_out: list[int] | None = None,
 ) -> tuple[Sequence[JobSuccessOutput | JobFailureOutput] | None, dict[int, int], LeaseHeartbeat | None, Exception | None, bool]:
     """Execute one sub-batch call inside an active codex-account.lock session."""
     hb = LeaseHeartbeat(
@@ -687,6 +689,7 @@ def _execute_subcall_in_session(
                 return None, attempt_map, hb, None, False
             if exc.account_level:
                 uncalled = [j for q_sub, _ in sub_queue for j in q_sub]
+                err_now_ms = int(now_ms_fn())
                 eff_cls, cooldown_until = _rollback_batch_on_account_error(
                     c,
                     jobs=sub_jobs,
@@ -694,7 +697,7 @@ def _execute_subcall_in_session(
                     attempt_map=attempt_map,
                     batch_id=batch_id,
                     exc=exc,
-                    now_ms=int(now_ms_fn()),
+                    now_ms=err_now_ms,
                     store_dir=resolved_store_dir,
                     call_seq=session.last_call_seq,
                 )
@@ -702,6 +705,8 @@ def _execute_subcall_in_session(
                 report.status = f"account_error_{eff_cls}"
                 if account_fallback_out is not None:
                     account_fallback_out.append(int(cooldown_until))
+                if account_fallback_at_out is not None:
+                    account_fallback_at_out.append(err_now_ms)
                 if eff_cls in (
                     "quota_exhausted",
                     "suspected_quota",
@@ -942,6 +947,7 @@ def run_consumer_once(
                 report.run_id = startup.run_id
                 remaining = cfg.max_papers_per_trigger
                 account_fallback_holder: list[int] = []
+                account_fallback_at_holder: list[int] = []
                 run_start_mono = float(now_mono_fn())
                 runtime_deadline_mono = (
                     run_start_mono + float(cfg.max_runtime_seconds)
@@ -1063,6 +1069,7 @@ def run_consumer_once(
                                     runtime_deadline_mono=runtime_deadline_mono,
                                     runtime_mono_fn=now_mono_fn,
                                     account_fallback_out=account_fallback_holder,
+                                    account_fallback_at_out=account_fallback_at_holder,
                                 )
                     except QuotaPausedError as exc:
                         report.status = "paused_quota"
@@ -1190,6 +1197,7 @@ def run_consumer_once(
                                     runtime_deadline_mono=runtime_deadline_mono,
                                     runtime_mono_fn=now_mono_fn,
                                     account_fallback_out=account_fallback_holder,
+                                    account_fallback_at_out=account_fallback_at_holder,
                                 )
                         except QuotaPausedError as exc:
                             report.status = "paused_quota"
@@ -1250,12 +1258,14 @@ def run_consumer_once(
                 if report.status.startswith("account_error_") and not is_lock_held("codex-account"):
                     try:
                         with file_lock("codex-account", store_dir=resolved_store_dir, timeout=1.0):
+                            rec_dl = time.monotonic() + 1.0
+                            await_inflight_account_handoffs(resolved_store_dir, deadline_mono=rec_dl)
                             recover_pending_account_outcomes(
                                 c,
                                 now_ms=finish_ms,
                                 expired_only=False,
                                 store_dir=resolved_store_dir,
-                                deadline_mono=time.monotonic() + 1.0,
+                                deadline_mono=rec_dl,
                                 busy_cap_ms=1000,
                             )
                     except Exception as rec_exc:
@@ -1278,6 +1288,11 @@ def run_consumer_once(
                         account_fallback_holder[-1]
                         if account_fallback_holder
                         else report.cooldown_resume_at
+                    ),
+                    fallback_outcome_at=(
+                        account_fallback_at_holder[-1]
+                        if account_fallback_at_holder
+                        else None
                     ),
                 )
             except BaseException:

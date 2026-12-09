@@ -77,12 +77,15 @@ def run_io_bounded(
     mono_fn: Callable[[], float] = time.monotonic,
     op_name: str = "confined_io",
     on_timeout: Callable[[BoundedIOHandle], None] | None = None,
+    on_not_started: Callable[[], None] | None = None,
 ) -> _T:
     """Execute fn on a daemon worker under deadline_mono, raising BoundedIOTimeoutError on timeout."""
     if deadline_mono is None:
         return fn()
     rem = float(deadline_mono) - float(mono_fn())
     if rem <= 0:
+        if on_not_started is not None:
+            on_not_started()
         raise BoundedIOTimeoutError(f"{op_name} deadline already expired")
     handle = BoundedIOHandle()
 
@@ -318,64 +321,74 @@ def write_confined_file(
     deadline_mono: float | None = None,
     mono_fn: Callable[[], float] = time.monotonic,
     on_timeout: Callable[[BoundedIOHandle], None] | None = None,
+    handoff_lock_fd: int | None = None,
 ) -> Path:
     """Atomically write filename inside a verified non-symlink store subdirectory using dir_fd."""
-    safe_name = _validate_single_segment(filename, label="filename")
-    sub_parts = _validate_relative_subpath(subdir_rel) if subdir_rel is not None else ()
+    try:
+        safe_name = _validate_single_segment(filename, label="filename")
+        sub_parts = _validate_relative_subpath(subdir_rel) if subdir_rel is not None else ()
+    except BaseException:
+        if handoff_lock_fd is not None:
+            release_handoff_lock_fd(handoff_lock_fd)
+        raise
 
     def _do_write() -> Path:
-        with open_confined_private_subdir(
-            store_dir, subdir_name, create=True, dir_mode=dir_mode
-        ) as (base_dir, root_fd):
-            sub_fds: list[int] = []
-            target_dir = base_dir
-            dir_fd = root_fd
-            try:
-                if sub_parts:
-                    sub_fds, target_dir = _open_or_create_confined_subpath_fds(
-                        root_fd, base_dir, sub_parts, dir_mode=dir_mode
-                    )
-                    dir_fd = sub_fds[-1]
+        try:
+            with open_confined_private_subdir(
+                store_dir, subdir_name, create=True, dir_mode=dir_mode
+            ) as (base_dir, root_fd):
+                sub_fds: list[int] = []
+                target_dir = base_dir
+                dir_fd = root_fd
                 try:
-                    st_leaf = os.lstat(safe_name, dir_fd=dir_fd)
-                    if stat.S_ISLNK(st_leaf.st_mode):
-                        raise ValueError(f"Refusing overwrite of symlink leaf {target_dir / safe_name}")
-                except FileNotFoundError:
-                    pass
-                tmp_name = f".{safe_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-                fd = os.open(
-                    tmp_name,
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                    file_mode,
-                    dir_fd=dir_fd,
-                )
-                replaced = False
-                try:
+                    if sub_parts:
+                        sub_fds, target_dir = _open_or_create_confined_subpath_fds(
+                            root_fd, base_dir, sub_parts, dir_mode=dir_mode
+                        )
+                        dir_fd = sub_fds[-1]
                     try:
-                        os.fchmod(fd, file_mode)
-                        view = memoryview(data)
-                        written = 0
-                        while written < len(view):
-                            written += os.write(fd, view[written:])
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
-                    os.replace(tmp_name, safe_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                    replaced = True
-                    os.fsync(dir_fd)
-                finally:
-                    if not replaced:
+                        st_leaf = os.lstat(safe_name, dir_fd=dir_fd)
+                        if stat.S_ISLNK(st_leaf.st_mode):
+                            raise ValueError(f"Refusing overwrite of symlink leaf {target_dir / safe_name}")
+                    except FileNotFoundError:
+                        pass
+                    tmp_name = f".{safe_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+                    fd = os.open(
+                        tmp_name,
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                        file_mode,
+                        dir_fd=dir_fd,
+                    )
+                    replaced = False
+                    try:
                         try:
-                            os.unlink(tmp_name, dir_fd=dir_fd)
+                            os.fchmod(fd, file_mode)
+                            view = memoryview(data)
+                            written = 0
+                            while written < len(view):
+                                written += os.write(fd, view[written:])
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
+                        os.replace(tmp_name, safe_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        replaced = True
+                        os.fsync(dir_fd)
+                    finally:
+                        if not replaced:
+                            try:
+                                os.unlink(tmp_name, dir_fd=dir_fd)
+                            except OSError:
+                                pass
+                    return target_dir / safe_name
+                finally:
+                    for sfd in sub_fds:
+                        try:
+                            os.close(sfd)
                         except OSError:
                             pass
-                return target_dir / safe_name
-            finally:
-                for sfd in sub_fds:
-                    try:
-                        os.close(sfd)
-                    except OSError:
-                        pass
+        finally:
+            if handoff_lock_fd is not None:
+                release_handoff_lock_fd(handoff_lock_fd)
 
     return run_io_bounded(
         _do_write,
@@ -383,6 +396,11 @@ def write_confined_file(
         mono_fn=mono_fn,
         op_name="write_confined_file",
         on_timeout=on_timeout,
+        on_not_started=(
+            (lambda: release_handoff_lock_fd(handoff_lock_fd))
+            if handoff_lock_fd is not None
+            else None
+        ),
     )
 
 
@@ -748,3 +766,80 @@ def file_lock(
                 os.close(fd)
         else:
             os.close(fd)
+
+
+def acquire_handoff_lock_fd(
+    lock_name_or_path: str | os.PathLike[str],
+    *,
+    store_dir: str | os.PathLike[str] | None = None,
+    deadline_mono: float | None = None,
+    mono_fn: Callable[[], float] = time.monotonic,
+    poll_interval: float = 0.02,
+) -> int:
+    """Acquire an exclusive flock fd for cross-process bounded handoffs without altering thread-local stacks."""
+    p = Path(lock_name_or_path)
+    if len(p.parts) == 1 and not p.is_absolute():
+        p = get_lock_path(str(p), store_dir=store_dir)
+    else:
+        p = p.resolve()
+
+    ensure_private_dir_tree(p.parent, dir_mode=0o700, chmod_final_existing=False)
+    fd = _open_private_lock_file(p)
+    acquired = False
+    try:
+        if deadline_mono is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            acquired = True
+        else:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError as exc:
+                    rem = float(deadline_mono) - float(mono_fn())
+                    if rem <= 0:
+                        raise BoundedIOTimeoutError(
+                            f"{_canonical_lock_name(p)} handoff lock exceeded deadline"
+                        ) from exc
+                    time.sleep(min(poll_interval, max(0.005, rem)))
+        return fd
+    finally:
+        if not acquired:
+            os.close(fd)
+
+
+def release_handoff_lock_fd(fd: int | None) -> None:
+    """Release and close an exclusive handoff flock fd acquired by acquire_handoff_lock_fd."""
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def wait_handoff_lock_released(
+    lock_name_or_path: str | os.PathLike[str],
+    *,
+    store_dir: str | os.PathLike[str] | None = None,
+    deadline_mono: float | None = None,
+    mono_fn: Callable[[], float] = time.monotonic,
+    poll_interval: float = 0.02,
+) -> None:
+    """Wait until any cross-process handoff flock holder finishes under deadline_mono."""
+    p = Path(lock_name_or_path)
+    if len(p.parts) == 1 and not p.is_absolute():
+        p = get_lock_path(str(p), store_dir=store_dir)
+    else:
+        p = p.resolve()
+    if not p.exists():
+        return
+    fd = acquire_handoff_lock_fd(
+        p,
+        store_dir=store_dir,
+        deadline_mono=deadline_mono,
+        mono_fn=mono_fn,
+        poll_interval=poll_interval,
+    )
+    release_handoff_lock_fd(fd)

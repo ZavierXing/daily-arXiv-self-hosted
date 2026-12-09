@@ -2129,3 +2129,497 @@ sys.exit(1)
         assert none_next == now_ms + 60_000
     finally:
         c.close()
+
+
+def test_b40_surrogate_intake_isolated_across_http_scheduler_and_expired_only(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B40: Lone UTF-16 surrogate in intake batch_id is skipped per-file without crashing HTTP, scheduler reconcile, or expired_only=True recovery."""
+    import json
+    import threading
+    import consumer.queue as qmod
+    import consumer.scheduler as smod
+    from consumer.queue import (
+        ClaimedJob,
+        persist_pending_account_intake,
+        record_consumer_attempts,
+        recover_pending_account_outcomes,
+    )
+    from deploy.api import server as api_server
+    from deploy.api import store as api_store
+    from storage.locks import file_lock, write_confined_file
+    from tests.test_store_api import _http_req, _write_fake_review_cli
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    monkeypatch.setattr(api_store, "DB_PATH", str(db_path))
+
+    now_ms = int(time.time() * 1000)
+    _seed_pending_papers(db_path, store_dir, "default", ["2612.64701", "2612.64702", "2612.64703"], now_ms)
+
+    # 1. Malformed surrogate intake file sorting ahead of all valid files
+    bad_raw = (
+        '{"kind":"account_error","source":"consumer","batch_id":"bad\\ud800batch",'
+        '"error_class":"rate_limited","attempt_ids":[999],"retry_at":9999999999999,"outcome_at":1000}'
+    ).encode("utf-8")
+    write_confined_file(
+        store_dir,
+        qmod._ACCOUNT_INTAKE_DIR,
+        "0000000000000000-00000001-bad_surrogate-0001.json",
+        bad_raw,
+    )
+
+    def _seed_valid_429(arxiv_id: str, batch_id: str, req_now: int, *, expired_lease: bool) -> None:
+        c = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            lease_until = (req_now - 10_000) if expired_lease else (req_now + 60_000)
+            with write_tx(c):
+                c.execute("UPDATE consumer_state SET rate_limit_until=NULL, next_run_at=NULL WHERE id=1")
+                c.execute(
+                    """UPDATE analysis_jobs
+                       SET status='PROCESSING', attempt_count=1, max_attempts=3,
+                           worker_id='w_surr', lease_token=1, lease_until=?, run_id=?
+                       WHERE arxiv_id=?""",
+                    (lease_until, batch_id, arxiv_id),
+                )
+                jr = c.execute("SELECT * FROM analysis_jobs WHERE arxiv_id=?", (arxiv_id,)).fetchone()
+            cj = ClaimedJob(
+                job_id=int(jr["job_id"]),
+                arxiv_id=arxiv_id,
+                version=1,
+                analysis_profile="default",
+                attempt_count=1,
+                max_attempts=3,
+                lease_token=1,
+                lease_until=lease_until,
+                worker_id="w_surr",
+                run_id=batch_id,
+                created_at=req_now,
+            )
+            aid = record_consumer_attempts(c, jobs=[cj], batch_id=batch_id, now_ms=req_now)[cj.job_id]
+            cseq = qmod.read_batch_call_seq_readonly(c, batch_id=batch_id)
+            with file_lock("codex-account", store_dir=store_dir, timeout=5.0):
+                persist_pending_account_intake(
+                    store_dir,
+                    kind="account_error",
+                    source="consumer",
+                    batch_id=batch_id,
+                    call_seq=cseq,
+                    outcome_at=req_now,
+                    attempt_ids=[aid],
+                    error_class="rate_limited",
+                    last_error="429 valid",
+                    retry_at=req_now + 900_000,
+                    connectivity_proved=True,
+                    jobs=[cj],
+                    register_inflight=False,
+                )
+        finally:
+            c.close()
+
+    # Path A: expired_only=True skips surrogate file and applies valid 429 cooldown
+    _seed_valid_429("2612.64701", "b_valid_exp", now_ms, expired_lease=True)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        applied = recover_pending_account_outcomes(c, now_ms=now_ms + 1_000, expired_only=True, store_dir=store_dir)
+        assert applied == 1
+        st = c.execute("SELECT rate_limit_until FROM consumer_state WHERE id=1").fetchone()
+        assert int(st["rate_limit_until"]) == now_ms + 900_000
+    finally:
+        c.close()
+
+    # Path B: scheduler reconcile skips surrogate file and applies valid 429 cooldown + timer
+    _seed_valid_429("2612.64702", "b_valid_sched", now_ms + 5_000, expired_lease=False)
+    timers: list[int] = []
+
+    def _sim_cmd(args: list[str], **_kw) -> subprocess.CompletedProcess:
+        for a in args:
+            if a.startswith("--on-active="):
+                timers.append(int(a[len("--on-active="):-2]) // 1000)
+        if len(args) >= 2 and args[1] == "show":
+            return subprocess.CompletedProcess(args, 0, "ActiveState=inactive\nLoadState=not-found\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    res = smod.reconcile_consumer_schedule(
+        db_path=db_path,
+        store_dir=store_dir,
+        now_ms_fn=lambda: now_ms + 6_000,
+        run_cmd=_sim_cmd,
+    )
+    assert res.ok and timers and 870 <= timers[-1] <= 930
+
+    # Path C: loopback HTTP POST /api/review skips surrogate file without HTTP 500, applies valid 429, returns 429 with 0 spawns
+    _seed_valid_429("2612.64703", "b_valid_http", now_ms + 10_000, expired_lease=False)
+    spawn_log = tmp_path / "b40_surr_spawns.txt"
+    fake_cli, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "b40_surr_cli",
+        f"""
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setattr(api_server, "schedule_consumer_from_state", lambda **kw: None)
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        code, body = _http_req(port, "POST", "/api/review", {"id": "2612.64701", "mode": "quick", "lang": "en"})
+        assert code == 429 and body["error"] == "rate_limited"
+        assert not spawn_log.exists()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+def test_b40_tampered_split_sibling_metadata_rejected_without_corrupting_attempts(
+    isolated_env: dict[str, Path],
+) -> None:
+    """B40: Split sibling intake keeping valid (job_id, worker_id, lease_token) while altering arxiv_id/version/analysis_profile is rejected without corrupting llm_attempts."""
+    import json
+    import consumer.queue as qmod
+    from consumer.queue import (
+        ClaimedJob,
+        persist_pending_account_intake,
+        record_consumer_attempts,
+        recover_pending_account_outcomes,
+    )
+    from storage.locks import file_lock, list_confined_files, unlink_confined_file, write_confined_file
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    now_ms = int(time.time() * 1000)
+    _seed_pending_papers(db_path, store_dir, "default", ["2612.64801", "2612.64802"], now_ms)
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                """UPDATE analysis_jobs
+                   SET status='PROCESSING', attempt_count=1, max_attempts=3,
+                       worker_id='w_sib', lease_token=1, lease_until=?, run_id='run_sib'
+                   WHERE arxiv_id IN ('2612.64801', '2612.64802')""",
+                (now_ms + 60_000,),
+            )
+            rows = c.execute(
+                "SELECT * FROM analysis_jobs WHERE run_id='run_sib' ORDER BY arxiv_id"
+            ).fetchall()
+        jobs = [
+            ClaimedJob(
+                job_id=int(r["job_id"]),
+                arxiv_id=str(r["arxiv_id"]),
+                version=int(r["version"]),
+                analysis_profile=str(r["analysis_profile"]),
+                attempt_count=int(r["attempt_count"]),
+                max_attempts=int(r["max_attempts"]),
+                lease_token=int(r["lease_token"]),
+                lease_until=int(r["lease_until"]),
+                worker_id=str(r["worker_id"]),
+                run_id=str(r["run_id"]),
+                created_at=int(r["created_at"]),
+            )
+            for r in rows
+        ]
+        j1, j2 = jobs[0], jobs[1]
+        att1 = record_consumer_attempts(c, jobs=[j1], fenced_jobs=jobs, batch_id="b_sib_b40", now_ms=now_ms)[j1.job_id]
+        seq = qmod.read_batch_call_seq_readonly(c, batch_id="b_sib_b40")
+
+        # Tamper arxiv_id, version, and analysis_profile while keeping valid (job_id, worker_id, lease_token, run_id)
+        for idx, patch in enumerate([
+            {"arxiv_id": "2612.99999"},
+            {"version": 99},
+            {"analysis_profile": "tampered_profile"},
+        ]):
+            tampered_sib = {
+                "job_id": j2.job_id,
+                "arxiv_id": j2.arxiv_id,
+                "version": j2.version,
+                "analysis_profile": j2.analysis_profile,
+                "worker_id": j2.worker_id,
+                "lease_token": j2.lease_token,
+                "run_id": j2.run_id,
+                **patch,
+            }
+            payload = {
+                "kind": "account_error",
+                "source": "consumer",
+                "batch_id": "b_sib_b40",
+                "call_seq": seq,
+                "outcome_at": now_ms + idx,
+                "attempt_ids": [att1],
+                "error_class": "rate_limited",
+                "last_error": "429",
+                "retry_at": now_ms + 900_000,
+                "connectivity_proved": True,
+                "request_id": None,
+                "jobs": [qmod._serialize_job_ref(j1)],
+                "uncalled_siblings": [tampered_sib],
+            }
+            fname = f"{now_ms + idx:016d}-{seq:08d}-tamper-{idx}.json"
+            write_confined_file(
+                store_dir,
+                qmod._ACCOUNT_INTAKE_DIR,
+                fname,
+                json.dumps(payload).encode("utf-8"),
+            )
+            with file_lock("codex-account", store_dir=store_dir, timeout=5.0):
+                assert recover_pending_account_outcomes(c, now_ms=now_ms + 1_000, expired_only=False, store_dir=store_dir) == 0
+            assert c.execute("SELECT COUNT(*) FROM llm_attempts WHERE source='consumer_sibling_release'").fetchone()[0] == 0
+            assert c.execute("SELECT status FROM analysis_jobs WHERE job_id=?", (j2.job_id,)).fetchone()["status"] == "PROCESSING"
+            unlink_confined_file(store_dir, qmod._ACCOUNT_INTAKE_DIR, fname)
+
+        # Genuine sibling intake replays cleanly and records authoritative sibling identity
+        with file_lock("codex-account", store_dir=store_dir, timeout=5.0):
+            persist_pending_account_intake(
+                store_dir,
+                kind="account_error",
+                source="consumer",
+                batch_id="b_sib_b40",
+                call_seq=seq,
+                outcome_at=now_ms + 100,
+                attempt_ids=[att1],
+                error_class="rate_limited",
+                last_error="429",
+                retry_at=now_ms + 900_000,
+                connectivity_proved=True,
+                jobs=[j1],
+                uncalled_siblings=[j2],
+                register_inflight=False,
+            )
+            assert recover_pending_account_outcomes(c, now_ms=now_ms + 2_000, expired_only=False, store_dir=store_dir) == 1
+        sib_row = c.execute(
+            "SELECT arxiv_id, version, analysis_profile, run_id FROM llm_attempts WHERE source='consumer_sibling_release'"
+        ).fetchone()
+        assert sib_row is not None
+        assert (sib_row["arxiv_id"], int(sib_row["version"]), sib_row["analysis_profile"], sib_row["run_id"]) == (
+            j2.arxiv_id, j2.version, j2.analysis_profile, j2.run_id
+        )
+    finally:
+        c.close()
+
+
+def test_b42_deferred_recovery_earlier_external_vs_newer_external_schedule_merge(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B42: Deferred Consumer 429 (+900s) overrides an earlier mid-run Review service_unavailable (+60s) under held codex-account.lock, while preserving genuinely newer external updates."""
+    import sqlite3
+    import threading
+    import consumer.consumer as cmod
+    import consumer.scheduler as smod
+    from consumer.queue import (
+        finalize_consumer_run_exit,
+        init_consumer_run,
+        record_and_finalize_account_error,
+        record_review_attempt,
+    )
+    from storage.locks import file_lock
+    from tests.test_llm_and_backfill import _setup_codex_home, _write_fake_codex
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    codex_home = _setup_codex_home(tmp_path / "b42_merge_home")
+    fake_cli = _write_fake_codex(
+        tmp_path / "b42_merge_codex",
+        """
+import json, sys
+print(json.dumps({"type": "turn.failed", "error": {"status": 429, "retry_after": "900", "message": "Rate limit"}}))
+sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    t0 = 1_765_570_000_000
+    t1_ext = t0 + 1_000
+    t2_cons = t0 + 5_000
+    clock = {"now": t0}
+
+    _seed_pending_papers(db_path, store_dir, cfg.analysis_profile, ["2612.64901"], t0)
+    c_seed = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c_seed):
+            c_seed.execute(
+                """INSERT INTO papers (
+                       arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                       first_seen_at, latest_version_first_seen_at, latest_version,
+                       categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                   ) VALUES ('2612.64902', '2026-12-08', ?, ?, ?, ?, 1, '["cs.AI"]', 'cs.AI', 'a', 'b', ?, ?)""",
+                (t0, t0, t0, t0, t0, t0),
+            )
+            c_seed.execute(
+                """INSERT INTO paper_versions (
+                       arxiv_id, version, title, summary, authors_json, content_hash, content_source,
+                       arxiv_published_at, arxiv_updated_at, first_seen_at
+                   ) VALUES ('2612.64902', 1, 'Ext', 'Ext', '["A"]', 'hext', 'arxiv_api', ?, ?, ?)""",
+                (t0, t0, t0),
+            )
+    finally:
+        c_seed.close()
+
+    timers: list[int] = []
+
+    def _sim_cmd(args: list[str], **_kw) -> subprocess.CompletedProcess:
+        for a in args:
+            if a.startswith("--on-active="):
+                timers.append(int(a[len("--on-active="):-2]) // 1000)
+        if len(args) >= 2 and args[1] == "show":
+            return subprocess.CompletedProcess(args, 0, "ActiveState=inactive\nLoadState=not-found\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    orig_sched = smod.reconcile_consumer_schedule
+    monkeypatch.setattr(smod, "reconcile_consumer_schedule", lambda **kw: orig_sched(**{**kw, "run_cmd": _sim_cmd}))
+
+    # Seed earlier mid-run Review service_unavailable (+60s) at t1_ext BEFORE Consumer's 429 at t2_cons,
+    # then hold codex-account.lock across Consumer exit & first reconcile!
+    ext_seeded = {"done": False}
+    lock_holder_started = threading.Event()
+    lock_holder_release = threading.Event()
+    orig_db_conn = cmod.db_conn
+
+    def _deny_attempt_outcome(*a, **kw):
+        raw_c = orig_db_conn(*a, **kw)
+        raw_c.set_authorizer(
+            lambda action, arg1, arg2, *_r: (
+                sqlite3.SQLITE_DENY
+                if (action == sqlite3.SQLITE_UPDATE and arg1 == "llm_attempts" and arg2 == "outcome")
+                else sqlite3.SQLITE_OK
+            )
+        )
+        return raw_c
+
+    monkeypatch.setattr(cmod, "db_conn", _deny_attempt_outcome)
+
+    orig_claim_jobs = cmod.claim_jobs
+
+    def _seed_earlier_ext_before_session(*a, **kw):
+        res_claim = orig_claim_jobs(*a, **kw)
+        if not ext_seeded["done"]:
+            ext_seeded["done"] = True
+            # External Review hit service_unavailable (+60s) at t1_ext < t2_cons after Consumer captured baseline_ext_seq
+            c_ext = orig_db_conn(db_path=db_path, store_dir=store_dir)
+            try:
+                att_rev = record_review_attempt(
+                    c_ext,
+                    batch_id="b_mid_rev_svc",
+                    arxiv_id="2612.64902",
+                    version=1,
+                    request_id="req_mid_svc",
+                    now_ms=t1_ext,
+                )
+                record_and_finalize_account_error(
+                    c_ext,
+                    error_class="service_unavailable",
+                    last_error="mid-run 503",
+                    attempt_ids=[att_rev],
+                    jobs=(),
+                    batch_id="b_mid_rev_svc",
+                    now_ms=t1_ext,
+                    schedule_source="api_review",
+                    request_id="req_mid_svc",
+                    store_dir=store_dir,
+                )
+            finally:
+                c_ext.close()
+            clock["now"] = t2_cons
+        return res_claim
+
+    monkeypatch.setattr(cmod, "claim_jobs", _seed_earlier_ext_before_session)
+    orig_cmod_file_lock = cmod.file_lock
+
+    def _hold_lock_on_exit_recovery(name, *a, **kw):
+        if "codex-account" in str(name) and not lock_holder_started.is_set():
+            def _hold_acc():
+                with orig_cmod_file_lock("codex-account", store_dir=store_dir, timeout=5.0):
+                    lock_holder_started.set()
+                    lock_holder_release.wait(timeout=10.0)
+
+            threading.Thread(target=_hold_acc, daemon=True).start()
+            assert lock_holder_started.wait(timeout=5.0)
+        return orig_cmod_file_lock(name, *a, **kw)
+
+    monkeypatch.setattr(cmod, "file_lock", _hold_lock_on_exit_recovery)
+    try:
+        rep = run_consumer_once(
+            db_path=db_path,
+            store_dir=store_dir,
+            config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 1}),
+            runner=None,
+            account_lock_timeout=5.0,
+            now_ms_fn=lambda: clock["now"],
+        )
+        assert rep.status == "account_error_rate_limited"
+        # Deferred exit + reconcile MUST schedule +900s (not +60s from earlier Review 503)!
+        assert timers and 870 <= timers[-1] <= 930
+        c_chk = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            st_def = c_chk.execute("SELECT next_run_at, rate_limit_until FROM consumer_state WHERE id=1").fetchone()
+            assert int(st_def["next_run_at"]) == t2_cons + 900_000
+            assert st_def["rate_limit_until"] is None  # recovery was genuinely deferred!
+        finally:
+            c_chk.close()
+    finally:
+        lock_holder_release.set()
+
+    # After lock release, reconcile replays idempotently and sets rate_limit_until + timer ~900s
+    time.sleep(0.05)
+    timers.clear()
+    res2 = orig_sched(
+        db_path=db_path,
+        store_dir=store_dir,
+        now_ms_fn=lambda: t2_cons + 1_000,
+        run_cmd=_sim_cmd,
+    )
+    assert res2.ok and timers and 870 <= timers[-1] <= 930
+    c_chk2 = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        st_rep = c_chk2.execute("SELECT next_run_at, rate_limit_until FROM consumer_state WHERE id=1").fetchone()
+        assert int(st_rep["rate_limit_until"]) == t2_cons + 900_000
+        assert int(st_rep["next_run_at"]) == t2_cons + 900_000
+
+        # Negative test: a genuinely newer external update (updated_at >= fallback_outcome_at) IS preserved!
+        with write_tx(c_chk2):
+            c_chk2.execute(
+                "UPDATE consumer_state SET rate_limit_until=NULL, quota_resume_at=NULL, next_run_at=?, updated_at=? WHERE id=1",
+                (t0, t0),
+            )
+        ext_seq_neg: list[int] = []
+        init_consumer_run(c_chk2, run_id="b42_neg", now_ms=t0, baseline_ext_seq_out=ext_seq_neg)
+        t3_newer = t2_cons + 500
+        newer_ext_next = t3_newer + 120_000
+        with write_tx(c_chk2):
+            c_chk2.execute(
+                "UPDATE consumer_state SET external_schedule_seq = external_schedule_seq + 1, next_run_at = ?, updated_at = ? WHERE id = 1",
+                (newer_ext_next, t3_newer),
+            )
+        merged_neg = finalize_consumer_run_exit(
+            c_chk2,
+            current_profile=cfg.analysis_profile,
+            baseline_ext_seq=ext_seq_neg[0],
+            finish_ms=t2_cons + 1_000,
+            queue_status="account_error_rate_limited",
+            fallback_next_run_at=t2_cons + 900_000,
+            fallback_outcome_at=t2_cons,
+        )
+        assert merged_neg == newer_ext_next
+    finally:
+        c_chk2.close()

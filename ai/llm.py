@@ -29,9 +29,11 @@ from storage.config import (
 )
 from storage.db import apply_busy_timeout, remaining_budget_ms, write_tx
 from storage.locks import (
+    BoundedIOTimeoutError,
     LockAcquisitionError,
     file_lock,
     resolve_confined_store_subpath,
+    run_io_bounded,
     write_confined_file,
 )
 from storage.schema import dumps_json_strict
@@ -844,10 +846,12 @@ def run_codex_exec(
     runtime_deadline_exceeded_fn: Callable[[], bool] | None = None,
     pre_spawn_deadline_mono: float | None = None,
     model_hard_deadline_mono: float | None = None,
+    post_call_deadline_fn: Callable[[], float | None] | None = None,
     reap_deadline_fn: Callable[[float], float | None] | None = None,
     on_spawn: Callable[[], None] | None = None,
     pre_spawn_commit_fn: Callable[[], None] | None = None,
     pre_spawn_verify_fn: Callable[[], None] | None = None,
+    owner_expired_fn: Callable[[], bool] | None = None,
     mono_fn: Callable[[], float] = time.monotonic,
 ) -> str:
     """Invoke pinned Codex CLI exactly once in its own session with zero internal retries."""
@@ -872,6 +876,17 @@ def run_codex_exec(
     os.close(fd)
     proc: subprocess.Popen[Any] | None = None
     pgid: int | None = None
+
+    def _resolve_post_call_deadline() -> float | None:
+        cands: list[float] = []
+        if model_hard_deadline_mono is not None:
+            cands.append(float(model_hard_deadline_mono))
+        if post_call_deadline_fn is not None:
+            dl_val = post_call_deadline_fn()
+            if dl_val is not None:
+                cands.append(float(dl_val))
+        return min(cands) if cands else None
+
     try:
         args = [
             cfg.cli_path,
@@ -935,6 +950,11 @@ def run_codex_exec(
                         error_class="codex_busy",
                     )
                 eff_comm = min(float(eff_timeout), rem_model)
+            if phase == "pre_spawn" and owner_expired_fn is not None and owner_expired_fn():
+                raise PreSpawnAbortError(
+                    "Owner lease or reservation expired at Codex spawn boundary",
+                    error_class="pre_launch_fence",
+                )
             return eff_comm
 
         _check_spawn_gates("pre_commit")
@@ -1019,8 +1039,21 @@ def run_codex_exec(
                 item_count=item_count,
             )
 
+        read_dl = _resolve_post_call_deadline()
         try:
-            output_text = Path(out_path).read_text(encoding="utf-8").strip()
+            output_text = run_io_bounded(
+                lambda: Path(out_path).read_text(encoding="utf-8").strip(),
+                deadline_mono=read_dl,
+                mono_fn=mono_fn,
+                op_name="read_codex_output",
+            )
+        except BoundedIOTimeoutError as exc:
+            raise CodexError(
+                f"Reading Codex output file timed out: {exc}",
+                error_class="timeout",
+                account_level=False,
+                pre_send=False,
+            ) from exc
         except OSError as exc:
             raise CodexError(
                 f"Failed to read Codex output file {out_path}: {exc}",
@@ -1055,10 +1088,33 @@ def run_codex_exec(
                         pipe.close()
                     except Exception:
                         pass
-        try:
-            os.unlink(out_path)
-        except OSError:
-            pass
+        def _unlink_out() -> None:
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+
+        cleanup_dl = _resolve_post_call_deadline()
+        if cleanup_dl is not None:
+            rem_cleanup = float(cleanup_dl) - float(mono_fn())
+            if rem_cleanup <= 0.05:
+                threading.Thread(
+                    target=_unlink_out,
+                    name="codex-out-unlink",
+                    daemon=True,
+                ).start()
+            else:
+                try:
+                    run_io_bounded(
+                        _unlink_out,
+                        deadline_mono=cleanup_dl,
+                        mono_fn=mono_fn,
+                        op_name="unlink_codex_output",
+                    )
+                except BoundedIOTimeoutError:
+                    pass
+        else:
+            _unlink_out()
 
 
 _LLM_RESPONSES_DIR = "llm_responses"
@@ -1435,6 +1491,7 @@ class CodexAccountSession:
                     rows, batch_total, binding_row, call_seq_ro = _read_validation_state(
                         ro_conn, cap_ms=ro_cap_ms
                     )
+                    check_now_ms = int(self._now_ms_fn())
                     if expected_source == "consumer":
                         for r in rows:
                             if r["job_id"] is not None:
@@ -1444,18 +1501,22 @@ class CodexAccountSession:
                                     "SELECT status, worker_id, lease_token, lease_until, run_id FROM analysis_jobs WHERE job_id = ?",
                                     (jid,),
                                 ).fetchone()
+                                check_now_ms = int(self._now_ms_fn())
                     else:
                         _clamp_conn(ro_conn, ro_cap_ms)
                         inflight_row = ro_conn.execute(
                             "SELECT request_id, arxiv_id, expires_at FROM review_inflight WHERE request_id = ?",
                             (str(expected_request_id),),
                         ).fetchone()
+                        check_now_ms = int(self._now_ms_fn())
                 finally:
                     ro_conn.close()
+                check_now_ms = int(self._now_ms_fn())
             else:
                 rows, batch_total, binding_row, call_seq_ro = _read_validation_state(
                     self._conn, cap_ms=self._busy_timeout_ms
                 )
+                check_now_ms = int(self._now_ms_fn())
                 if expected_source == "consumer":
                     for r in rows:
                         if r["job_id"] is not None:
@@ -1465,12 +1526,14 @@ class CodexAccountSession:
                                 "SELECT status, worker_id, lease_token, lease_until, run_id FROM analysis_jobs WHERE job_id = ?",
                                 (jid,),
                             ).fetchone()
+                            check_now_ms = int(self._now_ms_fn())
                 else:
                     _clamp_conn(self._conn, self._busy_timeout_ms)
                     inflight_row = self._conn.execute(
                         "SELECT request_id, arxiv_id, expires_at FROM review_inflight WHERE request_id = ?",
                         (str(expected_request_id),),
                     ).fetchone()
+                    check_now_ms = int(self._now_ms_fn())
         except PreSpawnAbortError:
             raise
         except LockAcquisitionError as exc:
@@ -1663,21 +1726,36 @@ class CodexAccountSession:
             except RuntimeError as exc:
                 raise PreSpawnAbortError(str(exc), error_class="pre_launch_fence") from exc
 
-        def _verify_owner_post_commit() -> None:
-            """Revalidate committed attempts and owner expiry on a fresh wall sample after COMMIT."""
-            spawn_now_ms = int(self._now_ms_fn())
+        def _record_owner_deadline(dl_ms: int) -> None:
+            if committed_owner_deadline_ms[0] is None or int(dl_ms) < int(committed_owner_deadline_ms[0]):
+                committed_owner_deadline_ms[0] = int(dl_ms)
+
+        def _assert_owner_not_expired(msg: str) -> int:
+            now_sample = int(self._now_ms_fn())
             if (
                 committed_owner_deadline_ms[0] is not None
-                and spawn_now_ms > int(committed_owner_deadline_ms[0])
+                and now_sample > int(committed_owner_deadline_ms[0])
             ):
-                raise PreSpawnAbortError(
-                    "Owner lease or reservation expired after launch-marker commit before Codex spawn",
-                    error_class="pre_launch_fence",
-                )
+                raise PreSpawnAbortError(msg, error_class="pre_launch_fence")
+            return now_sample
+
+        def _owner_expired() -> bool:
+            if committed_owner_deadline_ms[0] is None:
+                return False
+            return int(self._now_ms_fn()) > int(committed_owner_deadline_ms[0])
+
+        def _verify_owner_post_commit() -> None:
+            """Revalidate committed attempts and owner expiry on fresh wall samples after COMMIT."""
+            _assert_owner_not_expired(
+                "Owner lease or reservation expired after launch-marker commit before Codex spawn"
+            )
 
             def _check_conn(qconn: sqlite3.Connection, cap_ms: int) -> None:
                 _clamp_conn(qconn, cap_ms)
                 post_rows = qconn.execute(query_sql, tuple(att_list)).fetchall()
+                _assert_owner_not_expired(
+                    "Owner lease or reservation expired during post-commit attempt verification"
+                )
                 if (
                     len(post_rows) != len(att_list)
                     or any(
@@ -1697,6 +1775,9 @@ class CodexAccountSession:
                 post_bind_row = qconn.execute(
                     "SELECT value FROM schema_meta WHERE key = 'codex_account_session_binding'"
                 ).fetchone()
+                _assert_owner_not_expired(
+                    "Owner lease or reservation expired during post-commit binding verification"
+                )
                 try:
                     post_bind = json.loads(str(post_bind_row["value"])) if post_bind_row is not None else None
                 except Exception:
@@ -1730,8 +1811,16 @@ class CodexAccountSession:
                             or j_row["lease_token"] != r["lease_token"]
                             or j_row["run_id"] != r["run_id"]
                             or j_row["lease_until"] is None
-                            or int(j_row["lease_until"]) < spawn_now_ms
                         ):
+                            raise PreSpawnAbortError(
+                                f"Consumer lease expired or lost after launch-marker commit for job {r['job_id']}",
+                                error_class="pre_launch_fence",
+                            )
+                        _record_owner_deadline(int(j_row["lease_until"]))
+                        spawn_now_ms = _assert_owner_not_expired(
+                            f"Consumer lease expired or lost after launch-marker commit for job {r['job_id']}"
+                        )
+                        if int(j_row["lease_until"]) < spawn_now_ms:
                             raise PreSpawnAbortError(
                                 f"Consumer lease expired or lost after launch-marker commit for job {r['job_id']}",
                                 error_class="pre_launch_fence",
@@ -1743,11 +1832,19 @@ class CodexAccountSession:
                         "SELECT request_id, arxiv_id, expires_at FROM review_inflight WHERE request_id = ?",
                         (exp_req,),
                     ).fetchone()
+                    if inf_row is None or inf_row["expires_at"] is None:
+                        raise PreSpawnAbortError(
+                            f"Review reservation expired or lost after launch-marker commit for request_id {exp_req!r}",
+                            error_class="pre_launch_fence",
+                        )
+                    _record_owner_deadline(int(inf_row["expires_at"]))
+                    spawn_now_ms = _assert_owner_not_expired(
+                        f"Review reservation expired or lost after launch-marker commit for request_id {exp_req!r}"
+                    )
                     for r in post_rows:
                         if (
                             str(r["run_id"] or "") != exp_req
                             or str(r["worker_id"] or "") != exp_req
-                            or inf_row is None
                             or inf_row["request_id"] != exp_req
                             or inf_row["arxiv_id"] != r["arxiv_id"]
                             or int(inf_row["expires_at"]) < spawn_now_ms
@@ -1779,6 +1876,9 @@ class CodexAccountSession:
                         ro_conn.close()
                 else:
                     _check_conn(self._conn, self._busy_timeout_ms)
+                _assert_owner_not_expired(
+                    "Owner lease or reservation expired after post-commit verification before Codex spawn"
+                )
             except PreSpawnAbortError:
                 raise
             except LockAcquisitionError as exc:
@@ -1809,10 +1909,12 @@ class CodexAccountSession:
             runtime_deadline_exceeded_fn=runtime_deadline_exceeded_fn,
             pre_spawn_deadline_mono=pre_spawn_deadline_mono,
             model_hard_deadline_mono=model_hard_deadline_mono,
+            post_call_deadline_fn=post_call_deadline_fn,
             reap_deadline_fn=reap_deadline_fn,
             on_spawn=on_spawn,
             pre_spawn_commit_fn=_commit_launch_marker,
             pre_spawn_verify_fn=_verify_owner_post_commit,
+            owner_expired_fn=_owner_expired,
             mono_fn=runtime_mono_fn,
         )
         if save_response:

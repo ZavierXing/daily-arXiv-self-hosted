@@ -693,7 +693,7 @@ class Handler(BaseHTTPRequestHandler):
                                 expected_request_id=request_id,
                                 pre_spawn_deadline_mono=stage2_deadline,
                                 model_hard_deadline_mono=model_hard_deadline,
-                                post_call_deadline_fn=_get_stage4_deadline,
+                                post_call_deadline_fn=lambda: _phase_a_db_deadline(_get_stage4_deadline()),
                                 reap_deadline_fn=_get_stage4_deadline,
                                 on_spawn=_on_review_spawn,
                                 save_response=False,
@@ -926,7 +926,7 @@ class Handler(BaseHTTPRequestHandler):
             inflight_handled = True
             if comp_status == "discarded_paper_deleted":
                 return self._json(410, {"error": "paper_deleted"})
-            if comp_status in ("discarded_stale_request", "attempt_deleted"):
+            if comp_status in ("discarded_stale_request", "attempt_deleted", "attempt_mismatch"):
                 return self._json(409, {"error": comp_status})
             if comp_status == "store_busy":
                 return self._json(503, {"error": "store_busy"})

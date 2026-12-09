@@ -156,6 +156,7 @@ def test_server_cli_and_http_startup_on_fresh_and_tagged_baseline_dbs(
 ) -> None:
     import http.client
     import os
+    import os
     import subprocess
     import sys
     import threading
@@ -3156,6 +3157,444 @@ sys.exit(1)
         monkeypatch.setattr(api_server, "persist_attempt_outcome", orig_persist)
         assert c_d == 429 and r_d["error"] == "rate_limited"
         assert timers and 870 <= timers[-1] <= 930
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+def test_b35_live_reservation_blocks_nonexistent_attempt_cleanup_and_duplicate_http_409(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B35: Deferred cleanup with nonexistent positive attempt_id for live request returns attempt_mismatch and keeps reservation/HTTP 409 intact."""
+    import threading
+    from http.server import ThreadingHTTPServer
+    from consumer.queue import record_review_attempt
+    from deploy.api import server as api_server
+    from storage.locks import list_confined_files
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.89101", versions=[(1, "Paper Live B35", "Abstract Live B35")])
+    _seed_sqlite_paper_versions("2612.89102", versions=[(1, "Paper Old B35", "Abstract Old B35")])
+
+    spawn_log = tmp_path / "b35_spawns.txt"
+    fake_cli, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "b35_fake_codex",
+        f"""
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    now_ms = int(time.time() * 1000)
+    c = store.conn()
+    try:
+        att_real = record_review_attempt(
+            c, batch_id="b_b35_live", arxiv_id="2612.89101", version=1, request_id="req_b35_live", now_ms=now_ms
+        )
+        att_deleted_old = record_review_attempt(
+            c, batch_id="b_b35_old", arxiv_id="2612.89102", version=1, request_id="req_b35_old", now_ms=now_ms - 10_000
+        )
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            """INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at)
+               VALUES ('default', '2612.89101', 'quick', 'en', 'req_b35_live', ?, ?)""",
+            (now_ms, now_ms + 300_000),
+        )
+        c.execute("DELETE FROM llm_attempts WHERE attempt_id=?", (att_deleted_old,))
+        c.execute("COMMIT")
+    finally:
+        c.close()
+
+    sample_rev = {
+        "venue": "NeurIPS",
+        "model": "gpt-6-luna:max",
+        "title": "Paper Live B35",
+        "elapsed": 1.0,
+        "sections": {"summary": "Good", "rating": 8, "recommend": "accept", "confidence": 4},
+    }
+    bogus_att_id = att_real + 99999
+
+    # Direct completion with nonexistent positive attempt_id for live request -> attempt_mismatch
+    res_direct = store.complete_review_attempt(
+        user="default",
+        pid="2612.89101",
+        mode="quick",
+        lang="en",
+        request_id="req_b35_live",
+        attempt_id=bogus_att_id,
+        result=sample_rev,
+        outcome="success",
+    )
+    assert res_direct == "attempt_mismatch"
+
+    # Persist deferred cleanup with nonexistent positive attempt_id on same key & request_id
+    fname = store.persist_pending_review_cleanup(
+        kind="complete",
+        user="default",
+        pid="2612.89101",
+        mode="quick",
+        lang="en",
+        request_id="req_b35_live",
+        attempt_id=bogus_att_id,
+        result=sample_rev,
+        outcome="success",
+        store_dir=str(isolated_env["store_dir"]),
+    )
+    assert fname in list_confined_files(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, suffix=".json")
+
+    monkeypatch.setattr(api_server, "schedule_consumer_from_state", lambda **kw: None)
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), api_server.Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        code, body = _http_req(
+            port,
+            "POST",
+            "/api/review",
+            {"id": "2612.89101", "mode": "quick", "lang": "en"},
+            user="default",
+        )
+        assert code == 409, f"Expected 409 on duplicate active review, got {code}: {body}"
+        assert not spawn_log.exists()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+    c = store.conn()
+    try:
+        inf_row = c.execute(
+            "SELECT request_id FROM review_inflight WHERE user='default' AND arxiv_id='2612.89101' AND mode='quick' AND lang='en'"
+        ).fetchone()
+        assert inf_row is not None and inf_row["request_id"] == "req_b35_live"
+        att_row = c.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE attempt_id=?", (att_real,)).fetchone()
+        assert att_row is not None and att_row["outcome"] is None and att_row["consumed_at"] is None
+    finally:
+        c.close()
+
+    # Genuine post-Retention deleted attempt (no live reservation / no real attempt for req_b35_old) still returns attempt_deleted
+    assert (
+        store.complete_review_attempt(
+            user="default",
+            pid="2612.89102",
+            mode="quick",
+            lang="en",
+            request_id="req_b35_old",
+            attempt_id=att_deleted_old,
+            result=sample_rev,
+            outcome="success",
+        )
+        == "attempt_deleted"
+    )
+
+
+def test_b36_cross_process_account_handoff_fence(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B36: Cross-process account-handoff.lock blocks fresh OS process POST /api/review & codex_session until Process 1's stalled fsync/replace completes."""
+    import os
+    import subprocess
+    import sys
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.89301", versions=[(1, "Paper B36 P1", "Abstract B36 P1")])
+    _seed_sqlite_paper_versions("2612.89302", versions=[(1, "Paper B36 P2", "Abstract B36 P2")])
+
+    spawn_log = tmp_path / "b36_spawns.txt"
+    fake_cli, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "b36_fake_codex",
+        f"""
+import json, sys
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+print(json.dumps({{"type": "turn.failed", "error": {{"status": 429, "retry_after": "900"}}}}))
+sys.exit(1)
+""",
+    )
+
+    fsync_entered = tmp_path / "fsync_entered.flag"
+    fsync_release = tmp_path / "fsync_release.flag"
+    p1_result_file = tmp_path / "p1_result.json"
+    p1_done_file = tmp_path / "p1_done.flag"
+
+    p1_script = tmp_path / "p1_worker.py"
+    p1_script.write_text(
+        f"""
+import http.client, json, sqlite3, threading, time
+from pathlib import Path
+import consumer.queue as qmod
+import deploy.api.server as api_server
+import deploy.api.store as store
+import storage.locks as lkmod
+
+store.DB_PATH = {str(isolated_env["db_path"])!r}
+api_server.STAGE4_BUDGET_SECONDS = 0.12
+api_server.STAGE4_LOCK_CAP_SECONDS = 0.12
+api_server.schedule_consumer_from_state = lambda **kw: None
+api_server.persist_attempt_outcome = lambda *_a, **_kw: (_ for _ in ()).throw(
+    sqlite3.OperationalError("database is locked")
+)
+
+orig_fsync = lkmod.os.fsync
+entered_flag = Path({str(fsync_entered)!r})
+release_flag = Path({str(fsync_release)!r})
+stalled_once = {{"done": False}}
+
+def _stalled_fsync(fd):
+    if not stalled_once["done"]:
+        stalled_once["done"] = True
+        entered_flag.write_text("1", encoding="utf-8")
+        deadline = time.monotonic() + 10.0
+        while not release_flag.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    return orig_fsync(fd)
+
+lkmod.os.fsync = _stalled_fsync
+srv = api_server.create_http_server("127.0.0.1", 0)
+port = srv.server_address[1]
+th = threading.Thread(target=srv.serve_forever, daemon=True)
+th.start()
+try:
+    conn_http = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    body = json.dumps({{"id": "2612.89301", "mode": "quick", "lang": "en"}}).encode("utf-8")
+    conn_http.request("POST", "/api/review", body=body, headers={{"Content-Type": "application/json", "X-Auth-User": "alice"}})
+    resp = conn_http.getresponse()
+    raw = resp.read().decode("utf-8")
+    Path({str(p1_result_file)!r}).write_text(json.dumps({{"status": resp.status, "body": json.loads(raw)}}), encoding="utf-8")
+    conn_http.close()
+    # Keep process alive until fsync_release is signaled so background handoff worker finishes fsync + os.replace + fsync(dir)
+    deadline = time.monotonic() + 10.0
+    while not release_flag.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    time.sleep(0.15)
+    Path({str(p1_done_file)!r}).write_text("done", encoding="utf-8")
+finally:
+    srv.shutdown()
+    srv.server_close()
+    th.join(timeout=2)
+""",
+        encoding="utf-8",
+    )
+
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    child_env = os.environ.copy()
+    child_env["PYTHONPATH"] = repo_root
+    child_env["ARXIV_STORE_DIR"] = str(isolated_env["store_dir"])
+    child_env["ARXIV_DB_PATH"] = str(isolated_env["db_path"])
+    child_env["LLM_PROVIDER"] = "codex"
+    child_env["CODEX_CLI_PATH"] = str(fake_cli)
+    child_env["CODEX_HOME"] = str(codex_home)
+    child_env["CODEX_MODEL"] = "gpt-6-luna"
+    child_env["CODEX_REASONING_EFFORT"] = "max"
+
+    p1 = subprocess.Popen([sys.executable, str(p1_script)], env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        dl = time.monotonic() + 10.0
+        while (not fsync_entered.exists() or not p1_result_file.exists()) and time.monotonic() < dl:
+            assert p1.poll() is None, f"Process 1 exited early: {p1.communicate()}"
+            time.sleep(0.02)
+        assert fsync_entered.exists() and p1_result_file.exists(), (
+            f"fsync_entered={fsync_entered.exists()} p1_result={p1_result_file.exists()} "
+            f"body={p1_result_file.read_text() if p1_result_file.exists() else None}"
+        )
+        p1_res = json.loads(p1_result_file.read_text(encoding="utf-8"))
+        assert p1_res["status"] == 503 and p1_res["body"]["error"] == "store_busy"
+        intake_dir = isolated_env["store_dir"] / "pending_account_intake"
+        assert not intake_dir.exists() or [p for p in intake_dir.iterdir() if p.suffix == ".json"] == []
+
+        # Process 2 (fresh OS process): HTTP POST /api/review with short lock budget -> blocked/fenced with 409 codex_busy & 0 extra spawns!
+        p2_blocked = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"""
+import http.client, json, threading, time
+import deploy.api.server as api_server
+import deploy.api.store as store
+from ai.llm import codex_session
+from storage.locks import LockAcquisitionError
+
+store.DB_PATH = {str(isolated_env["db_path"])!r}
+api_server.schedule_consumer_from_state = lambda **kw: None
+api_server.get_review_budgets = lambda: {{"llm_timeout": 2, "lock_wait_seconds": 0.12, "inflight_ttl_seconds": 10}}
+
+c = store.conn()
+try:
+    try:
+        with codex_session(c, store_dir={str(isolated_env["store_dir"])!r}, lock_timeout=0.5, deadline_mono=time.monotonic() + 0.12):
+            raise AssertionError("codex_session should be fenced by cross-process account-handoff.lock")
+    except LockAcquisitionError as exc:
+        assert "handoff" in str(exc).lower() or "budget" in str(exc).lower()
+finally:
+    c.close()
+
+srv = api_server.create_http_server("127.0.0.1", 0)
+port = srv.server_address[1]
+th = threading.Thread(target=srv.serve_forever, daemon=True)
+th.start()
+try:
+    conn_http = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    body = json.dumps({{"id": "2612.89302", "mode": "quick", "lang": "en"}}).encode("utf-8")
+    conn_http.request("POST", "/api/review", body=body, headers={{"Content-Type": "application/json", "X-Auth-User": "alice"}})
+    resp = conn_http.getresponse()
+    payload = json.loads(resp.read().decode("utf-8"))
+    assert resp.status == 409 and payload["error"] == "codex_busy", (resp.status, payload)
+    conn_http.close()
+finally:
+    srv.shutdown()
+    srv.server_close()
+    th.join(timeout=2)
+""",
+            ],
+            env=child_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert p2_blocked.returncode == 0, f"Process 2 blocked check failed:\nSTDOUT:{p2_blocked.stdout}\nSTDERR:{p2_blocked.stderr}"
+        assert spawn_log.read_text(encoding="utf-8").splitlines() == ["spawn"]
+
+        # Process 2 (fresh OS process): wait on codex_session() while fsync settles -> replays 429 intake & raises RateLimitedError with 0 extra spawns!
+        p2_wait_entered = tmp_path / "p2_wait_entered.flag"
+        p2_wait = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                f"""
+import time
+from pathlib import Path
+import deploy.api.store as store
+from ai.llm import RateLimitedError, codex_session
+
+store.DB_PATH = {str(isolated_env["db_path"])!r}
+c = store.conn()
+try:
+    Path({str(p2_wait_entered)!r}).write_text("1", encoding="utf-8")
+    try:
+        with codex_session(c, store_dir={str(isolated_env["store_dir"])!r}, lock_timeout=2.0, deadline_mono=time.monotonic() + 3.0):
+            raise AssertionError("Expected RateLimitedError after handoff settled")
+    except RateLimitedError as exc:
+        assert exc.resume_at > 0
+finally:
+    c.close()
+""",
+            ],
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            dl2 = time.monotonic() + 5.0
+            while not p2_wait_entered.exists() and time.monotonic() < dl2:
+                time.sleep(0.02)
+            assert p2_wait_entered.exists()
+            time.sleep(0.10)
+            assert p2_wait.poll() is None, "Process 2 must stay blocked until handoff settles!"
+            fsync_release.write_text("go", encoding="utf-8")
+            out2, err2 = p2_wait.communicate(timeout=10)
+            assert p2_wait.returncode == 0, f"Process 2 settle check failed:\nSTDOUT:{out2}\nSTDERR:{err2}"
+        finally:
+            if p2_wait.poll() is None:
+                p2_wait.kill()
+                p2_wait.wait(timeout=2)
+
+        out1, err1 = p1.communicate(timeout=10)
+        assert p1.returncode == 0, f"Process 1 failed:\nSTDOUT:{out1}\nSTDERR:{err1}"
+        assert spawn_log.read_text(encoding="utf-8").splitlines() == ["spawn"]
+    finally:
+        fsync_release.write_text("go", encoding="utf-8")
+        if p1.poll() is None:
+            p1.kill()
+            p1.wait(timeout=2)
+
+
+def test_b36_loopback_http_delayed_output_read_bounded_by_deadline(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B36: Loopback HTTP /api/review with fast-exiting CLI + delayed output file read stays within scaled absolute deadline and returns 504."""
+    import threading
+    import ai.llm as lmod
+    from deploy.api import server as api_server
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.89311", versions=[(1, "Paper B36 Read", "Abstract B36 Read")])
+
+    fake_cli, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "b36_fast_cli",
+        """
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+Path(out_path).write_text("@@VENUE_INDEX@@\\n0\\n", encoding="utf-8")
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    monkeypatch.setattr(api_server, "schedule_consumer_from_state", lambda **kw: None)
+    monkeypatch.setattr(api_server, "STAGE1_BUDGET_SECONDS", 0.1)
+    monkeypatch.setattr(api_server, "STAGE4_BUDGET_SECONDS", 0.25)
+    monkeypatch.setattr(api_server, "STAGE4_LOCK_CAP_SECONDS", 0.15)
+    monkeypatch.setattr(api_server, "STAGE5_BUDGET_SECONDS", 0.1)
+    monkeypatch.setattr(
+        api_server,
+        "get_review_budgets",
+        lambda: {"llm_timeout": 1, "lock_wait_seconds": 0.2, "inflight_ttl_seconds": 10},
+    )
+
+    orig_read_text = lmod.Path.read_text
+
+    def _slow_out_read(self_path, *a, **kw):
+        if self_path.name.startswith("codex-out-"):
+            time.sleep(2.0)
+        return orig_read_text(self_path, *a, **kw)
+
+    monkeypatch.setattr(lmod.Path, "read_text", _slow_out_read)
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        t0 = time.monotonic()
+        code, body = _http_req(
+            port,
+            "POST",
+            "/api/review",
+            {"id": "2612.89311", "mode": "quick", "lang": "en"},
+        )
+        elapsed = time.monotonic() - t0
+        assert code == 504 and body["error"] == "timeout", (code, body)
+        # Scaled total HTTP budget is 0.1 + 0.2 + 1.0 + 0.25 + 0.1 = 1.65s; must finish well under it (not 2.0s)!
+        assert elapsed < 1.50, f"Output read blew past scaled HTTP deadline: elapsed={elapsed:.3f}s"
+
+        c = store.conn()
+        try:
+            assert c.execute("SELECT COUNT(*) FROM review_inflight").fetchone()[0] == 0
+            att = c.execute("SELECT outcome, error_class FROM llm_attempts WHERE arxiv_id='2612.89311'").fetchone()
+            assert att is not None and att["outcome"] == "review_failed" and att["error_class"] == "timeout"
+        finally:
+            c.close()
     finally:
         srv.shutdown()
         srv.server_close()

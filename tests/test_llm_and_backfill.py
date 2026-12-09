@@ -4726,3 +4726,285 @@ with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
     mem_c.close()
     assert len(busy_history) >= 2 and busy_history[0] >= 100 and busy_history[-1] <= 45
     assert not spawn_log.exists()
+
+
+def test_b30_post_commit_ro_query_and_post_close_wall_clock_expiry(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B30: Wall-clock expiry during 2nd RO ownership query or right after ro_conn.close() aborts before spawn and refunds Consumer attempts."""
+    import ai.llm as lmod
+    from ai.llm import PreSpawnAbortError, codex_session, load_codex_config
+    from consumer.config import load_consumer_config
+    from consumer.queue import (
+        ClaimedJob,
+        abort_unlaunched_attempts_and_release_jobs,
+        record_consumer_attempts,
+        record_review_attempt,
+    )
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    codex_home = _setup_codex_home(tmp_path / "b30_ro_post_home")
+    spawn_log = tmp_path / "b30_ro_post_spawns.txt"
+    fake_cli = _write_fake_codex(
+        tmp_path / "b30_ro_post_codex",
+        f"""
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    cfg = load_codex_config()
+    prof = load_consumer_config(focus_path=isolated_env["focus_file"]).analysis_profile
+    now_ms = 1_765_560_000_000
+    orig_connect = lmod.sqlite3.connect
+
+    class _RoHookConn:
+        def __init__(self, inner, *, on_owner_query=None, on_close=None):
+            self._inner = inner
+            self._on_owner_query = on_owner_query
+            self._on_close = on_close
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def __setattr__(self, name, value):
+            if name in ("_inner", "_on_owner_query", "_on_close"):
+                object.__setattr__(self, name, value)
+            else:
+                setattr(self._inner, name, value)
+
+        def execute(self, sql, params=()):
+            res = self._inner.execute(sql, params)
+            if self._on_owner_query is not None and (
+                "FROM analysis_jobs" in sql or "FROM review_inflight" in sql
+            ):
+                self._on_owner_query()
+            return res
+
+        def close(self):
+            try:
+                return self._inner.close()
+            finally:
+                if self._on_close is not None:
+                    self._on_close()
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO papers (
+                       arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                       first_seen_at, latest_version_first_seen_at, latest_version,
+                       categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                   ) VALUES ('2612.99201', '2026-12-08', ?, ?, ?, ?, 1, '["cs.AI"]', 'cs.AI', 'a', 'b', ?, ?)""",
+                (now_ms, now_ms, now_ms, now_ms, now_ms, now_ms),
+            )
+            c.execute(
+                """INSERT INTO paper_versions (
+                       arxiv_id, version, title, summary, authors_json, content_hash, content_source,
+                       arxiv_published_at, arxiv_updated_at, first_seen_at
+                   ) VALUES ('2612.99201', 1, 'T1', 'S1', '["A"]', 'h1', 'arxiv_api', ?, ?, ?)""",
+                (now_ms, now_ms, now_ms),
+            )
+            c.execute(
+                """INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at)
+                   VALUES ('u', '2612.99201', 'normal', 'en', 'req_ro_post', ?, ?)""",
+                (now_ms, now_ms + 30_000),
+            )
+            c.execute(
+                """INSERT INTO analysis_jobs (
+                       arxiv_id, version, analysis_profile, status, attempt_count, max_attempts,
+                       worker_id, lease_token, lease_until, run_id, created_at
+                   ) VALUES ('2612.99201', 1, ?, 'PROCESSING', 1, 3, 'w_ro_post', 9, ?, 'run_ro_post', ?)""",
+                (prof, now_ms + 30_000, now_ms),
+            )
+            j_row = c.execute("SELECT * FROM analysis_jobs WHERE run_id='run_ro_post'").fetchone()
+
+        def _load_cj() -> ClaimedJob:
+            jr = c.execute("SELECT * FROM analysis_jobs WHERE job_id=?", (int(j_row["job_id"]),)).fetchone()
+            return ClaimedJob(
+                **{
+                    k: jr[k]
+                    for k in (
+                        "job_id",
+                        "arxiv_id",
+                        "version",
+                        "analysis_profile",
+                        "attempt_count",
+                        "max_attempts",
+                        "lease_token",
+                        "lease_until",
+                        "worker_id",
+                        "run_id",
+                        "created_at",
+                    )
+                }
+            )
+
+        for phase in ("during_second_ro_query", "after_ro_close"):
+            clock = {"now": now_ms}
+            ro_calls = {"n": 0}
+
+            def _hooked_connect(target, *a, **kw):
+                raw_conn = orig_connect(target, *a, **kw)
+                if isinstance(target, str) and "mode=ro" in target:
+                    ro_calls["n"] += 1
+                    if ro_calls["n"] == 2:
+                        if phase == "during_second_ro_query":
+                            return _RoHookConn(
+                                raw_conn,
+                                on_owner_query=lambda: clock.__setitem__("now", now_ms + 31_000),
+                            )
+                        return _RoHookConn(
+                            raw_conn,
+                            on_close=lambda: clock.__setitem__("now", now_ms + 31_000),
+                        )
+                return raw_conn
+
+            monkeypatch.setattr(lmod.sqlite3, "connect", _hooked_connect)
+
+            # 1. Review reservation expiry
+            ro_calls["n"] = 0
+            clock["now"] = now_ms
+            with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: clock["now"]) as sess_r:
+                aid_r = record_review_attempt(
+                    c,
+                    batch_id=f"b_ro_rev_{phase}",
+                    arxiv_id="2612.99201",
+                    version=1,
+                    request_id="req_ro_post",
+                    now_ms=now_ms,
+                    session_token=sess_r.session_token,
+                )
+                with pytest.raises(PreSpawnAbortError) as exc_r:
+                    sess_r.run(
+                        "p",
+                        config=cfg,
+                        attempt_ids=[aid_r],
+                        expected_batch_id=f"b_ro_rev_{phase}",
+                        expected_source="api_review",
+                        expected_request_id="req_ro_post",
+                    )
+                assert exc_r.value.error_class == "pre_launch_fence"
+
+            # 2. Consumer lease expiry + clean attempt refund
+            with write_tx(c):
+                c.execute(
+                    """UPDATE analysis_jobs
+                       SET status='PROCESSING', attempt_count=1, worker_id='w_ro_post',
+                           lease_token=9, lease_until=?, run_id='run_ro_post'
+                       WHERE job_id=?""",
+                    (now_ms + 30_000, int(j_row["job_id"])),
+                )
+            cj = _load_cj()
+            ro_calls["n"] = 0
+            clock["now"] = now_ms
+            with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: clock["now"]) as sess_c:
+                amap_c = record_consumer_attempts(
+                    c,
+                    jobs=[cj],
+                    batch_id=f"b_ro_cons_{phase}",
+                    now_ms=now_ms,
+                    session_token=sess_c.session_token,
+                )
+                with pytest.raises(PreSpawnAbortError) as exc_c:
+                    sess_c.run(
+                        "p",
+                        config=cfg,
+                        attempt_ids=[amap_c[cj.job_id]],
+                        expected_batch_id=f"b_ro_cons_{phase}",
+                        expected_source="consumer",
+                        expected_jobs=[cj],
+                    )
+                assert exc_c.value.error_class == "pre_launch_fence"
+                abort_unlaunched_attempts_and_release_jobs(
+                    c,
+                    attempt_ids=[amap_c[cj.job_id]],
+                    jobs=[cj],
+                    error_class=exc_c.value.error_class,
+                    reason=str(exc_c.value),
+                    now_ms=now_ms + 31_000,
+                    store_dir=store_dir,
+                    batch_id=f"b_ro_cons_{phase}",
+                    attempt_map=amap_c,
+                )
+            jr_after = c.execute(
+                "SELECT status, attempt_count, worker_id FROM analysis_jobs WHERE job_id=?",
+                (cj.job_id,),
+            ).fetchone()
+            assert jr_after["status"] == "PENDING"
+            assert int(jr_after["attempt_count"]) == 0
+            assert jr_after["worker_id"] is None
+
+        # Also verify owner_expired_fn directly inside _check_spawn_gates("pre_spawn")
+        # right after _verify_owner_post_commit returns before spawn_session_process.
+        monkeypatch.setattr(lmod.sqlite3, "connect", orig_connect)
+        with write_tx(c):
+            c.execute(
+                """UPDATE analysis_jobs
+                   SET status='PROCESSING', attempt_count=1, worker_id='w_ro_post',
+                       lease_token=10, lease_until=?, run_id='run_ro_post'
+                   WHERE job_id=?""",
+                (now_ms + 30_000, int(j_row["job_id"])),
+            )
+        cj_gate = _load_cj()
+        gate_clock = {"now": now_ms}
+        orig_run_exec = lmod.run_codex_exec
+
+        def _advancing_run_exec(*a, **kw):
+            orig_verify = kw["pre_spawn_verify_fn"]
+
+            def _wrapped_verify():
+                orig_verify()
+                gate_clock["now"] = now_ms + 35_000
+
+            kw["pre_spawn_verify_fn"] = _wrapped_verify
+            return orig_run_exec(*a, **kw)
+
+        monkeypatch.setattr(lmod, "run_codex_exec", _advancing_run_exec)
+        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: gate_clock["now"]) as sess_g:
+            amap_g = record_consumer_attempts(
+                c,
+                jobs=[cj_gate],
+                batch_id="b_ro_gate",
+                now_ms=now_ms,
+                session_token=sess_g.session_token,
+            )
+            with pytest.raises(PreSpawnAbortError) as exc_g:
+                sess_g.run(
+                    "p",
+                    config=cfg,
+                    attempt_ids=[amap_g[cj_gate.job_id]],
+                    expected_batch_id="b_ro_gate",
+                    expected_source="consumer",
+                    expected_jobs=[cj_gate],
+                )
+            assert exc_g.value.error_class == "pre_launch_fence"
+            abort_unlaunched_attempts_and_release_jobs(
+                c,
+                attempt_ids=[amap_g[cj_gate.job_id]],
+                jobs=[cj_gate],
+                error_class=exc_g.value.error_class,
+                reason=str(exc_g.value),
+                now_ms=now_ms + 35_000,
+                store_dir=store_dir,
+                batch_id="b_ro_gate",
+                attempt_map=amap_g,
+            )
+        jr_gate = c.execute(
+            "SELECT status, attempt_count FROM analysis_jobs WHERE job_id=?",
+            (cj_gate.job_id,),
+        ).fetchone()
+        assert jr_gate["status"] == "PENDING" and int(jr_gate["attempt_count"]) == 0
+        assert not spawn_log.exists()
+    finally:
+        c.close()
