@@ -17,17 +17,14 @@ chmod 700 "$STAGE/var"
 [ -f "$STAGE/var/store.sqlite3" ] && chmod 600 "$STAGE/var/store.sqlite3"
 
 # Dry-run migration check
-ARXIV_STORE_DIR="$STAGE/var" ARXIV_DB_PATH="$STAGE/var/store.sqlite3" \
-  DATA_DIR="$STAGE/data" ASSETS_DIR="$STAGE/assets" \
+ARXIV_STORE_DIR="$STAGE/var" DATA_DIR="$STAGE/data" ASSETS_DIR="$STAGE/assets" \
   .venv/bin/python scripts/migrate_jsonl_to_db.py --dry-run
 
 # Live shadow migration + full static rebuild verification
-ARXIV_STORE_DIR="$STAGE/var" ARXIV_DB_PATH="$STAGE/var/store.sqlite3" \
-  DATA_DIR="$STAGE/data" ASSETS_DIR="$STAGE/assets" \
+ARXIV_STORE_DIR="$STAGE/var" DATA_DIR="$STAGE/data" ASSETS_DIR="$STAGE/assets" \
   .venv/bin/python scripts/migrate_jsonl_to_db.py
 
-ARXIV_STORE_DIR="$STAGE/var" ARXIV_DB_PATH="$STAGE/var/store.sqlite3" \
-  DATA_DIR="$STAGE/data" ASSETS_DIR="$STAGE/assets" \
+ARXIV_STORE_DIR="$STAGE/var" DATA_DIR="$STAGE/data" ASSETS_DIR="$STAGE/assets" \
   .venv/bin/python -m publisher.publisher --rebuild-all
 ```
 
@@ -80,7 +77,7 @@ done
    ```bash
    crontab -l | grep -v 'cron-wrapper.sh' | crontab -
    ```
-2. Sample expired candidates with zero-write dry-run first:
+2. Sample expired candidates with zero-write dry-run first (`CLEANUP_DRY_RUN` defaults to `true`, so scheduled runs will not delete until `.env.local` sets `CLEANUP_DRY_RUN=false`):
    ```bash
    CLEANUP_DRY_RUN=true .venv/bin/python -m retention.retention
    ```
@@ -89,13 +86,30 @@ done
    CLEANUP_DRY_RUN=false .venv/bin/python -m retention.retention
    .venv/bin/python -c "
    import sqlite3, os
-   c = sqlite3.connect(os.environ.get('ARXIV_DB_PATH', 'var/store.sqlite3'))
+   db = os.path.join(os.environ.get('ARXIV_STORE_DIR', 'var'), 'store.sqlite3')
+   c = sqlite3.connect(db)
    print(c.execute('SELECT run_id, cutoff_date, deleted_papers, rebuilt_files, status FROM retention_runs ORDER BY started_at DESC LIMIT 5').fetchall())
    "
    ```
-4. Enable the daily retention timer:
+4. Persist `CLEANUP_DRY_RUN=false` in `.env.local` (otherwise `arxiv-retention.timer` stays in dry-run mode) and re-run preflight:
+   ```bash
+   grep -q '^CLEANUP_DRY_RUN=' .env.local \
+     && sed -i 's/^CLEANUP_DRY_RUN=.*/CLEANUP_DRY_RUN=false/' .env.local \
+     || echo 'CLEANUP_DRY_RUN=false' >> .env.local
+   ./scripts/check-env.sh
+   ```
+5. Enable the daily retention timer and verify the first scheduled run:
    ```bash
    systemctl --user enable --now arxiv-retention.timer
+   systemctl --user list-timers 'arxiv-*'
+   # After the first scheduled trigger (03:40 UTC/local):
+   journalctl --user -u arxiv-retention.service -n 50 --no-pager
+   .venv/bin/python -c "
+   import sqlite3, os
+   db = os.path.join(os.environ.get('ARXIV_STORE_DIR', 'var'), 'store.sqlite3')
+   c = sqlite3.connect(db)
+   print(c.execute('SELECT run_id, cutoff_date, deleted_papers, rebuilt_files, status FROM retention_runs ORDER BY started_at DESC LIMIT 5').fetchall())
+   "
    ```
 
 ## 5. Soak Observation (24h & 7d)

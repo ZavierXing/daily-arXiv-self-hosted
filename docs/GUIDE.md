@@ -26,8 +26,8 @@ A local cron job drives the pipeline; a single-page frontend reads the resulting
 `.jsonl`; a small backend on the **host** (not in a container) serves bookmarks
 and reviews from one sqlite file.
 
-The backend runs on the host because it shells out to the Claude Code / Codex CLI
-you are logged into — the credentials live in `~/.claude` / `~/.codex` and the
+The backend runs on the host because it shells out to the Codex CLI
+you are logged into — the credentials live in `~/.codex` and the
 runtime is node. Putting that inside a Python container would mean installing node
 and mounting credentials for no benefit. nginx in the container reverse-proxies to
 the host instead.
@@ -188,17 +188,18 @@ Everything lives in `.env.local` (copy from `.env.local.example`).
 |---|---|---|
 | `CATEGORIES` | `cs.CR,cs.SE,cs.LG,cs.CL` | comma-separated, ordered by relevance |
 | `LANGUAGE` | `Chinese` | `Chinese` or `English` only |
-| `LLM_PROVIDER` | auto | `claude` or `codex`; auto-detected from PATH, claude first |
-| `CLAUDE_MODEL_FAST/MID/DEEP` | `haiku`/`sonnet`/`opus` | the three tiers |
-| `CODEX_MODEL_FAST/MID/DEEP` | unset | unset means your `~/.codex/config.toml` default |
-| `CLAUDE_BIN` / `CODEX_BIN` | PATH | **cron's PATH is minimal — use absolute paths** |
+| `LLM_PROVIDER` | `codex` | queue and review execution use `codex` |
+| `CODEX_CLI_PATH` | required | absolute path to the `codex` binary |
+| `CODEX_HOME` | required | absolute path to `~/.codex` with zero-retry provider config |
+| `CODEX_MODEL` / `CODEX_REASONING_EFFORT` | `gpt-6-luna` / `max` | pinned queue/review model and reasoning effort |
+| `CODEX_MAX_CONCURRENT` | `1` | serializes Codex invocations on the host |
+| `LLM_CALL_TIMEOUT` | `1800` | per-call hard timeout (seconds, `1..1800`) |
+| `CLEANUP_DRY_RUN` | `true` | set `false` after sampling before enabling `arxiv-retention.timer` |
+| `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `60` / `24` | retention window and staging protection TTL |
 | `RELEVANCE_THRESHOLD` | `6` | below this, no deep-tier rewrite |
 | `DEEP_TOP_K` | `60` | **cost gate**: how many papers get the deep tier per day |
-| `PREFILTER_BATCH` | `8` | smaller batches parse more reliably |
-| `PREFILTER_WORKERS` / `DEEP_WORKERS` | `4` / `3` | concurrency |
 | `REVIEW_BIND` | `127.0.0.1` | bind the docker bridge address if nginx is containerised; **never `0.0.0.0`** |
 | `REVIEW_PORT` | `8801` | |
-| `REVIEW_MAX_CONCURRENT` | `2` | returns 429 beyond this |
 | `ARXIV_STORE_DIR` | `<repo>/var` | sqlite directory, local disk only |
 | `ARXIV_LANGUAGE` | `Chinese` | see the gotcha below |
 
@@ -209,9 +210,9 @@ desktop session. A long-running service inherits it and builds filenames like
 `..._AI_enhanced_zh_CN:en.jsonl`, which never match. The backend therefore reads
 `ARXIV_LANGUAGE` and only accepts known values.
 
-**cron failures** are almost always PATH or HOME: node (hence claude/codex) lives
-under nvm and is not on cron's PATH, and without HOME the CLI cannot read its
-credentials. Point crontab at `scripts/cron-wrapper.sh`, which fixes both.
+**systemd user timer failures** are usually missing lingering, permissions, or
+`CODEX_CLI_PATH` / `CODEX_HOME` validation — run `./scripts/check-env.sh` and
+follow [docs/rollout-runbook.md](rollout-runbook.md).
 
 **Deep review returning 504** means one of the two nginx layers still has the
 default 60s `proxy_read_timeout`. Both need raising.

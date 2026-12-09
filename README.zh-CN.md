@@ -2,7 +2,7 @@
 
 # Daily arXiv AI Enhanced · 自托管版
 
-**每天自动追 arXiv，用你自己的 Claude Code / Codex 做总结、打分、审稿。不需要任何 API key。**
+**每天自动追 arXiv，用你自己的 Codex CLI 做总结、打分、审稿。不需要任何 API key。**
 
 **简体中文** · [English](./README.md) · [详细文档](./docs/GUIDE.zh-CN.md)
 
@@ -19,15 +19,15 @@
 ## 这是什么
 
 上游 [dw-dengwei/daily-arXiv-ai-enhanced](https://github.com/dw-dengwei/daily-arXiv-ai-enhanced)
-用 GitHub Actions + 第三方 LLM API key 跑。这个分支把它改成**本机 cron + 本机 CLI**：
+用 GitHub Actions + 第三方 LLM API key 跑。这个分支把它改成**本机 `systemd --user` 定时器 + 本机 CLI**：
 
-调用的是你已经登录好的 **Claude Code** 或 **Codex**，走你自己的订阅额度，
+调用的是你已经登录好的 **Codex** CLI，走你自己的订阅额度，
 不需要申请任何 API key，论文数据和审稿结果全部留在你自己机器上。
 
 | | 上游 | 本分支 |
 |---|---|---|
-| 运行方式 | GitHub Actions | 本机 cron |
-| 模型 | DeepSeek / OpenAI API key | 你本机已登录的 Claude Code 或 Codex |
+| 运行方式 | GitHub Actions | 本机 `systemd --user` 定时器 |
+| 模型 | DeepSeek / OpenAI API key | 你本机已登录的 Codex CLI |
 | 花费 | 按 token 付费 | 用已有订阅额度，无需 API key |
 | 前端 | 多页面 | 单页应用，切换不重载 |
 | 排序 | 按类别 | 按你写的研究方向打 0–10 分排序 |
@@ -103,17 +103,14 @@ ICSE / NeurIPS …），再按 **快速 / 正常 / 深度** 选模型，以该�
 
 ## 快速开始
 
-### 1. 准备 CLI（二选一）
+### 1. 准备 Codex CLI
 
 ```bash
-# Claude Code —— https://claude.com/claude-code
-npm i -g @anthropic-ai/claude-code && claude      # 交互式登录一次
-
-# 或 Codex CLI —— https://developers.openai.com/codex/cli
+# Codex CLI —— https://developers.openai.com/codex/cli
 npm i -g @openai/codex && codex login
 ```
 
-登录信息在 `~/.claude` / `~/.codex`，项目直接复用，**不需要 API key**。
+登录信息在 `~/.codex`，项目直接复用，**不需要第三方 API key**。
 
 ### 2. 装依赖
 

@@ -3,7 +3,7 @@
 # Daily arXiv AI Enhanced · Self-hosted
 
 **Track arXiv daily. Summarize, rank and review papers with *your own*
-Claude Code / Codex CLI — no third-party API key required.**
+Codex CLI — no third-party API key required.**
 
 [简体中文](./README.zh-CN.md) · **English** · [Full Guide](./docs/GUIDE.md)
 
@@ -21,14 +21,14 @@ Claude Code / Codex CLI — no third-party API key required.**
 
 Upstream [dw-dengwei/daily-arXiv-ai-enhanced](https://github.com/dw-dengwei/daily-arXiv-ai-enhanced)
 runs on GitHub Actions with a third-party LLM API key. This fork rewires it to
-**local cron + local CLI**: it drives the **Claude Code** or **Codex** CLI you have
+**local `systemd --user` timers + local CLI**: it drives the **Codex** CLI you have
 already logged into, using your own subscription quota. No API key to obtain,
 and every paper and review stays on your machine.
 
 | | Upstream | This fork |
 |---|---|---|
-| Runtime | GitHub Actions | local cron |
-| Model | DeepSeek / OpenAI API key | your logged-in Claude Code or Codex |
+| Runtime | GitHub Actions | local `systemd --user` timers |
+| Model | DeepSeek / OpenAI API key | your logged-in Codex CLI |
 | Cost | pay per token | your existing subscription, no API key |
 | Frontend | multi-page | single-page app, no reload between views |
 | Ordering | by category | ranked 0–10 against *your* research focus |
@@ -116,9 +116,7 @@ applied before first paint, so dark-mode users never see a white flash.
 ## Quick start
 
 ```bash
-# 1. Install and log into one CLI
-npm i -g @anthropic-ai/claude-code && claude     # https://claude.com/claude-code
-# or
+# 1. Install and log into Codex CLI
 npm i -g @openai/codex && codex login            # https://developers.openai.com/codex/cli
 
 # 2. Install

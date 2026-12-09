@@ -28,7 +28,7 @@
   arXiv /new  ──►  scrapy 爬虫  ──►  近 7 天去重  ──►  LLM 总结与打分
                                                           │
                                     ai/llm.py ────────────┘
-                                    （Claude Code 或 Codex，你自己的账号）
+                                    （Codex CLI，你自己的账号）
                                                           │
                                                           ▼
                                     data/<日期>_AI_enhanced_<语言>.jsonl
@@ -52,8 +52,8 @@
 
 有两处刻意的设计：
 
-**后端跑在宿主机而不是容器里。** 它要调用你已登录的 Claude Code / Codex，
-凭据在 `~/.claude` / `~/.codex`，运行时是 node。塞进 python 容器既要装 node
+**后端跑在宿主机而不是容器里。** 它要调用宿主机已登录的 Codex CLI，
+凭据在 `~/.codex`，运行时是 node。塞进 python 容器既要装 node
 又要挂凭据，不划算。所以由容器里的 nginx 反代到宿主。
 
 **标记和审稿在同一个库里。** 分开存的话，「这篇收藏的论文审稿结论是什么」
@@ -148,7 +148,7 @@ fast 档的版本。统计页的「深度精读」卡片会直接告诉你今天
 ### 成本护栏
 
 - 结果落库，同一篇 + 同一模式重复点击直接命中，零成本
-- `REVIEW_MAX_CONCURRENT`（默认 2）并发上限，超了返回 429
+- `CODEX_MAX_CONCURRENT=1` 串行化全局 Codex 账号会话，避免并发抢占额度
 - `GET /api/review?id=<id>` 是只读的，**绝不触发新审稿**，前端每次打开详情都调它，
   所以切换文章、刷新页面、换设备，审稿结果都还在
 
@@ -297,11 +297,14 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `LLM_PROVIDER` | 自动 | `claude` 或 `codex`；不设则按 PATH 挑，claude 优先 |
-| `CLAUDE_MODEL_FAST/MID/DEEP` | `haiku`/`sonnet`/`opus` | Claude 三档 |
-| `CODEX_MODEL_FAST/MID/DEEP` | 不设 | 不设就用你 `~/.codex/config.toml` 里的默认模型 |
-| `CLAUDE_BIN` / `CODEX_BIN` | PATH | **cron 环境 PATH 往往不全，建议写绝对路径** |
-| `LLM_TIMEOUT` / `LLM_RETRIES` | `240` / `2` | |
+| `LLM_PROVIDER` | `codex` | 队列与审稿统一使用 `codex` |
+| `CODEX_CLI_PATH` | 必填 | `codex` 可执行文件绝对路径 |
+| `CODEX_HOME` | 必填 | `~/.codex` 绝对路径（含零重试 custom provider 配置） |
+| `CODEX_MODEL` / `CODEX_REASONING_EFFORT` | `gpt-6-luna` / `max` | 固定模型与推理强度 |
+| `CODEX_MAX_CONCURRENT` | `1` | 宿主机串行并发上限 |
+| `LLM_CALL_TIMEOUT` | `1800` | 单次调用硬超时（秒，`1..1800`） |
+| `CLEANUP_DRY_RUN` | `true` | 采样确认后设为 `false` 再启用 `arxiv-retention.timer` |
+| `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `60` / `24` | 保留天数与暂存保护时长 |
 
 ### 流水线
 
@@ -309,8 +312,6 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 |---|---|---|
 | `RELEVANCE_THRESHOLD` | `6` | 低于此分不进 deep 档 |
 | `DEEP_TOP_K` | `60` | **成本闸门**，当天最多几篇走 deep |
-| `PREFILTER_BATCH` | `8` | 批小一点格式更稳 |
-| `PREFILTER_WORKERS` / `DEEP_WORKERS` | `4` / `3` | 并发 |
 
 ### 后端
 
@@ -318,7 +319,6 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 |---|---|---|
 | `REVIEW_BIND` | `127.0.0.1` | nginx 在容器里就绑 docker 网桥地址；**绝不要绑 `0.0.0.0`** |
 | `REVIEW_PORT` | `8801` | |
-| `REVIEW_MAX_CONCURRENT` | `2` | 超了返回 429 |
 | `ARXIV_STORE_DIR` | `<仓库>/var` | sqlite 目录，必须本地盘 |
 | `ARXIV_LANGUAGE` | `Chinese` | 见下面的坑 |
 
@@ -331,15 +331,11 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 永远查不到论文。
 
 所以后端用的是 `ARXIV_LANGUAGE`，而且只认 `Chinese` / `English`。
-`ai/local_enhance.py` 仍读 `LANGUAGE`，但它总是由 `run-local.sh` 从 `.env.local`
-显式导出，不受影响。
 
-### cron 里跑不起来
+### systemd 定时任务跑不起来
 
-十有八九是 PATH 或 HOME。cron 的 PATH 很精简，node（也就是 claude / codex）
-装在 nvm 里时一定不在里面；HOME 没有的话读不到 `~/.claude` 的凭据。
-`scripts/cron-wrapper.sh` 会补这两样，crontab 里指向它而不是直接指向
-`run-local.sh`。
+通常是因为未开启 linger、目录权限不符或 `CODEX_CLI_PATH` / `CODEX_HOME` 未通过预检。
+先运行 `./scripts/check-env.sh`，部署步骤参见 [docs/rollout-runbook.md](rollout-runbook.md)。
 
 ### 子方向趋势图是空的
 

@@ -2,6 +2,7 @@
 Description=Daily arXiv Consumer Scheduler Watchdog Timer
 
 [Timer]
+OnActiveSec=60s
 OnUnitActiveSec=60s
 Unit=arxiv-consumer-scheduler.service
 

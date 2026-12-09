@@ -3,27 +3,20 @@
 > 这份文档描述的是一套**参考部署**。域名、IP、用户名都是占位符,
 > 按你自己的环境替换。只想本地跑起来的话看 [README](./README.zh-CN.md) 就够了。
 
-把本项目改造为:**每天定时抓取指定 arXiv 类别 → 用本机 Claude Code 逐篇总结 →
+把本项目改造为:**每天定时抓取指定 arXiv 类别 → 用本机 Codex CLI 逐篇总结 →
 按"研究关注点"相关性打分排序 → 自建 nginx 网关 + 域名 + 密码** 对外提供服务。
-分支:`self-hosted`。总结引擎是本机已认证的 Claude Code(headless),不调用任何第三方 LLM API key。
+分支:`self-hosted`。总结与审稿执行引擎均为本机已认证的 Codex CLI(零重试配置)。
 
 ---
 
 ## 1. 架构
 
 ```
-cron(每天 08:30 AEST)
-  └─ scripts/cron-wrapper.sh         # 补全 PATH/HOME + 激活 venv
-       └─ run-local.sh
-            ├─ 0. claude 认证预检
-            ├─ 1. scrapy crawl arxiv           → data/<日期>.jsonl   (CATEGORIES)
-            ├─ 2. check_stats.py 近7天去重
-            ├─ 3. ai/local_enhance.py          → data/<日期>_AI_enhanced_<语言>.jsonl
-            │       Stage1 Haiku 批量打相关分(0-10)
-            │       Stage2 Opus 只深度总结 相关分≥阈值 且 Top-K 的论文
-            │       输出按相关分降序
-            ├─ 4. to_md/convert.py              → data/<日期>.md
-            └─ 5. 更新 assets/file-list.txt
+systemd --user (daily-arxiv.slice)
+  ├─ arxiv-producer.timer (09:00)  → scripts/producer-wrapper.sh → SQLite staging & jobs
+  ├─ arxiv-consumer.timer          → scripts/consumer-wrapper.sh → Codex CLI 分析与入库
+  ├─ arxiv-publisher.timer (*/5m)  → scripts/publisher-wrapper.sh --drain-dirty → data/*.jsonl
+  └─ arxiv-retention.timer (03:40) → scripts/retention-wrapper.sh → 60天清理与重建
 
 docker(deploy/docker-compose.yml): daily-arxiv-web (nginx:alpine)
   托管仓库静态前端 + 本机 data/ + assets/,加入外部网络 gateway,容器名 daily-arxiv-web
@@ -85,7 +78,7 @@ cd ai && python local_enhance.py --data ../data/<日期>.jsonl
 
 ## 后端 API(`deploy/api/`)—— 已标记 + 一键审稿
 
-一个进程、一个 sqlite,跑在**宿主机**上(不是容器:审稿要用 `~/.claude` 的登录凭据调 claude CLI)。
+一个进程、一个 sqlite,跑在**宿主机**上(不是容器:审稿要用 `~/.codex` 的登录凭据调 Codex CLI)。
 原来的 `daily-arxiv-marks` 容器已下线并入这里 —— 两份数据在同一个库里才能做「标记 × 审稿」的联查。
 
 ### 装 / 起
@@ -172,8 +165,8 @@ cd deploy && docker compose up -d
 
 ### nginx 两层,超时都要放宽
 
-`deploy/web.conf` 的 `location /api/`(900s)和网关
-`~/runtime/nginx-gateway/conf.d/arxiv.conf` 的同名 block(900s)。
+`deploy/web.conf.template` 的 `location /api/`(`1860s`)和网关
+`~/runtime/nginx-gateway/conf.d/arxiv.conf` 的同名 block(`>= 1860s`)。
 网关默认 `proxy_read_timeout` 是 60s,只改里面那层的话深度审稿照样 504。
 两个 conf 都是 bind mount,`docker compose up -d` 不会重建容器,**必须显式 reload**:
 
@@ -202,8 +195,7 @@ Layer 2 按模式选模型(快速=haiku / 正常=sonnet / 深度=opus),以「你
 - 支持"添加到主屏"(PWA `manifest.webmanifest`):iOS Safari 分享→添加到主屏幕,Android Chrome 菜单→安装/添加到主屏,
   之后像 App 一样全屏打开。改图标:换 `assets/logo.png`。
 - 网关重载(仅改 conf):`docker exec nginx-gateway nginx -t && docker exec nginx-gateway nginx -s reload`
-- **Claude token 过期**:cron 里 headless claude 依赖 `~/.claude/.credentials.json`。若预检失败,
-  在交互式 `claude` 里重新登录即可;`run-local.sh` 步骤0 会在过期时直接报错中止,不会空跑。
+- **Codex 认证过期或预检失败**:运行 `./scripts/check-env.sh` 检查 `CODEX_CLI_PATH`、`CODEX_HOME` 与目录权限,必要时重新执行 `codex login`。参见 [docs/rollout-runbook.md](docs/rollout-runbook.md)。
 
 ## 6. 成本
 

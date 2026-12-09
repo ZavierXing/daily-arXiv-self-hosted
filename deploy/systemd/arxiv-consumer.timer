@@ -2,6 +2,7 @@
 Description=Daily arXiv Consumer Periodic Trigger
 
 [Timer]
+# First armed when consumer.scheduler reconcile starts arxiv-consumer.service.
 OnUnitInactiveSec=5h10min
 Unit=arxiv-consumer.service
 

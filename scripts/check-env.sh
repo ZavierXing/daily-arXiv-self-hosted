@@ -63,7 +63,7 @@ case "$STORE_FSTYPE" in
         ;;
 esac
 
-DB_PATH="$(resolve_var ARXIV_DB_PATH "$STORE_DIR/store.sqlite3")"
+DB_PATH="$STORE_DIR/store.sqlite3"
 if [ -e "$DB_PATH" ]; then
     if [ -L "$DB_PATH" ] || [ ! -f "$DB_PATH" ]; then
         echo "ERROR: ARXIV_DB_PATH must be a regular non-symlink file: $DB_PATH" >&2
