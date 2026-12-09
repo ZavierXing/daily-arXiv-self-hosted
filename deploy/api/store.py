@@ -20,8 +20,10 @@
   (basic auth 的 $remote_user),没有就落到 'default'。
   现在只有一个账号,但表结构已经分好,加人不用改 schema。
 """
+import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -60,6 +62,10 @@ MODE_RANK = {"quick": 1, "normal": 2, "deep": 3}
 MARK_FIELDS = ("title", "url", "date", "categories", "relevance_score", "topic")
 REVIEW_CLEANUP_SUBDIR = "review_cleanup_pending"
 _SAFE_CLEANUP_SEG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_VALID_CLEANUP_OUTCOMES = frozenset({"success", "review_failed", "review_parse_error"})
+_VALID_CLEANUP_LANGS = frozenset({"zh-CN", "en"})
+_SQLITE_INT64_MIN = -(2**63)
+_SQLITE_INT64_MAX = 2**63 - 1
 
 
 def _resolve_store_dir() -> str:
@@ -377,6 +383,15 @@ def _upsert_review_in_tx(
     )
 
 
+def _cleanup_key_tag(user: str, base_id: str, mode: str, lang: str) -> str:
+    raw = json.dumps(
+        [str(user), str(base_id), str(mode), str(lang)],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
 def persist_pending_review_cleanup(
     *,
     kind: str,
@@ -396,13 +411,26 @@ def persist_pending_review_cleanup(
         raise ValueError(f"Unsupported pending Review cleanup kind {kind!r}")
     sdir = store_dir or _resolve_store_dir()
     ts = now_ms()
+    norm_pid = normalize_arxiv_id(pid) if pid else None
     safe_req = _SAFE_CLEANUP_SEG_RE.sub("_", str(request_id or "req"))[:32] or "req"
-    rel_name = f"{ts:016d}-{uuid.uuid4().hex[:8]}-{safe_req}.json"
+    if (
+        isinstance(user, str)
+        and user.strip()
+        and norm_pid
+        and isinstance(mode, str)
+        and mode.strip()
+        and isinstance(lang, str)
+        and lang.strip()
+    ):
+        tag = _cleanup_key_tag(user.strip(), norm_pid, mode.strip(), lang.strip())
+        rel_name = f"rk-{tag}-{ts:016d}-{uuid.uuid4().hex[:8]}-{safe_req}.json"
+    else:
+        rel_name = f"{ts:016d}-{uuid.uuid4().hex[:8]}-{safe_req}.json"
     payload = {
         "kind": kind,
         "request_id": str(request_id),
         "user": user,
-        "pid": normalize_arxiv_id(pid) if pid else None,
+        "pid": norm_pid,
         "mode": mode,
         "lang": lang,
         "attempt_id": int(attempt_id) if attempt_id is not None else None,
@@ -491,8 +519,6 @@ def _complete_review_attempt_in_tx(
                 base_id,
                 request_id,
             )
-            if inflight_row is not None and inflight_row["request_id"] == request_id:
-                c.execute("DELETE FROM review_inflight WHERE request_id = ?", (request_id,))
             return "attempt_mismatch"
 
     if (
@@ -589,24 +615,76 @@ def _complete_review_attempt_in_tx(
     return outcome
 
 
+def _is_valid_utf8_text(val: Any, *, max_len: int | None = None, require_nonempty: bool = False) -> bool:
+    if not isinstance(val, str) or "\x00" in val:
+        return False
+    if require_nonempty and not val.strip():
+        return False
+    if max_len is not None and len(val) > max_len:
+        return False
+    try:
+        val.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _is_valid_sqlite_int(val: Any, *, min_val: int = _SQLITE_INT64_MIN, max_val: int = _SQLITE_INT64_MAX) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and min_val <= val <= max_val
+
+
+def _validate_review_result_dict(result: Any) -> bool:
+    if not isinstance(result, dict):
+        return False
+    created_at = result.get("created_at")
+    if created_at is not None and not _is_valid_sqlite_int(created_at, min_val=0, max_val=_SQLITE_INT64_MAX):
+        return False
+    for text_key in ("venue", "model", "title"):
+        tv = result.get(text_key)
+        if tv is not None and not _is_valid_utf8_text(tv):
+            return False
+    elapsed = result.get("elapsed")
+    if elapsed is not None:
+        if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)):
+            return False
+        if not math.isfinite(float(elapsed)) or float(elapsed) < 0.0:
+            return False
+    raw_sec = result.get("sections")
+    if raw_sec is not None:
+        if not isinstance(raw_sec, dict):
+            return False
+        rec_val = raw_sec.get("recommend")
+        if rec_val is not None and not _is_valid_utf8_text(rec_val):
+            return False
+        for int_key in ("rating", "confidence"):
+            iv = raw_sec.get(int_key)
+            if iv is not None and not _is_valid_sqlite_int(iv):
+                return False
+        try:
+            json.dumps(raw_sec, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def _validate_cleanup_record(rec: Any) -> dict[str, Any] | None:
     if not isinstance(rec, dict):
         return None
     kind = rec.get("kind")
     req_id = rec.get("request_id")
-    if kind not in ("release", "complete") or not isinstance(req_id, str) or not req_id.strip():
+    if kind not in ("release", "complete") or not _is_valid_utf8_text(req_id, max_len=256, require_nonempty=True):
         return None
     user = rec.get("user")
     pid = rec.get("pid")
     mode = rec.get("mode")
     lang = rec.get("lang")
     att_id = rec.get("attempt_id")
-    if att_id is not None and (isinstance(att_id, bool) or not isinstance(att_id, int) or att_id <= 0):
+    if att_id is not None and not _is_valid_sqlite_int(att_id, min_val=1, max_val=_SQLITE_INT64_MAX):
         return None
 
     norm_pid: str | None = None
     if pid is not None:
-        if not isinstance(pid, str) or not pid.strip():
+        if not _is_valid_utf8_text(pid, max_len=128, require_nonempty=True):
             return None
         try:
             norm_pid = normalize_arxiv_id(pid.strip())
@@ -615,25 +693,26 @@ def _validate_cleanup_record(rec: Any) -> dict[str, Any] | None:
 
     res_key: tuple[str, str, str, str] | None = None
     if (
-        isinstance(user, str)
-        and user.strip()
+        _is_valid_utf8_text(user, max_len=256, require_nonempty=True)
         and norm_pid is not None
-        and isinstance(mode, str)
-        and mode.strip()
-        and isinstance(lang, str)
-        and lang.strip()
+        and _is_valid_utf8_text(mode, max_len=64, require_nonempty=True)
+        and _is_valid_utf8_text(lang, max_len=64, require_nonempty=True)
     ):
         res_key = (user.strip(), norm_pid, mode.strip(), lang.strip())
 
     outcome = rec.get("outcome")
     result = rec.get("result")
     err_cls = rec.get("error_class")
-    if err_cls is not None and not isinstance(err_cls, str):
+    if err_cls is not None and not _is_valid_utf8_text(err_cls, max_len=256):
         return None
     if kind == "complete":
-        if res_key is None or not isinstance(outcome, str) or not outcome.strip():
+        if res_key is None:
             return None
-        if outcome == "success" and not isinstance(result, dict):
+        if res_key[2] not in MODE_RANK or res_key[3] not in _VALID_CLEANUP_LANGS:
+            return None
+        if not isinstance(outcome, str) or outcome not in _VALID_CLEANUP_OUTCOMES:
+            return None
+        if outcome == "success" and not _validate_review_result_dict(result):
             return None
 
     return {
@@ -642,7 +721,7 @@ def _validate_cleanup_record(rec: Any) -> dict[str, Any] | None:
         "res_key": res_key,
         "attempt_id": att_id,
         "result": result,
-        "outcome": outcome.strip() if isinstance(outcome, str) and outcome.strip() else "review_failed",
+        "outcome": outcome if isinstance(outcome, str) and outcome in _VALID_CLEANUP_OUTCOMES else "review_failed",
         "error_class": err_cls,
     }
 
@@ -652,12 +731,21 @@ def replay_pending_review_cleanups_in_tx(
     *,
     store_dir: str | None = None,
     reservation_key: tuple[str, str, str, str] | None = None,
+    deadline_mono: float | None = None,
 ) -> list[str]:
-    """Replay validated Review cleanup records inside a publish.lock write tx (filtered to reservation_key when given)."""
+    """Replay validated Review cleanup records inside a publish.lock write tx (key-indexed on hot path)."""
+    if deadline_mono is not None and (deadline_mono - time.monotonic()) <= 0:
+        raise LockAcquisitionError("Stage budget exhausted before pending Review cleanup replay")
     sdir = store_dir or _resolve_store_dir()
     files = list_confined_files(sdir, REVIEW_CLEANUP_SUBDIR, suffix=".json")
-    applied: list[str] = []
+    if reservation_key is not None:
+        key_prefix = f"rk-{_cleanup_key_tag(*reservation_key)}-"
+        files = [f for f in files if f.startswith(key_prefix)]
+
+    validated_records: list[tuple[str, dict[str, Any]]] = []
     for fname in files:
+        if deadline_mono is not None and (deadline_mono - time.monotonic()) <= 0:
+            raise LockAcquisitionError("Stage budget exhausted while reading pending Review cleanup records")
         try:
             raw = read_confined_file_bytes(sdir, REVIEW_CLEANUP_SUBDIR, fname)
             raw_obj = json.loads(raw.decode("utf-8"))
@@ -670,8 +758,14 @@ def replay_pending_review_cleanups_in_tx(
             continue
         if reservation_key is not None and parsed["res_key"] != reservation_key:
             continue
+        validated_records.append((fname, parsed))
+
+    applied: list[str] = []
+    for fname, parsed in validated_records:
+        if deadline_mono is not None and (deadline_mono - time.monotonic()) <= 0:
+            raise LockAcquisitionError("Stage budget exhausted during pending Review cleanup replay")
         res_key = parsed["res_key"]
-        _complete_review_attempt_in_tx(
+        comp_status = _complete_review_attempt_in_tx(
             c,
             kind=parsed["kind"],
             user=res_key[0] if res_key else None,
@@ -685,6 +779,8 @@ def replay_pending_review_cleanups_in_tx(
             error_class=parsed["error_class"],
             ts=now_ms(),
         )
+        if comp_status == "attempt_mismatch":
+            continue
         applied.append(fname)
     return applied
 
@@ -720,7 +816,9 @@ def drain_pending_review_cleanups_locked(
     """Replay and unlink pending Review cleanup records when caller already holds publish.lock."""
     sdir = store_dir or _resolve_store_dir()
     with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_timeout_ms):
-        applied = replay_pending_review_cleanups_in_tx(c, store_dir=sdir)
+        applied = replay_pending_review_cleanups_in_tx(
+            c, store_dir=sdir, deadline_mono=deadline_mono
+        )
     if not applied:
         return 0
     unlink_replayed_review_cleanups(applied, store_dir=sdir)
@@ -752,6 +850,7 @@ def reserve_review_inflight(
                 c,
                 store_dir=sdir,
                 reservation_key=(user, base_id, mode, lang),
+                deadline_mono=deadline_mono,
             )
 
             # Check latest-version SQLite paper existence BEFORE cache return so orphan migrated rows 404 safely.

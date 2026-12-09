@@ -1455,3 +1455,256 @@ print(json.dumps({{"type": "turn.completed"}}))
             assert (rj["status"], rj["attempt_count"]) == ("PENDING", 2)
     finally:
         c.close()
+
+
+def test_b33_committed_read_open_and_query_busy_at_max_attempts_refunds_without_launch(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B33: SQLite errors/contention at independent read-only open or query execution refund initial and split-child batches at max_attempts with 0 launches."""
+    import sqlite3
+    import ai.llm as lmod
+    from tests.test_llm_and_backfill import _make_item_block, _setup_codex_home, _write_fake_codex
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    codex_home = _setup_codex_home(tmp_path / "b33_ro_home")
+    spawn_log = tmp_path / "b33_ro_spawns.txt"
+    mode_file = tmp_path / "b33_ro_mode.txt"
+    mode_file.write_text("split_first", encoding="utf-8")
+    fake_cli = _write_fake_codex(
+        tmp_path / "b33_ro_codex",
+        f"""
+import json, sys
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+out_path = sys.argv[sys.argv.index("-o") + 1]
+if mode == "split_first":
+    Path({str(mode_file)!r}).write_text("ok_next", encoding="utf-8")
+    print(json.dumps({{"type": "error", "message": "codex ran out of room in the model's context window"}}))
+    sys.exit(1)
+Path(out_path).write_text({repr(_make_item_block(0))}, encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    now_ms = 1_765_696_000_000
+    _seed_pending_papers(
+        db_path, store_dir, cfg.analysis_profile, ["2612.64101", "2612.64102", "2612.64103"], now_ms
+    )
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                "UPDATE analysis_jobs SET attempt_count = 2, max_attempts = 3 WHERE arxiv_id IN ('2612.64101', '2612.64102', '2612.64103')"
+            )
+    finally:
+        c.close()
+
+    # Case 1: Inject sqlite3.OperationalError("database is locked") at independent RO connect inside default runner
+    orig_l_sqlite_connect = lmod.sqlite3.connect
+
+    def _fail_ro_open(*a, **kw):
+        if kw.get("uri") and a and "?mode=ro" in str(a[0]):
+            raise sqlite3.OperationalError("database is locked")
+        return orig_l_sqlite_connect(*a, **kw)
+
+    monkeypatch.setattr(lmod.sqlite3, "connect", _fail_ro_open)
+    rep1 = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 1}),
+        runner=None,
+        account_lock_timeout=5.0,
+        now_ms_fn=lambda: now_ms,
+    )
+    monkeypatch.setattr(lmod.sqlite3, "connect", orig_l_sqlite_connect)
+    assert not spawn_log.exists()
+    assert rep1.batches_run == 0
+    assert rep1.jobs_failed == 0
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        r0 = c.execute(
+            "SELECT status, attempt_count, max_attempts FROM analysis_jobs WHERE arxiv_id='2612.64101'"
+        ).fetchone()
+        assert (r0["status"], r0["attempt_count"], r0["max_attempts"]) == ("PENDING", 2, 3)
+    finally:
+        c.close()
+
+    # Case 2: Split batch (3) -> B1 succeeds, B2 fails on RO query inside ro_conn -> B2+B3 refunded at attempt 2/3, B1 stays SUCCEEDED!
+    ro_open_cnt = {"n": 0}
+
+    def _fail_ro_query_on_b2(*a, **kw):
+        if kw.get("uri") and a and "?mode=ro" in str(a[0]):
+            ro_open_cnt["n"] += 1
+            if ro_open_cnt["n"] == 3:
+                class _BadRoConn:
+                    def __init__(self, real):
+                        self._real = real
+                    @property
+                    def row_factory(self):
+                        return self._real.row_factory
+                    @row_factory.setter
+                    def row_factory(self, val):
+                        self._real.row_factory = val
+                    def execute(self, sql, params=()):
+                        if "FROM analysis_jobs" in sql:
+                            raise sqlite3.OperationalError("database is locked during owner query")
+                        return self._real.execute(sql, params)
+                    def close(self):
+                        return self._real.close()
+                real_c = orig_l_sqlite_connect(*a, **kw)
+                return _BadRoConn(real_c)
+        return orig_l_sqlite_connect(*a, **kw)
+
+    monkeypatch.setattr(lmod.sqlite3, "connect", _fail_ro_query_on_b2)
+    rep2 = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3}),
+        runner=None,
+        account_lock_timeout=5.0,
+        now_ms_fn=lambda: now_ms + 5000,
+    )
+    monkeypatch.setattr(lmod.sqlite3, "connect", orig_l_sqlite_connect)
+    assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 2
+    assert rep2.batches_run == 2
+    assert rep2.jobs_succeeded == 1
+    assert rep2.jobs_failed == 0
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        for aid in ("2612.64102", "2612.64103"):
+            rj = c.execute(
+                "SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (aid,)
+            ).fetchone()
+            assert (rj["status"], rj["attempt_count"]) == ("PENDING", 2)
+    finally:
+        c.close()
+
+
+def test_b40_consumer_first_journal_authorizer_rejects_commit_refunds_max_attempts_and_siblings(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B40: SQLite authorizer rejecting COMMIT on Consumer persist_attempt_outcome saves durable intake for active max_attempts batch and uncalled siblings."""
+    import sqlite3
+    from consumer.queue import prepare_consumer_startup
+    from storage.locks import list_confined_files
+    from tests.test_llm_and_backfill import _setup_codex_home, _write_fake_codex
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    codex_home = _setup_codex_home(tmp_path / "b40_cons_home")
+    spawn_log = tmp_path / "b40_cons_spawns.txt"
+    mode_file = tmp_path / "b40_cons_mode.txt"
+    mode_file.write_text("split_then_429", encoding="utf-8")
+    fake_cli = _write_fake_codex(
+        tmp_path / "b40_cons_codex",
+        f"""
+import json, sys
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+if mode == "split_then_429":
+    Path({str(mode_file)!r}).write_text("split_done", encoding="utf-8")
+    print(json.dumps({{"type": "error", "message": "codex ran out of room in the model's context window"}}))
+    sys.exit(1)
+Path({str(mode_file)!r}).write_text("rate429", encoding="utf-8")
+print(json.dumps({{"type": "turn.failed", "error": {{"status": 429, "retry_after": "900", "message": "Rate limit reached"}}}}))
+sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    now_ms = 1_765_700_000_000
+    _seed_pending_papers(
+        db_path, store_dir, cfg.analysis_profile, ["2612.64201", "2612.64202", "2612.64203"], now_ms
+    )
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                "UPDATE analysis_jobs SET attempt_count = 2, max_attempts = 3 WHERE arxiv_id IN ('2612.64201', '2612.64202', '2612.64203')"
+            )
+    finally:
+        c.close()
+
+    # Install SQLite authorizer on the Consumer connection to deny UPDATE llm_attempts after Codex returns 429 (first outcome write)
+    import consumer.consumer as cmod
+    orig_db_conn = cmod.db_conn
+
+    def _conn_with_outcome_authorizer(*a, **kw):
+        raw_c = orig_db_conn(*a, **kw)
+        def _auth(action, arg1, arg2, db_name, trigger_name):
+            # Deny updating llm_attempts outcome (persist_attempt_outcome) when rate429 is active!
+            if action == sqlite3.SQLITE_UPDATE and arg1 == "llm_attempts" and arg2 == "outcome":
+                if mode_file.read_text(encoding="utf-8").strip() == "rate429":
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+        raw_c.set_authorizer(_auth)
+        return raw_c
+
+    monkeypatch.setattr(cmod, "db_conn", _conn_with_outcome_authorizer)
+    rep = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3}),
+        runner=None,
+        account_lock_timeout=5.0,
+        now_ms_fn=lambda: now_ms,
+    )
+    monkeypatch.setattr(cmod, "db_conn", orig_db_conn)
+
+    assert rep.status == "account_error_rate_limited"
+    assert rep.jobs_failed == 0
+    assert rep.cooldown_resume_at == now_ms + 900_000
+    # Durable intake exists in account_intake_pending/
+    intake_files = list_confined_files(store_dir, "account_intake_pending", suffix=".json")
+    assert len(intake_files) == 1
+
+    # Simulate process restart BEFORE cooldown expires: prepare_consumer_startup recovers intake before lease recovery!
+    c_rec = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        st = prepare_consumer_startup(
+            c_rec,
+            current_profile=cfg.analysis_profile,
+            now_ms=now_ms + 40_000,  # +40s, rate limit (+900s) active
+            store_dir=store_dir,
+        )
+        assert st.recovered_outcomes >= 1
+        assert list_confined_files(store_dir, "account_intake_pending", suffix=".json") == []
+        state = c_rec.execute("SELECT rate_limit_until, next_run_at FROM consumer_state WHERE id=1").fetchone()
+        assert int(state["rate_limit_until"]) == now_ms + 900_000
+        assert int(state["next_run_at"]) == now_ms + 900_000
+        # Active B1 max_attempts job AND uncalled siblings B2/B3 all refunded cleanly (never FAILED at 3 of 3)!
+        for aid in ("2612.64201", "2612.64202", "2612.64203"):
+            rj = c_rec.execute(
+                "SELECT status, attempt_count, max_attempts, next_retry_at FROM analysis_jobs WHERE arxiv_id=?",
+                (aid,),
+            ).fetchone()
+            assert (rj["status"], rj["attempt_count"], rj["max_attempts"], int(rj["next_retry_at"])) == (
+                "RETRY_WAIT",
+                2,
+                3,
+                now_ms + 900_000,
+            )
+    finally:
+        c_rec.close()

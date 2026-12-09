@@ -27,7 +27,7 @@ from storage.config import (
     capture_profile_snapshot,
     get_store_dir,
 )
-from storage.db import apply_busy_timeout, write_tx
+from storage.db import apply_busy_timeout, remaining_budget_ms, write_tx
 from storage.locks import (
     LockAcquisitionError,
     file_lock,
@@ -846,6 +846,8 @@ def run_codex_exec(
     model_hard_deadline_mono: float | None = None,
     reap_deadline_fn: Callable[[float], float | None] | None = None,
     on_spawn: Callable[[], None] | None = None,
+    pre_spawn_commit_fn: Callable[[], None] | None = None,
+    mono_fn: Callable[[], float] = time.monotonic,
 ) -> str:
     """Invoke pinned Codex CLI exactly once in its own session with zero internal retries."""
     cfg = config if config is not None else load_codex_config()
@@ -899,36 +901,65 @@ def run_codex_exec(
             )
         args.extend(["-o", out_path, "-"])
         env = _build_explicit_codex_env(cfg)
-        if heartbeat is not None and (heartbeat.heartbeat_lost or not heartbeat.check_safety_deadline()):
-            if hasattr(heartbeat, "record_pre_launch_abort"):
-                heartbeat.record_pre_launch_abort(
-                    heartbeat.lost_reason or "Lease safety gate blocked Codex spawn",
+
+        def _check_spawn_gates(phase: str) -> float:
+            if heartbeat is not None and (heartbeat.heartbeat_lost or not heartbeat.check_safety_deadline()):
+                if hasattr(heartbeat, "record_pre_launch_abort"):
+                    heartbeat.record_pre_launch_abort(
+                        heartbeat.lost_reason or f"Lease safety gate blocked Codex spawn ({phase})",
+                        error_class="heartbeat_lost",
+                    )
+                raise CodexError(
+                    f"Lease safety gate blocked Codex spawn: {heartbeat.lost_reason}",
                     error_class="heartbeat_lost",
+                    account_level=False,
+                    pre_send=True,
                 )
-            raise CodexError(
-                f"Lease safety gate blocked Codex spawn: {heartbeat.lost_reason}",
-                error_class="heartbeat_lost",
-                account_level=False,
-                pre_send=True,
-            )
-        if runtime_deadline_exceeded_fn is not None and runtime_deadline_exceeded_fn():
-            raise PreSpawnRuntimeDeadlineError(
-                "Runtime budget exceeded at Codex spawn boundary"
-            )
-        if pre_spawn_deadline_mono is not None and (pre_spawn_deadline_mono - time.monotonic()) <= 0:
-            raise PreSpawnAbortError(
-                "Pre-spawn stage deadline expired before Codex spawn",
-                error_class="codex_busy",
-            )
-        eff_comm_timeout: float = float(eff_timeout)
-        if model_hard_deadline_mono is not None:
-            rem_model = float(model_hard_deadline_mono) - time.monotonic()
-            if rem_model <= 0:
+            if runtime_deadline_exceeded_fn is not None and runtime_deadline_exceeded_fn():
+                raise PreSpawnRuntimeDeadlineError(
+                    f"Runtime budget exceeded at Codex spawn boundary ({phase})"
+                )
+            now_m = float(mono_fn())
+            if pre_spawn_deadline_mono is not None and (float(pre_spawn_deadline_mono) - now_m) <= 0:
                 raise PreSpawnAbortError(
-                    "Model deadline expired before Codex spawn",
+                    f"Pre-spawn stage deadline expired before Codex spawn ({phase})",
                     error_class="codex_busy",
                 )
-            eff_comm_timeout = min(float(eff_timeout), rem_model)
+            eff_comm = float(eff_timeout)
+            if model_hard_deadline_mono is not None:
+                rem_model = float(model_hard_deadline_mono) - now_m
+                if rem_model <= 0:
+                    raise PreSpawnAbortError(
+                        f"Model deadline expired before Codex spawn ({phase})",
+                        error_class="codex_busy",
+                    )
+                eff_comm = min(float(eff_timeout), rem_model)
+            return eff_comm
+
+        _check_spawn_gates("pre_commit")
+        if pre_spawn_commit_fn is not None:
+            pre_spawn_commit_fn()
+        eff_comm_timeout = _check_spawn_gates("pre_spawn")
+
+        child_reaped = False
+        abnormal_exit = True
+
+        def _reap_child_once(*, kill_group: bool) -> None:
+            nonlocal child_reaped
+            if child_reaped or proc is None:
+                return
+            child_reaped = True
+            if heartbeat is not None:
+                heartbeat.unregister_process(proc)
+            if kill_group or proc.poll() is None:
+                reap_dl = reap_deadline_fn(time.monotonic()) if reap_deadline_fn is not None else None
+                terminate_process_group(proc, pgid=pgid, deadline_mono=reap_dl)
+            else:
+                try:
+                    proc.wait(timeout=0.05)
+                except Exception:
+                    pass
+
         try:
             proc, pgid = spawn_session_process(
                 args,
@@ -952,28 +983,10 @@ def run_codex_exec(
         if heartbeat is not None:
             heartbeat.register_process(proc, pgid=pgid)
 
-        child_reaped = False
-
-        def _reap_child_once() -> None:
-            nonlocal child_reaped
-            if child_reaped or proc is None:
-                return
-            child_reaped = True
-            if heartbeat is not None:
-                heartbeat.unregister_process(proc)
-            if proc.poll() is None:
-                reap_dl = reap_deadline_fn(time.monotonic()) if reap_deadline_fn is not None else None
-                terminate_process_group(proc, pgid=pgid, deadline_mono=reap_dl)
-            else:
-                try:
-                    proc.wait(timeout=0.05)
-                except Exception:
-                    pass
-
         try:
             stdout_text, _stderr_text = proc.communicate(input=prompt, timeout=eff_comm_timeout)
         except subprocess.TimeoutExpired as exc:
-            _reap_child_once()
+            _reap_child_once(kill_group=True)
             if heartbeat is not None and heartbeat.heartbeat_lost:
                 raise CodexError(
                     f"Lease lost during Codex execution: {heartbeat.lost_reason}",
@@ -1026,12 +1039,13 @@ def run_codex_exec(
                 account_level=False,
             )
 
+        abnormal_exit = False
         with _stats_lock:
             _stats["calls"] += 1
         return output_text
     finally:
         if proc is not None:
-            _reap_child_once()
+            _reap_child_once(kill_group=abnormal_exit)
             for pipe in (proc.stdin, proc.stdout, proc.stderr):
                 if pipe is not None:
                     try:
@@ -1364,57 +1378,103 @@ class CodexAccountSession:
             q_seq = read_batch_call_seq_readonly(qconn, batch_id=q_bid) if q_bid else None
             return q_rows, q_total, q_bind, q_seq
 
-        if db_file:
-            ro_uri = f"{Path(db_file).resolve().as_uri()}?mode=ro"
-            ro_timeout = 1.0
-            if pre_spawn_deadline_mono is not None:
-                rem_ro = pre_spawn_deadline_mono - float(runtime_mono_fn())
-                if rem_ro <= 0:
-                    raise PreSpawnAbortError(
-                        "Pre-spawn stage budget exhausted before committed validation",
-                        error_class="runtime_budget_exceeded"
-                        if (runtime_deadline_exceeded_fn is not None and runtime_deadline_exceeded_fn())
-                        else "codex_busy",
+        try:
+            if db_file:
+                ro_uri = f"{Path(db_file).resolve().as_uri()}?mode=ro"
+                ro_timeout = 1.0
+                if pre_spawn_deadline_mono is not None:
+                    rem_ro = pre_spawn_deadline_mono - float(runtime_mono_fn())
+                    if rem_ro <= 0:
+                        raise PreSpawnAbortError(
+                            "Pre-spawn stage budget exhausted before committed validation",
+                            error_class="runtime_budget_exceeded"
+                            if (runtime_deadline_exceeded_fn is not None and runtime_deadline_exceeded_fn())
+                            else "codex_busy",
+                        )
+                    ro_timeout = min(1.0, max(0.01, rem_ro))
+                ro_conn = sqlite3.connect(ro_uri, uri=True, timeout=ro_timeout)
+                ro_conn.row_factory = sqlite3.Row
+                try:
+                    apply_busy_timeout(
+                        ro_conn,
+                        pre_spawn_deadline_mono,
+                        cap_ms=max(1, int(ro_timeout * 1000)),
+                        mono_fn=runtime_mono_fn,
                     )
-                ro_timeout = min(1.0, max(0.01, rem_ro))
-            ro_conn = sqlite3.connect(ro_uri, uri=True, timeout=ro_timeout)
-            ro_conn.row_factory = sqlite3.Row
-            try:
-                ro_conn.execute(f"PRAGMA busy_timeout={max(1, int(ro_timeout * 1000))}")
-                rows, batch_total, binding_row, call_seq_ro = _read_validation_state(ro_conn)
+                    rows, batch_total, binding_row, call_seq_ro = _read_validation_state(ro_conn)
+                    if expected_source == "consumer":
+                        for r in rows:
+                            if r["job_id"] is not None:
+                                if pre_spawn_deadline_mono is not None:
+                                    apply_busy_timeout(
+                                        ro_conn,
+                                        pre_spawn_deadline_mono,
+                                        cap_ms=max(1, int(ro_timeout * 1000)),
+                                        mono_fn=runtime_mono_fn,
+                                    )
+                                jid = int(r["job_id"])
+                                job_rows_by_id[jid] = ro_conn.execute(
+                                    "SELECT status, worker_id, lease_token, lease_until, run_id FROM analysis_jobs WHERE job_id = ?",
+                                    (jid,),
+                                ).fetchone()
+                    else:
+                        if pre_spawn_deadline_mono is not None:
+                            apply_busy_timeout(
+                                ro_conn,
+                                pre_spawn_deadline_mono,
+                                cap_ms=max(1, int(ro_timeout * 1000)),
+                                mono_fn=runtime_mono_fn,
+                            )
+                        inflight_row = ro_conn.execute(
+                            "SELECT request_id, arxiv_id, expires_at FROM review_inflight WHERE request_id = ?",
+                            (str(expected_request_id),),
+                        ).fetchone()
+                finally:
+                    ro_conn.close()
+            else:
+                if pre_spawn_deadline_mono is not None:
+                    apply_busy_timeout(
+                        self._conn,
+                        pre_spawn_deadline_mono,
+                        cap_ms=self._busy_timeout_ms,
+                        mono_fn=runtime_mono_fn,
+                    )
+                rows, batch_total, binding_row, call_seq_ro = _read_validation_state(self._conn)
                 if expected_source == "consumer":
                     for r in rows:
                         if r["job_id"] is not None:
                             jid = int(r["job_id"])
-                            job_rows_by_id[jid] = ro_conn.execute(
+                            job_rows_by_id[jid] = self._conn.execute(
                                 "SELECT status, worker_id, lease_token, lease_until, run_id FROM analysis_jobs WHERE job_id = ?",
                                 (jid,),
                             ).fetchone()
                 else:
-                    inflight_row = ro_conn.execute(
+                    inflight_row = self._conn.execute(
                         "SELECT request_id, arxiv_id, expires_at FROM review_inflight WHERE request_id = ?",
                         (str(expected_request_id),),
                     ).fetchone()
-            finally:
-                ro_conn.close()
-        else:
-            rows, batch_total, binding_row, call_seq_ro = _read_validation_state(self._conn)
-            if expected_source == "consumer":
-                for r in rows:
-                    if r["job_id"] is not None:
-                        jid = int(r["job_id"])
-                        job_rows_by_id[jid] = self._conn.execute(
-                            "SELECT status, worker_id, lease_token, lease_until, run_id FROM analysis_jobs WHERE job_id = ?",
-                            (jid,),
-                        ).fetchone()
-            else:
-                inflight_row = self._conn.execute(
-                    "SELECT request_id, arxiv_id, expires_at FROM review_inflight WHERE request_id = ?",
-                    (str(expected_request_id),),
-                ).fetchone()
+        except PreSpawnAbortError:
+            raise
+        except LockAcquisitionError as exc:
+            raise PreSpawnAbortError(
+                f"Pre-spawn stage budget exhausted during committed validation: {exc}",
+                error_class="runtime_budget_exceeded"
+                if (runtime_deadline_exceeded_fn is not None and runtime_deadline_exceeded_fn())
+                else "codex_busy",
+            ) from exc
+        except sqlite3.DatabaseError as exc:
+            err_cls = (
+                "runtime_budget_exceeded"
+                if (runtime_deadline_exceeded_fn is not None and runtime_deadline_exceeded_fn())
+                else "pre_launch_store_busy"
+            )
+            raise PreSpawnAbortError(
+                f"Committed validation read failed before Codex launch: {exc}",
+                error_class=err_cls,
+            ) from exc
 
         if len(rows) != len(att_list):
-            raise RuntimeError(
+            raise PreSpawnAbortError(
                 f"CodexAccountSession.run() requires committed open llm_attempts rows "
                 f"(expected {len(att_list)}, found {len(rows)})"
             )
@@ -1424,34 +1484,34 @@ class CodexAccountSession:
             if r["outcome"] is None and r["consumed_at"] is None and r["response_path"] is None
         ]
         if len(open_rows) != len(att_list):
-            raise RuntimeError(
+            raise PreSpawnAbortError(
                 f"CodexAccountSession.run() requires committed open llm_attempts rows "
                 f"(expected {len(att_list)}, found {len(open_rows)} open)"
             )
 
         batches = {str(r["batch_id"] or "").strip() for r in rows}
         if len(batches) != 1 or not next(iter(batches)):
-            raise RuntimeError(
+            raise PreSpawnAbortError(
                 f"CodexAccountSession.run() requires attempts from exactly one committed batch, got {sorted(batches)!r}"
             )
         batch_id = next(iter(batches))
         if batch_total != len(att_list):
-            raise RuntimeError(
+            raise PreSpawnAbortError(
                 f"CodexAccountSession.run() requires all {batch_total} attempt(s) of batch {batch_id!r}, got {len(att_list)}"
             )
         if expected_batch_id is not None and batch_id != str(expected_batch_id).strip():
-            raise RuntimeError(
+            raise PreSpawnAbortError(
                 f"CodexAccountSession.run() batch mismatch: expected {expected_batch_id!r}, got {batch_id!r}"
             )
 
         sources = {str(r["source"] or "").strip() for r in rows}
         if len(sources) != 1 or next(iter(sources)) not in ("consumer", "api_review"):
-            raise RuntimeError(
+            raise PreSpawnAbortError(
                 f"CodexAccountSession.run() requires single valid source ('consumer'|'api_review'), got {sorted(sources)!r}"
             )
         source = next(iter(sources))
         if source != expected_source:
-            raise RuntimeError(
+            raise PreSpawnAbortError(
                 f"CodexAccountSession.run() source mismatch: expected {expected_source!r}, got {source!r}"
             )
 
@@ -1469,7 +1529,7 @@ class CodexAccountSession:
             or str(binding_data.get("bound_batch_id") or "") != batch_id
             or bool(binding_data.get("launched", False))
         ):
-            raise RuntimeError(
+            raise PreSpawnAbortError(
                 f"CodexAccountSession.run() refuses batch {batch_id!r} not freshly bound to the active lock acquisition"
             )
 
@@ -1489,12 +1549,12 @@ class CodexAccountSession:
                 for r in rows
             }
             if len(exp_tuples) != len(expected_jobs) or got_tuples != exp_tuples:
-                raise RuntimeError(
+                raise PreSpawnAbortError(
                     "CodexAccountSession.run() consumer attempt ownership mismatch against expected_jobs"
                 )
             for r in rows:
                 if r["job_id"] is None:
-                    raise RuntimeError("Consumer attempt missing job_id")
+                    raise PreSpawnAbortError("Consumer attempt missing job_id")
                 j_row = job_rows_by_id.get(int(r["job_id"]))
                 if (
                     j_row is None
@@ -1505,14 +1565,14 @@ class CodexAccountSession:
                     or j_row["lease_until"] is None
                     or int(j_row["lease_until"]) < check_now_ms
                 ):
-                    raise RuntimeError(
+                    raise PreSpawnAbortError(
                         f"CodexAccountSession.run() consumer job {r['job_id']} live lease/ownership fence failed"
                     )
         else:
             exp_req = str(expected_request_id)
             for r in rows:
                 if r["run_id"] != exp_req or r["worker_id"] != exp_req:
-                    raise RuntimeError(
+                    raise PreSpawnAbortError(
                         f"CodexAccountSession.run() Review request_id mismatch: expected {exp_req!r}, got {(r['run_id'], r['worker_id'])!r}"
                     )
                 if (
@@ -1521,7 +1581,7 @@ class CodexAccountSession:
                     or inflight_row["arxiv_id"] != r["arxiv_id"]
                     or int(inflight_row["expires_at"]) < check_now_ms
                 ):
-                    raise RuntimeError(
+                    raise PreSpawnAbortError(
                         f"CodexAccountSession.run() Review reservation expired or does not match request_id {exp_req!r}"
                     )
 
@@ -1537,41 +1597,49 @@ class CodexAccountSession:
         if runtime_deadline_exceeded_fn is not None and runtime_deadline_exceeded_fn():
             raise PreSpawnRuntimeDeadlineError("Runtime budget exceeded before Codex launch")
 
-        # For Review calls pass real monotonic clock and pre_spawn_deadline_mono into the launch guard;
-        # for Consumer calls also bound SQLite launch write by runtime deadline when configured.
-        try:
-            with write_tx(
-                self._conn,
-                deadline_mono=pre_spawn_deadline_mono,
-                busy_cap_ms=self._busy_timeout_ms,
-                mono_fn=runtime_mono_fn,
-            ):
-                mark_session_batch_launched_in_tx(
-                    self._conn,
-                    session_token=self.session_token,
-                    batch_id=batch_id,
-                    attempt_ids=att_list,
-                    source=source,
-                    expected_jobs=expected_jobs,
-                    expected_request_id=expected_request_id,
-                    now_ms_fn=self._now_ms_fn,
+        def _commit_launch_marker() -> None:
+            if runtime_deadline_exceeded_fn is not None and runtime_deadline_exceeded_fn():
+                raise PreSpawnRuntimeDeadlineError("Runtime budget exceeded before launch marker")
+            if pre_spawn_deadline_mono is not None and (pre_spawn_deadline_mono - float(runtime_mono_fn())) <= 0:
+                raise PreSpawnAbortError(
+                    "Pre-spawn stage budget exhausted before launch marker",
+                    error_class="codex_busy",
                 )
-        except sqlite3.OperationalError as exc:
-            err_cls = (
-                "runtime_budget_exceeded"
-                if (runtime_deadline_exceeded_fn is not None and runtime_deadline_exceeded_fn())
-                else "pre_launch_store_busy"
-            )
-            raise PreSpawnAbortError(
-                f"Launch-marker write failed before Codex spawn: {exc}",
-                error_class=err_cls,
-            ) from exc
-        except LockAcquisitionError as exc:
-            raise PreSpawnAbortError(str(exc), error_class="codex_busy") from exc
-        except RuntimeError as exc:
-            raise PreSpawnAbortError(str(exc), error_class="pre_launch_fence") from exc
+            try:
+                with write_tx(
+                    self._conn,
+                    deadline_mono=pre_spawn_deadline_mono,
+                    busy_cap_ms=self._busy_timeout_ms,
+                    mono_fn=runtime_mono_fn,
+                ):
+                    mark_session_batch_launched_in_tx(
+                        self._conn,
+                        session_token=self.session_token,
+                        batch_id=batch_id,
+                        attempt_ids=att_list,
+                        source=source,
+                        expected_jobs=expected_jobs,
+                        expected_request_id=expected_request_id,
+                        now_ms_fn=self._now_ms_fn,
+                    )
+                self._has_run = True
+            except PreSpawnAbortError:
+                raise
+            except sqlite3.DatabaseError as exc:
+                err_cls = (
+                    "runtime_budget_exceeded"
+                    if (runtime_deadline_exceeded_fn is not None and runtime_deadline_exceeded_fn())
+                    else "pre_launch_store_busy"
+                )
+                raise PreSpawnAbortError(
+                    f"Launch-marker write failed before Codex spawn: {exc}",
+                    error_class=err_cls,
+                ) from exc
+            except LockAcquisitionError as exc:
+                raise PreSpawnAbortError(str(exc), error_class="codex_busy") from exc
+            except RuntimeError as exc:
+                raise PreSpawnAbortError(str(exc), error_class="pre_launch_fence") from exc
 
-        self._has_run = True
         raw_text = run_codex_exec(
             prompt,
             config=config,
@@ -1580,10 +1648,12 @@ class CodexAccountSession:
             heartbeat=heartbeat,
             item_count=item_count,
             runtime_deadline_exceeded_fn=runtime_deadline_exceeded_fn,
-            pre_spawn_deadline_mono=pre_spawn_deadline_mono if runtime_mono_fn is time.monotonic else None,
+            pre_spawn_deadline_mono=pre_spawn_deadline_mono,
             model_hard_deadline_mono=model_hard_deadline_mono,
             reap_deadline_fn=reap_deadline_fn,
             on_spawn=on_spawn,
+            pre_spawn_commit_fn=_commit_launch_marker,
+            mono_fn=runtime_mono_fn,
         )
         if save_response:
             post_deadline = post_call_deadline_fn() if post_call_deadline_fn is not None else None

@@ -181,8 +181,10 @@ def _rollback_batch_on_account_error(
     batch_id: str | None = None,
     exc: CodexError,
     now_ms: int,
+    store_dir: str | os.PathLike[str] | None = None,
+    call_seq: int | None = None,
 ) -> tuple[str, int]:
-    """Resolve and persist account-level outcome, apply cooldowns/schedule, and roll back jobs."""
+    """Resolve and persist account-level outcome (with confined intake fallback), apply cooldowns, and roll back jobs."""
     max_att = max((j.attempt_count for j in jobs), default=1)
     att_ids = [attempt_map[j.job_id] for j in jobs if j.job_id in attempt_map]
     return record_and_finalize_account_error(
@@ -198,6 +200,9 @@ def _rollback_batch_on_account_error(
         attempt_count=max_att,
         now_ms=now_ms,
         schedule_source="consumer",
+        store_dir=store_dir,
+        call_seq=call_seq,
+        allow_finalize_db_fallback=True,
     )
 
 
@@ -482,9 +487,10 @@ def _execute_subcall_in_session(
             safety_deadline_ms=hb.safety_deadline_ms,
             busy_retry_seconds=cfg.heartbeat_busy_retry_seconds,
             session_token=session.session_token,
-            deadline_mono=runtime_deadline_mono if runtime_mono_fn is time.monotonic else None,
+            deadline_mono=runtime_deadline_mono,
+            mono_fn=runtime_mono_fn,
         )
-    except (AttemptJournalAbortError, sqlite3.OperationalError) as exc:
+    except (AttemptJournalAbortError, sqlite3.DatabaseError) as exc:
         if runtime_budget_exceeded_fn is not None and runtime_budget_exceeded_fn():
             sub_queue.clear()
             abort_unlaunched_attempts_and_release_jobs(
@@ -688,6 +694,8 @@ def _execute_subcall_in_session(
                     batch_id=batch_id,
                     exc=exc,
                     now_ms=int(now_ms_fn()),
+                    store_dir=resolved_store_dir,
+                    call_seq=session.last_call_seq,
                 )
                 sub_queue.clear()
                 report.status = f"account_error_{eff_cls}"
@@ -1244,6 +1252,7 @@ def run_consumer_once(
                     finish_ms=finish_ms,
                     queue_status=report.status,
                     capped=was_capped,
+                    fallback_next_run_at=report.cooldown_resume_at,
                 )
             except BaseException:
                 unwinding_exc = True
