@@ -22,6 +22,7 @@ from ai.llm import (
     CodexConfigError,
     CodexError,
     MarkerParseError,
+    PreSpawnAbortError,
     PreSpawnRuntimeDeadlineError,
     QuotaPausedError,
     RateLimitedError,
@@ -270,12 +271,17 @@ def _make_default_codex_runner(
     store_dir: Path | None = None,
     prepared_by_job_id: dict[int, tuple[str, str, str]] | None = None,
     runtime_budget_exceeded_fn: Callable[[], bool] | None = None,
+    runtime_deadline_mono: float | None = None,
+    runtime_mono_fn: Callable[[], float] = time.monotonic,
 ) -> Callable[[Sequence[ClaimedJob], LeaseHeartbeat], Sequence[JobSuccessOutput | JobFailureOutput]]:
     ctx_state: dict[str, Any] = {
         "session": None,
         "batch_id": None,
         "attempt_ids": (),
         "runtime_budget_exceeded_fn": runtime_budget_exceeded_fn,
+        "runtime_deadline_mono": runtime_deadline_mono,
+        "runtime_mono_fn": runtime_mono_fn,
+        "on_spawn": None,
     }
 
     def _bind_context(
@@ -284,12 +290,20 @@ def _make_default_codex_runner(
         batch_id: str,
         attempt_ids: Sequence[int],
         runtime_deadline_fn: Callable[[], bool] | None = None,
+        deadline_mono: float | None = None,
+        mono_fn: Callable[[], float] | None = None,
+        on_spawn_fn: Callable[[], None] | None = None,
     ) -> None:
         ctx_state["session"] = session
         ctx_state["batch_id"] = batch_id
         ctx_state["attempt_ids"] = tuple(int(a) for a in attempt_ids)
         if runtime_deadline_fn is not None:
             ctx_state["runtime_budget_exceeded_fn"] = runtime_deadline_fn
+        if deadline_mono is not None:
+            ctx_state["runtime_deadline_mono"] = deadline_mono
+        if mono_fn is not None:
+            ctx_state["runtime_mono_fn"] = mono_fn
+        ctx_state["on_spawn"] = on_spawn_fn
 
     def _runner(
         jobs: Sequence[ClaimedJob], hb: LeaseHeartbeat
@@ -357,7 +371,10 @@ def _make_default_codex_runner(
                 expected_batch_id=active_batch_id,
                 expected_source="consumer",
                 expected_jobs=jobs,
+                pre_spawn_deadline_mono=ctx_state.get("runtime_deadline_mono"),
                 runtime_deadline_exceeded_fn=ctx_state.get("runtime_budget_exceeded_fn"),
+                runtime_mono_fn=ctx_state.get("runtime_mono_fn", time.monotonic),
+                on_spawn=ctx_state.get("on_spawn"),
             )
             parsed = parse_analysis_markers(raw_text, expected_count=len(jobs))
         except CodexError as exc:
@@ -419,6 +436,8 @@ def _execute_subcall_in_session(
     report: ConsumerReport,
     now_ms_fn: Callable[[], int],
     runtime_budget_exceeded_fn: Callable[[], bool] | None = None,
+    runtime_deadline_mono: float | None = None,
+    runtime_mono_fn: Callable[[], float] = time.monotonic,
 ) -> tuple[Sequence[JobSuccessOutput | JobFailureOutput] | None, dict[int, int], LeaseHeartbeat | None, Exception | None, bool]:
     """Execute one sub-batch call inside an active codex-account.lock session."""
     hb = LeaseHeartbeat(
@@ -463,8 +482,21 @@ def _execute_subcall_in_session(
             safety_deadline_ms=hb.safety_deadline_ms,
             busy_retry_seconds=cfg.heartbeat_busy_retry_seconds,
             session_token=session.session_token,
+            deadline_mono=runtime_deadline_mono if runtime_mono_fn is time.monotonic else None,
         )
-    except AttemptJournalAbortError as exc:
+    except (AttemptJournalAbortError, sqlite3.OperationalError) as exc:
+        if runtime_budget_exceeded_fn is not None and runtime_budget_exceeded_fn():
+            sub_queue.clear()
+            abort_unlaunched_attempts_and_release_jobs(
+                c,
+                attempt_ids=(),
+                jobs=active_lease_jobs,
+                error_class="runtime_budget_exceeded",
+                reason=str(exc),
+                now_ms=int(now_ms_fn()),
+                store_dir=resolved_store_dir,
+            )
+            return None, {}, hb, None, True
         hb.mark_lost(str(exc))
         abort_unlaunched_attempts_and_release_jobs(
             c,
@@ -477,17 +509,28 @@ def _execute_subcall_in_session(
         )
         return _lost_result({})
 
+    launch_counted = {"done": False}
+
+    def _on_spawn() -> None:
+        if not launch_counted["done"]:
+            launch_counted["done"] = True
+            report.batches_run += 1
+
     hb.set_pre_launch_context(
         batch_id=batch_id,
         attempt_map=attempt_map,
         jobs=active_lease_jobs,
     )
-    if hasattr(eff_runner, "bind_attempt_context"):
+    has_bound_ctx = hasattr(eff_runner, "bind_attempt_context")
+    if has_bound_ctx:
         eff_runner.bind_attempt_context(  # type: ignore[attr-defined]
             session=session,
             batch_id=batch_id,
             attempt_ids=list(attempt_map.values()),
             runtime_deadline_fn=runtime_budget_exceeded_fn,
+            deadline_mono=runtime_deadline_mono,
+            mono_fn=runtime_mono_fn,
+            on_spawn_fn=_on_spawn,
         )
 
     with hb:
@@ -505,6 +548,7 @@ def _execute_subcall_in_session(
             )
             return _lost_result(attempt_map)
         if runtime_budget_exceeded_fn is not None and runtime_budget_exceeded_fn():
+            sub_queue.clear()
             abort_unlaunched_attempts_and_release_jobs(
                 c,
                 attempt_ids=list(attempt_map.values()),
@@ -517,7 +561,8 @@ def _execute_subcall_in_session(
                 attempt_map=attempt_map,
             )
             return None, attempt_map, hb, None, True
-        report.batches_run += 1
+        if not has_bound_ctx:
+            _on_spawn()
         try:
             raw_outputs = eff_runner(sub_jobs, hb)
             # Persist and apply connectivity proof strictly in call order while holding account lock.
@@ -537,15 +582,16 @@ def _execute_subcall_in_session(
                 for item in raw_outputs
             ]
             return enriched, attempt_map, hb, None, False
-        except PreSpawnRuntimeDeadlineError as exc:
-            report.batches_run = max(0, report.batches_run - 1)
+        except PreSpawnAbortError as exc:
+            if launch_counted["done"]:
+                report.batches_run = max(0, report.batches_run - 1)
             sub_queue.clear()
             abort_unlaunched_attempts_and_release_jobs(
                 c,
                 attempt_ids=list(attempt_map.values()),
                 jobs=active_lease_jobs,
-                error_class="runtime_budget_exceeded",
-                reason=str(exc) or "Runtime budget exceeded at Codex spawn boundary",
+                error_class=exc.error_class,
+                reason=str(exc) or "Pre-launch gate blocked Codex launch",
                 now_ms=int(now_ms_fn()),
                 store_dir=resolved_store_dir,
                 batch_id=batch_id,
@@ -885,6 +931,11 @@ def run_consumer_once(
                 report.run_id = startup.run_id
                 remaining = cfg.max_papers_per_trigger
                 run_start_mono = float(now_mono_fn())
+                runtime_deadline_mono = (
+                    run_start_mono + float(cfg.max_runtime_seconds)
+                    if cfg.max_runtime_seconds is not None
+                    else None
+                )
 
                 def _runtime_budget_exceeded() -> bool:
                     return (
@@ -957,6 +1008,8 @@ def run_consumer_once(
                                     store_dir=resolved_store_dir,
                                     prepared_by_job_id=prepared_map,
                                     runtime_budget_exceeded_fn=_runtime_budget_exceeded,
+                                    runtime_deadline_mono=runtime_deadline_mono,
+                                    runtime_mono_fn=now_mono_fn,
                                 )
                             else:
                                 valid_jobs = list(batch_jobs)
@@ -995,6 +1048,8 @@ def run_consumer_once(
                                     report=report,
                                     now_ms_fn=now_ms_fn,
                                     runtime_budget_exceeded_fn=_runtime_budget_exceeded,
+                                    runtime_deadline_mono=runtime_deadline_mono,
+                                    runtime_mono_fn=now_mono_fn,
                                 )
                     except QuotaPausedError as exc:
                         report.status = "paused_quota"
@@ -1119,6 +1174,8 @@ def run_consumer_once(
                                     report=report,
                                     now_ms_fn=now_ms_fn,
                                     runtime_budget_exceeded_fn=_runtime_budget_exceeded,
+                                    runtime_deadline_mono=runtime_deadline_mono,
+                                    runtime_mono_fn=now_mono_fn,
                                 )
                         except QuotaPausedError as exc:
                             report.status = "paused_quota"

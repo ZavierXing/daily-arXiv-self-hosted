@@ -120,8 +120,10 @@ def terminate_process_group(
     proc: subprocess.Popen[bytes] | subprocess.Popen[str],
     *,
     pgid: int | None = None,
+    deadline_mono: float | None = None,
+    max_wait_seconds: float = 5.0,
 ) -> None:
-    """Terminate an external CLI process group (never caller's own or <=0 group) and reap leader."""
+    """Terminate an external CLI process group (never caller's own or <=0 group) and reap within one budget."""
     safe_pgid = _resolve_safe_pgid(proc, pgid)
     if safe_pgid is not None:
         try:
@@ -137,8 +139,18 @@ def terminate_process_group(
     except Exception:
         pass
 
+    eff_wait = max(0.0, float(max_wait_seconds))
+    if deadline_mono is not None:
+        eff_wait = min(eff_wait, max(0.0, deadline_mono - time.monotonic()))
+    if eff_wait <= 0.0:
+        try:
+            proc.poll()
+        except Exception:
+            pass
+        return
+
     try:
-        proc.wait(timeout=5.0)
+        proc.wait(timeout=eff_wait)
     except Exception:
         pass
 

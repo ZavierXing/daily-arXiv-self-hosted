@@ -8,7 +8,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from storage.config import get_db_path
 from storage.schema import TARGET_SCHEMA_VERSION
@@ -56,11 +56,16 @@ def configure_connection(
     c.execute("PRAGMA temp_store=FILE")
 
 
-def remaining_budget_ms(deadline_mono: float | None, *, cap_ms: int | None = None) -> int | None:
+def remaining_budget_ms(
+    deadline_mono: float | None,
+    *,
+    cap_ms: int | None = None,
+    mono_fn: Callable[[], float] = time.monotonic,
+) -> int | None:
     """Return remaining monotonic budget in whole milliseconds or raise OperationalError when expired."""
     if deadline_mono is None:
         return int(cap_ms) if cap_ms is not None else None
-    rem_ms = int((deadline_mono - time.monotonic()) * 1000.0)
+    rem_ms = int((deadline_mono - float(mono_fn())) * 1000.0)
     if rem_ms <= 0:
         raise sqlite3.OperationalError("SQLite monotonic stage budget exhausted")
     return min(rem_ms, int(cap_ms)) if cap_ms is not None else rem_ms
@@ -71,9 +76,10 @@ def apply_busy_timeout(
     deadline_mono: float | None,
     *,
     cap_ms: int | None = None,
+    mono_fn: Callable[[], float] = time.monotonic,
 ) -> int | None:
     """Clamp PRAGMA busy_timeout on an open connection to remaining monotonic budget."""
-    rem_ms = remaining_budget_ms(deadline_mono, cap_ms=cap_ms)
+    rem_ms = remaining_budget_ms(deadline_mono, cap_ms=cap_ms, mono_fn=mono_fn)
     if rem_ms is not None:
         c.execute(f"PRAGMA busy_timeout={max(1, int(rem_ms))}")
     return rem_ms
@@ -145,22 +151,33 @@ def write_tx(
     *,
     deadline_mono: float | None = None,
     busy_cap_ms: int | None = None,
+    mono_fn: Callable[[], float] = time.monotonic,
 ) -> Iterator[sqlite3.Connection]:
     """Execute an immediate write transaction (BEGIN IMMEDIATE) bounded by optional monotonic deadline."""
-    apply_busy_timeout(c, deadline_mono, cap_ms=busy_cap_ms)
-    c.execute("BEGIN IMMEDIATE")
+    prev_busy: int | None = None
+    if deadline_mono is not None or busy_cap_ms is not None:
+        prev_busy = int(c.execute("PRAGMA busy_timeout").fetchone()[0])
     try:
-        yield c
-        if c.in_transaction:
-            apply_busy_timeout(c, deadline_mono, cap_ms=busy_cap_ms)
-            c.execute("COMMIT")
-    except BaseException:
-        if c.in_transaction:
+        apply_busy_timeout(c, deadline_mono, cap_ms=busy_cap_ms, mono_fn=mono_fn)
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            yield c
+            if c.in_transaction:
+                apply_busy_timeout(c, deadline_mono, cap_ms=busy_cap_ms, mono_fn=mono_fn)
+                c.execute("COMMIT")
+        except BaseException:
+            if c.in_transaction:
+                try:
+                    c.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
+    finally:
+        if prev_busy is not None:
             try:
-                c.execute("ROLLBACK")
+                c.execute(f"PRAGMA busy_timeout={prev_busy}")
             except sqlite3.Error:
                 pass
-        raise
 
 
 def _stat_sig(p: Path) -> tuple[bool, int, int, int]:

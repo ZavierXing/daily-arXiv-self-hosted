@@ -4137,3 +4137,142 @@ c.close()
         assert not is_lock_held("codex-account")
     finally:
         c.close()
+
+
+def test_b30_owner_invalidated_between_ro_check_and_launch_marker_commit(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B30: Revalidating owner inside launch-marker write tx rejects expiry committed from a 2nd connection between RO validation and BEGIN IMMEDIATE."""
+    import ai.llm as lmod
+    from ai.llm import PreSpawnAbortError, codex_session, load_codex_config
+    from consumer.config import load_consumer_config
+    from consumer.queue import ClaimedJob, record_consumer_attempts, record_review_attempt
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    codex_home = _setup_codex_home(tmp_path / "b30_gap_home")
+    spawn_log = tmp_path / "b30_gap_spawns.txt"
+    fake_cli = _write_fake_codex(
+        tmp_path / "b30_gap_codex",
+        f"""
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    cfg = load_codex_config()
+    prof = load_consumer_config(focus_path=isolated_env["focus_file"]).analysis_profile
+    now_ms = 1_765_550_000_000
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    c2 = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO papers (
+                       arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                       first_seen_at, latest_version_first_seen_at, latest_version,
+                       categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                   ) VALUES ('2612.99101', '2026-12-08', ?, ?, ?, ?, 1, '["cs.AI"]', 'cs.AI', 'a', 'b', ?, ?)""",
+                (now_ms, now_ms, now_ms, now_ms, now_ms, now_ms),
+            )
+            c.execute(
+                """INSERT INTO paper_versions (
+                       arxiv_id, version, title, summary, authors_json, content_hash, content_source,
+                       arxiv_published_at, arxiv_updated_at, first_seen_at
+                   ) VALUES ('2612.99101', 1, 'T1', 'S1', '["A"]', 'h1', 'arxiv_api', ?, ?, ?)""",
+                (now_ms, now_ms, now_ms),
+            )
+            c.execute(
+                """INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at)
+                   VALUES ('u', '2612.99101', 'normal', 'en', 'req_gap', ?, ?)""",
+                (now_ms, now_ms + 30_000),
+            )
+            c.execute(
+                """INSERT INTO analysis_jobs (
+                       arxiv_id, version, analysis_profile, status, attempt_count, max_attempts,
+                       worker_id, lease_token, lease_until, run_id, created_at
+                   ) VALUES ('2612.99101', 1, ?, 'PROCESSING', 1, 3, 'w_gap', 3, ?, 'run_gap', ?)""",
+                (prof, now_ms + 30_000, now_ms),
+            )
+            j_row = c.execute("SELECT * FROM analysis_jobs WHERE run_id='run_gap'").fetchone()
+        cj = ClaimedJob(**{k: j_row[k] for k in (
+            "job_id", "arxiv_id", "version", "analysis_profile", "attempt_count",
+            "max_attempts", "lease_token", "lease_until", "worker_id", "run_id", "created_at",
+        )})
+
+        # Interleave 1 (Review): 2nd connection expires review_inflight after RO validation & before launch write tx
+        orig_ai_wtx = lmod.write_tx
+
+        def _expire_review_before_launch_wtx(conn_arg, **kw):
+            if "mono_fn" in kw:
+                with write_tx(c2):
+                    c2.execute(
+                        "UPDATE review_inflight SET expires_at = ? WHERE request_id = 'req_gap'",
+                        (now_ms - 1,),
+                    )
+            return orig_ai_wtx(conn_arg, **kw)
+
+        monkeypatch.setattr(lmod, "write_tx", _expire_review_before_launch_wtx)
+        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms) as sess_rev:
+            rev_aid = record_review_attempt(
+                c,
+                batch_id="b_gap_rev",
+                arxiv_id="2612.99101",
+                version=1,
+                request_id="req_gap",
+                now_ms=now_ms,
+                session_token=sess_rev.session_token,
+            )
+            with pytest.raises(PreSpawnAbortError, match="expired"):
+                sess_rev.run(
+                    "p",
+                    config=cfg,
+                    attempt_ids=[rev_aid],
+                    expected_batch_id="b_gap_rev",
+                    expected_source="api_review",
+                    expected_request_id="req_gap",
+                )
+        monkeypatch.setattr(lmod, "write_tx", orig_ai_wtx)
+        assert not spawn_log.exists()
+
+        # Interleave 2 (Consumer): wall clock advances past lease_until while waiting on SQLite write lock for launch marker
+        clock = {"now": now_ms}
+
+        def _expire_lease_before_launch_wtx(conn_arg, **kw):
+            if "mono_fn" in kw:
+                # Advance wall time past lease_until before mark_session_batch_launched_in_tx samples lock_now_ms
+                clock["now"] = now_ms + 35_000
+            return orig_ai_wtx(conn_arg, **kw)
+
+        monkeypatch.setattr(lmod, "write_tx", _expire_lease_before_launch_wtx)
+        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: clock["now"]) as sess_cons:
+            clock["now"] = now_ms  # Valid at claim & RO validation
+            amap = record_consumer_attempts(
+                c,
+                jobs=[cj],
+                batch_id="b_gap_cons",
+                now_ms=now_ms,
+                session_token=sess_cons.session_token,
+            )
+            with pytest.raises(PreSpawnAbortError, match="expired"):
+                sess_cons.run(
+                    "p",
+                    config=cfg,
+                    attempt_ids=[amap[cj.job_id]],
+                    expected_batch_id="b_gap_cons",
+                    expected_source="consumer",
+                    expected_jobs=[cj],
+                )
+        assert not spawn_log.exists()
+    finally:
+        c2.close()
+        c.close()

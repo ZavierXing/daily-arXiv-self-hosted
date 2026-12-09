@@ -1516,3 +1516,593 @@ def test_b39_numeric_bind_validation_and_startup_binding(
         assert srv.server_address[0] == "127.0.0.1"
     finally:
         srv.server_close()
+
+
+def test_b35_post_commit_unlink_attempt_mismatch_malformed_and_keyed_replay(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B35: Post-COMMIT unlink errors never strand reservations, mismatched attempts refuse mutation, malformed records skip safely, and unrelated cleanups stay out of hot-path replay."""
+    import threading
+    from consumer.queue import record_review_attempt
+    from deploy.api import server as api_server
+    from storage.locks import file_lock, list_confined_files, write_confined_file
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.75101", versions=[(1, "Paper A", "Abstract A")])
+    _seed_sqlite_paper_versions("2612.75102", versions=[(1, "Paper B", "Abstract B")])
+
+    sample_rev = {
+        "venue": "NeurIPS",
+        "model": "gpt-6-luna:max",
+        "title": "Paper A",
+        "elapsed": 1.0,
+        "sections": {"summary": "Good", "rating": 8, "recommend": "accept", "confidence": 4},
+    }
+    now_ms = int(time.time() * 1000)
+
+    # 1. Cleanup carrying request_A + attempt_B refuses mutating B or B's reservation!
+    c = store.conn()
+    try:
+        att_a = record_review_attempt(c, batch_id="b_a_mis", arxiv_id="2612.75101", version=1, request_id="req_A", now_ms=now_ms)
+        att_b = record_review_attempt(c, batch_id="b_b_mis", arxiv_id="2612.75102", version=1, request_id="req_B", now_ms=now_ms)
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            "INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at) VALUES ('alice', '2612.75102', 'quick', 'en', 'req_B', ?, ?)",
+            (now_ms, now_ms + 300_000),
+        )
+        c.execute("COMMIT")
+    finally:
+        c.close()
+
+    res_mis = store.complete_review_attempt(
+        user="alice",
+        pid="2612.75101",
+        mode="quick",
+        lang="en",
+        request_id="req_A",
+        attempt_id=att_b,
+        result=sample_rev,
+        outcome="success",
+    )
+    assert res_mis == "attempt_mismatch"
+    c = store.conn()
+    try:
+        rb = c.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE attempt_id=?", (att_b,)).fetchone()
+        assert rb["outcome"] is None and rb["consumed_at"] is None
+        assert c.execute("SELECT request_id FROM review_inflight WHERE arxiv_id='2612.75102'").fetchone()[0] == "req_B"
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("DELETE FROM review_inflight")
+        c.execute("UPDATE llm_attempts SET outcome='done', consumed_at=?", (now_ms,))
+        c.execute("COMMIT")
+    finally:
+        c.close()
+
+    # 2. Malformed & non-matching cleanup records are left untouched/safely skipped by Paper B reservation
+    write_confined_file(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, "001_bad.json", b"{not-json")
+    write_confined_file(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, "002_shape.json", b'["list"]')
+    att_a2 = None
+    c = store.conn()
+    try:
+        att_a2 = record_review_attempt(c, batch_id="b_a_deferred", arxiv_id="2612.75101", version=1, request_id="req_a2", now_ms=now_ms)
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            "INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at) VALUES ('alice', '2612.75101', 'quick', 'en', 'req_a2', ?, ?)",
+            (now_ms, now_ms + 300_000),
+        )
+        c.execute("COMMIT")
+    finally:
+        c.close()
+
+    a_fname = store.persist_pending_review_cleanup(
+        kind="complete",
+        request_id="req_a2",
+        user="alice",
+        pid="2612.75101",
+        mode="quick",
+        lang="en",
+        attempt_id=att_a2,
+        result=sample_rev,
+        outcome="success",
+        store_dir=str(isolated_env["store_dir"]),
+    )
+    # Reserving Paper B succeeds cleanly and does NOT consume Paper A's unrelated cleanup file!
+    st_b, _, req_b_new = store.reserve_review_inflight("alice", "2612.75102", "quick", "en")
+    assert st_b == "reserved" and req_b_new is not None
+    files_after_b = set(list_confined_files(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, suffix=".json"))
+    assert a_fname in files_after_b
+    store.release_review_inflight(req_b_new)
+
+    # 3. Post-COMMIT PermissionError during Paper A unlink STILL returns committed 'cached' over HTTP without stranding anything!
+    valid_cli_out = (
+        "@@VENUE_INDEX@@\n0\n@@SUMMARY@@\nReview B.\n@@STRENGTHS@@\n- A\n"
+        "@@WEAKNESSES@@\n- B\n@@DETAILED@@\n- C\n@@QUESTIONS@@\n- D\n"
+        "@@RATING@@\n7\n@@RECOMMEND@@\nminor\n@@CONFIDENCE@@\n4\n"
+    )
+    cli_path, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "rev_b35_perm",
+        f"""
+import json, sys
+from pathlib import Path
+out_path = sys.argv[sys.argv.index("-o") + 1]
+Path(out_path).write_text({valid_cli_out!r}, encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(cli_path))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setattr(api_server, "schedule_consumer_from_state", lambda **kw: None)
+
+    orig_unlink = store.unlink_confined_file
+    monkeypatch.setattr(store, "unlink_confined_file", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied")))
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        code_a, res_a = _http_req(port, "POST", "/api/review", {"id": "2612.75101", "mode": "quick", "lang": "en"})
+        assert code_a == 200 and res_a["cached"] is True
+        # Remove PermissionError; next retry on Paper A cleans up idempotently and returns 200 cached!
+        monkeypatch.setattr(store, "unlink_confined_file", orig_unlink)
+        code_a2, res_a2 = _http_req(port, "POST", "/api/review", {"id": "2612.75101", "mode": "quick", "lang": "en"})
+        assert code_a2 == 200 and res_a2["cached"] is True
+        files_after_a = set(list_confined_files(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, suffix=".json"))
+        assert a_fname not in files_after_a
+
+        # Test replay COMMIT failure: write_tx fails on commit inside reserve -> Paper B stays unconsumed and retries cleanly!
+        b_fname = store.persist_pending_review_cleanup(
+            kind="release",
+            request_id="req_b_fail_commit",
+            user="alice",
+            pid="2612.75102",
+            mode="quick",
+            lang="en",
+            store_dir=str(isolated_env["store_dir"]),
+        )
+        orig_wtx = store.write_tx
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _fail_commit_once(conn_arg, **kw):
+            with orig_wtx(conn_arg, **kw):
+                yield conn_arg
+                raise sqlite3.OperationalError("commit failed")
+
+        monkeypatch.setattr(store, "write_tx", _fail_commit_once)
+        with pytest.raises(sqlite3.OperationalError):
+            store.reserve_review_inflight("alice", "2612.75102", "quick", "en")
+        assert b_fname in list_confined_files(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, suffix=".json")
+        monkeypatch.setattr(store, "write_tx", orig_wtx)
+
+        # Full drain drains remaining valid cleanup without crashing on malformed ones
+        c = store.conn()
+        try:
+            with file_lock("publish", store_dir=isolated_env["store_dir"]):
+                drained = store.drain_pending_review_cleanups_locked(c, store_dir=str(isolated_env["store_dir"]))
+            assert drained == 1
+        finally:
+            c.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+def test_b36_delayed_env_prep_single_reap_and_no_exit_db_stall(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B36: Delayed driver env prep aborts before spawn, timed-out child reaps once inside Stage 4, and 429 writer contention skips session-exit SQLite writes."""
+    import threading
+    import ai.llm as lmod
+    from deploy.api import server as api_server
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.76201", versions=[(1, "P76_201", "Abstract")])
+    _seed_sqlite_paper_versions("2612.76202", versions=[(1, "P76_202", "Abstract")])
+
+    spawn_log = tmp_path / "b36_edge_spawns.txt"
+    mode_file = tmp_path / "b36_edge_mode.txt"
+    mode_file.write_text("hang", encoding="utf-8")
+    cli_path, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "rev_b36_edge",
+        f"""
+import json, signal, sys, time
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+m = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+if m == "hang":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    time.sleep(20)
+else:
+    print(json.dumps({{"type": "turn.failed", "error": {{"status": 429, "retry_after": "900"}}}}))
+    sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(cli_path))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setattr(api_server, "schedule_consumer_from_state", lambda **kw: None)
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # 1. Delayed _build_explicit_codex_env (200ms) with 120ms Stage 2 cap -> 0 spawns, 409 codex_busy
+        orig_build_env = lmod._build_explicit_codex_env
+
+        def _slow_env(cfg_arg):
+            time.sleep(0.20)
+            return orig_build_env(cfg_arg)
+
+        monkeypatch.setattr(lmod, "_build_explicit_codex_env", _slow_env)
+        monkeypatch.setattr(api_server, "get_review_budgets", lambda: {"llm_timeout": 1, "lock_wait_seconds": 0.12, "inflight_ttl_seconds": 120})
+        code_pre, res_pre = _http_req(port, "POST", "/api/review", {"id": "2612.76201", "mode": "quick", "lang": "en"})
+        assert code_pre == 409 and res_pre["error"] == "codex_busy"
+        assert not spawn_log.exists()
+        monkeypatch.setattr(lmod, "_build_explicit_codex_env", orig_build_env)
+
+        # 2. Timeout reap called ONCE under shared deadline (even with delayed wait)
+        reap_calls = {"n": 0}
+        orig_term = lmod.terminate_process_group
+
+        def _spy_term(proc_arg, **kw):
+            reap_calls["n"] += 1
+            return orig_term(proc_arg, **kw)
+
+        monkeypatch.setattr(lmod, "terminate_process_group", _spy_term)
+        monkeypatch.setattr(api_server, "get_review_budgets", lambda: {"llm_timeout": 1, "lock_wait_seconds": 2.0, "inflight_ttl_seconds": 120})
+        monkeypatch.setattr(api_server, "STAGE4_BUDGET_SECONDS", 0.5)
+        c_to, r_to = _http_req(port, "POST", "/api/review", {"id": "2612.76201", "mode": "quick", "lang": "en"})
+        assert c_to == 504 and r_to["error"] == "timeout"
+        assert reap_calls["n"] == 1
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
+
+        # 3. 120ms post-call budget + real SQLite writer held at driver return finishes near ~120ms (<280ms) with NO exit DB write!
+        mode_file.write_text("429", encoding="utf-8")
+        monkeypatch.setattr(api_server, "STAGE4_BUDGET_SECONDS", 0.12)
+        monkeypatch.setattr(api_server, "STAGE4_LOCK_CAP_SECONDS", 0.12)
+        start_w3 = threading.Event()
+        ack_w3 = threading.Event()
+        rel_w3 = threading.Event()
+
+        def _hold_w3_thread():
+            wc = sqlite3.connect(str(isolated_env["db_path"]), timeout=10.0, isolation_level=None)
+            try:
+                assert start_w3.wait(timeout=5.0)
+                wc.execute("BEGIN IMMEDIATE")
+                ack_w3.set()
+                rel_w3.wait(timeout=5.0)
+                wc.execute("ROLLBACK")
+            finally:
+                wc.close()
+
+        tw3 = threading.Thread(target=_hold_w3_thread, daemon=True)
+        tw3.start()
+        orig_resolve_disp = api_server.resolve_account_error_disposition
+
+        def _hold_after_driver(*a, **kw):
+            start_w3.set()
+            assert ack_w3.wait(timeout=5.0)
+            return orig_resolve_disp(*a, **kw)
+
+        monkeypatch.setattr(api_server, "resolve_account_error_disposition", _hold_after_driver)
+        t_429 = time.monotonic()
+        c_429, r_429 = _http_req(port, "POST", "/api/review", {"id": "2612.76201", "mode": "quick", "lang": "en"})
+        el_429 = time.monotonic() - t_429
+        rel_w3.set()
+        tw3.join(timeout=5.0)
+        monkeypatch.setattr(api_server, "resolve_account_error_disposition", orig_resolve_disp)
+        assert c_429 == 503 and r_429["error"] == "store_busy"
+        assert el_429 < 0.28
+
+        # Next request replays committed durable 429 with 0 new spawns!
+        c_rep, r_rep = _http_req(port, "POST", "/api/review", {"id": "2612.76202", "mode": "quick", "lang": "en"})
+        assert c_rep == 429 and r_rep["error"] == "rate_limited"
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+def test_b37_connectivity_replay_after_writer_contention_on_success_and_error(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B37: Real SQLite writer at driver return preserves valid Review 200 and non-account CodexError 502 while resetting streak and cleaning sequence metadata via durable intake."""
+    import threading
+    from deploy.api import server as api_server
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.77101", versions=[(1, "P77_101", "Abstract")])
+    _seed_sqlite_paper_versions("2612.77102", versions=[(1, "P77_102", "Abstract")])
+    _seed_sqlite_paper_versions("2612.77103", versions=[(1, "P77_103", "Abstract")])
+
+    valid_cli_out = (
+        "@@VENUE_INDEX@@\n0\n@@SUMMARY@@\nClean review.\n@@STRENGTHS@@\n- A\n"
+        "@@WEAKNESSES@@\n- B\n@@DETAILED@@\n- C\n@@QUESTIONS@@\n- D\n"
+        "@@RATING@@\n8\n@@RECOMMEND@@\naccept\n@@CONFIDENCE@@\n4\n"
+    )
+    mode_file = tmp_path / "b37_w_mode.txt"
+    mode_file.write_text("ok", encoding="utf-8")
+    cli_path, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "rev_b37_w",
+        f"""
+import json, sys
+from pathlib import Path
+m = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+out_path = sys.argv[sys.argv.index("-o") + 1]
+if m == "ok":
+    Path(out_path).write_text({valid_cli_out!r}, encoding="utf-8")
+    print(json.dumps({{"type": "turn.completed"}}))
+elif m == "sse_err":
+    print(json.dumps({{"type": "turn.failed", "error": {{"status": 500, "message": "stream disconnected before completion"}}}}))
+    sys.exit(1)
+elif m == "presend":
+    print(json.dumps({{"type": "turn.failed", "error": {{"pre_send": True, "message": "connection refused"}}}}))
+    sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(cli_path))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setattr(api_server, "schedule_consumer_from_state", lambda **kw: None)
+    monkeypatch.setattr(api_server, "STAGE4_BUDGET_SECONDS", 0.20)
+    monkeypatch.setattr(api_server, "STAGE4_LOCK_CAP_SECONDS", 0.15)
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        def _set_streak(val: int) -> None:
+            cs = store.conn()
+            try:
+                cs.execute("BEGIN IMMEDIATE")
+                cs.execute(
+                    "INSERT INTO schema_meta (key, value) VALUES ('consumer_pre_send_streak', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(val),),
+                )
+                cs.execute("COMMIT")
+            finally:
+                cs.close()
+
+        # Case 1: Valid Review response + real SQLite writer held during Stage 4 connectivity write -> HTTP 200 (after replay!),
+        # AND next pre-send gets +60s tier 1 delay with batch_call_seq:* removed!
+        _set_streak(2)
+        orig_rec_conn = api_server.record_account_connectivity_observation
+        start_c1 = threading.Event()
+        ack_c1 = threading.Event()
+
+        def _hold_w_c1():
+            wc = sqlite3.connect(str(isolated_env["db_path"]), timeout=10.0, isolation_level=None)
+            try:
+                assert start_c1.wait(timeout=5.0)
+                wc.execute("BEGIN IMMEDIATE")
+                ack_c1.set()
+                time.sleep(0.24)
+                wc.execute("ROLLBACK")
+            finally:
+                wc.close()
+
+        def _contended_conn(*a, **kw):
+            start_c1.set()
+            assert ack_c1.wait(timeout=5.0)
+            return orig_rec_conn(*a, **kw)
+
+        t_rel = threading.Thread(target=_hold_w_c1, daemon=True)
+        t_rel.start()
+        monkeypatch.setattr(api_server, "record_account_connectivity_observation", _contended_conn)
+        monkeypatch.setattr(api_server, "STAGE2_SQLITE_CAP_MS", 80)
+        monkeypatch.setattr(api_server, "STAGE4_BUDGET_SECONDS", 1.5)
+        c1, r1 = _http_req(port, "POST", "/api/review", {"id": "2612.77101", "mode": "quick", "lang": "en"})
+        t_rel.join(timeout=2.0)
+        assert c1 == 200 and r1["cached"] is False
+        monkeypatch.setattr(api_server, "record_account_connectivity_observation", orig_rec_conn)
+
+        # Trigger next pre-send call -> session.__enter__ replays connectivity streak->0 & cleans sequence meta BEFORE pre-send!
+        mode_file.write_text("presend", encoding="utf-8")
+        t_call = time.time()
+        c2, r2 = _http_req(port, "POST", "/api/review", {"id": "2612.77102", "mode": "quick", "lang": "en"})
+        assert c2 == 503 and r2["error"] == "network_pre_send"
+        delay_s = (int(r2["retry_at"]) / 1000.0) - t_call
+        assert 45.0 <= delay_s <= 75.0
+        c = store.conn()
+        try:
+            assert c.execute("SELECT key FROM schema_meta WHERE key LIKE 'batch_call_seq:%'").fetchall() == []
+            # Case 2: Non-account connectivity-proving CodexError (sse_err) under connectivity writer contention -> preserves 502 and resets streak!
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("UPDATE consumer_state SET next_run_at=NULL, rate_limit_until=NULL WHERE id=1")
+            c.execute("UPDATE schema_meta SET value='2' WHERE key='consumer_pre_send_streak'")
+            c.execute("COMMIT")
+        finally:
+            c.close()
+
+        mode_file.write_text("sse_err", encoding="utf-8")
+        start_c2 = threading.Event()
+        ack_c2 = threading.Event()
+
+        def _hold_w_c2():
+            wc2 = sqlite3.connect(str(isolated_env["db_path"]), timeout=10.0, isolation_level=None)
+            try:
+                assert start_c2.wait(timeout=5.0)
+                wc2.execute("BEGIN IMMEDIATE")
+                ack_c2.set()
+                time.sleep(0.24)
+                wc2.execute("ROLLBACK")
+            finally:
+                wc2.close()
+
+        def _contended_conn_2(*a, **kw):
+            start_c2.set()
+            assert ack_c2.wait(timeout=5.0)
+            return orig_rec_conn(*a, **kw)
+
+        t_rel2 = threading.Thread(target=_hold_w_c2, daemon=True)
+        t_rel2.start()
+        monkeypatch.setattr(api_server, "record_account_connectivity_observation", _contended_conn_2)
+        c3, r3 = _http_req(port, "POST", "/api/review", {"id": "2612.77103", "mode": "quick", "lang": "en"})
+        t_rel2.join(timeout=2.0)
+        monkeypatch.setattr(api_server, "record_account_connectivity_observation", orig_rec_conn)
+        assert c3 == 502 and r3["error"] == "network_post_send"
+
+        mode_file.write_text("presend", encoding="utf-8")
+        t_call2 = time.time()
+        c4, r4 = _http_req(port, "POST", "/api/review", {"id": "2612.77103", "mode": "quick", "lang": "en"})
+        assert c4 == 503 and r4["error"] == "network_pre_send"
+        assert 45.0 <= ((int(r4["retry_at"]) / 1000.0) - t_call2) <= 75.0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+def test_b40_typed_429_survives_first_journal_begin_and_commit_busy(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B40: Typed 429 survives SQLite BEGIN and COMMIT failure on first persist_attempt_outcome(), preserving exact deadline and replaying 429 with 0 launches."""
+    import threading
+    from deploy.api import server as api_server
+    from storage.locks import is_lock_held
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.80001", versions=[(1, "P80_1", "Abstract 1")])
+    _seed_sqlite_paper_versions("2612.80002", versions=[(1, "P80_2", "Abstract 2")])
+    _seed_sqlite_paper_versions("2612.80003", versions=[(1, "P80_3", "Abstract 3")])
+
+    spawn_log = tmp_path / "b40_spawns.txt"
+    cli_path, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "rev_b40",
+        f"""
+import json, sys
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+print(json.dumps({{"type": "turn.failed", "error": {{"status": 429, "retry_after": "900", "message": "Rate limit reached"}}}}))
+sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(cli_path))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    sched_calls: list[dict[str, bool]] = []
+    monkeypatch.setattr(
+        api_server,
+        "schedule_consumer_from_state",
+        lambda **_kw: sched_calls.append({"pub": is_lock_held("publish"), "acc": is_lock_held("codex-account")}),
+    )
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # Case A: First persist_attempt_outcome fails on BEGIN IMMEDIATE via real SQLite writer lock
+        monkeypatch.setattr(api_server, "STAGE4_BUDGET_SECONDS", 0.15)
+        monkeypatch.setattr(api_server, "STAGE4_LOCK_CAP_SECONDS", 0.15)
+        start_a = threading.Event()
+        ack_a = threading.Event()
+        rel_a = threading.Event()
+
+        def _hold_w_a():
+            wc = sqlite3.connect(str(isolated_env["db_path"]), timeout=10.0, isolation_level=None)
+            try:
+                assert start_a.wait(timeout=5.0)
+                wc.execute("BEGIN IMMEDIATE")
+                ack_a.set()
+                rel_a.wait(timeout=5.0)
+                wc.execute("ROLLBACK")
+            finally:
+                wc.close()
+
+        tw_a = threading.Thread(target=_hold_w_a, daemon=True)
+        tw_a.start()
+        orig_persist = api_server.persist_attempt_outcome
+
+        def _hold_on_persist(*a, **kw):
+            start_a.set()
+            assert ack_a.wait(timeout=5.0)
+            return orig_persist(*a, **kw)
+
+        monkeypatch.setattr(api_server, "persist_attempt_outcome", _hold_on_persist)
+        t_start_a = time.time()
+        c_a, r_a = _http_req(port, "POST", "/api/review", {"id": "2612.80001", "mode": "quick", "lang": "en"})
+        rel_a.set()
+        tw_a.join(timeout=5.0)
+        monkeypatch.setattr(api_server, "persist_attempt_outcome", orig_persist)
+        assert c_a == 503 and r_a["error"] == "store_busy"
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
+
+        # Next request replays exact 429 deadline with 0 launches and reconciles outside locks!
+        sched_calls.clear()
+        c_a2, r_a2 = _http_req(port, "POST", "/api/review", {"id": "2612.80002", "mode": "quick", "lang": "en"})
+        assert c_a2 == 429 and r_a2["error"] == "rate_limited"
+        assert 870.0 <= ((int(r_a2["retry_at"]) / 1000.0) - t_start_a) <= 930.0
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
+        assert sched_calls == [{"pub": False, "acc": False}]
+
+        # Reset cooldown cleanly and test Case B: COMMIT rejection inside persist_attempt_outcome
+        c = store.conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("UPDATE consumer_state SET rate_limit_until=NULL, quota_resume_at=NULL, next_run_at=NULL WHERE id=1")
+            c.execute("COMMIT")
+        finally:
+            c.close()
+
+        from contextlib import contextmanager
+        import consumer.queue as qmod
+        orig_q_wtx = qmod.write_tx
+
+        def _fail_commit_in_persist(*a, **kw):
+            @contextmanager
+            def _cm(conn_arg, **wkw):
+                with orig_q_wtx(conn_arg, **wkw):
+                    yield conn_arg
+                    raise sqlite3.OperationalError("commit failed")
+
+            old_wtx = qmod.write_tx
+            qmod.write_tx = _cm
+            try:
+                return orig_persist(*a, **kw)
+            finally:
+                qmod.write_tx = old_wtx
+
+        monkeypatch.setattr(api_server, "persist_attempt_outcome", _fail_commit_in_persist)
+        t_start_b = time.time()
+        c_b, r_b = _http_req(port, "POST", "/api/review", {"id": "2612.80002", "mode": "quick", "lang": "en"})
+        monkeypatch.setattr(api_server, "persist_attempt_outcome", orig_persist)
+        assert c_b == 503 and r_b["error"] == "store_busy"
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 2
+
+        sched_calls.clear()
+        c_b2, r_b2 = _http_req(port, "POST", "/api/review", {"id": "2612.80003", "mode": "quick", "lang": "en"})
+        assert c_b2 == 429 and r_b2["error"] == "rate_limited"
+        assert 870.0 <= ((int(r_b2["retry_at"]) / 1000.0) - t_start_b) <= 930.0
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 2
+        assert sched_calls == [{"pub": False, "acc": False}]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)

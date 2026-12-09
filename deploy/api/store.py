@@ -29,7 +29,7 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Any, Iterator
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -449,7 +449,9 @@ def _complete_review_attempt_in_tx(
     eff_ts = int(ts if ts is not None else now_ms())
     att_row = (
         c.execute(
-            "SELECT attempt_id, consumed_at, outcome FROM llm_attempts WHERE attempt_id = ? AND source = 'api_review'",
+            """SELECT attempt_id, arxiv_id, run_id, worker_id, consumed_at, outcome
+               FROM llm_attempts
+               WHERE attempt_id = ? AND source = 'api_review'""",
             (int(attempt_id),),
         ).fetchone()
         if attempt_id is not None
@@ -465,6 +467,34 @@ def _complete_review_attempt_in_tx(
         (base_id,),
     ).fetchone()
 
+    if attempt_id is not None:
+        if att_row is None:
+            logger.warning(
+                "Late review completion discarded because attempt_id=%s was already removed (paper=%s, request_id=%s)",
+                attempt_id,
+                base_id,
+                request_id,
+            )
+            if inflight_row is not None and inflight_row["request_id"] == request_id:
+                c.execute("DELETE FROM review_inflight WHERE request_id = ?", (request_id,))
+            return "attempt_deleted"
+        if (
+            str(att_row["arxiv_id"] or "") != base_id
+            or str(att_row["run_id"] or "") != request_id
+            or str(att_row["worker_id"] or "") != request_id
+        ):
+            logger.warning(
+                "Refusing mismatched review attempt cleanup (attempt_id=%s belongs to paper=%s req=%s, cleanup had paper=%s req=%s)",
+                attempt_id,
+                att_row["arxiv_id"],
+                att_row["run_id"],
+                base_id,
+                request_id,
+            )
+            if inflight_row is not None and inflight_row["request_id"] == request_id:
+                c.execute("DELETE FROM review_inflight WHERE request_id = ?", (request_id,))
+            return "attempt_mismatch"
+
     if (
         att_row is not None
         and att_row["outcome"] in ACCOUNT_RECOVERY_OUTCOMES
@@ -473,17 +503,6 @@ def _complete_review_attempt_in_tx(
         if inflight_row is not None and inflight_row["request_id"] == request_id:
             c.execute("DELETE FROM review_inflight WHERE request_id = ?", (request_id,))
         return "account_outcome_preserved"
-
-    if attempt_id is not None and att_row is None:
-        logger.warning(
-            "Late review completion discarded because attempt_id=%s was already removed (paper=%s, request_id=%s)",
-            attempt_id,
-            base_id,
-            request_id,
-        )
-        if inflight_row is not None and inflight_row["request_id"] == request_id:
-            c.execute("DELETE FROM review_inflight WHERE request_id = ?", (request_id,))
-        return "attempt_deleted"
 
     if inflight_row is None or inflight_row["request_id"] != request_id:
         if (
@@ -501,9 +520,12 @@ def _complete_review_attempt_in_tx(
                        consumed_at = ?
                    WHERE attempt_id = ?
                      AND source = 'api_review'
+                     AND arxiv_id = ?
+                     AND run_id = ?
+                     AND worker_id = ?
                      AND outcome IS NULL
                      AND consumed_at IS NULL""",
-                (eff_ts, eff_ts, eff_ts, int(attempt_id)),
+                (eff_ts, eff_ts, eff_ts, int(attempt_id), base_id, request_id, request_id),
             )
         return "discarded_stale_request"
 
@@ -525,9 +547,12 @@ def _complete_review_attempt_in_tx(
                        consumed_at = ?
                    WHERE attempt_id = ?
                      AND source = 'api_review'
+                     AND arxiv_id = ?
+                     AND run_id = ?
+                     AND worker_id = ?
                      AND outcome IS NULL
                      AND consumed_at IS NULL""",
-                (eff_ts, eff_ts, eff_ts, int(attempt_id)),
+                (eff_ts, eff_ts, eff_ts, int(attempt_id), base_id, request_id, request_id),
             )
         return "discarded_paper_deleted"
 
@@ -554,45 +579,110 @@ def _complete_review_attempt_in_tx(
                    consumed_at = ?
                WHERE attempt_id = ?
                  AND source = 'api_review'
+                 AND arxiv_id = ?
+                 AND run_id = ?
+                 AND worker_id = ?
                  AND outcome IS NULL
                  AND consumed_at IS NULL""",
-            (outcome, eff_err, eff_ts, eff_ts, eff_ts, int(attempt_id)),
+            (outcome, eff_err, eff_ts, eff_ts, eff_ts, int(attempt_id), base_id, request_id, request_id),
         )
     return outcome
+
+
+def _validate_cleanup_record(rec: Any) -> dict[str, Any] | None:
+    if not isinstance(rec, dict):
+        return None
+    kind = rec.get("kind")
+    req_id = rec.get("request_id")
+    if kind not in ("release", "complete") or not isinstance(req_id, str) or not req_id.strip():
+        return None
+    user = rec.get("user")
+    pid = rec.get("pid")
+    mode = rec.get("mode")
+    lang = rec.get("lang")
+    att_id = rec.get("attempt_id")
+    if att_id is not None and (isinstance(att_id, bool) or not isinstance(att_id, int) or att_id <= 0):
+        return None
+
+    norm_pid: str | None = None
+    if pid is not None:
+        if not isinstance(pid, str) or not pid.strip():
+            return None
+        try:
+            norm_pid = normalize_arxiv_id(pid.strip())
+        except Exception:
+            return None
+
+    res_key: tuple[str, str, str, str] | None = None
+    if (
+        isinstance(user, str)
+        and user.strip()
+        and norm_pid is not None
+        and isinstance(mode, str)
+        and mode.strip()
+        and isinstance(lang, str)
+        and lang.strip()
+    ):
+        res_key = (user.strip(), norm_pid, mode.strip(), lang.strip())
+
+    outcome = rec.get("outcome")
+    result = rec.get("result")
+    err_cls = rec.get("error_class")
+    if err_cls is not None and not isinstance(err_cls, str):
+        return None
+    if kind == "complete":
+        if res_key is None or not isinstance(outcome, str) or not outcome.strip():
+            return None
+        if outcome == "success" and not isinstance(result, dict):
+            return None
+
+    return {
+        "kind": kind,
+        "request_id": req_id.strip(),
+        "res_key": res_key,
+        "attempt_id": att_id,
+        "result": result,
+        "outcome": outcome.strip() if isinstance(outcome, str) and outcome.strip() else "review_failed",
+        "error_class": err_cls,
+    }
 
 
 def replay_pending_review_cleanups_in_tx(
     c: sqlite3.Connection,
     *,
     store_dir: str | None = None,
+    reservation_key: tuple[str, str, str, str] | None = None,
 ) -> list[str]:
-    """Replay confined Review cleanup records inside a publish.lock write tx; return filenames to unlink after COMMIT."""
+    """Replay validated Review cleanup records inside a publish.lock write tx (filtered to reservation_key when given)."""
     sdir = store_dir or _resolve_store_dir()
     files = list_confined_files(sdir, REVIEW_CLEANUP_SUBDIR, suffix=".json")
     applied: list[str] = []
     for fname in files:
-        raw = read_confined_file_bytes(sdir, REVIEW_CLEANUP_SUBDIR, fname)
         try:
-            rec = json.loads(raw.decode("utf-8"))
+            raw = read_confined_file_bytes(sdir, REVIEW_CLEANUP_SUBDIR, fname)
+            raw_obj = json.loads(raw.decode("utf-8"))
         except Exception as exc:
             logger.warning("Skipping corrupt Review cleanup record %r: %s", fname, exc)
             continue
-        req_id = str(rec.get("request_id") or "")
-        if not req_id:
-            applied.append(fname)
+        parsed = _validate_cleanup_record(raw_obj)
+        if parsed is None:
+            logger.warning("Skipping malformed Review cleanup record %r", fname)
             continue
+        if reservation_key is not None and parsed["res_key"] != reservation_key:
+            continue
+        res_key = parsed["res_key"]
         _complete_review_attempt_in_tx(
             c,
-            kind=str(rec.get("kind") or "release"),
-            user=rec.get("user"),
-            base_id=rec.get("pid"),
-            mode=rec.get("mode"),
-            lang=rec.get("lang"),
-            request_id=req_id,
-            attempt_id=rec.get("attempt_id"),
-            result=rec.get("result"),
-            outcome=str(rec.get("outcome") or "review_failed"),
-            error_class=rec.get("error_class"),
+            kind=parsed["kind"],
+            user=res_key[0] if res_key else None,
+            base_id=res_key[1] if res_key else None,
+            mode=res_key[2] if res_key else None,
+            lang=res_key[3] if res_key else None,
+            request_id=parsed["request_id"],
+            attempt_id=parsed["attempt_id"],
+            result=parsed["result"],
+            outcome=parsed["outcome"],
+            error_class=parsed["error_class"],
             ts=now_ms(),
         )
         applied.append(fname)
@@ -604,12 +694,19 @@ def unlink_replayed_review_cleanups(
     *,
     store_dir: str | None = None,
 ) -> int:
-    """Remove pending Review cleanup files after their replay transaction has committed."""
+    """Best-effort removal of replayed Review cleanup files after COMMIT without failing caller reservations."""
     sdir = store_dir or _resolve_store_dir()
     removed = 0
     for fname in filenames:
-        if unlink_confined_file(sdir, REVIEW_CLEANUP_SUBDIR, fname):
-            removed += 1
+        try:
+            if unlink_confined_file(sdir, REVIEW_CLEANUP_SUBDIR, fname):
+                removed += 1
+        except Exception as exc:
+            logger.warning(
+                "Post-COMMIT cleanup unlink failed for %r (%s); retaining for idempotent retry",
+                fname,
+                exc,
+            )
     return removed
 
 
@@ -651,7 +748,11 @@ def reserve_review_inflight(
         replayed: list[str] = []
         outcome_tuple: tuple[str, dict | None, str | None] | None = None
         with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_timeout_ms):
-            replayed = replay_pending_review_cleanups_in_tx(c, store_dir=sdir)
+            replayed = replay_pending_review_cleanups_in_tx(
+                c,
+                store_dir=sdir,
+                reservation_key=(user, base_id, mode, lang),
+            )
 
             # Check latest-version SQLite paper existence BEFORE cache return so orphan migrated rows 404 safely.
             p_row = c.execute(

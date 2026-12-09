@@ -1291,3 +1291,167 @@ print(json.dumps({{"type": "turn.completed"}}))
             assert (r["status"], r["attempt_count"]) == ("PENDING", 0)
     finally:
         c.close()
+
+
+def test_b33_busy_launch_marker_at_max_attempts_refunds_batch_and_split_siblings(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B33: Real SQLite writer holding across launch-marker BEGIN IMMEDIATE at max_attempts refunds without charging attempts."""
+    import sqlite3
+    import ai.llm as lmod
+    from consumer.queue import ClaimedJob, finalize_consumer_run_exit
+    from tests.test_llm_and_backfill import _make_item_block, _setup_codex_home, _write_fake_codex
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    codex_home = _setup_codex_home(tmp_path / "b33_lm_home")
+    spawn_log = tmp_path / "b33_lm_spawns.txt"
+    mode_file = tmp_path / "b33_lm_mode.txt"
+    mode_file.write_text("split_first", encoding="utf-8")
+    fake_cli = _write_fake_codex(
+        tmp_path / "b33_lm_codex",
+        f"""
+import json, sys
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+out_path = sys.argv[sys.argv.index("-o") + 1]
+if mode == "split_first":
+    Path({str(mode_file)!r}).write_text("ok_next", encoding="utf-8")
+    print(json.dumps({{"type": "error", "message": "codex ran out of room in the model's context window"}}))
+    sys.exit(1)
+Path(out_path).write_text({repr(_make_item_block(0))}, encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    now_ms = 1_765_695_000_000
+    _seed_pending_papers(
+        db_path, store_dir, cfg.analysis_profile, ["2612.64001", "2612.64002", "2612.64003"], now_ms
+    )
+
+    # Set first job at its max_attempts - 1 so a non-refunded failure would mark FAILED at stored limit!
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                "UPDATE analysis_jobs SET attempt_count = 2, max_attempts = 3 WHERE arxiv_id IN ('2612.64001', '2612.64002', '2612.64003')"
+            )
+    finally:
+        c.close()
+
+    # Case 1: Hold SQLite writer across mark_session_batch_launched_in_tx under max_runtime_seconds=1
+    orig_ai_wtx = lmod.write_tx
+    start_hold1 = threading.Event()
+    held_ack1 = threading.Event()
+
+    def _writer_thread_1():
+        wc = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        try:
+            assert start_hold1.wait(timeout=5.0)
+            wc.execute("BEGIN IMMEDIATE")
+            held_ack1.set()
+            time.sleep(1.15)
+            wc.execute("ROLLBACK")
+        finally:
+            wc.close()
+
+    def _hold_on_launch_wtx(conn_arg, **kw):
+        if "mono_fn" in kw:
+            start_hold1.set()
+            assert held_ack1.wait(timeout=5.0)
+        return orig_ai_wtx(conn_arg, **kw)
+
+    rel_t = threading.Thread(target=_writer_thread_1, daemon=True)
+    rel_t.start()
+    monkeypatch.setattr(lmod, "write_tx", _hold_on_launch_wtx)
+
+    rep1 = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 1, "max_runtime_seconds": 1}),
+        runner=None,
+        account_lock_timeout=5.0,
+        now_ms_fn=lambda: now_ms,
+    )
+    rel_t.join(timeout=5.0)
+    monkeypatch.undo()
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    assert not spawn_log.exists()
+    assert rep1.batches_run == 0
+    assert rep1.jobs_failed == 0
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        r0 = c.execute(
+            "SELECT status, attempt_count, max_attempts FROM analysis_jobs WHERE arxiv_id='2612.64001'"
+        ).fetchone()
+        assert (r0["status"], r0["attempt_count"], r0["max_attempts"]) == ("PENDING", 2, 3)
+        att0 = c.execute("SELECT outcome, error_class FROM llm_attempts WHERE arxiv_id='2612.64001'").fetchone()
+        assert att0["outcome"] == "aborted_before_launch"
+    finally:
+        c.close()
+
+    # Case 2: Initial batch (3) splits cleanly, B1 starts within 1s cap and succeeds, B2 hits SQLite writer hold across launch marker!
+    start_hold2 = threading.Event()
+    held_ack2 = threading.Event()
+    wtx_count = {"n": 0}
+
+    def _writer_thread_2():
+        wc2 = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        try:
+            assert start_hold2.wait(timeout=10.0)
+            wc2.execute("BEGIN IMMEDIATE")
+            held_ack2.set()
+            time.sleep(1.15)
+            wc2.execute("ROLLBACK")
+        finally:
+            wc2.close()
+
+    def _hold_on_b2_launch_wtx(conn_arg, **kw):
+        if "mono_fn" in kw:
+            wtx_count["n"] += 1
+            if wtx_count["n"] == 3:  # B2 launch marker write!
+                start_hold2.set()
+                assert held_ack2.wait(timeout=5.0)
+        return orig_ai_wtx(conn_arg, **kw)
+
+    rel2_t = threading.Thread(target=_writer_thread_2, daemon=True)
+    rel2_t.start()
+    monkeypatch.setattr(lmod, "write_tx", _hold_on_b2_launch_wtx)
+    rep2 = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3, "max_runtime_seconds": 1}),
+        runner=None,
+        account_lock_timeout=5.0,
+        now_ms_fn=lambda: now_ms + 5000,
+    )
+    rel2_t.join(timeout=5.0)
+    assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 2
+    assert rep2.batches_run == 2
+    assert rep2.jobs_succeeded == 1
+    assert rep2.jobs_failed == 0
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        for aid in ("2612.64002", "2612.64003"):
+            rj = c.execute(
+                "SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (aid,)
+            ).fetchone()
+            assert (rj["status"], rj["attempt_count"]) == ("PENDING", 2)
+    finally:
+        c.close()

@@ -34,6 +34,7 @@ if REPO not in sys.path:
 from ai.llm import (  # noqa: E402
     CodexConfigError,
     CodexError,
+    PreSpawnAbortError,
     QuotaPausedError,
     RateLimitedError,
     codex_session,
@@ -42,6 +43,8 @@ from ai.llm import (  # noqa: E402
 from consumer.queue import (  # noqa: E402
     finalize_account_error,
     persist_attempt_outcome,
+    persist_pending_account_intake,
+    read_batch_call_seq_readonly,
     record_account_connectivity_observation,
     record_review_attempt,
     resolve_account_error_disposition,
@@ -571,10 +574,10 @@ class Handler(BaseHTTPRequestHandler):
         store_dir = store._resolve_store_dir()
         db_path = store._resolve_db_path()
 
-        def _get_stage4_deadline() -> float:
+        def _get_stage4_deadline(ref_mono: float | None = None) -> float:
             nonlocal post_call_deadline
             if post_call_deadline is None:
-                now_m = time.monotonic()
+                now_m = ref_mono if ref_mono is not None else time.monotonic()
                 base_end = (
                     min(now_m, call_started_mono + llm_timeout_s)
                     if call_started_mono is not None
@@ -585,6 +588,17 @@ class Handler(BaseHTTPRequestHandler):
                     req_hard_deadline - STAGE5_BUDGET_SECONDS,
                 )
             return post_call_deadline
+
+        def _release_res(dl: float | None = None) -> None:
+            self._release_inflight_bounded(
+                request_id,
+                user=user,
+                paper_id=paper_id,
+                mode=mode,
+                lang=lang,
+                deadline_mono=dl if dl is not None else _get_stage4_deadline(),
+                store_dir=store_dir,
+            )
 
         def _reconcile_once() -> None:
             nonlocal reconciled
@@ -603,9 +617,10 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             # Stage 2 (<= 30s) + Stage 3 (<= 1800s) under codex-account.lock
+            model_hard_deadline = req_hard_deadline - STAGE4_BUDGET_SECONDS - STAGE5_BUDGET_SECONDS
             stage2_deadline = min(
                 time.monotonic() + stage2_cap,
-                req_hard_deadline - llm_timeout_s - STAGE4_BUDGET_SECONDS - STAGE5_BUDGET_SECONDS,
+                model_hard_deadline - llm_timeout_s,
             )
             c = store.conn(
                 busy_timeout_ms=STAGE2_SQLITE_CAP_MS,
@@ -660,42 +675,104 @@ class Handler(BaseHTTPRequestHandler):
                                 expected_source="api_review",
                                 expected_request_id=request_id,
                                 pre_spawn_deadline_mono=stage2_deadline,
+                                model_hard_deadline_mono=model_hard_deadline,
                                 post_call_deadline_fn=_get_stage4_deadline,
+                                reap_deadline_fn=_get_stage4_deadline,
+                                save_response=False,
                             )
                             stage4_dl = _get_stage4_deadline()
-                            record_account_connectivity_observation(
-                                c,
-                                batch_id=batch_id,
-                                connectivity_proved=True,
-                                now_ms=_now_ms(),
-                                deadline_mono=stage4_dl,
-                                busy_cap_ms=STAGE2_SQLITE_CAP_MS,
-                            )
+                            call_seq = sess.last_call_seq or read_batch_call_seq_readonly(c, batch_id=batch_id)
+                            conn_saved_in_db = False
+                            try:
+                                record_account_connectivity_observation(
+                                    c,
+                                    batch_id=batch_id,
+                                    connectivity_proved=True,
+                                    now_ms=_now_ms(),
+                                    deadline_mono=stage4_dl,
+                                    busy_cap_ms=STAGE2_SQLITE_CAP_MS,
+                                )
+                                conn_saved_in_db = True
+                            except sqlite3.OperationalError as cexc:
+                                log(
+                                    f"Deferring ordered connectivity observation after SQLite contention "
+                                    f"(batch_id={batch_id}): {cexc}"
+                                )
+                                persist_pending_account_intake(
+                                    store_dir,
+                                    kind="connectivity",
+                                    batch_id=batch_id,
+                                    call_seq=call_seq,
+                                    connectivity_proved=True,
+                                    outcome_at=_now_ms(),
+                                )
+                            if conn_saved_in_db:
+                                rem_for_art = stage4_dl - time.monotonic()
+                                if rem_for_art > min(1.0, STAGE4_BUDGET_SECONDS * 0.25):
+                                    arch_dl = time.monotonic() + max(0.05, rem_for_art * 0.4)
+                                    sess.save_optional_response_artifact(
+                                        raw_text,
+                                        attempt_ids=[attempt_id],
+                                        key_prefix=batch_id,
+                                        deadline_mono=arch_dl,
+                                    )
                         except CodexError as exc:
                             stage4_dl = _get_stage4_deadline()
+                            call_seq = sess.last_call_seq or read_batch_call_seq_readonly(c, batch_id=batch_id)
                             if exc.account_level:
                                 now_val = _now_ms()
-                                eff_cls, cooldown_until = resolve_account_error_disposition(
-                                    c,
-                                    error_class=exc.error_class,
-                                    retry_after_raw=exc.retry_after_raw,
-                                    attempt_count=1,
-                                    now_ms=now_val,
-                                    exclude_batch_id=batch_id,
-                                    deadline_mono=stage4_dl,
-                                    busy_cap_ms=STAGE2_SQLITE_CAP_MS,
-                                )
-                                persist_attempt_outcome(
-                                    c,
-                                    [attempt_id],
-                                    error_class=eff_cls,
-                                    retry_at=cooldown_until,
-                                    now_ms=now_val,
-                                    connectivity_proved=exc.connectivity_proved,
-                                    deadline_mono=stage4_dl,
-                                    busy_cap_ms=STAGE2_SQLITE_CAP_MS,
-                                )
-                                account_outcome_persisted = True
+                                try:
+                                    eff_cls, cooldown_until = resolve_account_error_disposition(
+                                        c,
+                                        error_class=exc.error_class,
+                                        retry_after_raw=exc.retry_after_raw,
+                                        attempt_count=1,
+                                        now_ms=now_val,
+                                        exclude_batch_id=batch_id,
+                                        deadline_mono=stage4_dl,
+                                        busy_cap_ms=STAGE2_SQLITE_CAP_MS,
+                                    )
+                                except sqlite3.OperationalError:
+                                    eff_cls, cooldown_until = resolve_account_error_disposition(
+                                        None,
+                                        error_class=exc.error_class,
+                                        retry_after_raw=exc.retry_after_raw,
+                                        attempt_count=1,
+                                        now_ms=now_val,
+                                        exclude_batch_id=batch_id,
+                                    )
+                                try:
+                                    persist_attempt_outcome(
+                                        c,
+                                        [attempt_id],
+                                        error_class=eff_cls,
+                                        retry_at=cooldown_until,
+                                        now_ms=now_val,
+                                        connectivity_proved=exc.connectivity_proved,
+                                        deadline_mono=stage4_dl,
+                                        busy_cap_ms=STAGE2_SQLITE_CAP_MS,
+                                    )
+                                    account_outcome_persisted = True
+                                except sqlite3.OperationalError as pexc:
+                                    log(
+                                        f"Persisting durable account error intake after journal write failure "
+                                        f"(batch_id={batch_id}, err={eff_cls}): {pexc}"
+                                    )
+                                    persist_pending_account_intake(
+                                        store_dir,
+                                        kind="account_error",
+                                        batch_id=batch_id,
+                                        call_seq=call_seq,
+                                        outcome_at=now_val,
+                                        attempt_ids=[attempt_id],
+                                        error_class=eff_cls,
+                                        last_error=str(exc)[:500],
+                                        retry_at=cooldown_until,
+                                        connectivity_proved=exc.connectivity_proved,
+                                        request_id=request_id,
+                                    )
+                                    account_outcome_persisted = True
+                                    raise
                                 finalize_account_error(
                                     c,
                                     error_class=eff_cls,
@@ -710,36 +787,44 @@ class Handler(BaseHTTPRequestHandler):
                                     busy_cap_ms=STAGE2_SQLITE_CAP_MS,
                                 )
                                 raise _AccountErrorResult(eff_cls, cooldown_until, str(exc)) from exc
-                            record_account_connectivity_observation(
-                                c,
-                                batch_id=batch_id,
-                                connectivity_proved=bool(exc.connectivity_proved),
-                                now_ms=_now_ms(),
-                                deadline_mono=stage4_dl,
-                                busy_cap_ms=STAGE2_SQLITE_CAP_MS,
-                            )
+                            try:
+                                record_account_connectivity_observation(
+                                    c,
+                                    batch_id=batch_id,
+                                    connectivity_proved=bool(exc.connectivity_proved),
+                                    now_ms=_now_ms(),
+                                    deadline_mono=stage4_dl,
+                                    busy_cap_ms=STAGE2_SQLITE_CAP_MS,
+                                )
+                            except sqlite3.OperationalError as cexc:
+                                log(
+                                    f"Deferring connectivity observation on typed CodexError "
+                                    f"(batch_id={batch_id}, err={exc.error_class}): {cexc}"
+                                )
+                                persist_pending_account_intake(
+                                    store_dir,
+                                    kind="connectivity",
+                                    batch_id=batch_id,
+                                    call_seq=call_seq,
+                                    connectivity_proved=bool(exc.connectivity_proved),
+                                    outcome_at=_now_ms(),
+                                )
                             raise
                 except QuotaPausedError as exc:
                     schedule_needed = True
-                    self._release_inflight_bounded(
-                        request_id, deadline_mono=_get_stage4_deadline(), store_dir=store_dir
-                    )
+                    _release_res()
                     inflight_handled = True
                     _reconcile_once()
                     return self._json(429, {"error": "quota_paused", "resume_at": exc.resume_at})
                 except RateLimitedError as exc:
                     schedule_needed = True
-                    self._release_inflight_bounded(
-                        request_id, deadline_mono=_get_stage4_deadline(), store_dir=store_dir
-                    )
+                    _release_res()
                     inflight_handled = True
                     _reconcile_once()
                     return self._json(429, {"error": "rate_limited", "retry_at": exc.resume_at})
                 except _AccountErrorResult as acc:
                     schedule_needed = True
-                    self._release_inflight_bounded(
-                        request_id, deadline_mono=_get_stage4_deadline(), store_dir=store_dir
-                    )
+                    _release_res()
                     inflight_handled = True
                     _reconcile_once()
                     if acc.error_class in ("quota_exhausted", "suspected_quota"):
@@ -751,12 +836,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(
                         503, {"error": acc.error_class, "retry_at": acc.cooldown_until}
                     )
-                except LockAcquisitionError:
+                except (LockAcquisitionError, PreSpawnAbortError) as exc:
                     stage4_dl = _get_stage4_deadline()
+                    is_store_busy = isinstance(exc, PreSpawnAbortError) and exc.error_class == "pre_launch_store_busy"
                     if account_outcome_persisted or attempt_id is None:
-                        self._release_inflight_bounded(
-                            request_id, deadline_mono=stage4_dl, store_dir=store_dir
-                        )
+                        _release_res(stage4_dl)
                     else:
                         self._complete_review_bounded(
                             user=user,
@@ -766,18 +850,18 @@ class Handler(BaseHTTPRequestHandler):
                             request_id=request_id,
                             attempt_id=attempt_id,
                             outcome="review_failed",
-                            error_class="codex_busy",
+                            error_class="store_busy" if is_store_busy else "codex_busy",
                             deadline_mono=stage4_dl,
                             store_dir=store_dir,
                         )
                     inflight_handled = True
+                    if is_store_busy:
+                        return self._json(503, {"error": "store_busy"})
                     return self._json(409, {"error": "codex_busy"})
                 except sqlite3.OperationalError:
                     stage4_dl = _get_stage4_deadline()
                     if account_outcome_persisted or attempt_id is None:
-                        self._release_inflight_bounded(
-                            request_id, deadline_mono=stage4_dl, store_dir=store_dir
-                        )
+                        _release_res(stage4_dl)
                     else:
                         self._complete_review_bounded(
                             user=user,
@@ -864,9 +948,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, result)
         except CodexConfigError as exc:
             if not inflight_handled:
-                self._release_inflight_bounded(
-                    request_id, deadline_mono=_get_stage4_deadline(), store_dir=store_dir
-                )
+                _release_res()
                 inflight_handled = True
             return self._json(500, {"error": f"codex_config_error: {exc}"})
         except Exception as exc:
@@ -874,9 +956,7 @@ class Handler(BaseHTTPRequestHandler):
             if not inflight_handled:
                 stage4_dl = _get_stage4_deadline()
                 if account_outcome_persisted or attempt_id is None:
-                    self._release_inflight_bounded(
-                        request_id, deadline_mono=stage4_dl, store_dir=store_dir
-                    )
+                    _release_res(stage4_dl)
                 else:
                     self._complete_review_bounded(
                         user=user,
@@ -897,9 +977,7 @@ class Handler(BaseHTTPRequestHandler):
                 _running -= 1
             if not inflight_handled:
                 try:
-                    self._release_inflight_bounded(
-                        request_id, deadline_mono=_get_stage4_deadline(), store_dir=store_dir
-                    )
+                    _release_res()
                 except Exception:
                     pass
             if schedule_needed and not reconciled:
@@ -909,6 +987,10 @@ class Handler(BaseHTTPRequestHandler):
         self,
         request_id: str,
         *,
+        user: str | None = None,
+        paper_id: str | None = None,
+        mode: str | None = None,
+        lang: str | None = None,
         deadline_mono: float | None = None,
         store_dir: str | None = None,
     ) -> None:
@@ -930,6 +1012,10 @@ class Handler(BaseHTTPRequestHandler):
                 store.persist_pending_review_cleanup(
                     kind="release",
                     request_id=request_id,
+                    user=user,
+                    pid=paper_id,
+                    mode=mode,
+                    lang=lang,
                     store_dir=store_dir,
                 )
             except Exception as pexc:
