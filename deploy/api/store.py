@@ -21,9 +21,12 @@
   现在只有一个账号,但表结构已经分好,加人不用改 schema。
 """
 import json
+import logging
 import os
+import sqlite3
 import sys
 import time
+import uuid
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -33,8 +36,11 @@ if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
 from storage.db import conn as db_conn, write_tx  # noqa: E402
+from storage.locks import file_lock  # noqa: E402
 from storage.migrate import initialize_database as _init_db  # noqa: E402
 from storage.schema import LEGACY_REC, normalize_arxiv_id  # noqa: E402
+
+logger = logging.getLogger(__name__)
 
 _INITIAL_STORE_ENV = os.environ.get("ARXIV_STORE_DIR", "")
 STORE_DIR = _INITIAL_STORE_ENV or os.path.join(REPO, "var")
@@ -75,7 +81,11 @@ def migrate(c=None):
 
 def conn(busy_timeout_ms: int = 15000):
     """Open a configured SQLite connection without running DDL or migrations."""
-    return db_conn(db_path=_resolve_db_path(), busy_timeout_ms=busy_timeout_ms)
+    return db_conn(
+        db_path=_resolve_db_path(),
+        store_dir=_resolve_store_dir(),
+        busy_timeout_ms=busy_timeout_ms,
+    )
 
 
 @contextmanager
@@ -190,6 +200,347 @@ def mark_count(user: str) -> int:
         return int(c.execute("SELECT COUNT(*) n FROM marks WHERE user=?", (user,)).fetchone()["n"])
 
 
+def load_paper_from_db(pid: str, *, busy_timeout_ms: int = 3000) -> dict | None:
+    """Load paper title, summary, and categories from SQLite at papers.latest_version."""
+    base_id = normalize_arxiv_id(pid)
+    with _open_conn(busy_timeout_ms=busy_timeout_ms) as c:
+        row = c.execute(
+            """SELECT p.arxiv_id, p.latest_version, p.categories_json, pv.title, pv.summary
+               FROM papers p
+               JOIN paper_versions pv
+                 ON pv.arxiv_id = p.arxiv_id
+                AND pv.version = p.latest_version
+               WHERE p.arxiv_id = ?""",
+            (base_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            cats = json.loads(row["categories_json"] or "[]")
+            if not isinstance(cats, list):
+                cats = []
+        except Exception:
+            cats = []
+        return {
+            "id": base_id,
+            "version": int(row["latest_version"]),
+            "title": (row["title"] or "")[:600],
+            "abstract": (row["summary"] or "")[:8000],
+            "categories": cats,
+        }
+
+
+def mark_put_checked(
+    user: str,
+    pid: str,
+    meta: dict,
+    *,
+    lock_timeout: float = 2.0,
+    busy_timeout_ms: int = 3000,
+) -> tuple[bool, int | None]:
+    """Serialize mark upsert under publish.lock and reject missing/deleted papers."""
+    base_id = normalize_arxiv_id(pid)
+    cats = meta.get("categories")
+    cats_json = json.dumps(cats, ensure_ascii=False) if cats is not None else None
+    ts = now_ms()
+    with file_lock("publish", store_dir=_resolve_store_dir(), timeout=lock_timeout):
+        with _open_conn(busy_timeout_ms=busy_timeout_ms) as c:
+            with write_tx(c):
+                exists = c.execute(
+                    "SELECT 1 FROM papers WHERE arxiv_id = ?", (base_id,)
+                ).fetchone()
+                if exists is None:
+                    return False, None
+                row = c.execute(
+                    "SELECT marked_at FROM marks WHERE user=? AND id=?", (user, base_id)
+                ).fetchone()
+                marked_at = int(row["marked_at"]) if row else ts
+                c.execute(
+                    """INSERT INTO marks (user, id, title, url, date, categories, relevance_score, topic, marked_at)
+                       VALUES (?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(user, id) DO UPDATE SET
+                         title=excluded.title, url=excluded.url, date=excluded.date,
+                         categories=excluded.categories, relevance_score=excluded.relevance_score,
+                         topic=excluded.topic""",
+                    (
+                        user,
+                        base_id,
+                        meta.get("title"),
+                        meta.get("url"),
+                        meta.get("date"),
+                        cats_json,
+                        meta.get("relevance_score"),
+                        meta.get("topic"),
+                        marked_at,
+                    ),
+                )
+                return True, marked_at
+
+
+def mark_delete_locked(
+    user: str,
+    pid: str,
+    *,
+    lock_timeout: float = 2.0,
+    busy_timeout_ms: int = 3000,
+) -> bool:
+    """Serialize orphan-safe mark deletion under publish.lock."""
+    base_id = normalize_arxiv_id(pid)
+    with file_lock("publish", store_dir=_resolve_store_dir(), timeout=lock_timeout):
+        with _open_conn(busy_timeout_ms=busy_timeout_ms) as c:
+            with write_tx(c):
+                cur = c.execute("DELETE FROM marks WHERE user=? AND id=?", (user, base_id))
+                return cur.rowcount > 0
+
+
+def _upsert_review_in_tx(
+    c: sqlite3.Connection,
+    *,
+    user: str,
+    base_id: str,
+    mode: str,
+    lang: str,
+    result: dict,
+) -> None:
+    sec, norm_rec = _normalize_sections_and_recommend(result)
+    ts = int(result.get("created_at") or now_ms())
+    c.execute(
+        """INSERT INTO reviews (user, id, mode, lang, venue, model, title, sections,
+                                rating, recommend, confidence, elapsed, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(user, id, mode, lang) DO UPDATE SET
+             venue=excluded.venue, model=excluded.model, title=excluded.title,
+             sections=excluded.sections, rating=excluded.rating,
+             recommend=excluded.recommend, confidence=excluded.confidence,
+             elapsed=excluded.elapsed, created_at=excluded.created_at""",
+        (
+            user,
+            base_id,
+            mode,
+            lang,
+            result.get("venue"),
+            result.get("model"),
+            result.get("title"),
+            json.dumps(sec, ensure_ascii=False),
+            sec.get("rating"),
+            norm_rec,
+            sec.get("confidence"),
+            result.get("elapsed"),
+            ts,
+        ),
+    )
+
+
+def reserve_review_inflight(
+    user: str,
+    pid: str,
+    mode: str,
+    lang: str,
+    *,
+    ttl_seconds: int = 2130,
+    lock_timeout: float = 2.0,
+    busy_timeout_ms: int = 3000,
+) -> tuple[str, dict | None, str | None]:
+    """Check cache, paper existence, and active inflight reservation atomically under publish.lock."""
+    base_id = normalize_arxiv_id(pid)
+    with file_lock("publish", store_dir=_resolve_store_dir(), timeout=lock_timeout):
+        with _open_conn(busy_timeout_ms=busy_timeout_ms) as c:
+            with write_tx(c):
+                hit = c.execute(
+                    "SELECT * FROM reviews WHERE user=? AND id=? AND mode=? AND lang=?",
+                    (user, base_id, mode, lang),
+                ).fetchone()
+                if hit is not None:
+                    return "cached", _review_row(hit), None
+
+                p_row = c.execute(
+                    """SELECT p.arxiv_id, p.latest_version, p.categories_json, pv.title, pv.summary
+                       FROM papers p
+                       JOIN paper_versions pv
+                         ON pv.arxiv_id = p.arxiv_id
+                        AND pv.version = p.latest_version
+                       WHERE p.arxiv_id = ?""",
+                    (base_id,),
+                ).fetchone()
+                if p_row is None:
+                    return "not_found", None, None
+
+                ts = now_ms()
+                c.execute(
+                    """DELETE FROM review_inflight
+                       WHERE user = ? AND arxiv_id = ? AND mode = ? AND lang = ?
+                         AND expires_at < ?""",
+                    (user, base_id, mode, lang, ts),
+                )
+                active = c.execute(
+                    """SELECT request_id FROM review_inflight
+                       WHERE user = ? AND arxiv_id = ? AND mode = ? AND lang = ?""",
+                    (user, base_id, mode, lang),
+                ).fetchone()
+                if active is not None:
+                    return "conflict", None, None
+
+                request_id = uuid.uuid4().hex
+                expires_at = ts + int(ttl_seconds) * 1000
+                c.execute(
+                    """INSERT INTO review_inflight (
+                           user, arxiv_id, mode, lang, request_id, started_at, expires_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (user, base_id, mode, lang, request_id, ts, expires_at),
+                )
+                try:
+                    cats = json.loads(p_row["categories_json"] or "[]")
+                    if not isinstance(cats, list):
+                        cats = []
+                except Exception:
+                    cats = []
+                paper_info = {
+                    "id": base_id,
+                    "version": int(p_row["latest_version"]),
+                    "title": (p_row["title"] or "")[:600],
+                    "abstract": (p_row["summary"] or "")[:8000],
+                    "categories": cats,
+                }
+                return "reserved", paper_info, request_id
+
+
+def release_review_inflight(
+    request_id: str,
+    *,
+    lock_timeout: float = 2.0,
+    busy_timeout_ms: int = 3000,
+) -> int:
+    """Release a review_inflight reservation strictly fenced by request_id under publish.lock."""
+    if not request_id:
+        return 0
+    with file_lock("publish", store_dir=_resolve_store_dir(), timeout=lock_timeout):
+        with _open_conn(busy_timeout_ms=busy_timeout_ms) as c:
+            with write_tx(c):
+                cur = c.execute(
+                    "DELETE FROM review_inflight WHERE request_id = ?",
+                    (request_id,),
+                )
+                return int(cur.rowcount or 0)
+
+
+def complete_review_attempt(
+    *,
+    user: str,
+    pid: str,
+    mode: str,
+    lang: str,
+    request_id: str,
+    attempt_id: int | None,
+    result: dict | None = None,
+    outcome: str = "success",
+    error_class: str | None = None,
+    lock_timeout: float = 6.0,
+    busy_timeout_ms: int = 3000,
+) -> str:
+    """Atomically finalize review_inflight, llm_attempts, and reviews under publish.lock with request_id fencing."""
+    base_id = normalize_arxiv_id(pid)
+    with file_lock("publish", store_dir=_resolve_store_dir(), timeout=lock_timeout):
+        with _open_conn(busy_timeout_ms=busy_timeout_ms) as c:
+            with write_tx(c):
+                ts = now_ms()
+                att_row = (
+                    c.execute(
+                        "SELECT attempt_id, consumed_at, outcome FROM llm_attempts WHERE attempt_id = ? AND source = 'api_review'",
+                        (int(attempt_id),),
+                    ).fetchone()
+                    if attempt_id is not None
+                    else None
+                )
+                inflight_row = c.execute(
+                    """SELECT request_id FROM review_inflight
+                       WHERE user = ? AND arxiv_id = ? AND mode = ? AND lang = ?""",
+                    (user, base_id, mode, lang),
+                ).fetchone()
+                paper_row = c.execute(
+                    "SELECT 1 FROM papers WHERE arxiv_id = ?",
+                    (base_id,),
+                ).fetchone()
+
+                if attempt_id is not None and att_row is None:
+                    logger.warning(
+                        "Late review completion discarded because attempt_id=%s was already removed (paper=%s, request_id=%s)",
+                        attempt_id,
+                        base_id,
+                        request_id,
+                    )
+                    if inflight_row is not None and inflight_row["request_id"] == request_id:
+                        c.execute(
+                            "DELETE FROM review_inflight WHERE request_id = ?",
+                            (request_id,),
+                        )
+                    return "attempt_deleted"
+
+                if inflight_row is None or inflight_row["request_id"] != request_id:
+                    if attempt_id is not None and att_row is not None and att_row["consumed_at"] is None:
+                        c.execute(
+                            """UPDATE llm_attempts
+                               SET outcome = 'discarded_stale_request',
+                                   error_class = 'discarded_stale_request',
+                                   finished_at = ?,
+                                   outcome_at = ?,
+                                   consumed_at = ?
+                               WHERE attempt_id = ?
+                                 AND source = 'api_review'
+                                 AND consumed_at IS NULL""",
+                            (ts, ts, ts, int(attempt_id)),
+                        )
+                    return "discarded_stale_request"
+
+                c.execute(
+                    "DELETE FROM review_inflight WHERE request_id = ?",
+                    (request_id,),
+                )
+
+                if paper_row is None:
+                    if attempt_id is not None:
+                        c.execute(
+                            """UPDATE llm_attempts
+                               SET outcome = 'discarded_paper_deleted',
+                                   error_class = 'discarded_paper_deleted',
+                                   finished_at = ?,
+                                   outcome_at = ?,
+                                   consumed_at = ?
+                               WHERE attempt_id = ?
+                                 AND source = 'api_review'
+                                 AND consumed_at IS NULL""",
+                            (ts, ts, ts, int(attempt_id)),
+                        )
+                    return "discarded_paper_deleted"
+
+                if outcome == "success":
+                    if result is None:
+                        raise ValueError("complete_review_attempt(outcome='success') requires result")
+                    _upsert_review_in_tx(
+                        c,
+                        user=user,
+                        base_id=base_id,
+                        mode=mode,
+                        lang=lang,
+                        result=result,
+                    )
+
+                if attempt_id is not None:
+                    eff_err = error_class or (None if outcome == "success" else outcome)
+                    c.execute(
+                        """UPDATE llm_attempts
+                           SET outcome = ?,
+                               error_class = ?,
+                               finished_at = ?,
+                               outcome_at = ?,
+                               consumed_at = ?
+                           WHERE attempt_id = ?
+                             AND source = 'api_review'
+                             AND consumed_at IS NULL""",
+                        (outcome, eff_err, ts, ts, ts, int(attempt_id)),
+                    )
+                return outcome
+
+
 # --------------------------------------------------------------------------- #
 # Reviews
 # --------------------------------------------------------------------------- #
@@ -197,34 +548,15 @@ def mark_count(user: str) -> int:
 
 def review_put(user: str, pid: str, mode: str, lang: str, result: dict) -> None:
     base_id = normalize_arxiv_id(pid)
-    sec, norm_rec = _normalize_sections_and_recommend(result)
-    ts = int(result.get("created_at") or now_ms())
     with _open_conn() as c:
         with write_tx(c):
-            c.execute(
-                """INSERT INTO reviews (user, id, mode, lang, venue, model, title, sections,
-                                        rating, recommend, confidence, elapsed, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-                   ON CONFLICT(user, id, mode, lang) DO UPDATE SET
-                     venue=excluded.venue, model=excluded.model, title=excluded.title,
-                     sections=excluded.sections, rating=excluded.rating,
-                     recommend=excluded.recommend, confidence=excluded.confidence,
-                     elapsed=excluded.elapsed, created_at=excluded.created_at""",
-                (
-                    user,
-                    base_id,
-                    mode,
-                    lang,
-                    result.get("venue"),
-                    result.get("model"),
-                    result.get("title"),
-                    json.dumps(sec, ensure_ascii=False),
-                    sec.get("rating"),
-                    norm_rec,
-                    sec.get("confidence"),
-                    result.get("elapsed"),
-                    ts,
-                ),
+            _upsert_review_in_tx(
+                c,
+                user=user,
+                base_id=base_id,
+                mode=mode,
+                lang=lang,
+                result=result,
             )
 
 

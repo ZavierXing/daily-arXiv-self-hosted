@@ -1398,15 +1398,17 @@ Path(out_path).write_text("CODEX_LEGACY_OK", encoding="utf-8")
     from ai import llm_legacy
     from deploy.api import server as api_server
 
+    assert not hasattr(api_server, "ask")  # cut over from legacy adapter to codex_session()
+
     monkeypatch.setenv("LLM_PROVIDER", "claude")
     monkeypatch.setenv("CLAUDE_BIN", str(stub_claude))
     monkeypatch.setenv("LLM_RETRIES", "1")
-    assert api_server.ask("prompt", tier="fast", timeout=30) == "CLAUDE_LEGACY_OK"
+    assert llm_legacy.generate("prompt", tier="fast", timeout=30) == "CLAUDE_LEGACY_OK"
     assert llm_legacy.generate_or_none("prompt", tier="fast", timeout=30) == "CLAUDE_LEGACY_OK"
 
     monkeypatch.setenv("LLM_PROVIDER", "codex")
     monkeypatch.setenv("CODEX_BIN", str(stub_codex))
-    assert api_server.ask("prompt", tier="deep", timeout=30) == "CODEX_LEGACY_OK"
+    assert llm_legacy.generate("prompt", tier="deep", timeout=30) == "CODEX_LEGACY_OK"
 
 
 def _seed_paper_row(
@@ -3804,26 +3806,115 @@ print(json.dumps({{"type": "turn.completed"}}))
         assert c.execute("SELECT consumed_at IS NOT NULL FROM llm_attempts WHERE batch_id='b_exp'").fetchone()[0] == 1
         assert c.execute("SELECT consumed_at IS NULL FROM llm_attempts WHERE batch_id='b_act'").fetchone()[0] == 1
 
-        # 3. Single run() per acquisition + non-empty open attempt_ids enforcement + lock release on body error
+        # 3. Single run() per acquisition + committed single-batch & ownership enforcement + lock release on body error
         with write_tx(c):
             c.execute("UPDATE llm_attempts SET consumed_at=? WHERE batch_id='b_act'", (now_ms + 60,))
             c.execute("UPDATE consumer_state SET quota_resume_at=NULL, rate_limit_until=NULL, next_run_at=NULL WHERE id=1")
         a1 = record_review_attempt(c, batch_id="b_s1", arxiv_id="2612.99002", version=1, request_id="r_s1", now_ms=now_ms + 100)
-        a_done = record_review_attempt(c, batch_id="b_done", arxiv_id="2612.99002", version=1, request_id="r_done", now_ms=now_ms + 101)
+        a_mix1 = record_review_attempt(c, batch_id="b_mix1", arxiv_id="2612.99002", version=1, request_id="r_mix1", now_ms=now_ms + 101)
+        a_mix2 = record_review_attempt(c, batch_id="b_mix2", arxiv_id="2612.99002", version=1, request_id="r_mix2", now_ms=now_ms + 102)
+        a_reuse = record_review_attempt(c, batch_id="b_reuse", arxiv_id="2612.99002", version=1, request_id="r_reuse", now_ms=now_ms + 103)
+        a_done = record_review_attempt(c, batch_id="b_done", arxiv_id="2612.99002", version=1, request_id="r_done", now_ms=now_ms + 104)
         with write_tx(c):
-            c.execute("UPDATE llm_attempts SET outcome='done', consumed_at=? WHERE attempt_id=?", (now_ms + 102, a_done))
+            c.execute("UPDATE llm_attempts SET outcome='done', consumed_at=? WHERE attempt_id=?", (now_ms + 105, a_done))
+
+        # Uncommitted insert visible only on c must be rejected before spawn and leave zero rows on rollback/other conn
+        c_sep = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 900) as sess_uncomm:
+                c.execute("BEGIN IMMEDIATE")
+                try:
+                    uncomm_row = c.execute(
+                        """INSERT INTO llm_attempts (
+                               batch_id, source, job_id, arxiv_id, version, analysis_profile,
+                               run_id, worker_id, lease_token, started_at
+                           ) VALUES ('b_uncomm', 'api_review', NULL, '2612.99002', 1, 'rev', 'r_uncomm', 'r_uncomm', NULL, ?)
+                           RETURNING attempt_id""",
+                        (now_ms + 106,),
+                    ).fetchone()
+                    uncomm_aid = int(uncomm_row["attempt_id"])
+                    assert c_sep.execute("SELECT COUNT(*) FROM llm_attempts WHERE batch_id='b_uncomm'").fetchone()[0] == 0
+                    with pytest.raises(RuntimeError, match="uncommitted"):
+                        sess_uncomm.run(
+                            "p",
+                            config=cfg,
+                            attempt_ids=[uncomm_aid],
+                            expected_batch_id="b_uncomm",
+                            expected_source="api_review",
+                            expected_request_id="r_uncomm",
+                        )
+                finally:
+                    c.execute("ROLLBACK")
+            assert c_sep.execute("SELECT COUNT(*) FROM llm_attempts WHERE batch_id='b_uncomm'").fetchone()[0] == 0
+        finally:
+            c_sep.close()
+        assert not spawn_log.exists()
 
         with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 1000) as sess:
             with pytest.raises(ValueError, match="non-empty"):
                 sess.run("p", config=cfg, attempt_ids=[])
             with pytest.raises(RuntimeError, match="open llm_attempts"):
                 sess.run("p", config=cfg, attempt_ids=[a_done])
+            with pytest.raises(RuntimeError, match="exactly one committed batch"):
+                sess.run("p", config=cfg, attempt_ids=[a_mix1, a_mix2])
+            with pytest.raises(RuntimeError, match="request_id mismatch"):
+                sess.run(
+                    "p",
+                    config=cfg,
+                    attempt_ids=[a1],
+                    expected_batch_id="b_s1",
+                    expected_source="api_review",
+                    expected_request_id="wrong_req",
+                )
+            with pytest.raises(RuntimeError, match="batch mismatch"):
+                sess.run(
+                    "p",
+                    config=cfg,
+                    attempt_ids=[a1],
+                    expected_batch_id="b_other",
+                    expected_source="api_review",
+                    expected_request_id="r_s1",
+                )
             assert not spawn_log.exists()
-            assert sess.run("p", config=cfg, attempt_ids=[a1]) == "OK_RUN"
+            assert (
+                sess.run(
+                    "p",
+                    config=cfg,
+                    attempt_ids=[a1],
+                    expected_batch_id="b_s1",
+                    expected_source="api_review",
+                    expected_request_id="r_s1",
+                )
+                == "OK_RUN"
+            )
             with pytest.raises(RuntimeError, match="at most one"):
                 sess.run("p2", config=cfg, attempt_ids=[a1])
         assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
         assert not is_lock_held("codex-account")
+
+        # Reusing an earlier open attempt across sessions is refused
+        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 1500) as sess_r1:
+            assert (
+                sess_r1.run(
+                    "p",
+                    config=cfg,
+                    attempt_ids=[a_reuse],
+                    expected_batch_id="b_reuse",
+                    expected_source="api_review",
+                    expected_request_id="r_reuse",
+                )
+                == "OK_RUN"
+            )
+        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 1600) as sess_r2:
+            with pytest.raises(RuntimeError, match="open llm_attempts|reuse"):
+                sess_r2.run("p", config=cfg, attempt_ids=[a_reuse])
+        # Even if response_path is cleared while open, prior launch tracking still rejects reuse
+        with write_tx(c):
+            c.execute("UPDATE llm_attempts SET response_path=NULL WHERE attempt_id=?", (a_reuse,))
+        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 1700) as sess_r3:
+            with pytest.raises(RuntimeError, match="reuse"):
+                sess_r3.run("p", config=cfg, attempt_ids=[a_reuse])
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 2
 
         # Terminal Review row outcome is preserved even if attachment/finalizer runs later
         assert c.execute("SELECT outcome FROM llm_attempts WHERE attempt_id=?", (a_done,)).fetchone()[0] == "done"

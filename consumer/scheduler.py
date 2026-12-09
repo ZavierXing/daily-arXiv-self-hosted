@@ -20,6 +20,7 @@ from storage.locks import LockAcquisitionError, file_lock
 logger = logging.getLogger(__name__)
 
 DEFAULT_SCHEDULER_LOCK_TIMEOUT_SECONDS = 30.0
+DEFAULT_SCHEDULER_COMMAND_BUDGET_SECONDS = 10.0
 RESUME_UNIT_NAME = "arxiv-consumer-resume"
 CONSUMER_SERVICE_UNIT = "arxiv-consumer.service"
 _ACTIVE_SYSTEMD_STATES = frozenset({"active", "activating", "reloading"})
@@ -65,6 +66,19 @@ _TIMESPAN_UNIT_US: dict[str, int] = {
 
 def _default_now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _get_scheduler_command_budget(explicit: float | None = None) -> float:
+    if explicit is not None:
+        return max(0.1, float(explicit))
+    raw = os.environ.get("SCHEDULER_COMMAND_BUDGET_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_SCHEDULER_COMMAND_BUDGET_SECONDS
+    try:
+        val = float(raw)
+        return val if val > 0 else DEFAULT_SCHEDULER_COMMAND_BUDGET_SECONDS
+    except ValueError:
+        return DEFAULT_SCHEDULER_COMMAND_BUDGET_SECONDS
 
 
 def _get_scheduler_lock_timeout(explicit: float | None = None) -> float:
@@ -157,6 +171,7 @@ def reconcile_consumer_schedule(
     db_path: str | os.PathLike[str] | None = None,
     store_dir: str | os.PathLike[str] | None = None,
     lock_timeout: float | None = None,
+    command_budget_seconds: float | None = None,
     now_ms_fn: Callable[[], int] = _default_now_ms,
     mono_ns_fn: Callable[[], int] = time.monotonic_ns,
     run_cmd: Callable[..., Any] = subprocess.run,
@@ -165,12 +180,51 @@ def reconcile_consumer_schedule(
     resolved_store_dir = get_store_dir(store_dir)
     resolved_db_path = get_db_path(db_path=db_path, store_dir=resolved_store_dir)
     eff_timeout = _get_scheduler_lock_timeout(lock_timeout)
-
-    def _exec(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        return run_cmd(list(cmd), capture_output=True, text=True, check=False)
+    eff_cmd_budget = _get_scheduler_command_budget(command_budget_seconds)
 
     with file_lock("consumer-scheduler", store_dir=resolved_store_dir, timeout=eff_timeout):
-        now_ms = int(now_ms_fn())
+        budget_deadline_ns = int(mono_ns_fn()) + int(eff_cmd_budget * 1_000_000_000)
+
+        def _exec(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            rem_ns = budget_deadline_ns - int(mono_ns_fn())
+            if rem_ns <= 0:
+                raise subprocess.TimeoutExpired(list(cmd), eff_cmd_budget)
+            return run_cmd(
+                list(cmd),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=max(0.001, rem_ns / 1_000_000_000.0),
+            )
+
+        def _sample_clocks() -> tuple[int, int]:
+            return int(now_ms_fn()), int(mono_ns_fn()) // 1000
+
+        def _start_consumer_now(cur_next_run_at: int) -> ScheduleReconcileResult:
+            start_proc = _exec(
+                ["systemctl", "--user", "start", "--no-block", CONSUMER_SERVICE_UNIT]
+            )
+            if start_proc.returncode != 0:
+                err = (start_proc.stderr or start_proc.stdout or f"rc={start_proc.returncode}").strip()
+                logger.warning(
+                    "resume_schedule_failed immediate start (%s): %s",
+                    CONSUMER_SERVICE_UNIT,
+                    err,
+                )
+                return ScheduleReconcileResult(
+                    action="error",
+                    ok=False,
+                    next_run_at=cur_next_run_at,
+                    delta_ms=0,
+                    error=err,
+                )
+            return ScheduleReconcileResult(
+                action="started_now",
+                ok=True,
+                next_run_at=cur_next_run_at,
+                delta_ms=0,
+            )
+
         c = db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir, busy_timeout_ms=3000)
         try:
             row = c.execute(
@@ -204,29 +258,12 @@ def reconcile_consumer_schedule(
                         next_run_at=next_run_at,
                     )
 
+            now_ms, mono_us = _sample_clocks()
             delta_ms = max(0, next_run_at - now_ms)
             if delta_ms == 0:
-                start_proc = _exec(
-                    ["systemctl", "--user", "start", "--no-block", CONSUMER_SERVICE_UNIT]
-                )
-                if start_proc.returncode != 0:
-                    err = (start_proc.stderr or start_proc.stdout or f"rc={start_proc.returncode}").strip()
-                    logger.warning("resume_schedule_failed immediate start (%s): %s", CONSUMER_SERVICE_UNIT, err)
-                    return ScheduleReconcileResult(
-                        action="error",
-                        ok=False,
-                        next_run_at=next_run_at,
-                        delta_ms=0,
-                        error=err,
-                    )
-                return ScheduleReconcileResult(
-                    action="started_now",
-                    ok=True,
-                    next_run_at=next_run_at,
-                    delta_ms=0,
-                )
+                return _start_consumer_now(next_run_at)
 
-            target_mono_us = (int(mono_ns_fn()) // 1000) + delta_ms * 1000
+            target_mono_us = mono_us + delta_ms * 1000
             tm_proc = _exec(
                 [
                     "systemctl",
@@ -258,11 +295,17 @@ def reconcile_consumer_schedule(
             _exec(["systemctl", "--user", "stop", f"{RESUME_UNIT_NAME}.timer"])
             _exec(["systemctl", "--user", "reset-failed", f"{RESUME_UNIT_NAME}.service"])
 
+            now_ms_post, mono_us_post = _sample_clocks()
+            rem_delta_ms = max(0, next_run_at - now_ms_post)
+            if rem_delta_ms == 0:
+                return _start_consumer_now(next_run_at)
+            post_target_mono_us = mono_us_post + rem_delta_ms * 1000
+
             run_proc = _exec(
                 [
                     "systemd-run",
                     "--user",
-                    f"--on-active={delta_ms}ms",
+                    f"--on-active={rem_delta_ms}ms",
                     "--timer-property=AccuracySec=1s",
                     f"--unit={RESUME_UNIT_NAME}",
                     "--collect",
@@ -280,16 +323,16 @@ def reconcile_consumer_schedule(
                     action="error",
                     ok=False,
                     next_run_at=next_run_at,
-                    delta_ms=delta_ms,
-                    target_mono_us=target_mono_us,
+                    delta_ms=rem_delta_ms,
+                    target_mono_us=post_target_mono_us,
                     error=err,
                 )
             return ScheduleReconcileResult(
                 action="scheduled_timer",
                 ok=True,
                 next_run_at=next_run_at,
-                delta_ms=delta_ms,
-                target_mono_us=target_mono_us,
+                delta_ms=rem_delta_ms,
+                target_mono_us=post_target_mono_us,
             )
         except Exception as exc:
             logger.warning("resume_schedule_failed exception: %s", exc)
@@ -306,6 +349,7 @@ def schedule_consumer_from_state(
     db_path: str | os.PathLike[str] | None = None,
     store_dir: str | os.PathLike[str] | None = None,
     lock_timeout: float | None = None,
+    command_budget_seconds: float | None = None,
     now_ms_fn: Callable[[], int] = _default_now_ms,
     mono_ns_fn: Callable[[], int] = time.monotonic_ns,
     run_cmd: Callable[..., Any] = subprocess.run,
@@ -316,6 +360,7 @@ def schedule_consumer_from_state(
             db_path=db_path,
             store_dir=store_dir,
             lock_timeout=lock_timeout,
+            command_budget_seconds=command_budget_seconds,
             now_ms_fn=now_ms_fn,
             mono_ns_fn=mono_ns_fn,
             run_cmd=run_cmd,

@@ -344,6 +344,9 @@ def _make_default_codex_runner(
                 item_count=len(jobs),
                 save_response_prefix=(active_batch_id or f"cons-{jobs[0].job_id}"),
                 attempt_ids=active_att_ids,
+                expected_batch_id=active_batch_id,
+                expected_source="consumer",
+                expected_jobs=jobs,
             )
             parsed = parse_analysis_markers(raw_text, expected_count=len(jobs))
         except CodexError as exc:
@@ -404,6 +407,7 @@ def _execute_subcall_in_session(
     cfg: ConsumerConfig,
     report: ConsumerReport,
     now_ms_fn: Callable[[], int],
+    runtime_budget_exceeded_fn: Callable[[], bool] | None = None,
 ) -> tuple[Sequence[JobSuccessOutput | JobFailureOutput] | None, dict[int, int], LeaseHeartbeat | None, Exception | None, bool]:
     """Execute one sub-batch call inside an active codex-account.lock session."""
     hb = LeaseHeartbeat(
@@ -487,6 +491,19 @@ def _execute_subcall_in_session(
                 attempt_map=attempt_map,
             )
             return _lost_result(attempt_map)
+        if runtime_budget_exceeded_fn is not None and runtime_budget_exceeded_fn():
+            abort_unlaunched_attempts_and_release_jobs(
+                c,
+                attempt_ids=list(attempt_map.values()),
+                jobs=active_lease_jobs,
+                error_class="runtime_budget_exceeded",
+                reason="Runtime budget exceeded before Codex launch",
+                now_ms=int(now_ms_fn()),
+                store_dir=resolved_store_dir,
+                batch_id=batch_id,
+                attempt_map=attempt_map,
+            )
+            return None, attempt_map, hb, None, True
         report.batches_run += 1
         try:
             raw_outputs = eff_runner(sub_jobs, hb)
@@ -876,6 +893,9 @@ def run_consumer_once(
                             lock_timeout=account_lock_timeout,
                             now_ms_fn=now_ms_fn,
                         ) as session:
+                            if _runtime_budget_exceeded():
+                                stop_trigger = True
+                                break
                             batch_jobs = claim_jobs_in_session(
                                 c,
                                 session=session,
@@ -912,6 +932,11 @@ def run_consumer_once(
                             else:
                                 valid_jobs = list(batch_jobs)
 
+                            if valid_jobs and _runtime_budget_exceeded():
+                                _release_unstarted_claim(c, valid_jobs)
+                                stop_trigger = True
+                                break
+
                             if remaining is not None:
                                 remaining -= len(valid_jobs)
 
@@ -940,6 +965,7 @@ def run_consumer_once(
                                     cfg=cfg,
                                     report=report,
                                     now_ms_fn=now_ms_fn,
+                                    runtime_budget_exceeded_fn=_runtime_budget_exceeded,
                                 )
                     except QuotaPausedError as exc:
                         report.status = "paused_quota"
@@ -1031,6 +1057,17 @@ def run_consumer_once(
                                 now_ms_fn=now_ms_fn,
                                 pending_jobs=pending_all,
                             ) as sub_session:
+                                if _runtime_budget_exceeded():
+                                    release_unstarted_sibling_jobs(
+                                        c,
+                                        pending_all,
+                                        outcome="pending",
+                                        last_error="Released uncalled split sibling after runtime budget exceeded during account-lock wait",
+                                        retry_at=None,
+                                    )
+                                    sub_queue.clear()
+                                    stop_trigger = True
+                                    break
                                 assert call_runner is not None
                                 (
                                     sub_outputs,
@@ -1052,6 +1089,7 @@ def run_consumer_once(
                                     cfg=cfg,
                                     report=report,
                                     now_ms_fn=now_ms_fn,
+                                    runtime_budget_exceeded_fn=_runtime_budget_exceeded,
                                 )
                         except QuotaPausedError as exc:
                             report.status = "paused_quota"

@@ -2016,10 +2016,11 @@ def finalize_consumer_run_exit(
             earliest_retry = max(int(finish_ms), int(retry_row["min_retry"]))
 
         short_candidates: list[int] = []
-        if earliest_retry is not None:
-            short_candidates.append(earliest_retry)
         if queue_status == "codex_busy":
-            short_candidates.append(int(finish_ms) + DEFAULT_SHORT_ACCOUNT_BACKOFF_SECONDS * 1000)
+            busy_target = int(finish_ms) + DEFAULT_SHORT_ACCOUNT_BACKOFF_SECONDS * 1000
+            short_candidates.append(busy_target)
+        elif earliest_retry is not None:
+            short_candidates.append(earliest_retry)
 
         if queue_status.startswith("account_error_") and cur_next is not None:
             eff_next = int(cur_next)
@@ -2031,6 +2032,8 @@ def finalize_consumer_run_exit(
                 eff_next = min(ext_next, q_active)
             elif r_active is not None:
                 eff_next = ext_next
+            elif queue_status == "codex_busy":
+                eff_next = ext_next if ext_next > int(finish_ms) else short_candidates[0]
             elif short_candidates:
                 eff_next = min(ext_next, *short_candidates)
             else:

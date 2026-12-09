@@ -85,6 +85,8 @@ _POST_SEND_STREAM_RE = re.compile(
 
 _stats_lock = threading.Lock()
 _stats: dict[str, int] = {"calls": 0}
+_launched_attempts_lock = threading.Lock()
+_launched_attempt_keys: set[tuple[str, int, str, int]] = set()
 
 
 class CodexConfigError(ConfigError):
@@ -1073,6 +1075,7 @@ class CodexAccountSession:
         self.is_active = False
         self._has_run = False
         self.last_response_path: str | None = None
+        self.recovered_outcomes: int = 0
 
     @property
     def store_dir(self) -> Path:
@@ -1095,9 +1098,12 @@ class CodexAccountSession:
                 self._conn.execute(f"PRAGMA busy_timeout={int(self._busy_timeout_ms)}")
             now_ms = int(self._now_ms_fn())
             if self._recover_fn is not None:
-                self._recover_fn(self._conn, now_ms)
+                self.recovered_outcomes = int(self._recover_fn(self._conn, now_ms) or 0)
             else:
-                recover_pending_account_outcomes(self._conn, now_ms=now_ms, expired_only=False)
+                self.recovered_outcomes = int(
+                    recover_pending_account_outcomes(self._conn, now_ms=now_ms, expired_only=False)
+                    or 0
+                )
             state = self._conn.execute(
                 "SELECT quota_resume_at, rate_limit_until FROM consumer_state WHERE id = 1"
             ).fetchone()
@@ -1149,6 +1155,10 @@ class CodexAccountSession:
         item_count: int = 1,
         save_response_prefix: str | None = None,
         attempt_ids: Sequence[int] = (),
+        expected_batch_id: str | None = None,
+        expected_source: str | None = None,
+        expected_jobs: Sequence[Any] | None = None,
+        expected_request_id: str | None = None,
     ) -> str:
         """Execute at most one journaled Codex CLI call inside this active codex-account.lock session."""
         if not self.is_active:
@@ -1157,21 +1167,166 @@ class CodexAccountSession:
             raise RuntimeError(
                 "CodexAccountSession.run() allows at most one CLI invocation per codex-account.lock acquisition"
             )
+        if self._conn.in_transaction:
+            raise RuntimeError(
+                "CodexAccountSession.run() cannot launch while caller SQLite transaction is uncommitted"
+            )
         att_list = [int(a) for a in attempt_ids]
         if not att_list:
             raise ValueError("CodexAccountSession.run() requires non-empty committed attempt_ids")
+        if len(att_list) != len(set(att_list)):
+            raise ValueError("CodexAccountSession.run() received duplicate attempt_ids")
+
         ph = ",".join("?" for _ in att_list)
-        open_rows = self._conn.execute(
-            f"""SELECT attempt_id FROM llm_attempts
-                WHERE attempt_id IN ({ph})
-                  AND outcome IS NULL
-                  AND consumed_at IS NULL""",
-            tuple(att_list),
-        ).fetchall()
-        if len(open_rows) != len(set(att_list)):
-            raise RuntimeError(
-                f"CodexAccountSession.run() requires committed open llm_attempts rows (expected {len(set(att_list))}, found {len(open_rows)})"
+        query_sql = f"""SELECT attempt_id, batch_id, source, job_id, worker_id, lease_token, run_id,
+                               started_at, outcome, consumed_at, response_path
+                        FROM llm_attempts
+                        WHERE attempt_id IN ({ph})"""
+
+        # Verify committed visibility on an independent read-only connection when file-backed.
+        db_file = ""
+        for db_row in self._conn.execute("PRAGMA database_list").fetchall():
+            name = db_row["name"] if isinstance(db_row, sqlite3.Row) else db_row[1]
+            fpath = db_row["file"] if isinstance(db_row, sqlite3.Row) else db_row[2]
+            if name == "main" and fpath:
+                db_file = str(fpath)
+                break
+
+        if db_file:
+            ro_uri = f"file:{Path(db_file).resolve().as_posix()}?mode=ro"
+            ro_conn = sqlite3.connect(ro_uri, uri=True, timeout=1.0)
+            ro_conn.row_factory = sqlite3.Row
+            try:
+                rows = ro_conn.execute(query_sql, tuple(att_list)).fetchall()
+                single_batches = {str(r["batch_id"] or "").strip() for r in rows}
+                batch_total = (
+                    int(
+                        ro_conn.execute(
+                            "SELECT COUNT(*) FROM llm_attempts WHERE batch_id = ?",
+                            (next(iter(single_batches)),),
+                        ).fetchone()[0]
+                    )
+                    if len(single_batches) == 1 and next(iter(single_batches))
+                    else -1
+                )
+            finally:
+                ro_conn.close()
+        else:
+            rows = self._conn.execute(query_sql, tuple(att_list)).fetchall()
+            single_batches = {str(r["batch_id"] or "").strip() for r in rows}
+            batch_total = (
+                int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM llm_attempts WHERE batch_id = ?",
+                        (next(iter(single_batches)),),
+                    ).fetchone()[0]
+                )
+                if len(single_batches) == 1 and next(iter(single_batches))
+                else -1
             )
+
+        if len(rows) != len(att_list):
+            raise RuntimeError(
+                f"CodexAccountSession.run() requires committed open llm_attempts rows "
+                f"(expected {len(att_list)}, found {len(rows)})"
+            )
+        open_rows = [
+            r
+            for r in rows
+            if r["outcome"] is None and r["consumed_at"] is None and r["response_path"] is None
+        ]
+        if len(open_rows) != len(att_list):
+            raise RuntimeError(
+                f"CodexAccountSession.run() requires committed open llm_attempts rows "
+                f"(expected {len(att_list)}, found {len(open_rows)} open)"
+            )
+
+        batches = {str(r["batch_id"] or "").strip() for r in rows}
+        if len(batches) != 1 or not next(iter(batches)):
+            raise RuntimeError(
+                f"CodexAccountSession.run() requires attempts from exactly one committed batch, got {sorted(batches)!r}"
+            )
+        batch_id = next(iter(batches))
+        if batch_total != len(att_list):
+            raise RuntimeError(
+                f"CodexAccountSession.run() requires all {batch_total} attempt(s) of batch {batch_id!r}, got {len(att_list)}"
+            )
+        if expected_batch_id is not None and batch_id != str(expected_batch_id).strip():
+            raise RuntimeError(
+                f"CodexAccountSession.run() batch mismatch: expected {expected_batch_id!r}, got {batch_id!r}"
+            )
+
+        sources = {str(r["source"] or "").strip() for r in rows}
+        if len(sources) != 1 or next(iter(sources)) not in ("consumer", "api_review"):
+            raise RuntimeError(
+                f"CodexAccountSession.run() requires single valid source ('consumer'|'api_review'), got {sorted(sources)!r}"
+            )
+        source = next(iter(sources))
+        if expected_source is not None and source != expected_source:
+            raise RuntimeError(
+                f"CodexAccountSession.run() source mismatch: expected {expected_source!r}, got {source!r}"
+            )
+
+        if expected_jobs is not None:
+            if source != "consumer":
+                raise RuntimeError("CodexAccountSession.run() expected_jobs requires source='consumer'")
+            exp_tuples = {
+                (int(j.job_id), str(j.worker_id), int(j.lease_token), str(j.run_id))
+                for j in expected_jobs
+            }
+            got_tuples = {
+                (
+                    int(r["job_id"]) if r["job_id"] is not None else -1,
+                    str(r["worker_id"] or ""),
+                    int(r["lease_token"]) if r["lease_token"] is not None else -1,
+                    str(r["run_id"] or ""),
+                )
+                for r in rows
+            }
+            if len(exp_tuples) != len(expected_jobs) or got_tuples != exp_tuples:
+                raise RuntimeError(
+                    "CodexAccountSession.run() consumer attempt ownership mismatch against expected_jobs"
+                )
+        if source == "consumer":
+            for r in rows:
+                if r["job_id"] is None:
+                    raise RuntimeError("Consumer attempt missing job_id")
+                j_row = self._conn.execute(
+                    "SELECT status, worker_id, lease_token, run_id FROM analysis_jobs WHERE job_id = ?",
+                    (int(r["job_id"]),),
+                ).fetchone()
+                if (
+                    j_row is None
+                    or j_row["status"] != "PROCESSING"
+                    or j_row["worker_id"] != r["worker_id"]
+                    or j_row["lease_token"] != r["lease_token"]
+                    or j_row["run_id"] != r["run_id"]
+                ):
+                    raise RuntimeError(
+                        f"CodexAccountSession.run() consumer job {r['job_id']} ownership/PROCESSING fence failed"
+                    )
+
+        if expected_request_id is not None:
+            if source != "api_review":
+                raise RuntimeError("CodexAccountSession.run() expected_request_id requires source='api_review'")
+            for r in rows:
+                if r["run_id"] != expected_request_id or r["worker_id"] != expected_request_id:
+                    raise RuntimeError(
+                        f"CodexAccountSession.run() Review request_id mismatch: expected {expected_request_id!r}, got {(r['run_id'], r['worker_id'])!r}"
+                    )
+
+        db_key = db_file or ":memory:"
+        attempt_keys = [
+            (db_key, int(r["attempt_id"]), batch_id, int(r["started_at"]))
+            for r in rows
+        ]
+        with _launched_attempts_lock:
+            for ak in attempt_keys:
+                if ak in _launched_attempt_keys:
+                    raise RuntimeError(
+                        f"CodexAccountSession.run() refuses reuse of previously launched attempt {ak[1]}"
+                    )
+            _launched_attempt_keys.update(attempt_keys)
 
         self._has_run = True
         raw_text = run_codex_exec(

@@ -20,6 +20,7 @@ from consumer.queue import record_and_finalize_account_error, record_review_atte
 from consumer.scheduler import main as scheduler_main
 from consumer.scheduler import reconcile_consumer_schedule
 from storage.db import conn, write_tx
+from storage.locks import file_lock, is_lock_held
 from storage.migrate import initialize_database
 
 
@@ -81,39 +82,58 @@ def test_ac6_external_schedule_seq_interleave_across_lock_reacquire(
     )
 
     batches_seen: list[str] = []
+    batch1_started = threading.Event()
+    external_writer_done = threading.Event()
+    external_errors: list[Exception] = []
+
+    def _external_review_writer() -> None:
+        assert batch1_started.wait(timeout=5.0)
+        # Blocks on REAL codex-account.lock until Batch 1 exits codex_session(), then runs between Batch 1 and Batch 2.
+        try:
+            with file_lock("codex-account", store_dir=store_dir, timeout=5.0):
+                c_api = conn(db_path=db_path, store_dir=store_dir)
+                try:
+                    rev_aid = record_review_attempt(
+                        c_api,
+                        batch_id="rev_api_su",
+                        arxiv_id="2612.60001",
+                        version=1,
+                        request_id="req_api_su",
+                        now_ms=t0 + 500,
+                    )
+                    record_and_finalize_account_error(
+                        c_api,
+                        error_class="service_unavailable",
+                        last_error="api 503",
+                        attempt_ids=[rev_aid],
+                        batch_id="rev_api_su",
+                        now_ms=t0 + 1000,
+                        schedule_source="api_review",
+                    )
+                    # Step 3: normal Consumer self-write without touching external_schedule_seq
+                    with write_tx(c_api):
+                        c_api.execute(
+                            "UPDATE consumer_state SET updated_at = ? WHERE id = 1",
+                            (t0 + 1500,),
+                        )
+                finally:
+                    c_api.close()
+        except Exception as exc:
+            external_errors.append(exc)
+        finally:
+            external_writer_done.set()
+
+    writer_thread = threading.Thread(target=_external_review_writer, daemon=True)
+    writer_thread.start()
 
     def _interleaved_runner(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
         aid = jobs[0].arxiv_id
         batches_seen.append(aid)
         if len(batches_seen) == 1:
-            # Step 2: API Review writes a 60s service_unavailable schedule (seq 5 -> 6)
-            c_api = conn(db_path=db_path, store_dir=store_dir)
-            try:
-                rev_aid = record_review_attempt(
-                    c_api,
-                    batch_id="rev_api_su",
-                    arxiv_id="2612.60001",
-                    version=1,
-                    request_id="req_api_su",
-                    now_ms=t0 + 500,
-                )
-                record_and_finalize_account_error(
-                    c_api,
-                    error_class="service_unavailable",
-                    last_error="api 503",
-                    attempt_ids=[rev_aid],
-                    batch_id="rev_api_su",
-                    now_ms=t0 + 1000,
-                    schedule_source="api_review",
-                )
-                # Step 3: normal Consumer self-write without touching external_schedule_seq
-                with write_tx(c_api):
-                    c_api.execute(
-                        "UPDATE consumer_state SET updated_at = ? WHERE id = 1",
-                        (t0 + 1500,),
-                    )
-            finally:
-                c_api.close()
+            batch1_started.set()
+            time.sleep(0.05)  # Give writer_thread time to block on real codex-account.lock before Batch 1 releases
+        else:
+            assert external_writer_done.is_set()
         return [
             JobSuccessOutput(
                 job_id=j.job_id,
@@ -131,8 +151,12 @@ def test_ac6_external_schedule_seq_interleave_across_lock_reacquire(
         store_dir=store_dir,
         config=cfg_batch1,
         runner=_interleaved_runner,
+        account_lock_timeout=5.0,
         now_ms_fn=lambda: t0 + 2000,
     )
+    writer_thread.join(timeout=5.0)
+    assert not external_errors
+    assert external_writer_done.is_set()
     assert rep.status == "completed"
     assert batches_seen == ["2612.60001", "2612.60002"]
 
@@ -379,7 +403,7 @@ def test_ac6_ten_concurrent_reconcile_runs(isolated_env: dict[str, Path]) -> Non
 
     barrier = threading.Barrier(10)
     mu = threading.Lock()
-    active = {"n": 0, "max": 0, "programmed": 0}
+    active = {"n": 0, "max": 0, "programmed": 0, "last_on_active": None}
 
     def _serialized_cmd(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
         with mu:
@@ -388,14 +412,16 @@ def test_ac6_ten_concurrent_reconcile_runs(isolated_env: dict[str, Path]) -> Non
         try:
             time.sleep(0.01)
             if "NextElapseUSecMonotonic" in cmd:
-                if active["programmed"] > 0:
-                    return subprocess.CompletedProcess(cmd, 0, f"active\n{800_000_000_000 + 300_000 * 1000}\n", "")
+                if active["last_on_active"] is not None:
+                    delta_us = int(active["last_on_active"].removeprefix("--on-active=").removesuffix("ms")) * 1000
+                    return subprocess.CompletedProcess(cmd, 0, f"active\n{800_000_000_000 + delta_us}\n", "")
                 return subprocess.CompletedProcess(cmd, 0, "inactive\n\n", "")
             if cmd[:3] == ["systemctl", "--user", "show"]:
                 return subprocess.CompletedProcess(cmd, 0, "inactive\n", "")
             if cmd[0] == "systemd-run":
                 with mu:
                     active["programmed"] += 1
+                    active["last_on_active"] = next(a for a in cmd if a.startswith("--on-active="))
             return subprocess.CompletedProcess(cmd, 0, "", "")
         finally:
             with mu:
@@ -417,6 +443,38 @@ def test_ac6_ten_concurrent_reconcile_runs(isolated_env: dict[str, Path]) -> Non
     assert all(r.ok for r in results)
     assert active["max"] == 1
     assert active["programmed"] == 1
+    assert active["last_on_active"] == "--on-active=300000ms"
+
+    # Commit a changed next_run_at (+600s) and re-run 10 concurrent reconciles -> converges to last DB commit
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                "UPDATE consumer_state SET next_run_at = ?, updated_at = ? WHERE id = 1",
+                (now_ms + 600_000, now_ms + 100),
+            )
+    finally:
+        c.close()
+
+    barrier2 = threading.Barrier(10)
+
+    def _worker2(_idx: int):
+        barrier2.wait(timeout=10.0)
+        return reconcile_consumer_schedule(
+            db_path=db_path,
+            store_dir=store_dir,
+            now_ms_fn=lambda: now_ms,
+            mono_ns_fn=lambda: 800_000_000_000_000,
+            run_cmd=_serialized_cmd,
+        )
+
+    with ThreadPoolExecutor(max_workers=10) as pool2:
+        results2 = list(pool2.map(_worker2, range(10)))
+
+    assert all(r.ok for r in results2)
+    assert active["max"] == 1
+    assert active["programmed"] == 2
+    assert active["last_on_active"] == "--on-active=600000ms"
 
 
 def test_ac6_max_runtime_seconds_outer_and_split_boundaries(
@@ -683,5 +741,385 @@ def test_due_trigger_probes_cooldown_preservation_and_short_retry(
     c = conn(db_path=db_path, store_dir=store_dir)
     try:
         assert c.execute("SELECT next_run_at FROM consumer_state WHERE id=1").fetchone()[0] == t_due + 200_000 + 18_600_000
+    finally:
+        c.close()
+
+
+def test_b31_codex_busy_preserves_60s_delay_over_overdue_and_short_retries(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B31: codex_busy enforces +60s account-lock backoff even with overdue or <60s RETRY_WAIT (initial and split), while honoring active cooldowns."""
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    profile = cfg.analysis_profile
+    now_ms = 1_765_660_000_000
+    _seed_pending_papers(db_path, store_dir, profile, ["2612.61001", "2612.61002", "2612.61003"], now_ms)
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            # Overdue RETRY_WAIT (next_retry_at < now_ms)
+            c.execute(
+                "UPDATE analysis_jobs SET status='RETRY_WAIT', next_retry_at=? WHERE arxiv_id='2612.61001'",
+                (now_ms - 5_000,),
+            )
+    finally:
+        c.close()
+
+    spawns: list[list[str]] = []
+
+    def _run_with_held_account_lock(retry_ts: int) -> None:
+        held = threading.Event()
+        rel = threading.Event()
+
+        def _holder() -> None:
+            with file_lock("codex-account", store_dir=store_dir):
+                held.set()
+                rel.wait(timeout=10.0)
+
+        t = threading.Thread(target=_holder, daemon=True)
+        t.start()
+        assert held.wait(timeout=5.0)
+        try:
+            rep = run_consumer_once(
+                db_path=db_path,
+                store_dir=store_dir,
+                config=cfg,
+                runner=lambda js, _h: spawns.append([j.arxiv_id for j in js]) or [],
+                account_lock_timeout=0.05,
+                now_ms_fn=lambda: retry_ts,
+            )
+            assert rep.status == "codex_busy"
+        finally:
+            rel.set()
+            t.join(timeout=5.0)
+
+    # 1. Overdue retry at initial claim -> +60s, 0 launches, 0 attempt charges
+    _run_with_held_account_lock(now_ms)
+    assert spawns == []
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT next_run_at FROM consumer_state WHERE id=1").fetchone()[0] == now_ms + 60_000
+        assert c.execute("SELECT SUM(attempt_count) FROM analysis_jobs").fetchone()[0] == 0
+        # 2. Retry due within <60s (now_ms + 10s) at initial claim -> still +60s!
+        with write_tx(c):
+            c.execute("UPDATE analysis_jobs SET next_retry_at=? WHERE arxiv_id='2612.61001'", (now_ms + 10_000,))
+    finally:
+        c.close()
+
+    _run_with_held_account_lock(now_ms)
+    assert spawns == []
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT next_run_at FROM consumer_state WHERE id=1").fetchone()[0] == now_ms + 60_000
+        # 3. Post-split codex_busy while overdue RETRY_WAIT exists: B1 succeeds, then lock busy before B2
+        with write_tx(c):
+            c.execute("UPDATE analysis_jobs SET status='RETRY_WAIT', next_retry_at=? WHERE arxiv_id='2612.61001'", (now_ms - 5_000,))
+            c.execute("UPDATE analysis_jobs SET status='PENDING', next_retry_at=NULL WHERE arxiv_id IN ('2612.61002', '2612.61003')")
+    finally:
+        c.close()
+
+    split_calls: list[list[str]] = []
+    b2_lock_acquired = threading.Event()
+    b2_lock_rel = threading.Event()
+    import consumer.consumer as cmod
+    orig_drain = cmod.drain_dirty_from_db
+
+    def _contend_during_b1_drain(*a: Any, **kw: Any) -> Any:
+        res = orig_drain(*a, **kw)
+        if len(split_calls) == 2 and not b2_lock_acquired.is_set():
+            def _b2_contender() -> None:
+                with file_lock("codex-account", store_dir=store_dir, timeout=5.0):
+                    b2_lock_acquired.set()
+                    b2_lock_rel.wait(timeout=10.0)
+            threading.Thread(target=_b2_contender, daemon=True).start()
+            assert b2_lock_acquired.wait(timeout=5.0)
+        return res
+
+    monkeypatch.setattr(cmod, "drain_dirty_from_db", _contend_during_b1_drain)
+
+    def _split_then_busy(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
+        split_calls.append([j.arxiv_id for j in jobs])
+        if len(jobs) == 3:
+            raise CodexError("split 3->1+2", error_class="batch_context_limit", account_level=False)
+        return [
+            JobSuccessOutput(
+                job_id=j.job_id,
+                input_hash="ih_b1",
+                prompt_version=cfg.prompt_version,
+                decision="INCLUDE",
+                relevance=8,
+                payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+            )
+            for j in jobs
+        ]
+
+    try:
+        rep_sp = run_consumer_once(
+            db_path=db_path,
+            store_dir=store_dir,
+            config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3}),
+            runner=_split_then_busy,
+            account_lock_timeout=0.05,
+            now_ms_fn=lambda: now_ms + 100,
+        )
+    finally:
+        b2_lock_rel.set()
+    monkeypatch.undo()
+
+    assert rep_sp.status == "codex_busy"
+    assert len(split_calls) == 2  # split (3) + B1 (1), B2 never launched
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT next_run_at FROM consumer_state WHERE id=1").fetchone()[0] == now_ms + 100 + 60_000
+        # Uncalled B2 siblings released uncharged
+        for aid in ("2612.61002", "2612.61003"):
+            r = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (aid,)).fetchone()
+            assert (r["status"], r["attempt_count"]) == ("PENDING", 0)
+    finally:
+        c.close()
+
+
+def test_b32_scheduler_clock_recomputation_and_command_timeouts(
+    isolated_env: dict[str, Path],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """B32: Slow lookups/teardowns recompute remaining delta_ms (or immediate start at 0), and hung commands time out and release lock."""
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    t0 = 1_765_670_000_000
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO consumer_state (id, next_run_at, updated_at) VALUES (1, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET next_run_at = ?, updated_at = ?",
+                (t0 + 60_000, t0, t0 + 60_000, t0),
+            )
+    finally:
+        c.close()
+
+    # 1. Inject 3s on timer lookup + 3s on stop/reset -> systemd-run must receive --on-active=54000ms (not 60000ms)!
+    sim_clock = {"ms": t0, "ns": 100_000_000_000}
+    recorded_cmds: list[tuple[list[str], float | None]] = []
+
+    def _slow_lookup_and_teardown(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append((list(cmd), kw.get("timeout")))
+        if "NextElapseUSecMonotonic" in cmd:
+            sim_clock["ms"] += 3000
+            sim_clock["ns"] += 3_000_000_000
+            return subprocess.CompletedProcess(cmd, 0, "inactive\n\n", "")
+        if cmd[:3] == ["systemctl", "--user", "stop"]:
+            sim_clock["ms"] += 3000
+            sim_clock["ns"] += 3_000_000_000
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["systemctl", "--user", "show"]:
+            return subprocess.CompletedProcess(cmd, 0, "inactive\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    res_slow = reconcile_consumer_schedule(
+        db_path=db_path,
+        store_dir=store_dir,
+        command_budget_seconds=10.0,
+        now_ms_fn=lambda: sim_clock["ms"],
+        mono_ns_fn=lambda: sim_clock["ns"],
+        run_cmd=_slow_lookup_and_teardown,
+    )
+    assert res_slow.ok and res_slow.action == "scheduled_timer"
+    assert res_slow.delta_ms == 54_000
+    assert all(t is not None and t > 0 for _, t in recorded_cmds)
+    sd_cmd = next(c_args for c_args, _ in recorded_cmds if c_args[0] == "systemd-run")
+    assert "--on-active=54000ms" in sd_cmd
+
+    # 2. If lookup/teardown crosses deadline (>= 60s), falls back to immediate --no-block start instead of systemd-run
+    sim_clock2 = {"ms": t0, "ns": 200_000_000_000}
+    due_cmds: list[list[str]] = []
+
+    def _overdue_teardown(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        due_cmds.append(list(cmd))
+        if cmd[:3] == ["systemctl", "--user", "stop"]:
+            sim_clock2["ms"] += 61_000
+            sim_clock2["ns"] += 61_000_000_000
+        if "NextElapseUSecMonotonic" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "inactive\n\n", "")
+        if cmd[:3] == ["systemctl", "--user", "show"]:
+            return subprocess.CompletedProcess(cmd, 0, "inactive\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    res_due = reconcile_consumer_schedule(
+        db_path=db_path,
+        store_dir=store_dir,
+        command_budget_seconds=100.0,
+        now_ms_fn=lambda: sim_clock2["ms"],
+        mono_ns_fn=lambda: sim_clock2["ns"],
+        run_cmd=_overdue_teardown,
+    )
+    assert res_due.ok and res_due.action == "started_now" and res_due.delta_ms == 0
+    assert ["systemctl", "--user", "start", "--no-block", "arxiv-consumer.service"] in due_cmds
+    assert not any(c_args[0] == "systemd-run" for c_args in due_cmds)
+
+    # 3. Hung subprocess hits timeout inside shared budget, releases consumer-scheduler.lock, logs warning, and leaves next_run_at untouched
+    def _hung_cmd(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 0.2))
+
+    with caplog.at_level(logging.WARNING):
+        res_hung = reconcile_consumer_schedule(
+            db_path=db_path,
+            store_dir=store_dir,
+            command_budget_seconds=0.2,
+            now_ms_fn=lambda: t0,
+            run_cmd=_hung_cmd,
+        )
+    assert not res_hung.ok and res_hung.action == "error"
+    assert any("resume_schedule_failed" in rec.message for rec in caplog.records)
+    assert not is_lock_held("consumer-scheduler")
+    with file_lock("consumer-scheduler", store_dir=store_dir, blocking=False):
+        pass
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT next_run_at FROM consumer_state WHERE id=1").fetchone()[0] == t0 + 60_000
+    finally:
+        c.close()
+
+
+def test_b33_runtime_cap_rechecked_inside_account_lock_for_initial_and_split(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B33: Runtime budget expiry during codex-account.lock wait blocks initial claim/launch and split-child launch with zero charges, while pre-cap calls finish."""
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    profile = cfg.analysis_profile
+    now_ms = 1_765_680_000_000
+    _seed_pending_papers(db_path, store_dir, profile, ["2612.62001", "2612.62002", "2612.62003"], now_ms)
+
+    # Case A: Outer lock wait crosses 1s cap -> recheck inside codex_session prevents claim and launch
+    mono_a = {"t": 10.0, "calls": 0}
+    spawns_a: list[list[str]] = []
+
+    def _mono_a() -> float:
+        mono_a["calls"] += 1
+        # 1st call: run_start_mono=10.0; 2nd call: outer _runtime_budget_exceeded() -> 10.0 (<1s);
+        # 3rd call (inside codex_session after lock acquisition): 12.0 (>1s cap!)
+        if mono_a["calls"] >= 3:
+            mono_a["t"] = 12.0
+        return mono_a["t"]
+
+    rep_a = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 1, "max_runtime_seconds": 1}),
+        runner=lambda js, _h: spawns_a.append([j.arxiv_id for j in js]) or [],
+        account_lock_timeout=5.0,
+        now_ms_fn=lambda: now_ms,
+        now_mono_fn=_mono_a,
+    )
+    assert spawns_a == []
+    assert rep_a.claimed == 0 and rep_a.batches_run == 0
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT COUNT(*) FROM llm_attempts").fetchone()[0] == 0
+        assert c.execute("SELECT SUM(attempt_count) FROM analysis_jobs").fetchone()[0] == 0
+    finally:
+        c.close()
+
+    # Case B: Initial call starts before cap (0.4s < 1s) and finishes even as clock hits 1.2s;
+    #         Split child waiting on codex-account.lock expires to 2.5s and releases siblings uncharged.
+    mono_b = {"t": 100.0}
+    spawns_b: list[list[str]] = []
+    import consumer.consumer as cmod
+    orig_drain = cmod.drain_dirty_from_db
+
+    def _advance_during_drain(*a: Any, **kw: Any) -> Any:
+        res = orig_drain(*a, **kw)
+        # Simulates time passing across codex-account.lock wait after B1 released it and before B2 enters
+        if len(spawns_b) == 2:
+            mono_b["t"] = 102.5
+        return res
+
+    monkeypatch.setattr(cmod, "drain_dirty_from_db", _advance_during_drain)
+
+    def _runner_b(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
+        spawns_b.append([j.arxiv_id for j in jobs])
+        if len(jobs) == 3:
+            mono_b["t"] = 100.4  # still < 1s cap
+            raise CodexError("split 3->1+2", error_class="batch_context_limit", account_level=False)
+        # B1 started at 100.4 (< 1s cap), advances clock to 101.2 during execution, and still finishes cleanly!
+        mono_b["t"] = 101.2
+        return [
+            JobSuccessOutput(
+                job_id=j.job_id,
+                input_hash="ih_b",
+                prompt_version=cfg.prompt_version,
+                decision="INCLUDE",
+                relevance=8,
+                payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+            )
+            for j in jobs
+        ]
+
+    # Wait: ensure B2 enters codex_session() before the outer while-loop check hits (only advance during B2's codex_session!)
+    # Reset mono_b so outer split loop check sees 100.8 (< 1s) and inside codex_session() sees 102.5 (>= 1s)!
+    mono_b2 = {"t": 100.0, "drain_seen": False, "post_drain_checks": 0}
+    spawns_b.clear()
+
+    def _advance_after_drain(*a: Any, **kw: Any) -> Any:
+        res = orig_drain(*a, **kw)
+        if len(spawns_b) == 2:
+            mono_b2["drain_seen"] = True
+            mono_b2["t"] = 100.8  # still < 1s at outer split check
+        return res
+
+    monkeypatch.setattr(cmod, "drain_dirty_from_db", _advance_after_drain)
+
+    def _mono_b() -> float:
+        if mono_b2["drain_seen"]:
+            mono_b2["post_drain_checks"] += 1
+            if mono_b2["post_drain_checks"] >= 2:
+                mono_b2["t"] = 102.5  # expires while B2 enters codex_session()
+        return mono_b2["t"]
+
+    def _runner_b2(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
+        spawns_b.append([j.arxiv_id for j in jobs])
+        if len(jobs) == 3:
+            mono_b2["t"] = 100.4
+            raise CodexError("split 3->1+2", error_class="batch_context_limit", account_level=False)
+        mono_b2["t"] = 101.2
+        return [
+            JobSuccessOutput(
+                job_id=j.job_id,
+                input_hash="ih_b",
+                prompt_version=cfg.prompt_version,
+                decision="INCLUDE",
+                relevance=8,
+                payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+            )
+            for j in jobs
+        ]
+
+    rep_b = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3, "max_runtime_seconds": 1}),
+        runner=_runner_b2,
+        account_lock_timeout=5.0,
+        now_ms_fn=lambda: now_ms,
+        now_mono_fn=_mono_b,
+    )
+    monkeypatch.undo()
+    assert len(spawns_b) == 2  # split (3) + B1 (1), B2 never launched after cap expired
+    assert rep_b.jobs_succeeded == 1
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        for aid in ("2612.62002", "2612.62003"):
+            r = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (aid,)).fetchone()
+            assert (r["status"], r["attempt_count"]) == ("PENDING", 0)
     finally:
         c.close()
