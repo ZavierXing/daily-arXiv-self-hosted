@@ -56,12 +56,36 @@ def configure_connection(
     c.execute("PRAGMA temp_store=FILE")
 
 
+def remaining_budget_ms(deadline_mono: float | None, *, cap_ms: int | None = None) -> int | None:
+    """Return remaining monotonic budget in whole milliseconds or raise OperationalError when expired."""
+    if deadline_mono is None:
+        return int(cap_ms) if cap_ms is not None else None
+    rem_ms = int((deadline_mono - time.monotonic()) * 1000.0)
+    if rem_ms <= 0:
+        raise sqlite3.OperationalError("SQLite monotonic stage budget exhausted")
+    return min(rem_ms, int(cap_ms)) if cap_ms is not None else rem_ms
+
+
+def apply_busy_timeout(
+    c: sqlite3.Connection,
+    deadline_mono: float | None,
+    *,
+    cap_ms: int | None = None,
+) -> int | None:
+    """Clamp PRAGMA busy_timeout on an open connection to remaining monotonic budget."""
+    rem_ms = remaining_budget_ms(deadline_mono, cap_ms=cap_ms)
+    if rem_ms is not None:
+        c.execute(f"PRAGMA busy_timeout={max(1, int(rem_ms))}")
+    return rem_ms
+
+
 def conn(
     db_path: str | os.PathLike[str] | None = None,
     *,
     store_dir: str | os.PathLike[str] | None = None,
     busy_timeout_ms: int = 15000,
     timeout: float = 15.0,
+    deadline_mono: float | None = None,
 ) -> sqlite3.Connection:
     """Open a configured SQLite connection without performing any DDL or migration."""
     path = get_db_path(db_path=db_path, store_dir=store_dir)
@@ -70,9 +94,14 @@ def conn(
             f"Database does not exist at {path}; run initialize_database() first"
         )
 
-    c = sqlite3.connect(str(path), timeout=timeout, isolation_level=None)
+    eff_busy_ms = remaining_budget_ms(deadline_mono, cap_ms=int(busy_timeout_ms))
+    assert eff_busy_ms is not None
+    eff_busy_ms = max(1, int(eff_busy_ms))
+    eff_timeout = min(float(timeout), max(0.001, eff_busy_ms / 1000.0))
+
+    c = sqlite3.connect(str(path), timeout=eff_timeout, isolation_level=None)
     try:
-        configure_connection(c, busy_timeout_ms=busy_timeout_ms, foreign_keys=True)
+        configure_connection(c, busy_timeout_ms=eff_busy_ms, foreign_keys=True)
         has_meta = c.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'"
         ).fetchone()
@@ -89,6 +118,7 @@ def conn(
                 f"Database at {path} schema version {found!r} != {TARGET_SCHEMA_VERSION!r}; "
                 "run initialize_database() first"
             )
+        apply_busy_timeout(c, deadline_mono, cap_ms=eff_busy_ms)
     except Exception:
         c.close()
         raise
@@ -110,16 +140,26 @@ def read_tx(c: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
 
 
 @contextmanager
-def write_tx(c: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """Execute an immediate write transaction (BEGIN IMMEDIATE)."""
+def write_tx(
+    c: sqlite3.Connection,
+    *,
+    deadline_mono: float | None = None,
+    busy_cap_ms: int | None = None,
+) -> Iterator[sqlite3.Connection]:
+    """Execute an immediate write transaction (BEGIN IMMEDIATE) bounded by optional monotonic deadline."""
+    apply_busy_timeout(c, deadline_mono, cap_ms=busy_cap_ms)
     c.execute("BEGIN IMMEDIATE")
     try:
         yield c
         if c.in_transaction:
+            apply_busy_timeout(c, deadline_mono, cap_ms=busy_cap_ms)
             c.execute("COMMIT")
     except BaseException:
         if c.in_transaction:
-            c.execute("ROLLBACK")
+            try:
+                c.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
         raise
 
 

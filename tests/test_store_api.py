@@ -657,20 +657,27 @@ elif m == "429_ra":
         assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
 
         # Path 2: Simulated crash after persist_attempt_outcome() COMMIT -> next POST recovers quota -> 429, 0 driver spawns
-        now_ms = int(time.time() * 1000)
+        from consumer.queue import persist_attempt_outcome, record_review_attempt
+
+        now_ms = int(time.time() * 1000) + 100
         c = store.conn()
         try:
-            c.execute("BEGIN IMMEDIATE")
-            c.execute(
-                """INSERT INTO llm_attempts (
-                       batch_id, source, job_id, arxiv_id, version, analysis_profile,
-                       run_id, worker_id, lease_token, started_at, finished_at,
-                       outcome, error_class, retry_at, outcome_at
-                   ) VALUES ('rev_crash_q', 'api_review', NULL, '2612.71001', 1, 'review_quick_en',
-                             'req_crashed', 'req_crashed', NULL, ?, ?, 'quota_exhausted', 'quota_exhausted', ?, ?)""",
-                (now_ms - 1000, now_ms - 1000, now_ms + 300_000, now_ms - 1000),
+            crash_aid = record_review_attempt(
+                c,
+                batch_id="rev_crash_q",
+                arxiv_id="2612.71001",
+                version=1,
+                request_id="req_crashed",
+                analysis_profile="review_quick_en",
+                now_ms=now_ms,
             )
-            c.execute("COMMIT")
+            persist_attempt_outcome(
+                c,
+                [crash_aid],
+                error_class="quota_exhausted",
+                retry_at=now_ms + 300_000,
+                now_ms=now_ms,
+            )
         finally:
             c.close()
 
@@ -848,3 +855,664 @@ elif m == "bad_parse":
         srv.shutdown()
         srv.server_close()
         th.join(timeout=2)
+
+
+def test_b34_finalizer_sqlite_busy_preserves_account_outcome_and_replays_429(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B34: If finalize_account_error fails after persist_attempt_outcome, HTTP 503 preserves unconsumed account outcome and next request replays 429 with 0 launches."""
+    import threading
+    from deploy.api import server as api_server
+    from storage.locks import is_lock_held
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.74001", versions=[(1, "P74_1", "Abstract 1")])
+    _seed_sqlite_paper_versions("2612.74002", versions=[(1, "P74_2", "Abstract 2")])
+
+    spawn_log = tmp_path / "b34_spawns.txt"
+    cli_path, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "rev_b34",
+        f"""
+import json, sys
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+print(json.dumps({{"type": "turn.failed", "error": {{"status": 429, "retry_after": "900", "message": "Rate limit reached"}}}}))
+sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(cli_path))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    sched_calls: list[dict[str, bool]] = []
+
+    def _spy_sched(**_kw):
+        sched_calls.append(
+            {
+                "publish_held": is_lock_held("publish"),
+                "account_held": is_lock_held("codex-account"),
+            }
+        )
+        return None
+
+    monkeypatch.setattr(api_server, "schedule_consumer_from_state", _spy_sched)
+
+    orig_finalize = api_server.finalize_account_error
+
+    def _fail_finalize(*_a, **_kw):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(api_server, "finalize_account_error", _fail_finalize)
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        code1, res1 = _http_req(port, "POST", "/api/review", {"id": "2612.74001", "mode": "quick", "lang": "en"})
+        assert code1 == 503 and res1["error"] == "store_busy"
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
+
+        c = store.conn()
+        try:
+            att = c.execute(
+                "SELECT attempt_id, outcome, error_class, retry_at, consumed_at, run_id FROM llm_attempts WHERE arxiv_id='2612.74001'"
+            ).fetchone()
+            assert att["outcome"] == "rate_limited"
+            assert att["error_class"] == "rate_limited"
+            assert att["retry_at"] is not None
+            assert att["consumed_at"] is None
+            saved_retry_at = int(att["retry_at"])
+            st = c.execute("SELECT rate_limit_until, next_run_at FROM consumer_state WHERE id=1").fetchone()
+            assert st["rate_limit_until"] is None and st["next_run_at"] is None
+            assert c.execute("SELECT COUNT(*) FROM review_inflight").fetchone()[0] == 0
+
+            # Direct store-level fence also refuses to overwrite an unconsumed account outcome
+            c.execute("BEGIN IMMEDIATE")
+            c.execute(
+                "INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at) VALUES ('default', '2612.74001', 'quick', 'en', ?, ?, ?)",
+                (str(att["run_id"]), int(time.time() * 1000), int(time.time() * 1000) + 60_000),
+            )
+            c.execute("COMMIT")
+            fence_res = store.complete_review_attempt(
+                user="default",
+                pid="2612.74001",
+                mode="quick",
+                lang="en",
+                request_id=str(att["run_id"]),
+                attempt_id=int(att["attempt_id"]),
+                outcome="review_failed",
+                error_class="store_busy",
+            )
+            assert fence_res == "account_outcome_preserved"
+            att_after = c.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE attempt_id=?", (int(att["attempt_id"]),)).fetchone()
+            assert att_after["outcome"] == "rate_limited" and att_after["consumed_at"] is None
+        finally:
+            c.close()
+
+        # Restore finalize_account_error; next eligible request recovers original deadline, returns 429, 0 spawns, schedules outside locks
+        monkeypatch.setattr(api_server, "finalize_account_error", orig_finalize)
+        code2, res2 = _http_req(port, "POST", "/api/review", {"id": "2612.74002", "mode": "quick", "lang": "en"})
+        assert code2 == 429
+        assert res2["error"] == "rate_limited"
+        assert res2["retry_at"] == saved_retry_at
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
+        assert sched_calls == [{"publish_held": False, "account_held": False}]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+def test_b35_review_deferred_cleanup_replay_and_expired_replacement(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B35: Blocked publish/SQLite completion or release persists confined recovery record replayed before next conflict check, and expired replacement closes old open attempt."""
+    import threading
+    from consumer.queue import record_review_attempt
+    from deploy.api import server as api_server
+    from storage.locks import file_lock, list_confined_files
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.75001", versions=[(1, "P75_1", "Abstract 1")])
+    _seed_sqlite_paper_versions("2612.75002", versions=[(1, "P75_2", "Abstract 2")])
+    _seed_sqlite_paper_versions("2612.75003", versions=[(1, "P75_3", "Abstract 3")])
+
+    mode_file = tmp_path / "b35_mode.txt"
+    mode_file.write_text("ok", encoding="utf-8")
+    spawn_log = tmp_path / "b35_spawns.txt"
+    valid_review_out = (
+        "@@VENUE_INDEX@@\n0\n@@SUMMARY@@\nGreat paper.\n@@STRENGTHS@@\n- A\n"
+        "@@WEAKNESSES@@\n- B\n@@DETAILED@@\n- C\n@@QUESTIONS@@\n- D\n"
+        "@@RATING@@\n8\n@@RECOMMEND@@\naccept\n@@CONFIDENCE@@\n4\n"
+    )
+    cli_path, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "rev_b35",
+        f"""
+import json, sys
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+m = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+out_path = sys.argv[sys.argv.index("-o") + 1]
+if m == "ok":
+    Path(out_path).write_text({valid_review_out!r}, encoding="utf-8")
+elif m == "bad_parse":
+    Path(out_path).write_text("NO MARKERS", encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(cli_path))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setattr(api_server, "schedule_consumer_from_state", lambda **kw: None)
+    monkeypatch.setattr(api_server, "STAGE4_BUDGET_SECONDS", 0.15)
+    monkeypatch.setattr(api_server, "STAGE4_LOCK_CAP_SECONDS", 0.05)
+
+    # Intercept parse_review_response to acquire real publish.lock in another thread right before Stage 4!
+    orig_parse = api_server.parse_review_response
+    pub_holder_lock: dict[str, threading.Event] = {}
+
+    def _acquire_pub_during_parse(*a, **kw):
+        if "ready" in pub_holder_lock:
+            pub_holder_lock["go"].set()
+            assert pub_holder_lock["held"].wait(timeout=5.0)
+        return orig_parse(*a, **kw)
+
+    monkeypatch.setattr(api_server, "parse_review_response", _acquire_pub_during_parse)
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # 1. Blocked publish.lock after CLI success -> 503 + deferred cleanup; retry sees 200 cached with 0 spawns!
+        go_ev = threading.Event()
+        held_ev = threading.Event()
+        rel_ev = threading.Event()
+        pub_holder_lock.update({"go": go_ev, "held": held_ev, "ready": go_ev})
+
+        def _hold_pub():
+            assert go_ev.wait(timeout=5.0)
+            with file_lock("publish", store_dir=isolated_env["store_dir"]):
+                held_ev.set()
+                rel_ev.wait(timeout=5.0)
+
+        t_pub = threading.Thread(target=_hold_pub, daemon=True)
+        t_pub.start()
+        code1, res1 = _http_req(port, "POST", "/api/review", {"id": "2612.75001", "mode": "quick", "lang": "en"})
+        rel_ev.set()
+        t_pub.join(timeout=5.0)
+        pub_holder_lock.clear()
+
+        assert code1 == 503 and res1["error"] == "store_busy"
+        pending_files = list_confined_files(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, suffix=".json")
+        assert len(pending_files) == 1
+
+        code1_retry, res1_retry = _http_req(port, "POST", "/api/review", {"id": "2612.75001", "mode": "quick", "lang": "en"})
+        assert code1_retry == 200 and res1_retry["cached"] is True
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
+        assert list_confined_files(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, suffix=".json") == []
+        c = store.conn()
+        try:
+            att1 = c.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE arxiv_id='2612.75001'").fetchone()
+            assert att1["outcome"] == "success" and att1["consumed_at"] is not None
+        finally:
+            c.close()
+
+        # 2. Blocked SQLite completion after parse failure AND after pre-call codex_busy -> immediate retry eligible!
+        mode_file.write_text("bad_parse", encoding="utf-8")
+        orig_complete = api_server.store.complete_review_attempt
+
+        def _busy_complete(**_kw):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(api_server.store, "complete_review_attempt", _busy_complete)
+        code2, _ = _http_req(port, "POST", "/api/review", {"id": "2612.75002", "mode": "quick", "lang": "en"})
+        assert code2 == 502  # parse error still reported; cleanup record persisted
+        assert len(list_confined_files(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, suffix=".json")) == 1
+
+        monkeypatch.setattr(api_server.store, "complete_review_attempt", orig_complete)
+        mode_file.write_text("ok", encoding="utf-8")
+        code2_retry, res2_retry = _http_req(port, "POST", "/api/review", {"id": "2612.75002", "mode": "quick", "lang": "en"})
+        assert code2_retry == 200 and res2_retry["cached"] is False
+
+        # Pre-call rejection (codex_busy) with blocked release_review_inflight -> immediate retry works after release
+        orig_release = api_server.store.release_review_inflight
+        monkeypatch.setattr(api_server.store, "release_review_inflight", lambda *_a, **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+        with file_lock("codex-account", store_dir=isolated_env["store_dir"]):
+            monkeypatch.setattr(api_server, "STAGE2_LOCK_CAP_SECONDS", 0.05)
+            code3_busy, r3_busy = _http_req(port, "POST", "/api/review", {"id": "2612.75003", "mode": "quick", "lang": "en"})
+            assert code3_busy == 409 and r3_busy["error"] == "codex_busy"
+        monkeypatch.setattr(api_server.store, "release_review_inflight", orig_release)
+        code3_ok, res3_ok = _http_req(port, "POST", "/api/review", {"id": "2612.75003", "mode": "quick", "lang": "en"})
+        assert code3_ok == 200 and res3_ok["cached"] is False
+
+        # 3. Late cleanup record leaves newer replacement reservation intact, and expired replacement closes old open attempt
+        c = store.conn()
+        try:
+            old_ts = int(time.time() * 1000) - 60_000
+            old_att = record_review_attempt(
+                c, batch_id="b_old_exp", arxiv_id="2612.75001", version=1, request_id="req_old_exp", now_ms=old_ts
+            )
+            c.execute("BEGIN IMMEDIATE")
+            c.execute(
+                "INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at) VALUES ('alice', '2612.75001', 'deep', 'en', 'req_old_exp', ?, ?)",
+                (old_ts, old_ts + 1000),
+            )
+            c.execute("COMMIT")
+        finally:
+            c.close()
+
+        st_res, _, new_req_id = store.reserve_review_inflight("alice", "2612.75001", "deep", "en")
+        assert st_res == "reserved" and new_req_id and new_req_id != "req_old_exp"
+
+        c = store.conn()
+        try:
+            old_row = c.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE attempt_id=?", (old_att,)).fetchone()
+            assert old_row["outcome"] == "expired_review_inflight" and old_row["consumed_at"] is not None
+        finally:
+            c.close()
+
+        # Persist late cleanup for a stale replaced request -> drain leaves new_req_id intact!
+        stale_att = None
+        c = store.conn()
+        try:
+            stale_att = record_review_attempt(
+                c, batch_id="b_stale_cleanup", arxiv_id="2612.75001", version=1, request_id="req_older_than_new", now_ms=old_ts
+            )
+        finally:
+            c.close()
+        store.persist_pending_review_cleanup(
+            kind="complete",
+            request_id="req_older_than_new",
+            user="alice",
+            pid="2612.75001",
+            mode="deep",
+            lang="en",
+            attempt_id=stale_att,
+            outcome="review_failed",
+            error_class="store_busy",
+            store_dir=str(isolated_env["store_dir"]),
+        )
+        c = store.conn()
+        try:
+            with file_lock("publish", store_dir=isolated_env["store_dir"]):
+                assert store.drain_pending_review_cleanups_locked(c, store_dir=str(isolated_env["store_dir"])) == 1
+            kept = c.execute(
+                "SELECT request_id FROM review_inflight WHERE user='alice' AND arxiv_id='2612.75001' AND mode='deep' AND lang='en'"
+            ).fetchone()
+            assert kept is not None and kept["request_id"] == new_req_id
+            st_att = c.execute("SELECT outcome, consumed_at FROM llm_attempts WHERE attempt_id=?", (stale_att,)).fetchone()
+            assert st_att["outcome"] == "discarded_stale_request" and st_att["consumed_at"] is not None
+        finally:
+            c.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+def test_b36_review_aggregate_stage_budgets_and_ttl_floor(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B36: Stage 1/2/4/5 aggregate monotonic budgets bound lock + cumulative SQLite + teardown waits, and TTL covers live window."""
+    import threading
+    from consumer.scheduler import reconcile_consumer_schedule
+    from deploy.api import server as api_server
+    from storage.locks import file_lock
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.76001", versions=[(1, "P76_1", "Abstract 1")])
+
+    # Default TTL = 2130s; small override clamps up to cover live request window (>= 1845s at default caps)
+    assert api_server.get_review_budgets()["inflight_ttl_seconds"] == 2130
+    monkeypatch.setenv("REVIEW_INFLIGHT_TTL_SECONDS", "1832")
+    assert api_server.get_review_budgets()["inflight_ttl_seconds"] >= 1845
+    monkeypatch.delenv("REVIEW_INFLIGHT_TTL_SECONDS", raising=False)
+
+    cli_path, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "rev_b36",
+        """
+import json, sys, time
+print(json.dumps({"type": "turn.failed", "error": {"status": 429, "retry_after": "900"}}))
+sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(cli_path))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    # Scheduler SQLite I/O deadline crossing: lock wait uses 0.12s of 0.15s deadline ->
+    # scheduler clamps PRAGMA busy_timeout to remaining budget (< 50ms, NOT fixed 3000ms) and stops if DB I/O crosses deadline.
+    observed_sched_busy: list[int] = []
+    import consumer.scheduler as sched_mod
+
+    orig_sched_db_conn = sched_mod.db_conn
+
+    def _spy_sched_db_conn(*a, **kw):
+        dl = kw.get("deadline_mono")
+        if dl is not None:
+            time.sleep(max(0.0, (dl - time.monotonic()) + 0.01))
+        conn_obj = orig_sched_db_conn(*a, **kw)
+        observed_sched_busy.append(int(conn_obj.execute("PRAGMA busy_timeout").fetchone()[0]))
+        return conn_obj
+
+    monkeypatch.setattr(sched_mod, "db_conn", _spy_sched_db_conn)
+    t0_sched = time.monotonic()
+    res_sched = reconcile_consumer_schedule(
+        db_path=isolated_env["db_path"],
+        store_dir=isolated_env["store_dir"],
+        deadline_mono=t0_sched + 0.15,
+    )
+    elapsed_sched = time.monotonic() - t0_sched
+    assert not res_sched.ok and res_sched.action == "error"
+    assert elapsed_sched < 0.5
+    monkeypatch.setattr(sched_mod, "db_conn", orig_sched_db_conn)
+
+    # Also verify non-expired deadline clamps PRAGMA busy_timeout to remaining deadline (< 3000ms)
+    observed_sched_busy.clear()
+    with monkeypatch.context() as m2:
+        def _capture_busy(*a, **kw):
+            conn_obj = orig_sched_db_conn(*a, **kw)
+            observed_sched_busy.append(int(conn_obj.execute("PRAGMA busy_timeout").fetchone()[0]))
+            return conn_obj
+
+        m2.setattr(sched_mod, "db_conn", _capture_busy)
+        t0_s2 = time.monotonic()
+        res_ok_s = reconcile_consumer_schedule(
+            db_path=isolated_env["db_path"],
+            store_dir=isolated_env["store_dir"],
+            deadline_mono=t0_s2 + 0.25,
+        )
+        assert res_ok_s.ok
+        assert observed_sched_busy and 1 <= observed_sched_busy[0] <= 250
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # Cumulative Stage 1 hold: publish.lock held 0.14s + SQLite writer held 0.30s under 0.24s Stage 1 budget
+        monkeypatch.setattr(api_server, "STAGE1_BUDGET_SECONDS", 0.24)
+        monkeypatch.setattr(api_server, "STAGE1_LOCK_CAP_SECONDS", 0.24)
+        monkeypatch.setattr(api_server, "STAGE1_SQLITE_CAP_MS", 5000)
+
+        sql_ready = threading.Event()
+        sql_rel = threading.Event()
+
+        def _hold_sql_writer():
+            cw = sqlite3.connect(str(isolated_env["db_path"]), timeout=10.0, isolation_level=None)
+            try:
+                cw.execute("BEGIN IMMEDIATE")
+                sql_ready.set()
+                sql_rel.wait(timeout=2.0)
+                cw.execute("ROLLBACK")
+            finally:
+                cw.close()
+
+        ts_sql = threading.Thread(target=_hold_sql_writer, daemon=True)
+        ts_sql.start()
+        assert sql_ready.wait(timeout=2.0)
+
+        with file_lock("publish", store_dir=isolated_env["store_dir"]):
+            t_req = time.monotonic()
+
+            def _post_thread():
+                return _http_req(port, "POST", "/api/review", {"id": "2612.76001", "mode": "quick", "lang": "en"})
+
+            out_box: list[tuple[int, dict]] = []
+            req_t = threading.Thread(target=lambda: out_box.append(_post_thread()), daemon=True)
+            req_t.start()
+            time.sleep(0.14)
+        # publish.lock released at ~0.14s; SQLite writer stays locked; request must fail within ~0.24s (< 0.36s total)!
+        req_t.join(timeout=2.0)
+        elapsed_s1 = time.monotonic() - t_req
+        sql_rel.set()
+        ts_sql.join(timeout=2.0)
+        assert out_box and out_box[0][0] == 409 and out_box[0][1]["error"] == "store_busy"
+        assert elapsed_s1 < 0.36
+
+        # Restore Stage 1 defaults and verify Stage 2 cumulative hold (codex-account.lock + SQLite writer <= 0.45s)
+        monkeypatch.setattr(api_server, "STAGE1_BUDGET_SECONDS", 5.0)
+        monkeypatch.setattr(api_server, "STAGE1_LOCK_CAP_SECONDS", 2.0)
+        monkeypatch.setattr(api_server, "STAGE2_SQLITE_CAP_MS", 5000)
+        monkeypatch.setattr(api_server, "STAGE4_BUDGET_SECONDS", 0.10)
+        monkeypatch.setattr(api_server, "get_review_budgets", lambda: {"llm_timeout": 1, "lock_wait_seconds": 0.25, "inflight_ttl_seconds": 120})
+
+        sql2_ready = threading.Event()
+        sql2_rel = threading.Event()
+
+        def _hold_sql2():
+            cw = sqlite3.connect(str(isolated_env["db_path"]), timeout=10.0, isolation_level=None)
+            try:
+                cw.execute("BEGIN IMMEDIATE")
+                sql2_ready.set()
+                sql2_rel.wait(timeout=2.0)
+                cw.execute("ROLLBACK")
+            finally:
+                cw.close()
+
+        ts_sql2: threading.Thread | None = None
+        out_s2: list[tuple[int, dict]] = []
+        with file_lock("codex-account", store_dir=isolated_env["store_dir"]):
+            t_s2_req = threading.Thread(
+                target=lambda: out_s2.append(_http_req(port, "POST", "/api/review", {"id": "2612.76001", "mode": "quick", "lang": "en"})),
+                daemon=True,
+            )
+            t_s2_req.start()
+            # Wait until Stage 1 finishes reserving review_inflight (request is now blocked on codex-account.lock)
+            c_poll = store.conn()
+            try:
+                poll_dl = time.monotonic() + 2.0
+                while time.monotonic() < poll_dl:
+                    if c_poll.execute("SELECT COUNT(*) FROM review_inflight WHERE arxiv_id='2612.76001'").fetchone()[0] == 1:
+                        break
+                    time.sleep(0.005)
+            finally:
+                c_poll.close()
+            t_req2 = time.monotonic()
+            ts_sql2 = threading.Thread(target=_hold_sql2, daemon=True)
+            ts_sql2.start()
+            assert sql2_ready.wait(timeout=2.0)
+            time.sleep(0.12)
+        t_s2_req.join(timeout=2.0)
+        elapsed_s2 = time.monotonic() - t_req2
+        sql2_rel.set()
+        if ts_sql2 is not None:
+            ts_sql2.join(timeout=2.0)
+        assert out_s2 and out_s2[0][0] == 503 and out_s2[0][1]["error"] == "store_busy"
+        assert elapsed_s2 < 0.45
+
+        # Timed-out child reaping: child ignores SIGTERM briefly, killed by process-group reaper -> 504 timeout bounded
+        _seed_sqlite_paper_versions("2612.76002", versions=[(1, "P76_2", "Abstract 2")])
+        cli_slow, ch_slow = _write_fake_review_cli(
+            tmp_path,
+            "rev_b36_timeout",
+            """
+import signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+time.sleep(30)
+""",
+        )
+        monkeypatch.setenv("CODEX_CLI_PATH", str(cli_slow))
+        monkeypatch.setenv("CODEX_HOME", str(ch_slow))
+        monkeypatch.setattr(api_server, "get_review_budgets", lambda: {"llm_timeout": 1, "lock_wait_seconds": 2.0, "inflight_ttl_seconds": 120})
+        monkeypatch.setattr(api_server, "STAGE4_BUDGET_SECONDS", 1.0)
+        t_to = time.monotonic()
+        c_to, r_to = _http_req(port, "POST", "/api/review", {"id": "2612.76002", "mode": "quick", "lang": "en"})
+        el_to = time.monotonic() - t_to
+        assert c_to == 504 and r_to["error"] == "timeout"
+        assert 0.9 <= el_to < 3.0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+def test_b37_review_connectivity_observation_resets_streak_and_cleans_seq_meta(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B37: Review resets shared pre_send streak and cleans batch_call_seq:* even if archival or parse/completion fails."""
+    import threading
+    from deploy.api import server as api_server
+    from storage.locks import file_lock
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.77001", versions=[(1, "P77_1", "Abstract 1")])
+    _seed_sqlite_paper_versions("2612.77002", versions=[(1, "P77_2", "Abstract 2")])
+
+    # Seed streak = 2 (as if 2 prior pre-send errors occurred)
+    c = store.conn()
+    try:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            "INSERT INTO schema_meta (key, value) VALUES ('consumer_pre_send_streak', '2') "
+            "ON CONFLICT(key) DO UPDATE SET value='2'"
+        )
+        c.execute("COMMIT")
+    finally:
+        c.close()
+
+    # Corrupt llm_responses root into a regular file so archival fails cleanly (B22), AND return bad parse output
+    (isolated_env["store_dir"] / "llm_responses").write_text("file-blocks-archive", encoding="utf-8")
+    mode_file = tmp_path / "b37_mode.txt"
+    mode_file.write_text("bad_parse", encoding="utf-8")
+    cli_path, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "rev_b37",
+        f"""
+import json, sys
+from pathlib import Path
+m = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+out_path = sys.argv[sys.argv.index("-o") + 1]
+if m == "bad_parse":
+    Path(out_path).write_text("UNPARSED TEXT", encoding="utf-8")
+    print(json.dumps({{"type": "turn.completed"}}))
+elif m == "presend":
+    print(json.dumps({{"type": "turn.failed", "error": {{"pre_send": True, "message": "connection refused"}}}}))
+    sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(cli_path))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setattr(api_server, "schedule_consumer_from_state", lambda **kw: None)
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        t_call = time.time()
+        code1, res1 = _http_req(port, "POST", "/api/review", {"id": "2612.77001", "mode": "quick", "lang": "en"})
+        assert code1 == 502 and res1["error"] == "review_parse_error"
+
+        c = store.conn()
+        try:
+            streak_val = c.execute(
+                "SELECT value FROM schema_meta WHERE key='consumer_pre_send_streak'"
+            ).fetchone()[0]
+            assert streak_val == "0"
+            leftover_seqs = c.execute(
+                "SELECT key FROM schema_meta WHERE key LIKE 'batch_call_seq:%'"
+            ).fetchall()
+            assert leftover_seqs == []
+        finally:
+            c.close()
+
+        # Next pre-send error must use first-tier +60s delay (NOT 240s from stale streak=2)!
+        mode_file.write_text("presend", encoding="utf-8")
+        code2, res2 = _http_req(port, "POST", "/api/review", {"id": "2612.77002", "mode": "quick", "lang": "en"})
+        assert code2 == 503 and res2["error"] == "network_pre_send"
+        delay_s = (int(res2["retry_at"]) / 1000.0) - t_call
+        assert 45.0 <= delay_s <= 75.0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+def test_b38_cached_orphan_review_returns_404_with_zero_attempts(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B38: Migrated orphan reviews (missing latest SQLite paper) return HTTP 404 with 0 new attempts/reservations."""
+    import threading
+    from deploy.api import server as api_server
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.78002", versions=[(1, "Live Paper", "Abstract Live")])
+
+    sample_rev = {
+        "venue": "NeurIPS",
+        "model": "gpt-6-luna:max",
+        "title": "Orphan or Live",
+        "elapsed": 1.0,
+        "sections": {"summary": "S", "rating": 7, "recommend": "minor", "confidence": 3},
+    }
+    store.review_put("alice", "2612.78001", "quick", "en", sample_rev)  # Orphan: NO papers row
+    store.review_put("alice", "2612.78002", "quick", "en", sample_rev)  # Live paper cache
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        c_orp, r_orp = _http_req(port, "POST", "/api/review", {"id": "2612.78001v2", "mode": "quick", "lang": "en"})
+        assert c_orp == 404 and r_orp["error"] == "paper_not_found"
+
+        c_hit, r_hit = _http_req(port, "POST", "/api/review", {"id": "2612.78002v2", "mode": "quick", "lang": "en"})
+        assert c_hit == 200 and r_hit["cached"] is True
+
+        c = store.conn()
+        try:
+            assert c.execute("SELECT COUNT(*) FROM llm_attempts").fetchone()[0] == 0
+            assert c.execute("SELECT COUNT(*) FROM review_inflight").fetchone()[0] == 0
+            assert store.review_get("alice", "2612.78001", "quick", "en") is not None
+        finally:
+            c.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+def test_b39_numeric_bind_validation_and_startup_binding(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B39: REVIEW_BIND requires explicit numeric non-unspecified IP and binds the validated address."""
+    from deploy.api import server as api_server
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+
+    for bad in ("", "0", "0x0", "localhost", "0.0.0.0", "::", "[::]", "0:0:0:0:0:0:0:0", "::ffff:0.0.0.0"):
+        with pytest.raises(ValueError):
+            api_server.validate_review_bind(bad)
+
+    assert api_server.validate_review_bind("127.0.0.1") == "127.0.0.1"
+    assert api_server.validate_review_bind("::1") == "::1"
+    assert api_server.validate_review_bind("172.18.0.1") == "172.18.0.1"
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    try:
+        assert srv.server_address[0] == "127.0.0.1"
+    finally:
+        srv.server_close()

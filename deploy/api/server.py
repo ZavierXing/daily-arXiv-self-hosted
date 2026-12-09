@@ -11,9 +11,12 @@ SQLite 为单一事实源：
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import os
 import re
+import socket
 import sqlite3
 import sys
 import threading
@@ -37,8 +40,11 @@ from ai.llm import (  # noqa: E402
     load_codex_config,
 )
 from consumer.queue import (  # noqa: E402
-    record_and_finalize_account_error,
+    finalize_account_error,
+    persist_attempt_outcome,
+    record_account_connectivity_observation,
     record_review_attempt,
+    resolve_account_error_disposition,
 )
 from consumer.scheduler import schedule_consumer_from_state  # noqa: E402
 from deploy.api import store  # noqa: E402
@@ -140,12 +146,26 @@ def log(msg: str) -> None:
 
 
 def validate_review_bind(bind: str | None) -> str:
-    val = (bind or "").strip()
-    if val in FORBIDDEN_BINDS:
+    """Require an explicit numeric non-unspecified IP address and return its canonical literal."""
+    raw = (bind or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1].strip()
+    if not raw or raw in FORBIDDEN_BINDS:
         raise ValueError(
             f"Refusing wildcard or empty REVIEW_BIND={bind!r}; bind to loopback or bridge host IP"
         )
-    return val
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"REVIEW_BIND={bind!r} must be an explicit numeric IP address"
+        ) from exc
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if ip.is_unspecified or (mapped is not None and mapped.is_unspecified):
+        raise ValueError(
+            f"Refusing unspecified/wildcard REVIEW_BIND={bind!r}; bind to loopback or bridge host IP"
+        )
+    return str(ip)
 
 
 def _env_bounded_int(name: str, default: int, *, min_val: int, max_val: int | None = None) -> int:
@@ -178,10 +198,13 @@ def get_review_budgets() -> dict[str, int | float]:
         DEFAULT_REVIEW_INFLIGHT_SAFETY_SECONDS,
         min_val=1,
     )
+    min_live_ttl = llm_timeout + lock_wait + int(
+        math.ceil(STAGE4_BUDGET_SECONDS + STAGE5_BUDGET_SECONDS)
+    )
     ttl = _env_bounded_int(
         "REVIEW_INFLIGHT_TTL_SECONDS",
         llm_timeout + lock_wait + safety,
-        min_val=llm_timeout + lock_wait,
+        min_val=min_live_ttl,
     )
     return {
         "llm_timeout": llm_timeout,
@@ -431,6 +454,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         assert meta is not None
         clean = {k: meta.get(k) for k in store.MARK_FIELDS}
+        stage1_deadline = time.monotonic() + STAGE1_BUDGET_SECONDS
         try:
             ok, _ = store.mark_put_checked(
                 self._user(),
@@ -438,6 +462,7 @@ class Handler(BaseHTTPRequestHandler):
                 clean,
                 lock_timeout=STAGE1_LOCK_CAP_SECONDS,
                 busy_timeout_ms=STAGE1_SQLITE_CAP_MS,
+                deadline_mono=stage1_deadline,
             )
         except (LockAcquisitionError, sqlite3.OperationalError):
             return self._json(409, {"error": "store_busy", "id": pid})
@@ -452,12 +477,14 @@ class Handler(BaseHTTPRequestHandler):
         if not ID_RE.match(raw_pid):
             return self._json(400, {"error": "论文 id 格式非法"})
         pid = normalize_arxiv_id(raw_pid)
+        stage1_deadline = time.monotonic() + STAGE1_BUDGET_SECONDS
         try:
             store.mark_delete_locked(
                 self._user(),
                 pid,
                 lock_timeout=STAGE1_LOCK_CAP_SECONDS,
                 busy_timeout_ms=STAGE1_SQLITE_CAP_MS,
+                deadline_mono=stage1_deadline,
             )
         except (LockAcquisitionError, sqlite3.OperationalError):
             return self._json(409, {"error": "store_busy", "id": pid})
@@ -492,10 +519,10 @@ class Handler(BaseHTTPRequestHandler):
 
         paper_id = normalize_arxiv_id(raw_id)
         budgets = get_review_budgets()
+        req_start = time.monotonic()
 
-        # Stage 1 (<= 5s): publish.lock + cache/paper/review_inflight reservation
-        stage1_deadline = time.monotonic() + STAGE1_BUDGET_SECONDS
-        rem1 = max(0.0, stage1_deadline - time.monotonic())
+        # Stage 1 (<= 5s): publish.lock + cleanup replay + paper existence/cache/review_inflight reservation
+        stage1_deadline = req_start + STAGE1_BUDGET_SECONDS
         try:
             status, payload, request_id = store.reserve_review_inflight(
                 user,
@@ -503,8 +530,9 @@ class Handler(BaseHTTPRequestHandler):
                 mode,
                 lang,
                 ttl_seconds=int(budgets["inflight_ttl_seconds"]),
-                lock_timeout=min(STAGE1_LOCK_CAP_SECONDS, rem1),
-                busy_timeout_ms=min(STAGE1_SQLITE_CAP_MS, max(1, int(rem1 * 1000))),
+                lock_timeout=STAGE1_LOCK_CAP_SECONDS,
+                busy_timeout_ms=STAGE1_SQLITE_CAP_MS,
+                deadline_mono=stage1_deadline,
             )
         except (LockAcquisitionError, sqlite3.OperationalError):
             return self._json(409, {"error": "store_busy"})
@@ -523,34 +551,65 @@ class Handler(BaseHTTPRequestHandler):
         with _lock:
             _running += 1
         t0 = time.monotonic()
+        llm_timeout_s = float(budgets["llm_timeout"])
+        stage2_cap = float(budgets["lock_wait_seconds"])
+        req_hard_deadline = (
+            req_start
+            + STAGE1_BUDGET_SECONDS
+            + stage2_cap
+            + llm_timeout_s
+            + STAGE4_BUDGET_SECONDS
+            + STAGE5_BUDGET_SECONDS
+        )
         schedule_needed = False
         reconciled = False
         inflight_handled = False
+        account_outcome_persisted = False
         attempt_id: int | None = None
+        call_started_mono: float | None = None
+        post_call_deadline: float | None = None
         store_dir = store._resolve_store_dir()
         db_path = store._resolve_db_path()
+
+        def _get_stage4_deadline() -> float:
+            nonlocal post_call_deadline
+            if post_call_deadline is None:
+                now_m = time.monotonic()
+                base_end = (
+                    min(now_m, call_started_mono + llm_timeout_s)
+                    if call_started_mono is not None
+                    else now_m
+                )
+                post_call_deadline = min(
+                    base_end + STAGE4_BUDGET_SECONDS,
+                    req_hard_deadline - STAGE5_BUDGET_SECONDS,
+                )
+            return post_call_deadline
 
         def _reconcile_once() -> None:
             nonlocal reconciled
             if reconciled:
                 return
             reconciled = True
-            stage5_deadline = time.monotonic() + STAGE5_BUDGET_SECONDS
-            rem5 = max(0.0, stage5_deadline - time.monotonic())
+            stage5_deadline = min(time.monotonic() + STAGE5_BUDGET_SECONDS, req_hard_deadline)
+            rem5 = max(0.001, stage5_deadline - time.monotonic())
             schedule_consumer_from_state(
                 db_path=db_path,
                 store_dir=store_dir,
                 lock_timeout=min(STAGE5_LOCK_CAP_SECONDS, rem5),
-                command_budget_seconds=min(STAGE5_CMD_CAP_SECONDS, max(0.1, rem5)),
+                command_budget_seconds=min(STAGE5_CMD_CAP_SECONDS, rem5),
+                deadline_mono=stage5_deadline,
             )
 
         try:
             # Stage 2 (<= 30s) + Stage 3 (<= 1800s) under codex-account.lock
-            stage2_cap = float(budgets["lock_wait_seconds"])
-            stage2_deadline = time.monotonic() + stage2_cap
-            rem2_enter = max(0.0, stage2_deadline - time.monotonic())
+            stage2_deadline = min(
+                time.monotonic() + stage2_cap,
+                req_hard_deadline - llm_timeout_s - STAGE4_BUDGET_SECONDS - STAGE5_BUDGET_SECONDS,
+            )
             c = store.conn(
-                busy_timeout_ms=min(STAGE2_SQLITE_CAP_MS, max(1, int(rem2_enter * 1000)))
+                busy_timeout_ms=STAGE2_SQLITE_CAP_MS,
+                deadline_mono=stage2_deadline,
             )
             try:
                 codex_cfg = load_codex_config()
@@ -560,18 +619,15 @@ class Handler(BaseHTTPRequestHandler):
                     with codex_session(
                         c,
                         store_dir=store_dir,
-                        lock_timeout=min(STAGE2_LOCK_CAP_SECONDS, rem2_enter),
-                        busy_timeout_ms=min(STAGE2_SQLITE_CAP_MS, max(1, int(rem2_enter * 1000))),
+                        lock_timeout=STAGE2_LOCK_CAP_SECONDS,
+                        busy_timeout_ms=STAGE2_SQLITE_CAP_MS,
+                        deadline_mono=stage2_deadline,
                         now_ms_fn=_now_ms,
                     ) as sess:
                         if getattr(sess, "recovered_outcomes", 0) > 0:
                             schedule_needed = True
-                        rem2_att = stage2_deadline - time.monotonic()
-                        if rem2_att <= 0:
+                        if stage2_deadline - time.monotonic() <= 0:
                             raise LockAcquisitionError("Review account-lock stage budget exhausted")
-                        c.execute(
-                            f"PRAGMA busy_timeout={min(STAGE2_SQLITE_CAP_MS, max(1, int(rem2_att * 1000)))}"
-                        )
                         attempt_id = record_review_attempt(
                             c,
                             batch_id=batch_id,
@@ -580,15 +636,17 @@ class Handler(BaseHTTPRequestHandler):
                             request_id=request_id,
                             analysis_profile=f"review_{mode}_{lang}",
                             now_ms_fn=_now_ms,
+                            session_token=sess.session_token,
+                            deadline_mono=stage2_deadline,
+                            busy_cap_ms=STAGE2_SQLITE_CAP_MS,
                         )
                         if stage2_deadline - time.monotonic() <= 0:
-                            # Mark discarded before releasing account lock so no unlaunched open row remains
-                            c.execute(
-                                f"PRAGMA busy_timeout={min(STAGE2_SQLITE_CAP_MS, 500)}"
-                            )
                             raise LockAcquisitionError("Review attempt-journal stage budget exhausted")
 
                         prompt = build_review_prompt(paper, mode, lang)
+                        if stage2_deadline - time.monotonic() <= 0:
+                            raise LockAcquisitionError("Review prompt-prep stage budget exhausted")
+                        call_started_mono = time.monotonic()
                         try:
                             raw_text = sess.run(
                                 prompt,
@@ -601,39 +659,87 @@ class Handler(BaseHTTPRequestHandler):
                                 expected_batch_id=batch_id,
                                 expected_source="api_review",
                                 expected_request_id=request_id,
+                                pre_spawn_deadline_mono=stage2_deadline,
+                                post_call_deadline_fn=_get_stage4_deadline,
+                            )
+                            stage4_dl = _get_stage4_deadline()
+                            record_account_connectivity_observation(
+                                c,
+                                batch_id=batch_id,
+                                connectivity_proved=True,
+                                now_ms=_now_ms(),
+                                deadline_mono=stage4_dl,
+                                busy_cap_ms=STAGE2_SQLITE_CAP_MS,
                             )
                         except CodexError as exc:
+                            stage4_dl = _get_stage4_deadline()
                             if exc.account_level:
-                                c.execute(f"PRAGMA busy_timeout={STAGE2_SQLITE_CAP_MS}")
-                                eff_cls, cooldown_until = record_and_finalize_account_error(
+                                now_val = _now_ms()
+                                eff_cls, cooldown_until = resolve_account_error_disposition(
                                     c,
                                     error_class=exc.error_class,
-                                    last_error=str(exc)[:500],
-                                    attempt_ids=[attempt_id],
-                                    batch_id=batch_id,
                                     retry_after_raw=exc.retry_after_raw,
-                                    connectivity_proved=exc.connectivity_proved,
                                     attempt_count=1,
-                                    now_ms=_now_ms(),
+                                    now_ms=now_val,
+                                    exclude_batch_id=batch_id,
+                                    deadline_mono=stage4_dl,
+                                    busy_cap_ms=STAGE2_SQLITE_CAP_MS,
+                                )
+                                persist_attempt_outcome(
+                                    c,
+                                    [attempt_id],
+                                    error_class=eff_cls,
+                                    retry_at=cooldown_until,
+                                    now_ms=now_val,
+                                    connectivity_proved=exc.connectivity_proved,
+                                    deadline_mono=stage4_dl,
+                                    busy_cap_ms=STAGE2_SQLITE_CAP_MS,
+                                )
+                                account_outcome_persisted = True
+                                finalize_account_error(
+                                    c,
+                                    error_class=eff_cls,
+                                    last_error=str(exc)[:500],
+                                    jobs=(),
+                                    attempt_ids=[attempt_id],
+                                    retry_at=cooldown_until,
+                                    now_ms=now_val,
                                     schedule_source="api_review",
+                                    connectivity_proved=exc.connectivity_proved,
+                                    deadline_mono=stage4_dl,
+                                    busy_cap_ms=STAGE2_SQLITE_CAP_MS,
                                 )
                                 raise _AccountErrorResult(eff_cls, cooldown_until, str(exc)) from exc
+                            record_account_connectivity_observation(
+                                c,
+                                batch_id=batch_id,
+                                connectivity_proved=bool(exc.connectivity_proved),
+                                now_ms=_now_ms(),
+                                deadline_mono=stage4_dl,
+                                busy_cap_ms=STAGE2_SQLITE_CAP_MS,
+                            )
                             raise
                 except QuotaPausedError as exc:
                     schedule_needed = True
-                    self._release_inflight_bounded(request_id)
+                    self._release_inflight_bounded(
+                        request_id, deadline_mono=_get_stage4_deadline(), store_dir=store_dir
+                    )
                     inflight_handled = True
                     _reconcile_once()
                     return self._json(429, {"error": "quota_paused", "resume_at": exc.resume_at})
                 except RateLimitedError as exc:
                     schedule_needed = True
-                    self._release_inflight_bounded(request_id)
+                    self._release_inflight_bounded(
+                        request_id, deadline_mono=_get_stage4_deadline(), store_dir=store_dir
+                    )
                     inflight_handled = True
                     _reconcile_once()
                     return self._json(429, {"error": "rate_limited", "retry_at": exc.resume_at})
                 except _AccountErrorResult as acc:
                     schedule_needed = True
-                    self._release_inflight_bounded(request_id)
+                    self._release_inflight_bounded(
+                        request_id, deadline_mono=_get_stage4_deadline(), store_dir=store_dir
+                    )
                     inflight_handled = True
                     _reconcile_once()
                     if acc.error_class in ("quota_exhausted", "suspected_quota"):
@@ -646,7 +752,12 @@ class Handler(BaseHTTPRequestHandler):
                         503, {"error": acc.error_class, "retry_at": acc.cooldown_until}
                     )
                 except LockAcquisitionError:
-                    if attempt_id is not None:
+                    stage4_dl = _get_stage4_deadline()
+                    if account_outcome_persisted or attempt_id is None:
+                        self._release_inflight_bounded(
+                            request_id, deadline_mono=stage4_dl, store_dir=store_dir
+                        )
+                    else:
                         self._complete_review_bounded(
                             user=user,
                             paper_id=paper_id,
@@ -656,13 +767,18 @@ class Handler(BaseHTTPRequestHandler):
                             attempt_id=attempt_id,
                             outcome="review_failed",
                             error_class="codex_busy",
+                            deadline_mono=stage4_dl,
+                            store_dir=store_dir,
                         )
-                    else:
-                        self._release_inflight_bounded(request_id)
                     inflight_handled = True
                     return self._json(409, {"error": "codex_busy"})
                 except sqlite3.OperationalError:
-                    if attempt_id is not None:
+                    stage4_dl = _get_stage4_deadline()
+                    if account_outcome_persisted or attempt_id is None:
+                        self._release_inflight_bounded(
+                            request_id, deadline_mono=stage4_dl, store_dir=store_dir
+                        )
+                    else:
                         self._complete_review_bounded(
                             user=user,
                             paper_id=paper_id,
@@ -672,9 +788,9 @@ class Handler(BaseHTTPRequestHandler):
                             attempt_id=attempt_id,
                             outcome="review_failed",
                             error_class="store_busy",
+                            deadline_mono=stage4_dl,
+                            store_dir=store_dir,
                         )
-                    else:
-                        self._release_inflight_bounded(request_id)
                     inflight_handled = True
                     return self._json(503, {"error": "store_busy"})
                 except CodexError as exc:
@@ -688,6 +804,8 @@ class Handler(BaseHTTPRequestHandler):
                         attempt_id=attempt_id,
                         outcome="review_failed",
                         error_class=exc.error_class,
+                        deadline_mono=_get_stage4_deadline(),
+                        store_dir=store_dir,
                     )
                     inflight_handled = True
                     code = 504 if exc.error_class == "timeout" else 502
@@ -695,8 +813,9 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 c.close()
 
-            # Parse outside account lock, then Stage 4 (<= 10s) completion under publish.lock
+            # Parse outside account lock, then Stage 4 (<= 10s shared budget) completion under publish.lock
             elapsed = round(time.monotonic() - t0, 1)
+            stage4_dl = _get_stage4_deadline()
             try:
                 result = parse_review_response(
                     raw_text,
@@ -716,6 +835,8 @@ class Handler(BaseHTTPRequestHandler):
                     attempt_id=attempt_id,
                     outcome="review_parse_error",
                     error_class="review_parse_error",
+                    deadline_mono=stage4_dl,
+                    store_dir=store_dir,
                 )
                 inflight_handled = True
                 return self._json(502, {"error": "review_parse_error", "detail": str(exc)})
@@ -729,6 +850,8 @@ class Handler(BaseHTTPRequestHandler):
                 attempt_id=attempt_id,
                 result=result,
                 outcome="success",
+                deadline_mono=stage4_dl,
+                store_dir=store_dir,
             )
             inflight_handled = True
             if comp_status == "discarded_paper_deleted":
@@ -741,13 +864,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, result)
         except CodexConfigError as exc:
             if not inflight_handled:
-                self._release_inflight_bounded(request_id)
+                self._release_inflight_bounded(
+                    request_id, deadline_mono=_get_stage4_deadline(), store_dir=store_dir
+                )
                 inflight_handled = True
             return self._json(500, {"error": f"codex_config_error: {exc}"})
         except Exception as exc:
             log(f"{paper_id} 失败: {exc}")
             if not inflight_handled:
-                if attempt_id is not None:
+                stage4_dl = _get_stage4_deadline()
+                if account_outcome_persisted or attempt_id is None:
+                    self._release_inflight_bounded(
+                        request_id, deadline_mono=stage4_dl, store_dir=store_dir
+                    )
+                else:
                     self._complete_review_bounded(
                         user=user,
                         paper_id=paper_id,
@@ -757,9 +887,9 @@ class Handler(BaseHTTPRequestHandler):
                         attempt_id=attempt_id,
                         outcome="review_failed",
                         error_class="unknown",
+                        deadline_mono=stage4_dl,
+                        store_dir=store_dir,
                     )
-                else:
-                    self._release_inflight_bounded(request_id)
                 inflight_handled = True
             return self._json(500, {"error": f"审稿失败: {exc}"})
         finally:
@@ -767,23 +897,43 @@ class Handler(BaseHTTPRequestHandler):
                 _running -= 1
             if not inflight_handled:
                 try:
-                    self._release_inflight_bounded(request_id)
+                    self._release_inflight_bounded(
+                        request_id, deadline_mono=_get_stage4_deadline(), store_dir=store_dir
+                    )
                 except Exception:
                     pass
             if schedule_needed and not reconciled:
                 _reconcile_once()
 
-    def _release_inflight_bounded(self, request_id: str) -> None:
-        stage4_deadline = time.monotonic() + STAGE4_BUDGET_SECONDS
-        rem = max(0.0, stage4_deadline - time.monotonic())
+    def _release_inflight_bounded(
+        self,
+        request_id: str,
+        *,
+        deadline_mono: float | None = None,
+        store_dir: str | None = None,
+    ) -> None:
+        stage4_deadline = (
+            deadline_mono
+            if deadline_mono is not None
+            else (time.monotonic() + STAGE4_BUDGET_SECONDS)
+        )
         try:
             store.release_review_inflight(
                 request_id,
-                lock_timeout=min(STAGE4_LOCK_CAP_SECONDS, rem),
-                busy_timeout_ms=min(STAGE4_SQLITE_CAP_MS, max(1, int(rem * 1000))),
+                lock_timeout=STAGE4_LOCK_CAP_SECONDS,
+                busy_timeout_ms=STAGE4_SQLITE_CAP_MS,
+                deadline_mono=stage4_deadline,
             )
         except (LockAcquisitionError, sqlite3.OperationalError) as exc:
             log(f"bounded inflight release deferred (request_id={request_id}): {exc}")
+            try:
+                store.persist_pending_review_cleanup(
+                    kind="release",
+                    request_id=request_id,
+                    store_dir=store_dir,
+                )
+            except Exception as pexc:
+                log(f"failed to persist pending Review release (request_id={request_id}): {pexc}")
 
     def _complete_review_bounded(
         self,
@@ -797,9 +947,14 @@ class Handler(BaseHTTPRequestHandler):
         result: dict | None = None,
         outcome: str = "success",
         error_class: str | None = None,
+        deadline_mono: float | None = None,
+        store_dir: str | None = None,
     ) -> str:
-        stage4_deadline = time.monotonic() + STAGE4_BUDGET_SECONDS
-        rem = max(0.0, stage4_deadline - time.monotonic())
+        stage4_deadline = (
+            deadline_mono
+            if deadline_mono is not None
+            else (time.monotonic() + STAGE4_BUDGET_SECONDS)
+        )
         try:
             return store.complete_review_attempt(
                 user=user,
@@ -811,11 +966,28 @@ class Handler(BaseHTTPRequestHandler):
                 result=result,
                 outcome=outcome,
                 error_class=error_class,
-                lock_timeout=min(STAGE4_LOCK_CAP_SECONDS, rem),
-                busy_timeout_ms=min(STAGE4_SQLITE_CAP_MS, max(1, int(rem * 1000))),
+                lock_timeout=STAGE4_LOCK_CAP_SECONDS,
+                busy_timeout_ms=STAGE4_SQLITE_CAP_MS,
+                deadline_mono=stage4_deadline,
             )
         except (LockAcquisitionError, sqlite3.OperationalError) as exc:
-            log(f"bounded complete_review_attempt timed out (request_id={request_id}): {exc}")
+            log(f"bounded complete_review_attempt deferred (request_id={request_id}): {exc}")
+            try:
+                store.persist_pending_review_cleanup(
+                    kind="complete",
+                    request_id=request_id,
+                    user=user,
+                    pid=paper_id,
+                    mode=mode,
+                    lang=lang,
+                    attempt_id=attempt_id,
+                    result=result,
+                    outcome=outcome,
+                    error_class=error_class,
+                    store_dir=store_dir,
+                )
+            except Exception as pexc:
+                log(f"failed to persist pending Review completion (request_id={request_id}): {pexc}")
             return "store_busy"
 
     def log_message(self, *args) -> None:
@@ -874,6 +1046,11 @@ def create_http_server(bind: str | None = None, port: int | None = None) -> Thre
     )
     eff_port = int(port if port is not None else os.environ.get("REVIEW_PORT", PORT))
     store.initialize_database()
+    if ipaddress.ip_address(eff_bind).version == 6:
+        class _ThreadingHTTPServerV6(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+        return _ThreadingHTTPServerV6((eff_bind, eff_port), Handler)
     return ThreadingHTTPServer((eff_bind, eff_port), Handler)
 
 

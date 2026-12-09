@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from storage.config import get_store_dir
-from storage.db import write_tx
+from storage.db import apply_busy_timeout, remaining_budget_ms, write_tx
 from storage.locks import (
     LockAcquisitionError,
     LockOrderError,
@@ -212,6 +212,7 @@ _BATCH_CALL_SEQ_META_PREFIX = "batch_call_seq:"
 _ACCOUNT_CALL_SEQ_META_KEY = "consumer_account_call_seq"
 _ACCOUNT_WATERMARKS_META_KEY = "consumer_account_watermarks"
 _SUSPECTED_QUOTA_PROBE_META_KEY = "consumer_suspected_quota_probe"
+_ACCOUNT_SESSION_META_KEY = "codex_account_session_binding"
 _PRE_LAUNCH_ABORTS_DIR = "pre_launch_aborts"
 _SAFE_PROOF_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _ABORT_RETRY_WAIT_SECONDS = 60.0
@@ -245,6 +246,113 @@ def _read_pre_send_streak(c: sqlite3.Connection) -> int:
 
 def _write_pre_send_streak_in_tx(c: sqlite3.Connection, streak: int) -> None:
     _write_meta_in_tx(c, _PRE_SEND_STREAK_META_KEY, str(max(0, int(streak))))
+
+
+def read_account_session_binding(c: sqlite3.Connection) -> dict[str, object] | None:
+    """Read the persisted codex-account.lock session binding from schema_meta."""
+    row = c.execute(
+        "SELECT value FROM schema_meta WHERE key = ?",
+        (_ACCOUNT_SESSION_META_KEY,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        parsed = json.loads(str(row["value"]))
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def bind_account_session_in_tx(c: sqlite3.Connection, *, session_token: str) -> None:
+    """Bind the active codex_session() acquisition token inside schema_meta."""
+    if not session_token:
+        raise ValueError("session_token must be non-empty")
+    payload = json.dumps(
+        {
+            "session_token": str(session_token),
+            "bound_batch_id": None,
+            "launched": False,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    _write_meta_in_tx(c, _ACCOUNT_SESSION_META_KEY, payload)
+
+
+def _bind_batch_to_session_in_tx(
+    c: sqlite3.Connection, *, session_token: str, batch_id: str
+) -> None:
+    binding = read_account_session_binding(c)
+    if not binding or str(binding.get("session_token") or "") != str(session_token):
+        raise RuntimeError(
+            "Attempt journal batch must be recorded within the active codex_session() lock acquisition"
+        )
+    if bool(binding.get("launched", False)):
+        raise RuntimeError(
+            "Active codex_session() lock acquisition has already launched a Codex CLI call"
+        )
+    existing_batch = binding.get("bound_batch_id")
+    if existing_batch is not None and str(existing_batch) != str(batch_id):
+        raise RuntimeError(
+            f"Active codex_session() acquisition already bound to batch {existing_batch!r}"
+        )
+    payload = json.dumps(
+        {
+            "session_token": str(session_token),
+            "bound_batch_id": str(batch_id),
+            "launched": False,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    _write_meta_in_tx(c, _ACCOUNT_SESSION_META_KEY, payload)
+
+
+def mark_session_batch_launched_in_tx(
+    c: sqlite3.Connection, *, session_token: str, batch_id: str
+) -> None:
+    """Mark the committed batch for session_token as launched before spawning Codex."""
+    binding = read_account_session_binding(c)
+    if (
+        not binding
+        or str(binding.get("session_token") or "") != str(session_token)
+        or str(binding.get("bound_batch_id") or "") != str(batch_id)
+        or bool(binding.get("launched", False))
+    ):
+        raise RuntimeError(
+            "CodexAccountSession cannot launch without an unlaunched committed batch bound to this acquisition"
+        )
+    payload = json.dumps(
+        {
+            "session_token": str(session_token),
+            "bound_batch_id": str(batch_id),
+            "launched": True,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    _write_meta_in_tx(c, _ACCOUNT_SESSION_META_KEY, payload)
+
+
+def clear_account_session_binding(
+    c: sqlite3.Connection, *, session_token: str | None = None
+) -> None:
+    """Best-effort cleanup of the active codex-account.lock session binding on session exit."""
+    binding = read_account_session_binding(c)
+    if binding is None:
+        return
+    if session_token is not None and str(binding.get("session_token") or "") != str(session_token):
+        return
+    with write_tx(c):
+        cur = read_account_session_binding(c)
+        if cur is None:
+            return
+        if session_token is not None and str(cur.get("session_token") or "") != str(session_token):
+            return
+        c.execute(
+            "DELETE FROM schema_meta WHERE key = ?",
+            (_ACCOUNT_SESSION_META_KEY,),
+        )
 
 
 def _root_batch_id(batch_id: str) -> str:
@@ -438,8 +546,12 @@ def resolve_account_error_disposition(
     attempt_count: int = 1,
     now_ms: int,
     exclude_batch_id: str | None = None,
+    deadline_mono: float | None = None,
+    busy_cap_ms: int | None = None,
 ) -> tuple[str, int]:
     """Resolve suspected_quota probe repetition to rate_limited before persisting outcome."""
+    if c is not None and deadline_mono is not None:
+        apply_busy_timeout(c, deadline_mono, cap_ms=busy_cap_ms)
     eff_class = error_class
     if (
         error_class == "suspected_quota"
@@ -697,6 +809,8 @@ def persist_attempt_outcome(
     uncalled_siblings: Sequence[ClaimedJob] = (),
     sibling_ids_out: list[int] | None = None,
     connectivity_proved: bool | None = None,
+    deadline_mono: float | None = None,
+    busy_cap_ms: int | None = None,
 ) -> int:
     """Commit known account/service error outcome, sibling releases, and call-order metadata atomically."""
     if not attempt_ids and not uncalled_siblings:
@@ -704,7 +818,7 @@ def persist_attempt_outcome(
     if error_class not in ACCOUNT_RECOVERY_OUTCOMES:
         raise ValueError(f"Unsupported account outcome {error_class!r}")
     updated = 0
-    with write_tx(c):
+    with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_cap_ms):
         parent_batch_id: str | None = None
         if attempt_ids:
             row_b = c.execute(
@@ -806,10 +920,12 @@ def record_account_connectivity_observation(
     batch_id: str | None,
     connectivity_proved: bool,
     now_ms: int,
+    deadline_mono: float | None = None,
+    busy_cap_ms: int | None = None,
 ) -> bool:
     """Persist and apply an upstream connectivity observation in monotonic call order inside account lock."""
     root_batch = _root_batch_id(batch_id) if batch_id else None
-    with write_tx(c):
+    with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_cap_ms):
         call_seq = _get_or_alloc_batch_call_seq_in_tx(c, root_batch=root_batch)
         _cleanup_batch_call_seq_in_tx(c, root_batch=root_batch)
         if not connectivity_proved:
@@ -1098,6 +1214,8 @@ def finalize_account_error(
     schedule_source: str = "consumer",
     uncalled_siblings: Sequence[ClaimedJob] = (),
     connectivity_proved: bool | None = None,
+    deadline_mono: float | None = None,
+    busy_cap_ms: int | None = None,
 ) -> int:
     """Atomically roll back unconsumed fenced jobs + siblings, apply state once, and consume attempts."""
     if error_class not in ACCOUNT_RECOVERY_OUTCOMES:
@@ -1105,7 +1223,7 @@ def finalize_account_error(
     streak_op = _default_streak_op(error_class, connectivity_proved=connectivity_proved)
     att_id_list = [int(a) for a in attempt_ids]
 
-    with write_tx(c):
+    with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_cap_ms):
         if att_id_list:
             att_ph = ",".join("?" for _ in att_id_list)
             unconsumed_rows = c.execute(
@@ -1710,13 +1828,15 @@ def recover_pending_account_outcomes(
     *,
     now_ms: int,
     expired_only: bool = False,
+    deadline_mono: float | None = None,
+    busy_cap_ms: int | None = None,
 ) -> int:
     """Recover persisted unconsumed account outcomes from llm_attempts idempotently."""
     if not expired_only and not is_lock_held("codex-account"):
         raise LockOrderError(
             "Unrestricted recover_pending_account_outcomes(expired_only=False) requires holding codex-account.lock"
         )
-    with write_tx(c):
+    with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_cap_ms):
         return recover_pending_account_outcomes_in_tx(
             c, now_ms=now_ms, expired_only=expired_only
         )
@@ -2269,13 +2389,20 @@ def record_review_attempt(
     analysis_profile: str = "review",
     now_ms: int | None = None,
     now_ms_fn: Callable[[], int] | None = None,
+    session_token: str | None = None,
+    deadline_mono: float | None = None,
+    busy_cap_ms: int | None = None,
 ) -> int:
     """Commit a pre-call api_review llm_attempts row sharing monotonic account call ordering."""
     if not batch_id or not batch_id.strip():
         raise ValueError("batch_id must be non-empty")
     if not request_id or not request_id.strip():
         raise ValueError("request_id must be non-empty")
-    with write_tx(c):
+    with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_cap_ms):
+        if session_token is not None:
+            _bind_batch_to_session_in_tx(
+                c, session_token=session_token, batch_id=batch_id
+            )
         lock_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
         _get_or_alloc_batch_call_seq_in_tx(c, root_batch=_root_batch_id(batch_id))
         row = c.execute(
@@ -2312,6 +2439,8 @@ def record_and_finalize_account_error(
     attempt_count: int = 1,
     now_ms: int,
     schedule_source: str = "consumer",
+    deadline_mono: float | None = None,
+    busy_cap_ms: int | None = None,
 ) -> tuple[str, int]:
     """Shared account-error disposition -> journal persist -> atomic finalize path for Consumer and Review."""
     eff_error_class, retry_at = resolve_account_error_disposition(
@@ -2321,6 +2450,8 @@ def record_and_finalize_account_error(
         attempt_count=attempt_count,
         now_ms=now_ms,
         exclude_batch_id=batch_id,
+        deadline_mono=deadline_mono,
+        busy_cap_ms=busy_cap_ms,
     )
     sib_att_ids: list[int] = []
     persist_attempt_outcome(
@@ -2332,6 +2463,8 @@ def record_and_finalize_account_error(
         uncalled_siblings=uncalled_siblings,
         sibling_ids_out=sib_att_ids,
         connectivity_proved=connectivity_proved,
+        deadline_mono=deadline_mono,
+        busy_cap_ms=busy_cap_ms,
     )
     finalize_account_error(
         c,
@@ -2344,6 +2477,8 @@ def record_and_finalize_account_error(
         schedule_source=schedule_source,
         uncalled_siblings=uncalled_siblings,
         connectivity_proved=connectivity_proved,
+        deadline_mono=deadline_mono,
+        busy_cap_ms=busy_cap_ms,
     )
     return eff_error_class, retry_at
 
@@ -2353,12 +2488,14 @@ def attach_attempt_response_path(
     attempt_ids: Sequence[int],
     *,
     response_path: str,
+    deadline_mono: float | None = None,
+    busy_cap_ms: int | None = None,
 ) -> int:
     """Attach a confined relative llm_responses/ artifact path onto attempt rows."""
     if not attempt_ids or not response_path:
         return 0
     updated = 0
-    with write_tx(c):
+    with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_cap_ms):
         for att_id in attempt_ids:
             cur = c.execute(
                 "UPDATE llm_attempts SET response_path = ? WHERE attempt_id = ?",
@@ -2379,6 +2516,8 @@ def record_consumer_attempts(
     safety_deadline_ms: int | None = None,
     busy_retry_seconds: float = 2.0,
     sqlite_timeout_seconds: float = 5.0,
+    session_token: str | None = None,
+    deadline_mono: float | None = None,
 ) -> dict[int, int]:
     """Persist pre-call llm_attempts rows fenced by ownership and safety deadline under BEGIN IMMEDIATE."""
     if not jobs:
@@ -2394,7 +2533,11 @@ def record_consumer_attempts(
     check_worker = check_jobs[0].worker_id if check_jobs else jobs[0].worker_id
 
     if safety_deadline_ms is None and not check_jobs:
-        with write_tx(c):
+        with write_tx(c, deadline_mono=deadline_mono):
+            if session_token is not None:
+                _bind_batch_to_session_in_tx(
+                    c, session_token=session_token, batch_id=batch_id
+                )
             lock_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
             return _insert_consumer_attempt_rows_in_tx(
                 c, jobs=jobs, batch_id=batch_id, started_at=lock_now_ms
@@ -2404,14 +2547,17 @@ def record_consumer_attempts(
     try:
         while True:
             pre_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
+            clamped_ms = int(float(sqlite_timeout_seconds) * 1000)
             if safety_deadline_ms is not None:
                 rem_ms = int(safety_deadline_ms) - pre_now_ms
                 if rem_ms <= 0:
                     raise AttemptJournalAbortError(
                         f"Safety deadline expired before journal write lock (rem_ms={rem_ms})"
                     )
-                clamped_ms = max(1, min(int(float(sqlite_timeout_seconds) * 1000), rem_ms))
-                c.execute(f"PRAGMA busy_timeout={clamped_ms}")
+                clamped_ms = max(1, min(clamped_ms, rem_ms))
+            if deadline_mono is not None:
+                clamped_ms = remaining_budget_ms(deadline_mono, cap_ms=clamped_ms) or 1
+            c.execute(f"PRAGMA busy_timeout={max(1, int(clamped_ms))}")
 
             try:
                 c.execute("BEGIN IMMEDIATE")
@@ -2419,6 +2565,11 @@ def record_consumer_attempts(
                 if safety_deadline_ms is not None and _is_sqlite_busy_or_locked(exc):
                     after_err_ms = _resolve_now_ms(now_ms, now_ms_fn)
                     rem_after = int(safety_deadline_ms) - after_err_ms
+                    if deadline_mono is not None:
+                        rem_mono_ms = int((deadline_mono - time.monotonic()) * 1000.0)
+                        if rem_mono_ms <= 0:
+                            raise
+                        rem_after = min(rem_after, rem_mono_ms)
                     if rem_after <= 0:
                         raise AttemptJournalAbortError(
                             f"Safety deadline expired waiting for journal write lock ({exc})"
@@ -2456,9 +2607,15 @@ def record_consumer_attempts(
                             f"Journal fencing mismatch: {matched} of {len(check_jobs)} active jobs valid"
                         )
 
+                if session_token is not None:
+                    _bind_batch_to_session_in_tx(
+                        c, session_token=session_token, batch_id=batch_id
+                    )
                 attempt_map = _insert_consumer_attempt_rows_in_tx(
                     c, jobs=jobs, batch_id=batch_id, started_at=lock_now_ms
                 )
+                if deadline_mono is not None:
+                    apply_busy_timeout(c, deadline_mono, cap_ms=int(float(sqlite_timeout_seconds) * 1000))
                 c.execute("COMMIT")
                 return attempt_map
             except AttemptJournalAbortError:

@@ -56,8 +56,11 @@ def _seed_pending_papers(db_path: Path, store_dir: Path, profile: str, arxiv_ids
 
 def test_ac6_external_schedule_seq_interleave_across_lock_reacquire(
     isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Consumer captures baseline_ext_seq once at start, survives mid-run self-writes & lock re-acquires, preserves API 60s schedule."""
+    """Consumer captures baseline_ext_seq once at start, performs Consumer self-write after external Review unlock and before Batch 2 lock acquire, and preserves API 60s schedule."""
+    import consumer.consumer as cmod
+
     db_path = isolated_env["db_path"]
     store_dir = isolated_env["store_dir"]
     initialize_database(db_path=db_path, store_dir=store_dir)
@@ -82,13 +85,14 @@ def test_ac6_external_schedule_seq_interleave_across_lock_reacquire(
     )
 
     batches_seen: list[str] = []
-    batch1_started = threading.Event()
+    batch1_released = threading.Event()
     external_writer_done = threading.Event()
+    consumer_self_write_done = {"v": False}
     external_errors: list[Exception] = []
 
     def _external_review_writer() -> None:
-        assert batch1_started.wait(timeout=5.0)
-        # Blocks on REAL codex-account.lock until Batch 1 exits codex_session(), then runs between Batch 1 and Batch 2.
+        assert batch1_released.wait(timeout=5.0)
+        assert not is_lock_held("codex-account")
         try:
             with file_lock("codex-account", store_dir=store_dir, timeout=5.0):
                 c_api = conn(db_path=db_path, store_dir=store_dir)
@@ -110,12 +114,6 @@ def test_ac6_external_schedule_seq_interleave_across_lock_reacquire(
                         now_ms=t0 + 1000,
                         schedule_source="api_review",
                     )
-                    # Step 3: normal Consumer self-write without touching external_schedule_seq
-                    with write_tx(c_api):
-                        c_api.execute(
-                            "UPDATE consumer_state SET updated_at = ? WHERE id = 1",
-                            (t0 + 1500,),
-                        )
                 finally:
                     c_api.close()
         except Exception as exc:
@@ -126,14 +124,32 @@ def test_ac6_external_schedule_seq_interleave_across_lock_reacquire(
     writer_thread = threading.Thread(target=_external_review_writer, daemon=True)
     writer_thread.start()
 
+    orig_codex_session = cmod.codex_session
+    session_calls = {"n": 0}
+
+    def _gated_codex_session(c_arg: Any, *args: Any, **kwargs: Any) -> Any:
+        session_calls["n"] += 1
+        if session_calls["n"] == 2:
+            # Batch 1 exited codex_session() and released codex-account.lock.
+            # Let external Review writer take the lock and commit, then perform Consumer self-write before Batch 2 enters.
+            batch1_released.set()
+            assert external_writer_done.wait(timeout=5.0)
+            with write_tx(c_arg):
+                c_arg.execute(
+                    "UPDATE consumer_state SET updated_at = ? WHERE id = 1",
+                    (t0 + 1500,),
+                )
+            consumer_self_write_done["v"] = True
+        return orig_codex_session(c_arg, *args, **kwargs)
+
+    monkeypatch.setattr(cmod, "codex_session", _gated_codex_session)
+
     def _interleaved_runner(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
         aid = jobs[0].arxiv_id
         batches_seen.append(aid)
-        if len(batches_seen) == 1:
-            batch1_started.set()
-            time.sleep(0.05)  # Give writer_thread time to block on real codex-account.lock before Batch 1 releases
-        else:
+        if len(batches_seen) == 2:
             assert external_writer_done.is_set()
+            assert consumer_self_write_done["v"]
         return [
             JobSuccessOutput(
                 job_id=j.job_id,
@@ -157,6 +173,7 @@ def test_ac6_external_schedule_seq_interleave_across_lock_reacquire(
     writer_thread.join(timeout=5.0)
     assert not external_errors
     assert external_writer_done.is_set()
+    assert consumer_self_write_done["v"]
     assert rep.status == "completed"
     assert batches_seen == ["2612.60001", "2612.60002"]
 
@@ -383,8 +400,14 @@ def test_ac6_reconcile_states_tolerance_noblock_and_failure(
     assert scheduler_main(["reconcile", "--db-path", str(db_path), "--store-dir", str(store_dir)]) == 0
 
 
-def test_ac6_ten_concurrent_reconcile_runs(isolated_env: dict[str, Path]) -> None:
-    """10 concurrent reconcile runs serialize cleanly under consumer-scheduler.lock."""
+def test_ac6_ten_concurrent_reconcile_runs(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """10 concurrent reconciles serialize cleanly; an in-lock +600s DB commit converges subsequent waiting holders to --on-active=600000ms."""
+    from contextlib import contextmanager
+    import consumer.scheduler as sched_mod
+
     db_path = isolated_env["db_path"]
     store_dir = isolated_env["store_dir"]
     initialize_database(db_path=db_path, store_dir=store_dir)
@@ -403,14 +426,30 @@ def test_ac6_ten_concurrent_reconcile_runs(isolated_env: dict[str, Path]) -> Non
 
     barrier = threading.Barrier(10)
     mu = threading.Lock()
+    wait_cond = threading.Condition()
+    wait_state = {"waiting_for_lock": 0, "first_entered": False, "db_updated": False}
     active = {"n": 0, "max": 0, "programmed": 0, "last_on_active": None}
+    orig_sched_file_lock = sched_mod.file_lock
+
+    @contextmanager
+    def _tracking_file_lock(name: str, **kw: Any):
+        with wait_cond:
+            wait_state["waiting_for_lock"] += 1
+            wait_cond.notify_all()
+        with orig_sched_file_lock(name, **kw) as fl:
+            with wait_cond:
+                wait_state["waiting_for_lock"] -= 1
+                wait_state["first_entered"] = True
+                wait_cond.notify_all()
+            yield fl
+
+    monkeypatch.setattr(sched_mod, "file_lock", _tracking_file_lock)
 
     def _serialized_cmd(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
         with mu:
             active["n"] += 1
             active["max"] = max(active["max"], active["n"])
         try:
-            time.sleep(0.01)
             if "NextElapseUSecMonotonic" in cmd:
                 if active["last_on_active"] is not None:
                     delta_us = int(active["last_on_active"].removeprefix("--on-active=").removesuffix("ms")) * 1000
@@ -422,6 +461,23 @@ def test_ac6_ten_concurrent_reconcile_runs(isolated_env: dict[str, Path]) -> Non
                 with mu:
                     active["programmed"] += 1
                     active["last_on_active"] = next(a for a in cmd if a.startswith("--on-active="))
+                # While first holder still holds consumer-scheduler.lock and the 9 siblings wait on it,
+                # commit a changed next_run_at (+600s) so subsequent holders re-read DB and reprogram.
+                if not wait_state["db_updated"]:
+                    with wait_cond:
+                        assert wait_cond.wait_for(
+                            lambda: wait_state["waiting_for_lock"] >= 9, timeout=5.0
+                        )
+                    c_upd = conn(db_path=db_path, store_dir=store_dir)
+                    try:
+                        with write_tx(c_upd):
+                            c_upd.execute(
+                                "UPDATE consumer_state SET next_run_at = ?, updated_at = ? WHERE id = 1",
+                                (now_ms + 600_000, now_ms + 100),
+                            )
+                    finally:
+                        c_upd.close()
+                    wait_state["db_updated"] = True
             return subprocess.CompletedProcess(cmd, 0, "", "")
         finally:
             with mu:
@@ -441,37 +497,7 @@ def test_ac6_ten_concurrent_reconcile_runs(isolated_env: dict[str, Path]) -> Non
         results = list(pool.map(_worker, range(10)))
 
     assert all(r.ok for r in results)
-    assert active["max"] == 1
-    assert active["programmed"] == 1
-    assert active["last_on_active"] == "--on-active=300000ms"
-
-    # Commit a changed next_run_at (+600s) and re-run 10 concurrent reconciles -> converges to last DB commit
-    c = conn(db_path=db_path, store_dir=store_dir)
-    try:
-        with write_tx(c):
-            c.execute(
-                "UPDATE consumer_state SET next_run_at = ?, updated_at = ? WHERE id = 1",
-                (now_ms + 600_000, now_ms + 100),
-            )
-    finally:
-        c.close()
-
-    barrier2 = threading.Barrier(10)
-
-    def _worker2(_idx: int):
-        barrier2.wait(timeout=10.0)
-        return reconcile_consumer_schedule(
-            db_path=db_path,
-            store_dir=store_dir,
-            now_ms_fn=lambda: now_ms,
-            mono_ns_fn=lambda: 800_000_000_000_000,
-            run_cmd=_serialized_cmd,
-        )
-
-    with ThreadPoolExecutor(max_workers=10) as pool2:
-        results2 = list(pool2.map(_worker2, range(10)))
-
-    assert all(r.ok for r in results2)
+    assert wait_state["db_updated"] is True
     assert active["max"] == 1
     assert active["programmed"] == 2
     assert active["last_on_active"] == "--on-active=600000ms"
@@ -1119,6 +1145,148 @@ def test_b33_runtime_cap_rechecked_inside_account_lock_for_initial_and_split(
     c = conn(db_path=db_path, store_dir=store_dir)
     try:
         for aid in ("2612.62002", "2612.62003"):
+            r = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (aid,)).fetchone()
+            assert (r["status"], r["attempt_count"]) == ("PENDING", 0)
+    finally:
+        c.close()
+
+
+def test_b33_default_runner_deadline_enforced_at_spawn_boundary(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B33: Default runner checks runtime cap after prompt prep and session validation right before spawn."""
+    import ai.llm as lmod
+    import consumer.consumer as cmod
+    from tests.test_llm_and_backfill import _make_item_block, _setup_codex_home, _write_fake_codex
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    codex_home = _setup_codex_home(tmp_path / "b33_def_home")
+    spawn_log = tmp_path / "b33_def_spawns.txt"
+    mode_file = tmp_path / "b33_def_mode.txt"
+    mode_file.write_text("split_first", encoding="utf-8")
+
+    fake_cli = _write_fake_codex(
+        tmp_path / "b33_def_codex",
+        f"""
+import json, sys
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+prompt = sys.stdin.read()
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+if mode == "split_first":
+    Path({str(mode_file)!r}).write_text("ok_next", encoding="utf-8")
+    print(json.dumps({{"type": "error", "message": "codex ran out of room in the model's context window"}}))
+    sys.exit(1)
+Path(out_path).write_text({repr(_make_item_block(0))}, encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    now_ms = 1_765_690_000_000
+    _seed_pending_papers(
+        db_path, store_dir, cfg.analysis_profile, ["2612.63001", "2612.63002", "2612.63003"], now_ms
+    )
+
+    # Case 1: Initial call clock is <1s at lock entry, advances to 102.0 inside build_analysis_prompt -> 0 spawns, 0 charges
+    mono_def = {"t": 100.0}
+    orig_build_prompt = cmod.build_analysis_prompt
+
+    def _slow_build_prompt(*a: Any, **kw: Any) -> str:
+        res = orig_build_prompt(*a, **kw)
+        mono_def["t"] = 102.0
+        return res
+
+    monkeypatch.setattr(cmod, "build_analysis_prompt", _slow_build_prompt)
+    rep1 = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 1, "max_runtime_seconds": 1}),
+        runner=None,
+        account_lock_timeout=5.0,
+        now_ms_fn=lambda: now_ms,
+        now_mono_fn=lambda: mono_def["t"],
+    )
+    assert not spawn_log.exists()
+    assert rep1.batches_run == 0
+    assert rep1.jobs_succeeded == 0
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute("SELECT SUM(attempt_count) FROM analysis_jobs").fetchone()[0] == 0
+        rows_att = c.execute("SELECT outcome, error_class FROM llm_attempts").fetchall()
+        assert [(r["outcome"], r["error_class"]) for r in rows_att] == [
+            ("aborted_before_launch", "runtime_budget_exceeded")
+        ]
+    finally:
+        c.close()
+
+    # Case 2: Reset for split-child test: batch(3) launches & splits cleanly; B1 launches at 0.3s and finishes even at 1.4s;
+    # B2 enters prompt prep at 0.4s and crosses 1.0s inside build_analysis_prompt -> B2 aborted before spawn, B2 & sibling uncharged.
+    mono_split = {"t": 200.0, "prompts": 0}
+    monkeypatch.undo()
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    def _split_prompt(*a: Any, **kw: Any) -> str:
+        mono_split["prompts"] += 1
+        res = orig_build_prompt(*a, **kw)
+        if mono_split["prompts"] == 3:  # B2 prompt prep exceeds 1s cap right before spawn
+            mono_split["t"] = 202.0
+        return res
+
+    orig_spawn = lmod.spawn_session_process
+    spawns_seen = {"n": 0}
+
+    def _spy_spawn(*a: Any, **kw: Any):
+        spawns_seen["n"] += 1
+        if spawns_seen["n"] == 2:
+            # B1 began before cap (200.0); finishes normally even if clock crosses cap mid-call
+            mono_split["t"] = 201.4
+        return orig_spawn(*a, **kw)
+
+    monkeypatch.setattr(cmod, "build_analysis_prompt", _split_prompt)
+    monkeypatch.setattr(lmod, "spawn_session_process", _spy_spawn)
+
+    # Keep mono at 200.4 when B2 exits B1 cleanup (just reset before B2 starts)
+    orig_exec_subcall = cmod._execute_subcall_in_session
+
+    def _wrap_subcall(*a: Any, **kw: Any):
+        if kw.get("depth", 0) == 1 and mono_split["prompts"] == 2:
+            mono_split["t"] = 200.4  # still < 1s entering B2
+        return orig_exec_subcall(*a, **kw)
+
+    monkeypatch.setattr(cmod, "_execute_subcall_in_session", _wrap_subcall)
+
+    rep2 = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3, "max_runtime_seconds": 1}),
+        runner=None,
+        account_lock_timeout=5.0,
+        now_ms_fn=lambda: now_ms + 5000,
+        now_mono_fn=lambda: mono_split["t"],
+    )
+    assert spawns_seen["n"] == 2
+    assert rep2.batches_run == 2
+    assert rep2.jobs_succeeded == 1
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        for aid in ("2612.63002", "2612.63003"):
             r = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (aid,)).fetchone()
             assert (r["status"], r["attempt_count"]) == ("PENDING", 0)
     finally:

@@ -22,6 +22,7 @@ from ai.llm import (
     CodexConfigError,
     CodexError,
     MarkerParseError,
+    PreSpawnRuntimeDeadlineError,
     QuotaPausedError,
     RateLimitedError,
     build_analysis_prompt,
@@ -268,18 +269,27 @@ def _make_default_codex_runner(
     prompt_version: str,
     store_dir: Path | None = None,
     prepared_by_job_id: dict[int, tuple[str, str, str]] | None = None,
+    runtime_budget_exceeded_fn: Callable[[], bool] | None = None,
 ) -> Callable[[Sequence[ClaimedJob], LeaseHeartbeat], Sequence[JobSuccessOutput | JobFailureOutput]]:
-    ctx_state: dict[str, Any] = {"session": None, "batch_id": None, "attempt_ids": ()}
+    ctx_state: dict[str, Any] = {
+        "session": None,
+        "batch_id": None,
+        "attempt_ids": (),
+        "runtime_budget_exceeded_fn": runtime_budget_exceeded_fn,
+    }
 
     def _bind_context(
         *,
         session: CodexAccountSession | None,
         batch_id: str,
         attempt_ids: Sequence[int],
+        runtime_deadline_fn: Callable[[], bool] | None = None,
     ) -> None:
         ctx_state["session"] = session
         ctx_state["batch_id"] = batch_id
         ctx_state["attempt_ids"] = tuple(int(a) for a in attempt_ids)
+        if runtime_deadline_fn is not None:
+            ctx_state["runtime_budget_exceeded_fn"] = runtime_deadline_fn
 
     def _runner(
         jobs: Sequence[ClaimedJob], hb: LeaseHeartbeat
@@ -347,6 +357,7 @@ def _make_default_codex_runner(
                 expected_batch_id=active_batch_id,
                 expected_source="consumer",
                 expected_jobs=jobs,
+                runtime_deadline_exceeded_fn=ctx_state.get("runtime_budget_exceeded_fn"),
             )
             parsed = parse_analysis_markers(raw_text, expected_count=len(jobs))
         except CodexError as exc:
@@ -451,6 +462,7 @@ def _execute_subcall_in_session(
             fenced_jobs=active_lease_jobs,
             safety_deadline_ms=hb.safety_deadline_ms,
             busy_retry_seconds=cfg.heartbeat_busy_retry_seconds,
+            session_token=session.session_token,
         )
     except AttemptJournalAbortError as exc:
         hb.mark_lost(str(exc))
@@ -475,6 +487,7 @@ def _execute_subcall_in_session(
             session=session,
             batch_id=batch_id,
             attempt_ids=list(attempt_map.values()),
+            runtime_deadline_fn=runtime_budget_exceeded_fn,
         )
 
     with hb:
@@ -524,6 +537,21 @@ def _execute_subcall_in_session(
                 for item in raw_outputs
             ]
             return enriched, attempt_map, hb, None, False
+        except PreSpawnRuntimeDeadlineError as exc:
+            report.batches_run = max(0, report.batches_run - 1)
+            sub_queue.clear()
+            abort_unlaunched_attempts_and_release_jobs(
+                c,
+                attempt_ids=list(attempt_map.values()),
+                jobs=active_lease_jobs,
+                error_class="runtime_budget_exceeded",
+                reason=str(exc) or "Runtime budget exceeded at Codex spawn boundary",
+                now_ms=int(now_ms_fn()),
+                store_dir=resolved_store_dir,
+                batch_id=batch_id,
+                attempt_map=attempt_map,
+            )
+            return None, attempt_map, hb, None, True
         except CodexError as exc:
             if hb.heartbeat_lost or exc.error_class == "heartbeat_lost":
                 if exc.error_class == "heartbeat_lost" and exc.pre_send:
@@ -928,6 +956,7 @@ def run_consumer_once(
                                     prompt_version=snap_prompt_ver,
                                     store_dir=resolved_store_dir,
                                     prepared_by_job_id=prepared_map,
+                                    runtime_budget_exceeded_fn=_runtime_budget_exceeded,
                                 )
                             else:
                                 valid_jobs = list(batch_jobs)

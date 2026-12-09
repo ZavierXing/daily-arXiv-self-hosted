@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -14,7 +15,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Callable, Sequence
 
 from storage.config import get_db_path, get_store_dir
-from storage.db import conn as db_conn
+from storage.db import apply_busy_timeout, conn as db_conn, read_tx
 from storage.locks import LockAcquisitionError, file_lock
 
 logger = logging.getLogger(__name__)
@@ -172,6 +173,7 @@ def reconcile_consumer_schedule(
     store_dir: str | os.PathLike[str] | None = None,
     lock_timeout: float | None = None,
     command_budget_seconds: float | None = None,
+    deadline_mono: float | None = None,
     now_ms_fn: Callable[[], int] = _default_now_ms,
     mono_ns_fn: Callable[[], int] = time.monotonic_ns,
     run_cmd: Callable[..., Any] = subprocess.run,
@@ -180,13 +182,30 @@ def reconcile_consumer_schedule(
     resolved_store_dir = get_store_dir(store_dir)
     resolved_db_path = get_db_path(db_path=db_path, store_dir=resolved_store_dir)
     eff_timeout = _get_scheduler_lock_timeout(lock_timeout)
+    if deadline_mono is not None:
+        rem_lock = deadline_mono - time.monotonic()
+        if rem_lock <= 0:
+            raise LockAcquisitionError("Scheduler deadline exhausted before lock acquisition")
+        eff_timeout = min(eff_timeout, rem_lock)
     eff_cmd_budget = _get_scheduler_command_budget(command_budget_seconds)
 
     with file_lock("consumer-scheduler", store_dir=resolved_store_dir, timeout=eff_timeout):
+        if deadline_mono is not None:
+            rem_after_lock = deadline_mono - time.monotonic()
+            if rem_after_lock <= 0:
+                return ScheduleReconcileResult(
+                    action="error",
+                    ok=False,
+                    error="Scheduler deadline exhausted waiting for consumer-scheduler.lock",
+                )
+            eff_cmd_budget = min(eff_cmd_budget, rem_after_lock)
         budget_deadline_ns = int(mono_ns_fn()) + int(eff_cmd_budget * 1_000_000_000)
 
         def _exec(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
             rem_ns = budget_deadline_ns - int(mono_ns_fn())
+            if deadline_mono is not None:
+                rem_wall_ns = int((deadline_mono - time.monotonic()) * 1_000_000_000)
+                rem_ns = min(rem_ns, rem_wall_ns)
             if rem_ns <= 0:
                 raise subprocess.TimeoutExpired(list(cmd), eff_cmd_budget)
             return run_cmd(
@@ -225,14 +244,25 @@ def reconcile_consumer_schedule(
                 delta_ms=0,
             )
 
-        c = db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir, busy_timeout_ms=3000)
         try:
-            row = c.execute(
-                "SELECT next_run_at FROM consumer_state WHERE id = 1"
-            ).fetchone()
-            next_run_at = int(row["next_run_at"]) if row is not None and row["next_run_at"] is not None else None
-        finally:
-            c.close()
+            c = db_conn(
+                db_path=resolved_db_path,
+                store_dir=resolved_store_dir,
+                busy_timeout_ms=3000,
+                deadline_mono=deadline_mono,
+            )
+            try:
+                apply_busy_timeout(c, deadline_mono, cap_ms=3000)
+                with read_tx(c):
+                    row = c.execute(
+                        "SELECT next_run_at FROM consumer_state WHERE id = 1"
+                    ).fetchone()
+                    next_run_at = int(row["next_run_at"]) if row is not None and row["next_run_at"] is not None else None
+            finally:
+                c.close()
+        except sqlite3.OperationalError as exc:
+            logger.warning("resume_schedule_failed sqlite read: %s", exc)
+            return ScheduleReconcileResult(action="error", ok=False, error=str(exc))
 
         if next_run_at is None:
             return ScheduleReconcileResult(action="noop_none", ok=True, next_run_at=None)
@@ -350,6 +380,7 @@ def schedule_consumer_from_state(
     store_dir: str | os.PathLike[str] | None = None,
     lock_timeout: float | None = None,
     command_budget_seconds: float | None = None,
+    deadline_mono: float | None = None,
     now_ms_fn: Callable[[], int] = _default_now_ms,
     mono_ns_fn: Callable[[], int] = time.monotonic_ns,
     run_cmd: Callable[..., Any] = subprocess.run,
@@ -361,6 +392,7 @@ def schedule_consumer_from_state(
             store_dir=store_dir,
             lock_timeout=lock_timeout,
             command_budget_seconds=command_budget_seconds,
+            deadline_mono=deadline_mono,
             now_ms_fn=now_ms_fn,
             mono_ns_fn=mono_ns_fn,
             run_cmd=run_cmd,

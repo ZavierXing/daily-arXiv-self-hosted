@@ -3379,6 +3379,7 @@ def test_task13_shared_codex_session_response_artifacts_and_retry_after_warnings
     from consumer.queue import (
         compute_account_error_retry_at,
         parse_retry_after_ms,
+        record_review_attempt,
         recover_pending_account_outcomes_in_tx,
     )
     from storage.db import conn, write_tx
@@ -3460,16 +3461,31 @@ print(json.dumps({"type": "turn.completed"}))
 
         # Subsequent codex_session() after cooldown expires runs and attaches confined response_path
         with write_tx(c):
-            cur_att = c.execute(
-                """INSERT INTO llm_attempts (
-                       batch_id, source, job_id, arxiv_id, version, analysis_profile, started_at
-                   ) VALUES ('b_sess', 'api_review', NULL, '2612.99001', 1, 'rev', ?) RETURNING attempt_id""",
-                (now_ms + 70_000,),
-            ).fetchone()
-            sess_aid = int(cur_att["attempt_id"])
+            c.execute(
+                """INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at)
+                   VALUES ('u', '2612.99001', 'normal', 'en', 'r_sess', ?, ?)""",
+                (now_ms + 70_000, now_ms + 300_000),
+            )
         cfg = load_codex_config()
         with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 70_000) as sess:
-            raw = sess.run("Say hi", config=cfg, save_response_prefix="review_b_sess", attempt_ids=[sess_aid])
+            sess_aid = record_review_attempt(
+                c,
+                batch_id="b_sess",
+                arxiv_id="2612.99001",
+                version=1,
+                request_id="r_sess",
+                now_ms=now_ms + 70_000,
+                session_token=sess.session_token,
+            )
+            raw = sess.run(
+                "Say hi",
+                config=cfg,
+                save_response_prefix="review_b_sess",
+                attempt_ids=[sess_aid],
+                expected_batch_id="b_sess",
+                expected_source="api_review",
+                expected_request_id="r_sess",
+            )
             assert raw == "UNPARSED RAW OUTPUT FOR AUDIT"
             assert sess.last_response_path is not None
         row_rp = c.execute("SELECT response_path FROM llm_attempts WHERE attempt_id=?", (sess_aid,)).fetchone()[0]
@@ -3806,17 +3822,42 @@ print(json.dumps({{"type": "turn.completed"}}))
         assert c.execute("SELECT consumed_at IS NOT NULL FROM llm_attempts WHERE batch_id='b_exp'").fetchone()[0] == 1
         assert c.execute("SELECT consumed_at IS NULL FROM llm_attempts WHERE batch_id='b_act'").fetchone()[0] == 1
 
-        # 3. Single run() per acquisition + committed single-batch & ownership enforcement + lock release on body error
+        # 3. Single run() per acquisition, cross-process launch ownership, live lease/inflight checks, and '#' DB URI support
         with write_tx(c):
             c.execute("UPDATE llm_attempts SET consumed_at=? WHERE batch_id='b_act'", (now_ms + 60,))
+            c.execute("DELETE FROM review_inflight WHERE request_id='req_active_lock'")
             c.execute("UPDATE consumer_state SET quota_resume_at=NULL, rate_limit_until=NULL, next_run_at=NULL WHERE id=1")
-        a1 = record_review_attempt(c, batch_id="b_s1", arxiv_id="2612.99002", version=1, request_id="r_s1", now_ms=now_ms + 100)
+            c.execute(
+                """INSERT INTO papers (
+                       arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                       first_seen_at, latest_version_first_seen_at, latest_version,
+                       categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                   ) VALUES ('2612.99002', '2026-12-08', ?, ?, ?, ?, 1, '["cs.AI"]', 'cs.AI', 'https://arxiv.org/abs/2612.99002', 'https://arxiv.org/pdf/2612.99002', ?, ?)""",
+                (now_ms, now_ms, now_ms, now_ms, now_ms, now_ms),
+            )
+            c.execute(
+                """INSERT INTO paper_versions (
+                       arxiv_id, version, title, summary, authors_json, content_hash, content_source,
+                       arxiv_published_at, arxiv_updated_at, first_seen_at
+                   ) VALUES ('2612.99002', 1, 'Title 99002', 'Summary 99002', '["A"]', 'h_99002', 'arxiv_api', ?, ?, ?)""",
+                (now_ms, now_ms, now_ms),
+            )
+            c.execute(
+                """INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at)
+                   VALUES
+                   ('u', '2612.99002', 'normal', 'en', 'r_s1', ?, ?),
+                   ('u', '2612.99002', 'deep', 'en', 'r_exp', ?, ?),
+                   ('u', '2612.99002', 'quick', 'en', 'r_xproc', ?, ?)""",
+                (now_ms, now_ms + 300_000, now_ms - 10_000, now_ms + 500, now_ms, now_ms + 300_000),
+            )
+
+        assert not hasattr(lmod, "_launched_attempt_keys")
+        a_outside = record_review_attempt(c, batch_id="b_out", arxiv_id="2612.99002", version=1, request_id="r_s1", now_ms=now_ms + 100)
         a_mix1 = record_review_attempt(c, batch_id="b_mix1", arxiv_id="2612.99002", version=1, request_id="r_mix1", now_ms=now_ms + 101)
         a_mix2 = record_review_attempt(c, batch_id="b_mix2", arxiv_id="2612.99002", version=1, request_id="r_mix2", now_ms=now_ms + 102)
-        a_reuse = record_review_attempt(c, batch_id="b_reuse", arxiv_id="2612.99002", version=1, request_id="r_reuse", now_ms=now_ms + 103)
-        a_done = record_review_attempt(c, batch_id="b_done", arxiv_id="2612.99002", version=1, request_id="r_done", now_ms=now_ms + 104)
+        a_done = record_review_attempt(c, batch_id="b_done", arxiv_id="2612.99002", version=1, request_id="r_done", now_ms=now_ms + 103)
         with write_tx(c):
-            c.execute("UPDATE llm_attempts SET outcome='done', consumed_at=? WHERE attempt_id=?", (now_ms + 105, a_done))
+            c.execute("UPDATE llm_attempts SET outcome='done', consumed_at=? WHERE attempt_id=?", (now_ms + 104, a_done))
 
         # Uncommitted insert visible only on c must be rejected before spawn and leave zero rows on rollback/other conn
         c_sep = conn(db_path=db_path, store_dir=store_dir)
@@ -3828,7 +3869,7 @@ print(json.dumps({{"type": "turn.completed"}}))
                         """INSERT INTO llm_attempts (
                                batch_id, source, job_id, arxiv_id, version, analysis_profile,
                                run_id, worker_id, lease_token, started_at
-                           ) VALUES ('b_uncomm', 'api_review', NULL, '2612.99002', 1, 'rev', 'r_uncomm', 'r_uncomm', NULL, ?)
+                           ) VALUES ('b_uncomm', 'api_review', NULL, '2612.99002', 1, 'rev', 'r_s1', 'r_s1', NULL, ?)
                            RETURNING attempt_id""",
                         (now_ms + 106,),
                     ).fetchone()
@@ -3841,7 +3882,7 @@ print(json.dumps({{"type": "turn.completed"}}))
                             attempt_ids=[uncomm_aid],
                             expected_batch_id="b_uncomm",
                             expected_source="api_review",
-                            expected_request_id="r_uncomm",
+                            expected_request_id="r_s1",
                         )
                 finally:
                     c.execute("ROLLBACK")
@@ -3850,31 +3891,34 @@ print(json.dumps({{"type": "turn.completed"}}))
             c_sep.close()
         assert not spawn_log.exists()
 
+        # Partial batch, closed, mixed, unbound prior batch, missing owner/source, expired reservation, and valid Review launch
+        from consumer.queue import ClaimedJob, record_consumer_attempts
+
         with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 1000) as sess:
+            a1 = record_review_attempt(
+                c,
+                batch_id="b_s1",
+                arxiv_id="2612.99002",
+                version=1,
+                request_id="r_s1",
+                now_ms=now_ms + 1000,
+                session_token=sess.session_token,
+            )
+            # Partial batch: insert another row into b_s1 temporarily? Test partial batch cleanly below on dedicated batch.
+            with pytest.raises(ValueError, match="expected_source"):
+                sess.run("p", config=cfg, attempt_ids=[a1])
+            with pytest.raises(ValueError, match="expected_request_id"):
+                sess.run("p", config=cfg, attempt_ids=[a1], expected_source="api_review")
             with pytest.raises(ValueError, match="non-empty"):
-                sess.run("p", config=cfg, attempt_ids=[])
+                sess.run("p", config=cfg, attempt_ids=[], expected_source="api_review", expected_request_id="r_s1")
             with pytest.raises(RuntimeError, match="open llm_attempts"):
-                sess.run("p", config=cfg, attempt_ids=[a_done])
+                sess.run("p", config=cfg, attempt_ids=[a_done], expected_source="api_review", expected_request_id="r_done")
             with pytest.raises(RuntimeError, match="exactly one committed batch"):
-                sess.run("p", config=cfg, attempt_ids=[a_mix1, a_mix2])
-            with pytest.raises(RuntimeError, match="request_id mismatch"):
-                sess.run(
-                    "p",
-                    config=cfg,
-                    attempt_ids=[a1],
-                    expected_batch_id="b_s1",
-                    expected_source="api_review",
-                    expected_request_id="wrong_req",
-                )
+                sess.run("p", config=cfg, attempt_ids=[a_mix1, a_mix2], expected_source="api_review", expected_request_id="r_mix1")
+            with pytest.raises(RuntimeError, match="not freshly bound"):
+                sess.run("p", config=cfg, attempt_ids=[a_outside], expected_batch_id="b_out", expected_source="api_review", expected_request_id="r_s1")
             with pytest.raises(RuntimeError, match="batch mismatch"):
-                sess.run(
-                    "p",
-                    config=cfg,
-                    attempt_ids=[a1],
-                    expected_batch_id="b_other",
-                    expected_source="api_review",
-                    expected_request_id="r_s1",
-                )
+                sess.run("p", config=cfg, attempt_ids=[a1], expected_batch_id="b_other", expected_source="api_review", expected_request_id="r_s1")
             assert not spawn_log.exists()
             assert (
                 sess.run(
@@ -3888,33 +3932,200 @@ print(json.dumps({{"type": "turn.completed"}}))
                 == "OK_RUN"
             )
             with pytest.raises(RuntimeError, match="at most one"):
-                sess.run("p2", config=cfg, attempt_ids=[a1])
+                sess.run("p2", config=cfg, attempt_ids=[a1], expected_source="api_review", expected_request_id="r_s1")
         assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
         assert not is_lock_held("codex-account")
 
-        # Reusing an earlier open attempt across sessions is refused
-        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 1500) as sess_r1:
-            assert (
-                sess_r1.run(
+        # Expired Review reservation fails live ownership validation
+        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 1200) as sess_exp:
+            a_exp = record_review_attempt(
+                c,
+                batch_id="b_exp_own",
+                arxiv_id="2612.99002",
+                version=1,
+                request_id="r_exp",
+                now_ms=now_ms + 1200,
+                session_token=sess_exp.session_token,
+            )
+            with pytest.raises(RuntimeError, match="expired"):
+                sess_exp.run(
                     "p",
                     config=cfg,
-                    attempt_ids=[a_reuse],
-                    expected_batch_id="b_reuse",
+                    attempt_ids=[a_exp],
+                    expected_batch_id="b_exp_own",
                     expected_source="api_review",
-                    expected_request_id="r_reuse",
+                    expected_request_id="r_exp",
+                )
+
+        # Partial batch & expired vs valid Consumer lease checks
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO analysis_jobs (
+                       arxiv_id, version, analysis_profile, status, attempt_count, max_attempts,
+                       worker_id, lease_token, lease_until, run_id, created_at
+                   ) VALUES
+                   ('2612.99002', 1, ?, 'PROCESSING', 1, 3, 'w_cons', 7, ?, 'run_cons', ?),
+                   ('2612.99002', 1, 'other_prof', 'PROCESSING', 1, 3, 'w_cons', 7, ?, 'run_cons', ?)""",
+                (prof_t13, now_ms + 120_000, now_ms, now_ms + 100, now_ms),
+            )
+            cons_rows = c.execute(
+                "SELECT job_id, arxiv_id, version, analysis_profile, attempt_count, max_attempts, lease_token, lease_until, worker_id, run_id, created_at FROM analysis_jobs WHERE run_id='run_cons' ORDER BY job_id"
+            ).fetchall()
+        cj_valid = ClaimedJob(**dict(cons_rows[0]))
+        cj_expired = ClaimedJob(**dict(cons_rows[1]))
+
+        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 1300) as sess_part:
+            amap_part = record_consumer_attempts(
+                c,
+                jobs=[cj_valid, cj_expired],
+                batch_id="b_cons_part",
+                now_ms=now_ms + 1300,
+                session_token=sess_part.session_token,
+            )
+            with pytest.raises(RuntimeError, match="requires all 2 attempt"):
+                sess_part.run(
+                    "p",
+                    config=cfg,
+                    attempt_ids=[amap_part[cj_valid.job_id]],
+                    expected_batch_id="b_cons_part",
+                    expected_source="consumer",
+                    expected_jobs=[cj_valid],
+                )
+            with pytest.raises(RuntimeError, match="live lease"):
+                sess_part.run(
+                    "p",
+                    config=cfg,
+                    attempt_ids=[amap_part[cj_valid.job_id], amap_part[cj_expired.job_id]],
+                    expected_batch_id="b_cons_part",
+                    expected_source="consumer",
+                    expected_jobs=[cj_valid, cj_expired],
+                )
+
+        # Valid Consumer launch succeeds cleanly
+        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 1400) as sess_cons:
+            amap_ok = record_consumer_attempts(
+                c,
+                jobs=[cj_valid],
+                batch_id="b_cons_ok",
+                now_ms=now_ms + 1400,
+                session_token=sess_cons.session_token,
+            )
+            assert (
+                sess_cons.run(
+                    "p",
+                    config=cfg,
+                    attempt_ids=[amap_ok[cj_valid.job_id]],
+                    expected_batch_id="b_cons_ok",
+                    expected_source="consumer",
+                    expected_jobs=[cj_valid],
                 )
                 == "OK_RUN"
             )
-        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 1600) as sess_r2:
-            with pytest.raises(RuntimeError, match="open llm_attempts|reuse"):
-                sess_r2.run("p", config=cfg, attempt_ids=[a_reuse])
-        # Even if response_path is cleared while open, prior launch tracking still rejects reuse
-        with write_tx(c):
-            c.execute("UPDATE llm_attempts SET response_path=NULL WHERE attempt_id=?", (a_reuse,))
-        with codex_session(c, store_dir=store_dir, now_ms_fn=lambda: now_ms + 1700) as sess_r3:
-            with pytest.raises(RuntimeError, match="reuse"):
-                sess_r3.run("p", config=cfg, attempt_ids=[a_reuse])
         assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 2
+
+        # Cross-process restart: Process 1 commits open Review attempt & exits before outcome/artifact;
+        # Separate Process 2 refuses reusing that old committed attempt and requires a fresh batch.
+        p1_script = f"""
+import sys
+from ai.llm import codex_session
+from consumer.queue import record_review_attempt
+from storage.db import conn
+c = conn(db_path={str(db_path)!r}, store_dir={str(store_dir)!r})
+with codex_session(c, store_dir={str(store_dir)!r}, now_ms_fn=lambda: {now_ms + 1500}) as s:
+    aid = record_review_attempt(
+        c, batch_id="b_xproc", arxiv_id="2612.99002", version=1,
+        request_id="r_xproc", now_ms={now_ms + 1500}, session_token=s.session_token,
+    )
+    print(aid)
+c.close()
+"""
+        r_p1 = subprocess.run(
+            [sys.executable, "-c", p1_script],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        xproc_aid = int(r_p1.stdout.strip().splitlines()[-1])
+
+        p2_script = f"""
+import sys
+from ai.llm import codex_session, load_codex_config
+from consumer.queue import record_review_attempt
+from storage.db import conn
+cfg = load_codex_config()
+c = conn(db_path={str(db_path)!r}, store_dir={str(store_dir)!r})
+with codex_session(c, store_dir={str(store_dir)!r}, now_ms_fn=lambda: {now_ms + 1600}) as s:
+    try:
+        s.run(
+            "p", config=cfg, attempt_ids=[{xproc_aid}],
+            expected_batch_id="b_xproc", expected_source="api_review", expected_request_id="r_xproc",
+        )
+        raise AssertionError("Cross-process reuse should have failed")
+    except RuntimeError as exc:
+        assert "not freshly bound" in str(exc), str(exc)
+    fresh_aid = record_review_attempt(
+        c, batch_id="b_xproc_fresh", arxiv_id="2612.99002", version=1,
+        request_id="r_xproc", now_ms={now_ms + 1600}, session_token=s.session_token,
+    )
+    out = s.run(
+        "p", config=cfg, attempt_ids=[fresh_aid],
+        expected_batch_id="b_xproc_fresh", expected_source="api_review", expected_request_id="r_xproc",
+    )
+    assert out == "OK_RUN"
+c.close()
+"""
+        subprocess.run(
+            [sys.executable, "-c", p2_script],
+            cwd=str(Path(__file__).resolve().parent.parent),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 3
+
+        # Supported DB path containing reserved '#' character works with Path.as_uri()?mode=ro
+        hash_store = tmp_path / "store#with#hash"
+        hash_db = hash_store / "db#main.sqlite3"
+        initialize_database(db_path=hash_db, store_dir=hash_store)
+        ch = conn(db_path=hash_db, store_dir=hash_store)
+        try:
+            with write_tx(ch):
+                ch.execute(
+                    """INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at)
+                       VALUES ('u', '2612.99003', 'normal', 'en', 'r_hash', ?, ?)""",
+                    (now_ms + 1700, now_ms + 300_000),
+                )
+            with codex_session(ch, store_dir=hash_store, now_ms_fn=lambda: now_ms + 1700) as sess_h:
+                h_aid = record_review_attempt(
+                    ch,
+                    batch_id="b_hash",
+                    arxiv_id="2612.99003",
+                    version=1,
+                    request_id="r_hash",
+                    now_ms=now_ms + 1700,
+                    session_token=sess_h.session_token,
+                )
+                assert (
+                    sess_h.run(
+                        "p",
+                        config=cfg,
+                        attempt_ids=[h_aid],
+                        expected_batch_id="b_hash",
+                        expected_source="api_review",
+                        expected_request_id="r_hash",
+                    )
+                    == "OK_RUN"
+                )
+        finally:
+            ch.close()
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 4
+
+        # Verify idx_llm_attempts_batch index exists on schema
+        idx_names = {
+            r[1] for r in c.execute("PRAGMA index_list(llm_attempts)").fetchall()
+        }
+        assert "idx_llm_attempts_batch" in idx_names
 
         # Terminal Review row outcome is preserved even if attachment/finalizer runs later
         assert c.execute("SELECT outcome FROM llm_attempts WHERE attempt_id=?", (a_done,)).fetchone()[0] == "done"

@@ -23,6 +23,7 @@
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -35,8 +36,16 @@ REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
+from consumer.queue import ACCOUNT_RECOVERY_OUTCOMES  # noqa: E402
 from storage.db import conn as db_conn, write_tx  # noqa: E402
-from storage.locks import file_lock  # noqa: E402
+from storage.locks import (  # noqa: E402
+    LockAcquisitionError,
+    file_lock,
+    list_confined_files,
+    read_confined_file_bytes,
+    unlink_confined_file,
+    write_confined_file,
+)
 from storage.migrate import initialize_database as _init_db  # noqa: E402
 from storage.schema import LEGACY_REC, normalize_arxiv_id  # noqa: E402
 
@@ -49,6 +58,8 @@ DB_PATH = _DEFAULT_DB_PATH
 
 MODE_RANK = {"quick": 1, "normal": 2, "deep": 3}
 MARK_FIELDS = ("title", "url", "date", "categories", "relevance_score", "topic")
+REVIEW_CLEANUP_SUBDIR = "review_cleanup_pending"
+_SAFE_CLEANUP_SEG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _resolve_store_dir() -> str:
@@ -79,22 +90,49 @@ def migrate(c=None):
     return initialize_database()
 
 
-def conn(busy_timeout_ms: int = 15000):
+def conn(busy_timeout_ms: int = 15000, *, deadline_mono: float | None = None):
     """Open a configured SQLite connection without running DDL or migrations."""
     return db_conn(
         db_path=_resolve_db_path(),
         store_dir=_resolve_store_dir(),
         busy_timeout_ms=busy_timeout_ms,
+        deadline_mono=deadline_mono,
     )
 
 
 @contextmanager
-def _open_conn(busy_timeout_ms: int = 15000) -> Iterator:
-    c = conn(busy_timeout_ms=busy_timeout_ms)
+def _open_conn(busy_timeout_ms: int = 15000, *, deadline_mono: float | None = None) -> Iterator:
+    c = conn(busy_timeout_ms=busy_timeout_ms, deadline_mono=deadline_mono)
     try:
         yield c
     finally:
         c.close()
+
+
+def _bounded_lock_timeout(deadline_mono: float | None, cap_s: float) -> float:
+    if deadline_mono is None:
+        return float(cap_s)
+    rem = deadline_mono - time.monotonic()
+    if rem <= 0:
+        raise LockAcquisitionError("Stage lock budget exhausted before acquiring publish.lock")
+    return min(float(cap_s), rem)
+
+
+@contextmanager
+def _publish_locked_conn(
+    *,
+    lock_timeout: float,
+    busy_timeout_ms: int,
+    deadline_mono: float | None = None,
+) -> Iterator[tuple[sqlite3.Connection, str]]:
+    """Acquire publish.lock and open SQLite connection strictly within one monotonic deadline."""
+    sdir = _resolve_store_dir()
+    eff_lock = _bounded_lock_timeout(deadline_mono, lock_timeout)
+    with file_lock("publish", store_dir=sdir, timeout=eff_lock):
+        if deadline_mono is not None and (deadline_mono - time.monotonic()) <= 0:
+            raise LockAcquisitionError("Stage budget exhausted while waiting for publish.lock")
+        with _open_conn(busy_timeout_ms=busy_timeout_ms, deadline_mono=deadline_mono) as c:
+            yield c, sdir
 
 
 def now_ms() -> int:
@@ -237,44 +275,48 @@ def mark_put_checked(
     *,
     lock_timeout: float = 2.0,
     busy_timeout_ms: int = 3000,
+    deadline_mono: float | None = None,
 ) -> tuple[bool, int | None]:
     """Serialize mark upsert under publish.lock and reject missing/deleted papers."""
     base_id = normalize_arxiv_id(pid)
     cats = meta.get("categories")
     cats_json = json.dumps(cats, ensure_ascii=False) if cats is not None else None
     ts = now_ms()
-    with file_lock("publish", store_dir=_resolve_store_dir(), timeout=lock_timeout):
-        with _open_conn(busy_timeout_ms=busy_timeout_ms) as c:
-            with write_tx(c):
-                exists = c.execute(
-                    "SELECT 1 FROM papers WHERE arxiv_id = ?", (base_id,)
-                ).fetchone()
-                if exists is None:
-                    return False, None
-                row = c.execute(
-                    "SELECT marked_at FROM marks WHERE user=? AND id=?", (user, base_id)
-                ).fetchone()
-                marked_at = int(row["marked_at"]) if row else ts
-                c.execute(
-                    """INSERT INTO marks (user, id, title, url, date, categories, relevance_score, topic, marked_at)
-                       VALUES (?,?,?,?,?,?,?,?,?)
-                       ON CONFLICT(user, id) DO UPDATE SET
-                         title=excluded.title, url=excluded.url, date=excluded.date,
-                         categories=excluded.categories, relevance_score=excluded.relevance_score,
-                         topic=excluded.topic""",
-                    (
-                        user,
-                        base_id,
-                        meta.get("title"),
-                        meta.get("url"),
-                        meta.get("date"),
-                        cats_json,
-                        meta.get("relevance_score"),
-                        meta.get("topic"),
-                        marked_at,
-                    ),
-                )
-                return True, marked_at
+    with _publish_locked_conn(
+        lock_timeout=lock_timeout,
+        busy_timeout_ms=busy_timeout_ms,
+        deadline_mono=deadline_mono,
+    ) as (c, _sdir):
+        with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_timeout_ms):
+            exists = c.execute(
+                "SELECT 1 FROM papers WHERE arxiv_id = ?", (base_id,)
+            ).fetchone()
+            if exists is None:
+                return False, None
+            row = c.execute(
+                "SELECT marked_at FROM marks WHERE user=? AND id=?", (user, base_id)
+            ).fetchone()
+            marked_at = int(row["marked_at"]) if row else ts
+            c.execute(
+                """INSERT INTO marks (user, id, title, url, date, categories, relevance_score, topic, marked_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(user, id) DO UPDATE SET
+                     title=excluded.title, url=excluded.url, date=excluded.date,
+                     categories=excluded.categories, relevance_score=excluded.relevance_score,
+                     topic=excluded.topic""",
+                (
+                    user,
+                    base_id,
+                    meta.get("title"),
+                    meta.get("url"),
+                    meta.get("date"),
+                    cats_json,
+                    meta.get("relevance_score"),
+                    meta.get("topic"),
+                    marked_at,
+                ),
+            )
+            return True, marked_at
 
 
 def mark_delete_locked(
@@ -283,14 +325,18 @@ def mark_delete_locked(
     *,
     lock_timeout: float = 2.0,
     busy_timeout_ms: int = 3000,
+    deadline_mono: float | None = None,
 ) -> bool:
     """Serialize orphan-safe mark deletion under publish.lock."""
     base_id = normalize_arxiv_id(pid)
-    with file_lock("publish", store_dir=_resolve_store_dir(), timeout=lock_timeout):
-        with _open_conn(busy_timeout_ms=busy_timeout_ms) as c:
-            with write_tx(c):
-                cur = c.execute("DELETE FROM marks WHERE user=? AND id=?", (user, base_id))
-                return cur.rowcount > 0
+    with _publish_locked_conn(
+        lock_timeout=lock_timeout,
+        busy_timeout_ms=busy_timeout_ms,
+        deadline_mono=deadline_mono,
+    ) as (c, _sdir):
+        with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_timeout_ms):
+            cur = c.execute("DELETE FROM marks WHERE user=? AND id=?", (user, base_id))
+            return cur.rowcount > 0
 
 
 def _upsert_review_in_tx(
@@ -331,6 +377,259 @@ def _upsert_review_in_tx(
     )
 
 
+def persist_pending_review_cleanup(
+    *,
+    kind: str,
+    request_id: str,
+    user: str | None = None,
+    pid: str | None = None,
+    mode: str | None = None,
+    lang: str | None = None,
+    attempt_id: int | None = None,
+    result: dict | None = None,
+    outcome: str = "review_failed",
+    error_class: str | None = None,
+    store_dir: str | None = None,
+) -> str:
+    """Persist a confined post-call Review cleanup/completion record when SQLite/publish.lock fails."""
+    if kind not in ("release", "complete"):
+        raise ValueError(f"Unsupported pending Review cleanup kind {kind!r}")
+    sdir = store_dir or _resolve_store_dir()
+    ts = now_ms()
+    safe_req = _SAFE_CLEANUP_SEG_RE.sub("_", str(request_id or "req"))[:32] or "req"
+    rel_name = f"{ts:016d}-{uuid.uuid4().hex[:8]}-{safe_req}.json"
+    payload = {
+        "kind": kind,
+        "request_id": str(request_id),
+        "user": user,
+        "pid": normalize_arxiv_id(pid) if pid else None,
+        "mode": mode,
+        "lang": lang,
+        "attempt_id": int(attempt_id) if attempt_id is not None else None,
+        "outcome": str(outcome),
+        "error_class": error_class,
+        "result": result,
+        "created_at": ts,
+    }
+    raw_bytes = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    write_confined_file(
+        sdir,
+        REVIEW_CLEANUP_SUBDIR,
+        rel_name,
+        raw_bytes,
+        dir_mode=0o700,
+        file_mode=0o600,
+    )
+    return rel_name
+
+
+def _complete_review_attempt_in_tx(
+    c: sqlite3.Connection,
+    *,
+    kind: str = "complete",
+    user: str | None = None,
+    base_id: str | None = None,
+    mode: str | None = None,
+    lang: str | None = None,
+    request_id: str,
+    attempt_id: int | None = None,
+    result: dict | None = None,
+    outcome: str = "success",
+    error_class: str | None = None,
+    ts: int | None = None,
+) -> str:
+    """Apply fenced Review completion or request_id-only release inside an open publish.lock write tx."""
+    if not request_id:
+        return "missing_request_id"
+    if kind == "release":
+        c.execute("DELETE FROM review_inflight WHERE request_id = ?", (request_id,))
+        return "released"
+
+    assert user is not None and base_id is not None and mode is not None and lang is not None
+    eff_ts = int(ts if ts is not None else now_ms())
+    att_row = (
+        c.execute(
+            "SELECT attempt_id, consumed_at, outcome FROM llm_attempts WHERE attempt_id = ? AND source = 'api_review'",
+            (int(attempt_id),),
+        ).fetchone()
+        if attempt_id is not None
+        else None
+    )
+    inflight_row = c.execute(
+        """SELECT request_id FROM review_inflight
+           WHERE user = ? AND arxiv_id = ? AND mode = ? AND lang = ?""",
+        (user, base_id, mode, lang),
+    ).fetchone()
+    paper_row = c.execute(
+        "SELECT 1 FROM papers WHERE arxiv_id = ?",
+        (base_id,),
+    ).fetchone()
+
+    if (
+        att_row is not None
+        and att_row["outcome"] in ACCOUNT_RECOVERY_OUTCOMES
+        and att_row["consumed_at"] is None
+    ):
+        if inflight_row is not None and inflight_row["request_id"] == request_id:
+            c.execute("DELETE FROM review_inflight WHERE request_id = ?", (request_id,))
+        return "account_outcome_preserved"
+
+    if attempt_id is not None and att_row is None:
+        logger.warning(
+            "Late review completion discarded because attempt_id=%s was already removed (paper=%s, request_id=%s)",
+            attempt_id,
+            base_id,
+            request_id,
+        )
+        if inflight_row is not None and inflight_row["request_id"] == request_id:
+            c.execute("DELETE FROM review_inflight WHERE request_id = ?", (request_id,))
+        return "attempt_deleted"
+
+    if inflight_row is None or inflight_row["request_id"] != request_id:
+        if (
+            attempt_id is not None
+            and att_row is not None
+            and att_row["outcome"] is None
+            and att_row["consumed_at"] is None
+        ):
+            c.execute(
+                """UPDATE llm_attempts
+                   SET outcome = 'discarded_stale_request',
+                       error_class = 'discarded_stale_request',
+                       finished_at = ?,
+                       outcome_at = ?,
+                       consumed_at = ?
+                   WHERE attempt_id = ?
+                     AND source = 'api_review'
+                     AND outcome IS NULL
+                     AND consumed_at IS NULL""",
+                (eff_ts, eff_ts, eff_ts, int(attempt_id)),
+            )
+        return "discarded_stale_request"
+
+    if att_row is not None and att_row["consumed_at"] is not None:
+        if inflight_row is not None and inflight_row["request_id"] == request_id:
+            c.execute("DELETE FROM review_inflight WHERE request_id = ?", (request_id,))
+        return "already_consumed"
+
+    c.execute("DELETE FROM review_inflight WHERE request_id = ?", (request_id,))
+
+    if paper_row is None:
+        if attempt_id is not None:
+            c.execute(
+                """UPDATE llm_attempts
+                   SET outcome = 'discarded_paper_deleted',
+                       error_class = 'discarded_paper_deleted',
+                       finished_at = ?,
+                       outcome_at = ?,
+                       consumed_at = ?
+                   WHERE attempt_id = ?
+                     AND source = 'api_review'
+                     AND outcome IS NULL
+                     AND consumed_at IS NULL""",
+                (eff_ts, eff_ts, eff_ts, int(attempt_id)),
+            )
+        return "discarded_paper_deleted"
+
+    if outcome == "success":
+        if result is None:
+            raise ValueError("complete_review_attempt(outcome='success') requires result")
+        _upsert_review_in_tx(
+            c,
+            user=user,
+            base_id=base_id,
+            mode=mode,
+            lang=lang,
+            result=result,
+        )
+
+    if attempt_id is not None:
+        eff_err = error_class or (None if outcome == "success" else outcome)
+        c.execute(
+            """UPDATE llm_attempts
+               SET outcome = ?,
+                   error_class = ?,
+                   finished_at = ?,
+                   outcome_at = ?,
+                   consumed_at = ?
+               WHERE attempt_id = ?
+                 AND source = 'api_review'
+                 AND outcome IS NULL
+                 AND consumed_at IS NULL""",
+            (outcome, eff_err, eff_ts, eff_ts, eff_ts, int(attempt_id)),
+        )
+    return outcome
+
+
+def replay_pending_review_cleanups_in_tx(
+    c: sqlite3.Connection,
+    *,
+    store_dir: str | None = None,
+) -> list[str]:
+    """Replay confined Review cleanup records inside a publish.lock write tx; return filenames to unlink after COMMIT."""
+    sdir = store_dir or _resolve_store_dir()
+    files = list_confined_files(sdir, REVIEW_CLEANUP_SUBDIR, suffix=".json")
+    applied: list[str] = []
+    for fname in files:
+        raw = read_confined_file_bytes(sdir, REVIEW_CLEANUP_SUBDIR, fname)
+        try:
+            rec = json.loads(raw.decode("utf-8"))
+        except Exception as exc:
+            logger.warning("Skipping corrupt Review cleanup record %r: %s", fname, exc)
+            continue
+        req_id = str(rec.get("request_id") or "")
+        if not req_id:
+            applied.append(fname)
+            continue
+        _complete_review_attempt_in_tx(
+            c,
+            kind=str(rec.get("kind") or "release"),
+            user=rec.get("user"),
+            base_id=rec.get("pid"),
+            mode=rec.get("mode"),
+            lang=rec.get("lang"),
+            request_id=req_id,
+            attempt_id=rec.get("attempt_id"),
+            result=rec.get("result"),
+            outcome=str(rec.get("outcome") or "review_failed"),
+            error_class=rec.get("error_class"),
+            ts=now_ms(),
+        )
+        applied.append(fname)
+    return applied
+
+
+def unlink_replayed_review_cleanups(
+    filenames: list[str],
+    *,
+    store_dir: str | None = None,
+) -> int:
+    """Remove pending Review cleanup files after their replay transaction has committed."""
+    sdir = store_dir or _resolve_store_dir()
+    removed = 0
+    for fname in filenames:
+        if unlink_confined_file(sdir, REVIEW_CLEANUP_SUBDIR, fname):
+            removed += 1
+    return removed
+
+
+def drain_pending_review_cleanups_locked(
+    c: sqlite3.Connection,
+    *,
+    store_dir: str | None = None,
+    deadline_mono: float | None = None,
+    busy_timeout_ms: int = 3000,
+) -> int:
+    """Replay and unlink pending Review cleanup records when caller already holds publish.lock."""
+    sdir = store_dir or _resolve_store_dir()
+    with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_timeout_ms):
+        applied = replay_pending_review_cleanups_in_tx(c, store_dir=sdir)
+    if not applied:
+        return 0
+    unlink_replayed_review_cleanups(applied, store_dir=sdir)
+    return len(applied)
+
+
 def reserve_review_inflight(
     user: str,
     pid: str,
@@ -340,68 +639,103 @@ def reserve_review_inflight(
     ttl_seconds: int = 2130,
     lock_timeout: float = 2.0,
     busy_timeout_ms: int = 3000,
+    deadline_mono: float | None = None,
 ) -> tuple[str, dict | None, str | None]:
-    """Check cache, paper existence, and active inflight reservation atomically under publish.lock."""
+    """Replay deferred cleanups, check latest SQLite paper, cache, and inflight reservation under publish.lock."""
     base_id = normalize_arxiv_id(pid)
-    with file_lock("publish", store_dir=_resolve_store_dir(), timeout=lock_timeout):
-        with _open_conn(busy_timeout_ms=busy_timeout_ms) as c:
-            with write_tx(c):
+    with _publish_locked_conn(
+        lock_timeout=lock_timeout,
+        busy_timeout_ms=busy_timeout_ms,
+        deadline_mono=deadline_mono,
+    ) as (c, sdir):
+        replayed: list[str] = []
+        outcome_tuple: tuple[str, dict | None, str | None] | None = None
+        with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_timeout_ms):
+            replayed = replay_pending_review_cleanups_in_tx(c, store_dir=sdir)
+
+            # Check latest-version SQLite paper existence BEFORE cache return so orphan migrated rows 404 safely.
+            p_row = c.execute(
+                """SELECT p.arxiv_id, p.latest_version, p.categories_json, pv.title, pv.summary
+                   FROM papers p
+                   JOIN paper_versions pv
+                     ON pv.arxiv_id = p.arxiv_id
+                    AND pv.version = p.latest_version
+                   WHERE p.arxiv_id = ?""",
+                (base_id,),
+            ).fetchone()
+            if p_row is None:
+                outcome_tuple = ("not_found", None, None)
+            else:
                 hit = c.execute(
                     "SELECT * FROM reviews WHERE user=? AND id=? AND mode=? AND lang=?",
                     (user, base_id, mode, lang),
                 ).fetchone()
                 if hit is not None:
-                    return "cached", _review_row(hit), None
+                    outcome_tuple = ("cached", _review_row(hit), None)
+                else:
+                    ts = now_ms()
+                    expired_rows = c.execute(
+                        """SELECT request_id FROM review_inflight
+                           WHERE user = ? AND arxiv_id = ? AND mode = ? AND lang = ?
+                             AND expires_at < ?""",
+                        (user, base_id, mode, lang, ts),
+                    ).fetchall()
+                    if expired_rows:
+                        c.execute(
+                            """DELETE FROM review_inflight
+                               WHERE user = ? AND arxiv_id = ? AND mode = ? AND lang = ?
+                                 AND expires_at < ?""",
+                            (user, base_id, mode, lang, ts),
+                        )
+                        for er in expired_rows:
+                            c.execute(
+                                """UPDATE llm_attempts
+                                   SET outcome = 'expired_review_inflight',
+                                       error_class = 'expired_review_inflight',
+                                       finished_at = ?,
+                                       outcome_at = ?,
+                                       consumed_at = ?
+                                   WHERE source = 'api_review'
+                                     AND run_id = ?
+                                     AND outcome IS NULL
+                                     AND consumed_at IS NULL""",
+                                (ts, ts, ts, str(er["request_id"])),
+                            )
 
-                p_row = c.execute(
-                    """SELECT p.arxiv_id, p.latest_version, p.categories_json, pv.title, pv.summary
-                       FROM papers p
-                       JOIN paper_versions pv
-                         ON pv.arxiv_id = p.arxiv_id
-                        AND pv.version = p.latest_version
-                       WHERE p.arxiv_id = ?""",
-                    (base_id,),
-                ).fetchone()
-                if p_row is None:
-                    return "not_found", None, None
-
-                ts = now_ms()
-                c.execute(
-                    """DELETE FROM review_inflight
-                       WHERE user = ? AND arxiv_id = ? AND mode = ? AND lang = ?
-                         AND expires_at < ?""",
-                    (user, base_id, mode, lang, ts),
-                )
-                active = c.execute(
-                    """SELECT request_id FROM review_inflight
-                       WHERE user = ? AND arxiv_id = ? AND mode = ? AND lang = ?""",
-                    (user, base_id, mode, lang),
-                ).fetchone()
-                if active is not None:
-                    return "conflict", None, None
-
-                request_id = uuid.uuid4().hex
-                expires_at = ts + int(ttl_seconds) * 1000
-                c.execute(
-                    """INSERT INTO review_inflight (
-                           user, arxiv_id, mode, lang, request_id, started_at, expires_at
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (user, base_id, mode, lang, request_id, ts, expires_at),
-                )
-                try:
-                    cats = json.loads(p_row["categories_json"] or "[]")
-                    if not isinstance(cats, list):
-                        cats = []
-                except Exception:
-                    cats = []
-                paper_info = {
-                    "id": base_id,
-                    "version": int(p_row["latest_version"]),
-                    "title": (p_row["title"] or "")[:600],
-                    "abstract": (p_row["summary"] or "")[:8000],
-                    "categories": cats,
-                }
-                return "reserved", paper_info, request_id
+                    active = c.execute(
+                        """SELECT request_id FROM review_inflight
+                           WHERE user = ? AND arxiv_id = ? AND mode = ? AND lang = ?""",
+                        (user, base_id, mode, lang),
+                    ).fetchone()
+                    if active is not None:
+                        outcome_tuple = ("conflict", None, None)
+                    else:
+                        request_id = uuid.uuid4().hex
+                        expires_at = ts + int(ttl_seconds) * 1000
+                        c.execute(
+                            """INSERT INTO review_inflight (
+                                   user, arxiv_id, mode, lang, request_id, started_at, expires_at
+                               ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                            (user, base_id, mode, lang, request_id, ts, expires_at),
+                        )
+                        try:
+                            cats = json.loads(p_row["categories_json"] or "[]")
+                            if not isinstance(cats, list):
+                                cats = []
+                        except Exception:
+                            cats = []
+                        paper_info = {
+                            "id": base_id,
+                            "version": int(p_row["latest_version"]),
+                            "title": (p_row["title"] or "")[:600],
+                            "abstract": (p_row["summary"] or "")[:8000],
+                            "categories": cats,
+                        }
+                        outcome_tuple = ("reserved", paper_info, request_id)
+        if replayed:
+            unlink_replayed_review_cleanups(replayed, store_dir=sdir)
+        assert outcome_tuple is not None
+        return outcome_tuple
 
 
 def release_review_inflight(
@@ -409,18 +743,22 @@ def release_review_inflight(
     *,
     lock_timeout: float = 2.0,
     busy_timeout_ms: int = 3000,
+    deadline_mono: float | None = None,
 ) -> int:
     """Release a review_inflight reservation strictly fenced by request_id under publish.lock."""
     if not request_id:
         return 0
-    with file_lock("publish", store_dir=_resolve_store_dir(), timeout=lock_timeout):
-        with _open_conn(busy_timeout_ms=busy_timeout_ms) as c:
-            with write_tx(c):
-                cur = c.execute(
-                    "DELETE FROM review_inflight WHERE request_id = ?",
-                    (request_id,),
-                )
-                return int(cur.rowcount or 0)
+    with _publish_locked_conn(
+        lock_timeout=lock_timeout,
+        busy_timeout_ms=busy_timeout_ms,
+        deadline_mono=deadline_mono,
+    ) as (c, _sdir):
+        with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_timeout_ms):
+            cur = c.execute(
+                "DELETE FROM review_inflight WHERE request_id = ?",
+                (request_id,),
+            )
+            return int(cur.rowcount or 0)
 
 
 def complete_review_attempt(
@@ -436,109 +774,30 @@ def complete_review_attempt(
     error_class: str | None = None,
     lock_timeout: float = 6.0,
     busy_timeout_ms: int = 3000,
+    deadline_mono: float | None = None,
 ) -> str:
     """Atomically finalize review_inflight, llm_attempts, and reviews under publish.lock with request_id fencing."""
     base_id = normalize_arxiv_id(pid)
-    with file_lock("publish", store_dir=_resolve_store_dir(), timeout=lock_timeout):
-        with _open_conn(busy_timeout_ms=busy_timeout_ms) as c:
-            with write_tx(c):
-                ts = now_ms()
-                att_row = (
-                    c.execute(
-                        "SELECT attempt_id, consumed_at, outcome FROM llm_attempts WHERE attempt_id = ? AND source = 'api_review'",
-                        (int(attempt_id),),
-                    ).fetchone()
-                    if attempt_id is not None
-                    else None
-                )
-                inflight_row = c.execute(
-                    """SELECT request_id FROM review_inflight
-                       WHERE user = ? AND arxiv_id = ? AND mode = ? AND lang = ?""",
-                    (user, base_id, mode, lang),
-                ).fetchone()
-                paper_row = c.execute(
-                    "SELECT 1 FROM papers WHERE arxiv_id = ?",
-                    (base_id,),
-                ).fetchone()
-
-                if attempt_id is not None and att_row is None:
-                    logger.warning(
-                        "Late review completion discarded because attempt_id=%s was already removed (paper=%s, request_id=%s)",
-                        attempt_id,
-                        base_id,
-                        request_id,
-                    )
-                    if inflight_row is not None and inflight_row["request_id"] == request_id:
-                        c.execute(
-                            "DELETE FROM review_inflight WHERE request_id = ?",
-                            (request_id,),
-                        )
-                    return "attempt_deleted"
-
-                if inflight_row is None or inflight_row["request_id"] != request_id:
-                    if attempt_id is not None and att_row is not None and att_row["consumed_at"] is None:
-                        c.execute(
-                            """UPDATE llm_attempts
-                               SET outcome = 'discarded_stale_request',
-                                   error_class = 'discarded_stale_request',
-                                   finished_at = ?,
-                                   outcome_at = ?,
-                                   consumed_at = ?
-                               WHERE attempt_id = ?
-                                 AND source = 'api_review'
-                                 AND consumed_at IS NULL""",
-                            (ts, ts, ts, int(attempt_id)),
-                        )
-                    return "discarded_stale_request"
-
-                c.execute(
-                    "DELETE FROM review_inflight WHERE request_id = ?",
-                    (request_id,),
-                )
-
-                if paper_row is None:
-                    if attempt_id is not None:
-                        c.execute(
-                            """UPDATE llm_attempts
-                               SET outcome = 'discarded_paper_deleted',
-                                   error_class = 'discarded_paper_deleted',
-                                   finished_at = ?,
-                                   outcome_at = ?,
-                                   consumed_at = ?
-                               WHERE attempt_id = ?
-                                 AND source = 'api_review'
-                                 AND consumed_at IS NULL""",
-                            (ts, ts, ts, int(attempt_id)),
-                        )
-                    return "discarded_paper_deleted"
-
-                if outcome == "success":
-                    if result is None:
-                        raise ValueError("complete_review_attempt(outcome='success') requires result")
-                    _upsert_review_in_tx(
-                        c,
-                        user=user,
-                        base_id=base_id,
-                        mode=mode,
-                        lang=lang,
-                        result=result,
-                    )
-
-                if attempt_id is not None:
-                    eff_err = error_class or (None if outcome == "success" else outcome)
-                    c.execute(
-                        """UPDATE llm_attempts
-                           SET outcome = ?,
-                               error_class = ?,
-                               finished_at = ?,
-                               outcome_at = ?,
-                               consumed_at = ?
-                           WHERE attempt_id = ?
-                             AND source = 'api_review'
-                             AND consumed_at IS NULL""",
-                        (outcome, eff_err, ts, ts, ts, int(attempt_id)),
-                    )
-                return outcome
+    with _publish_locked_conn(
+        lock_timeout=lock_timeout,
+        busy_timeout_ms=busy_timeout_ms,
+        deadline_mono=deadline_mono,
+    ) as (c, _sdir):
+        with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_timeout_ms):
+            return _complete_review_attempt_in_tx(
+                c,
+                kind="complete",
+                user=user,
+                base_id=base_id,
+                mode=mode,
+                lang=lang,
+                request_id=request_id,
+                attempt_id=attempt_id,
+                result=result,
+                outcome=outcome,
+                error_class=error_class,
+                ts=now_ms(),
+            )
 
 
 # --------------------------------------------------------------------------- #

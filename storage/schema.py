@@ -243,6 +243,7 @@ CREATE TABLE llm_attempts (
         indexes_sql=(
             "CREATE INDEX idx_llm_attempts_unconsumed ON llm_attempts(consumed_at, outcome, batch_id)",
             "CREATE INDEX idx_llm_attempts_job ON llm_attempts(job_id, lease_token, worker_id)",
+            "CREATE INDEX idx_llm_attempts_batch ON llm_attempts(batch_id)",
         ),
     ),
     TableSpec(

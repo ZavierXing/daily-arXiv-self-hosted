@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
@@ -26,7 +27,9 @@ from storage.config import (
     capture_profile_snapshot,
     get_store_dir,
 )
+from storage.db import apply_busy_timeout, write_tx
 from storage.locks import (
+    LockAcquisitionError,
     file_lock,
     resolve_confined_store_subpath,
     write_confined_file,
@@ -85,8 +88,10 @@ _POST_SEND_STREAM_RE = re.compile(
 
 _stats_lock = threading.Lock()
 _stats: dict[str, int] = {"calls": 0}
-_launched_attempts_lock = threading.Lock()
-_launched_attempt_keys: set[tuple[str, int, str, int]] = set()
+
+
+class PreSpawnRuntimeDeadlineError(RuntimeError):
+    """Raised when the configured runtime budget expires right before process spawn."""
 
 
 class CodexConfigError(ConfigError):
@@ -825,6 +830,7 @@ def run_codex_exec(
     cwd: str | os.PathLike[str] | None = None,
     heartbeat: LeaseHeartbeat | None = None,
     item_count: int = 1,
+    runtime_deadline_exceeded_fn: Callable[[], bool] | None = None,
 ) -> str:
     """Invoke pinned Codex CLI exactly once in its own session with zero internal retries."""
     cfg = config if config is not None else load_codex_config()
@@ -889,6 +895,10 @@ def run_codex_exec(
                 error_class="heartbeat_lost",
                 account_level=False,
                 pre_send=True,
+            )
+        if runtime_deadline_exceeded_fn is not None and runtime_deadline_exceeded_fn():
+            raise PreSpawnRuntimeDeadlineError(
+                "Runtime budget exceeded at Codex spawn boundary"
             )
         try:
             proc, pgid = spawn_session_process(
@@ -1060,6 +1070,7 @@ class CodexAccountSession:
         store_dir: str | os.PathLike[str] | None = None,
         lock_timeout: float | None = 5.0,
         busy_timeout_ms: int | None = None,
+        deadline_mono: float | None = None,
         now_ms_fn: Callable[[], int] = _default_session_now_ms,
         pending_jobs: Sequence[Any] = (),
         recover_fn: Callable[[sqlite3.Connection, int], int] | None = None,
@@ -1068,10 +1079,12 @@ class CodexAccountSession:
         self._store_dir = get_store_dir(store_dir)
         self._lock_timeout = lock_timeout
         self._busy_timeout_ms = busy_timeout_ms
+        self._deadline_mono = deadline_mono
         self._now_ms_fn = now_ms_fn
         self._pending_jobs = tuple(pending_jobs)
         self._recover_fn = recover_fn
         self._lock_cm: Any = None
+        self.session_token: str = uuid.uuid4().hex
         self.is_active = False
         self._has_run = False
         self.last_response_path: str | None = None
@@ -1083,27 +1096,47 @@ class CodexAccountSession:
 
     def __enter__(self) -> CodexAccountSession:
         from consumer.queue import (
+            bind_account_session_in_tx,
             recover_pending_account_outcomes,
             release_unstarted_sibling_jobs,
         )
 
-        cm = file_lock("codex-account", store_dir=self._store_dir, timeout=self._lock_timeout)
+        eff_lock_timeout = self._lock_timeout
+        if self._deadline_mono is not None:
+            rem_lock = self._deadline_mono - time.monotonic()
+            if rem_lock <= 0:
+                raise LockAcquisitionError("Codex account-lock stage budget exhausted before lock wait")
+            eff_lock_timeout = (
+                rem_lock if eff_lock_timeout is None else min(float(eff_lock_timeout), rem_lock)
+            )
+
+        cm = file_lock("codex-account", store_dir=self._store_dir, timeout=eff_lock_timeout)
         cm.__enter__()
         self._lock_cm = cm
         self._has_run = False
+        self.session_token = uuid.uuid4().hex
         prev_busy: int | None = None
         try:
-            if self._busy_timeout_ms is not None:
-                prev_busy = int(self._conn.execute("PRAGMA busy_timeout").fetchone()[0])
-                self._conn.execute(f"PRAGMA busy_timeout={int(self._busy_timeout_ms)}")
+            if self._deadline_mono is not None and (self._deadline_mono - time.monotonic()) <= 0:
+                raise LockAcquisitionError("Codex account-lock stage budget exhausted after lock acquire")
+            prev_busy = int(self._conn.execute("PRAGMA busy_timeout").fetchone()[0])
+            eff_busy_cap = self._busy_timeout_ms if self._busy_timeout_ms is not None else prev_busy
+            apply_busy_timeout(self._conn, self._deadline_mono, cap_ms=eff_busy_cap)
             now_ms = int(self._now_ms_fn())
             if self._recover_fn is not None:
                 self.recovered_outcomes = int(self._recover_fn(self._conn, now_ms) or 0)
             else:
                 self.recovered_outcomes = int(
-                    recover_pending_account_outcomes(self._conn, now_ms=now_ms, expired_only=False)
+                    recover_pending_account_outcomes(
+                        self._conn,
+                        now_ms=now_ms,
+                        expired_only=False,
+                        deadline_mono=self._deadline_mono,
+                        busy_cap_ms=eff_busy_cap,
+                    )
                     or 0
                 )
+            apply_busy_timeout(self._conn, self._deadline_mono, cap_ms=eff_busy_cap)
             state = self._conn.execute(
                 "SELECT quota_resume_at, rate_limit_until FROM consumer_state WHERE id = 1"
             ).fetchone()
@@ -1130,6 +1163,12 @@ class CodexAccountSession:
                             retry_at=int(r_lim),
                         )
                     raise RateLimitedError(int(r_lim))
+            with write_tx(
+                self._conn,
+                deadline_mono=self._deadline_mono,
+                busy_cap_ms=eff_busy_cap,
+            ):
+                bind_account_session_in_tx(self._conn, session_token=self.session_token)
             self.is_active = True
             return self
         except BaseException:
@@ -1159,8 +1198,16 @@ class CodexAccountSession:
         expected_source: str | None = None,
         expected_jobs: Sequence[Any] | None = None,
         expected_request_id: str | None = None,
+        pre_spawn_deadline_mono: float | None = None,
+        post_call_deadline_fn: Callable[[], float] | None = None,
+        runtime_deadline_exceeded_fn: Callable[[], bool] | None = None,
     ) -> str:
         """Execute at most one journaled Codex CLI call inside this active codex-account.lock session."""
+        from consumer.queue import (
+            attach_attempt_response_path,
+            mark_session_batch_launched_in_tx,
+        )
+
         if not self.is_active:
             raise RuntimeError("CodexAccountSession.run() called outside an active codex_session()")
         if self._has_run:
@@ -1171,6 +1218,17 @@ class CodexAccountSession:
             raise RuntimeError(
                 "CodexAccountSession.run() cannot launch while caller SQLite transaction is uncommitted"
             )
+        if expected_source not in ("consumer", "api_review"):
+            raise ValueError(
+                f"CodexAccountSession.run() requires explicit expected_source ('consumer'|'api_review'), got {expected_source!r}"
+            )
+        if expected_source == "consumer" and expected_jobs is None:
+            raise ValueError("CodexAccountSession.run() requires expected_jobs for consumer calls")
+        if expected_source == "api_review" and not (
+            expected_request_id is not None and str(expected_request_id).strip()
+        ):
+            raise ValueError("CodexAccountSession.run() requires non-empty expected_request_id for api_review calls")
+
         att_list = [int(a) for a in attempt_ids]
         if not att_list:
             raise ValueError("CodexAccountSession.run() requires non-empty committed attempt_ids")
@@ -1178,7 +1236,7 @@ class CodexAccountSession:
             raise ValueError("CodexAccountSession.run() received duplicate attempt_ids")
 
         ph = ",".join("?" for _ in att_list)
-        query_sql = f"""SELECT attempt_id, batch_id, source, job_id, worker_id, lease_token, run_id,
+        query_sql = f"""SELECT attempt_id, batch_id, source, job_id, arxiv_id, worker_id, lease_token, run_id,
                                started_at, outcome, consumed_at, response_path
                         FROM llm_attempts
                         WHERE attempt_id IN ({ph})"""
@@ -1192,38 +1250,72 @@ class CodexAccountSession:
                 db_file = str(fpath)
                 break
 
+        check_now_ms = int(self._now_ms_fn())
+        binding_row: sqlite3.Row | None = None
+        job_rows_by_id: dict[int, sqlite3.Row | None] = {}
+        inflight_row: sqlite3.Row | None = None
+
+        def _read_validation_state(qconn: sqlite3.Connection) -> tuple[list[sqlite3.Row], int, sqlite3.Row | None]:
+            q_rows = qconn.execute(query_sql, tuple(att_list)).fetchall()
+            q_batches = {str(r["batch_id"] or "").strip() for r in q_rows}
+            q_total = (
+                int(
+                    qconn.execute(
+                        "SELECT COUNT(*) FROM llm_attempts WHERE batch_id = ?",
+                        (next(iter(q_batches)),),
+                    ).fetchone()[0]
+                )
+                if len(q_batches) == 1 and next(iter(q_batches))
+                else -1
+            )
+            q_bind = qconn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'codex_account_session_binding'"
+            ).fetchone()
+            return q_rows, q_total, q_bind
+
         if db_file:
-            ro_uri = f"file:{Path(db_file).resolve().as_posix()}?mode=ro"
-            ro_conn = sqlite3.connect(ro_uri, uri=True, timeout=1.0)
+            ro_uri = f"{Path(db_file).resolve().as_uri()}?mode=ro"
+            ro_timeout = 1.0
+            if pre_spawn_deadline_mono is not None:
+                rem_ro = pre_spawn_deadline_mono - time.monotonic()
+                if rem_ro <= 0:
+                    raise LockAcquisitionError("Pre-spawn stage budget exhausted before committed validation")
+                ro_timeout = min(1.0, max(0.01, rem_ro))
+            ro_conn = sqlite3.connect(ro_uri, uri=True, timeout=ro_timeout)
             ro_conn.row_factory = sqlite3.Row
             try:
-                rows = ro_conn.execute(query_sql, tuple(att_list)).fetchall()
-                single_batches = {str(r["batch_id"] or "").strip() for r in rows}
-                batch_total = (
-                    int(
-                        ro_conn.execute(
-                            "SELECT COUNT(*) FROM llm_attempts WHERE batch_id = ?",
-                            (next(iter(single_batches)),),
-                        ).fetchone()[0]
-                    )
-                    if len(single_batches) == 1 and next(iter(single_batches))
-                    else -1
-                )
+                ro_conn.execute(f"PRAGMA busy_timeout={max(1, int(ro_timeout * 1000))}")
+                rows, batch_total, binding_row = _read_validation_state(ro_conn)
+                if expected_source == "consumer":
+                    for r in rows:
+                        if r["job_id"] is not None:
+                            jid = int(r["job_id"])
+                            job_rows_by_id[jid] = ro_conn.execute(
+                                "SELECT status, worker_id, lease_token, lease_until, run_id FROM analysis_jobs WHERE job_id = ?",
+                                (jid,),
+                            ).fetchone()
+                else:
+                    inflight_row = ro_conn.execute(
+                        "SELECT request_id, arxiv_id, expires_at FROM review_inflight WHERE request_id = ?",
+                        (str(expected_request_id),),
+                    ).fetchone()
             finally:
                 ro_conn.close()
         else:
-            rows = self._conn.execute(query_sql, tuple(att_list)).fetchall()
-            single_batches = {str(r["batch_id"] or "").strip() for r in rows}
-            batch_total = (
-                int(
-                    self._conn.execute(
-                        "SELECT COUNT(*) FROM llm_attempts WHERE batch_id = ?",
-                        (next(iter(single_batches)),),
-                    ).fetchone()[0]
-                )
-                if len(single_batches) == 1 and next(iter(single_batches))
-                else -1
-            )
+            rows, batch_total, binding_row = _read_validation_state(self._conn)
+            if expected_source == "consumer":
+                for r in rows:
+                    if r["job_id"] is not None:
+                        jid = int(r["job_id"])
+                        job_rows_by_id[jid] = self._conn.execute(
+                            "SELECT status, worker_id, lease_token, lease_until, run_id FROM analysis_jobs WHERE job_id = ?",
+                            (jid,),
+                        ).fetchone()
+            else:
+                inflight_row = self._conn.execute(
+                    "SELECT request_id, arxiv_id, expires_at FROM review_inflight WHERE request_id = ?",
+                    (str(expected_request_id),),
+                ).fetchone()
 
         if len(rows) != len(att_list):
             raise RuntimeError(
@@ -1262,14 +1354,31 @@ class CodexAccountSession:
                 f"CodexAccountSession.run() requires single valid source ('consumer'|'api_review'), got {sorted(sources)!r}"
             )
         source = next(iter(sources))
-        if expected_source is not None and source != expected_source:
+        if source != expected_source:
             raise RuntimeError(
                 f"CodexAccountSession.run() source mismatch: expected {expected_source!r}, got {source!r}"
             )
 
-        if expected_jobs is not None:
-            if source != "consumer":
-                raise RuntimeError("CodexAccountSession.run() expected_jobs requires source='consumer'")
+        binding_data: dict[str, Any] | None = None
+        if binding_row is not None:
+            try:
+                parsed_b = json.loads(str(binding_row["value"]))
+                if isinstance(parsed_b, dict):
+                    binding_data = parsed_b
+            except Exception:
+                binding_data = None
+        if (
+            not binding_data
+            or str(binding_data.get("session_token") or "") != self.session_token
+            or str(binding_data.get("bound_batch_id") or "") != batch_id
+            or bool(binding_data.get("launched", False))
+        ):
+            raise RuntimeError(
+                f"CodexAccountSession.run() refuses batch {batch_id!r} not freshly bound to the active lock acquisition"
+            )
+
+        if source == "consumer":
+            assert expected_jobs is not None
             exp_tuples = {
                 (int(j.job_id), str(j.worker_id), int(j.lease_token), str(j.run_id))
                 for j in expected_jobs
@@ -1287,46 +1396,54 @@ class CodexAccountSession:
                 raise RuntimeError(
                     "CodexAccountSession.run() consumer attempt ownership mismatch against expected_jobs"
                 )
-        if source == "consumer":
             for r in rows:
                 if r["job_id"] is None:
                     raise RuntimeError("Consumer attempt missing job_id")
-                j_row = self._conn.execute(
-                    "SELECT status, worker_id, lease_token, run_id FROM analysis_jobs WHERE job_id = ?",
-                    (int(r["job_id"]),),
-                ).fetchone()
+                j_row = job_rows_by_id.get(int(r["job_id"]))
                 if (
                     j_row is None
                     or j_row["status"] != "PROCESSING"
                     or j_row["worker_id"] != r["worker_id"]
                     or j_row["lease_token"] != r["lease_token"]
                     or j_row["run_id"] != r["run_id"]
+                    or j_row["lease_until"] is None
+                    or int(j_row["lease_until"]) < check_now_ms
                 ):
                     raise RuntimeError(
-                        f"CodexAccountSession.run() consumer job {r['job_id']} ownership/PROCESSING fence failed"
+                        f"CodexAccountSession.run() consumer job {r['job_id']} live lease/ownership fence failed"
                     )
-
-        if expected_request_id is not None:
-            if source != "api_review":
-                raise RuntimeError("CodexAccountSession.run() expected_request_id requires source='api_review'")
+        else:
+            exp_req = str(expected_request_id)
             for r in rows:
-                if r["run_id"] != expected_request_id or r["worker_id"] != expected_request_id:
+                if r["run_id"] != exp_req or r["worker_id"] != exp_req:
                     raise RuntimeError(
-                        f"CodexAccountSession.run() Review request_id mismatch: expected {expected_request_id!r}, got {(r['run_id'], r['worker_id'])!r}"
+                        f"CodexAccountSession.run() Review request_id mismatch: expected {exp_req!r}, got {(r['run_id'], r['worker_id'])!r}"
+                    )
+                if (
+                    inflight_row is None
+                    or inflight_row["request_id"] != exp_req
+                    or inflight_row["arxiv_id"] != r["arxiv_id"]
+                    or int(inflight_row["expires_at"]) < check_now_ms
+                ):
+                    raise RuntimeError(
+                        f"CodexAccountSession.run() Review reservation expired or does not match request_id {exp_req!r}"
                     )
 
-        db_key = db_file or ":memory:"
-        attempt_keys = [
-            (db_key, int(r["attempt_id"]), batch_id, int(r["started_at"]))
-            for r in rows
-        ]
-        with _launched_attempts_lock:
-            for ak in attempt_keys:
-                if ak in _launched_attempt_keys:
-                    raise RuntimeError(
-                        f"CodexAccountSession.run() refuses reuse of previously launched attempt {ak[1]}"
-                    )
-            _launched_attempt_keys.update(attempt_keys)
+        if pre_spawn_deadline_mono is not None and (pre_spawn_deadline_mono - time.monotonic()) <= 0:
+            raise LockAcquisitionError("Review pre-spawn stage budget exhausted before Codex launch")
+        if runtime_deadline_exceeded_fn is not None and runtime_deadline_exceeded_fn():
+            raise PreSpawnRuntimeDeadlineError("Runtime budget exceeded before Codex launch")
+
+        with write_tx(
+            self._conn,
+            deadline_mono=pre_spawn_deadline_mono,
+            busy_cap_ms=self._busy_timeout_ms,
+        ):
+            mark_session_batch_launched_in_tx(
+                self._conn,
+                session_token=self.session_token,
+                batch_id=batch_id,
+            )
 
         self._has_run = True
         raw_text = run_codex_exec(
@@ -1336,17 +1453,25 @@ class CodexAccountSession:
             cwd=cwd,
             heartbeat=heartbeat,
             item_count=item_count,
+            runtime_deadline_exceeded_fn=runtime_deadline_exceeded_fn,
         )
+        post_deadline = post_call_deadline_fn() if post_call_deadline_fn is not None else None
         try:
-            from consumer.queue import attach_attempt_response_path
-
+            if post_deadline is not None and (post_deadline - time.monotonic()) <= 0:
+                raise TimeoutError("Post-call completion budget exhausted before raw response archival")
             rel_path = persist_raw_llm_response(
                 self._store_dir,
                 key_prefix=(save_response_prefix or f"att-{att_list[0]}"),
                 raw_text=raw_text,
             )
             self.last_response_path = rel_path
-            attach_attempt_response_path(self._conn, att_list, response_path=rel_path)
+            attach_attempt_response_path(
+                self._conn,
+                att_list,
+                response_path=rel_path,
+                deadline_mono=post_deadline,
+                busy_cap_ms=self._busy_timeout_ms,
+            )
         except Exception as exc:
             self.last_response_path = None
             logger.warning(
@@ -1357,8 +1482,16 @@ class CodexAccountSession:
         return raw_text
 
     def __exit__(self, exc_type, exc, tb) -> bool:
+        from consumer.queue import clear_account_session_binding
+
+        was_active = self.is_active
         self.is_active = False
         self._has_run = False
+        try:
+            if was_active and not self._conn.in_transaction:
+                clear_account_session_binding(self._conn, session_token=self.session_token)
+        except Exception:
+            pass
         cm = self._lock_cm
         self._lock_cm = None
         if cm is not None:
@@ -1372,6 +1505,7 @@ def codex_session(
     store_dir: str | os.PathLike[str] | None = None,
     lock_timeout: float | None = 5.0,
     busy_timeout_ms: int | None = None,
+    deadline_mono: float | None = None,
     now_ms_fn: Callable[[], int] = _default_session_now_ms,
     pending_jobs: Sequence[Any] = (),
     recover_fn: Callable[[sqlite3.Connection, int], int] | None = None,
@@ -1382,6 +1516,7 @@ def codex_session(
         store_dir=store_dir,
         lock_timeout=lock_timeout,
         busy_timeout_ms=busy_timeout_ms,
+        deadline_mono=deadline_mono,
         now_ms_fn=now_ms_fn,
         pending_jobs=pending_jobs,
         recover_fn=recover_fn,
