@@ -2634,6 +2634,62 @@ with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
         code, res = _http_req(port, "POST", "/api/review", {"id": "2612.85001", "mode": "quick", "lang": "en"})
         assert code == 409 and res["error"] == "codex_busy"
         assert not spawn_log.exists()
+
+        # Also exercise Review reservation expiry DURING marker wait and wall-clock advance DURING marker COMMIT!
+        _seed_sqlite_paper_versions("2612.85002", versions=[(1, "P85_2", "Abstract 2")])
+        _seed_sqlite_paper_versions("2612.85003", versions=[(1, "P85_3", "Abstract 3")])
+
+        orig_run_exec = lmod.run_codex_exec
+        in_marker = {"active": False}
+
+        def _track_run_exec(*a, **kw):
+            in_marker["active"] = True
+            try:
+                return orig_run_exec(*a, **kw)
+            finally:
+                in_marker["active"] = False
+
+        def _wtx_expire_before_acquire(c_arg, **kw):
+            @contextmanager
+            def _cm():
+                if in_marker["active"]:
+                    wc = sqlite3.connect(str(isolated_env["db_path"]), timeout=5.0, isolation_level=None)
+                    try:
+                        wc.execute("BEGIN IMMEDIATE")
+                        wc.execute("UPDATE review_inflight SET expires_at = 1 WHERE arxiv_id = '2612.85002'")
+                        wc.execute("COMMIT")
+                    finally:
+                        wc.close()
+                with orig_wtx(c_arg, **kw) as inner:
+                    yield inner
+
+            return _cm()
+
+        monkeypatch.setattr(lmod, "run_codex_exec", _track_run_exec)
+        monkeypatch.setattr(qmod, "mark_session_batch_launched_in_tx", orig_mark)
+        monkeypatch.setattr(lmod, "write_tx", _wtx_expire_before_acquire)
+        code2, res2 = _http_req(port, "POST", "/api/review", {"id": "2612.85002", "mode": "quick", "lang": "en"})
+        assert code2 == 409 and res2["error"] == "codex_busy"
+        assert not spawn_log.exists()
+
+        # Wall clock advances past committed owner_deadline_ms between marker COMMIT and post-COMMIT verify
+        orig_now_ms = api_server._now_ms
+        clock_state = {"extra": 0}
+
+        def _mark_and_advance_wall(c_arg, *a, **kw):
+            res = orig_mark(c_arg, *a, **kw)
+            clock_state["extra"] = 10_000_000
+            return res
+
+        monkeypatch.setattr(lmod, "run_codex_exec", orig_run_exec)
+        monkeypatch.setattr(lmod, "write_tx", orig_wtx)
+        monkeypatch.setattr(qmod, "mark_session_batch_launched_in_tx", _mark_and_advance_wall)
+        monkeypatch.setattr(api_server, "_now_ms", lambda: orig_now_ms() + clock_state["extra"])
+        code3, res3 = _http_req(port, "POST", "/api/review", {"id": "2612.85003", "mode": "quick", "lang": "en"})
+        monkeypatch.setattr(api_server, "_now_ms", orig_now_ms)
+        monkeypatch.setattr(qmod, "mark_session_batch_launched_in_tx", orig_mark)
+        assert code3 == 409 and res3["error"] == "codex_busy"
+        assert not spawn_log.exists()
     finally:
         srv.shutdown()
         srv.server_close()

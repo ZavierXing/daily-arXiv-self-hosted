@@ -1713,6 +1713,11 @@ class CodexAccountSession:
                     )
                 if source == "consumer":
                     for r in post_rows:
+                        if r["job_id"] is None:
+                            raise PreSpawnAbortError(
+                                "Consumer attempt missing job_id after launch-marker commit",
+                                error_class="pre_launch_fence",
+                            )
                         _clamp_conn(qconn, cap_ms)
                         j_row = qconn.execute(
                             "SELECT status, worker_id, lease_token, lease_until, run_id FROM analysis_jobs WHERE job_id = ?",
