@@ -41,7 +41,10 @@ if REPO not in sys.path:
 from consumer.queue import ACCOUNT_RECOVERY_OUTCOMES  # noqa: E402
 from storage.db import conn as db_conn, write_tx  # noqa: E402
 from storage.locks import (  # noqa: E402
+    BoundedIOHandle,
+    BoundedIOTimeoutError,
     LockAcquisitionError,
+    dispatch_confined_unlink_async,
     file_lock,
     list_confined_files,
     read_confined_file_bytes,
@@ -356,6 +359,8 @@ def _upsert_review_in_tx(
 ) -> None:
     sec, norm_rec = _normalize_sections_and_recommend(result)
     ts = int(result.get("created_at") or now_ms())
+    raw_elapsed = result.get("elapsed")
+    elapsed_val = float(raw_elapsed) if raw_elapsed is not None else None
     c.execute(
         """INSERT INTO reviews (user, id, mode, lang, venue, model, title, sections,
                                 rating, recommend, confidence, elapsed, created_at)
@@ -373,11 +378,11 @@ def _upsert_review_in_tx(
             result.get("venue"),
             result.get("model"),
             result.get("title"),
-            json.dumps(sec, ensure_ascii=False),
+            json.dumps(sec, ensure_ascii=False, allow_nan=False),
             sec.get("rating"),
             norm_rec,
             sec.get("confidence"),
-            result.get("elapsed"),
+            elapsed_val,
             ts,
         ),
     )
@@ -405,6 +410,9 @@ def persist_pending_review_cleanup(
     outcome: str = "review_failed",
     error_class: str | None = None,
     store_dir: str | None = None,
+    deadline_mono: float | None = None,
+    mono_fn: Any = time.monotonic,
+    on_timeout: Any = None,
 ) -> str:
     """Persist a confined post-call Review cleanup/completion record when SQLite/publish.lock fails."""
     if kind not in ("release", "complete"):
@@ -413,6 +421,7 @@ def persist_pending_review_cleanup(
     ts = now_ms()
     norm_pid = normalize_arxiv_id(pid) if pid else None
     safe_req = _SAFE_CLEANUP_SEG_RE.sub("_", str(request_id or "req"))[:32] or "req"
+    subdir_rel: str | None = None
     if (
         isinstance(user, str)
         and user.strip()
@@ -423,9 +432,12 @@ def persist_pending_review_cleanup(
         and lang.strip()
     ):
         tag = _cleanup_key_tag(user.strip(), norm_pid, mode.strip(), lang.strip())
-        rel_name = f"rk-{tag}-{ts:016d}-{uuid.uuid4().hex[:8]}-{safe_req}.json"
+        file_name = f"rk-{tag}-{ts:016d}-{uuid.uuid4().hex[:8]}-{safe_req}.json"
+        subdir_rel = tag
+        rel_path = f"{tag}/{file_name}"
     else:
-        rel_name = f"{ts:016d}-{uuid.uuid4().hex[:8]}-{safe_req}.json"
+        file_name = f"{ts:016d}-{uuid.uuid4().hex[:8]}-{safe_req}.json"
+        rel_path = file_name
     payload = {
         "kind": kind,
         "request_id": str(request_id),
@@ -443,12 +455,16 @@ def persist_pending_review_cleanup(
     write_confined_file(
         sdir,
         REVIEW_CLEANUP_SUBDIR,
-        rel_name,
+        file_name,
         raw_bytes,
+        subdir_rel=subdir_rel,
         dir_mode=0o700,
         file_mode=0o600,
+        deadline_mono=deadline_mono,
+        mono_fn=mono_fn,
+        on_timeout=on_timeout,
     )
-    return rel_name
+    return rel_path
 
 
 def _complete_review_attempt_in_tx(
@@ -466,20 +482,27 @@ def _complete_review_attempt_in_tx(
     error_class: str | None = None,
     ts: int | None = None,
 ) -> str:
-    """Apply fenced Review completion or request_id-only release inside an open publish.lock write tx."""
+    """Apply fenced Review completion or key/request-fenced release inside an open publish.lock write tx."""
     if not request_id:
         return "missing_request_id"
     if kind == "release":
-        c.execute("DELETE FROM review_inflight WHERE request_id = ?", (request_id,))
+        if user is not None and base_id is not None and mode is not None and lang is not None:
+            c.execute(
+                """DELETE FROM review_inflight
+                   WHERE request_id = ? AND user = ? AND arxiv_id = ? AND mode = ? AND lang = ?""",
+                (request_id, user, base_id, mode, lang),
+            )
+        else:
+            c.execute("DELETE FROM review_inflight WHERE request_id = ?", (request_id,))
         return "released"
 
     assert user is not None and base_id is not None and mode is not None and lang is not None
     eff_ts = int(ts if ts is not None else now_ms())
     att_row = (
         c.execute(
-            """SELECT attempt_id, arxiv_id, run_id, worker_id, consumed_at, outcome
+            """SELECT attempt_id, source, arxiv_id, run_id, worker_id, consumed_at, outcome
                FROM llm_attempts
-               WHERE attempt_id = ? AND source = 'api_review'""",
+               WHERE attempt_id = ?""",
             (int(attempt_id),),
         ).fetchone()
         if attempt_id is not None
@@ -507,13 +530,15 @@ def _complete_review_attempt_in_tx(
                 c.execute("DELETE FROM review_inflight WHERE request_id = ?", (request_id,))
             return "attempt_deleted"
         if (
-            str(att_row["arxiv_id"] or "") != base_id
+            str(att_row["source"] or "") != "api_review"
+            or str(att_row["arxiv_id"] or "") != base_id
             or str(att_row["run_id"] or "") != request_id
             or str(att_row["worker_id"] or "") != request_id
         ):
             logger.warning(
-                "Refusing mismatched review attempt cleanup (attempt_id=%s belongs to paper=%s req=%s, cleanup had paper=%s req=%s)",
+                "Refusing mismatched review attempt cleanup (attempt_id=%s source=%s paper=%s req=%s, cleanup had paper=%s req=%s)",
                 attempt_id,
+                att_row["source"],
                 att_row["arxiv_id"],
                 att_row["run_id"],
                 base_id,
@@ -633,6 +658,34 @@ def _is_valid_sqlite_int(val: Any, *, min_val: int = _SQLITE_INT64_MIN, max_val:
     return isinstance(val, int) and not isinstance(val, bool) and min_val <= val <= max_val
 
 
+def _validate_json_value_for_sqlite(val: Any, *, depth: int = 0) -> bool:
+    """Recursively ensure val can be JSON-serialized and UTF-8 encoded without SQLite binding errors."""
+    if depth > 64:
+        return False
+    if val is None or isinstance(val, bool):
+        return True
+    if isinstance(val, int):
+        try:
+            json.dumps(val, allow_nan=False)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    if isinstance(val, str):
+        return _is_valid_utf8_text(val)
+    if isinstance(val, list):
+        return all(_validate_json_value_for_sqlite(item, depth=depth + 1) for item in val)
+    if isinstance(val, dict):
+        for k, v in val.items():
+            if not _is_valid_utf8_text(k):
+                return False
+            if not _validate_json_value_for_sqlite(v, depth=depth + 1):
+                return False
+        return True
+    return False
+
+
 def _validate_review_result_dict(result: Any) -> bool:
     if not isinstance(result, dict):
         return False
@@ -647,7 +700,11 @@ def _validate_review_result_dict(result: Any) -> bool:
     if elapsed is not None:
         if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)):
             return False
-        if not math.isfinite(float(elapsed)) or float(elapsed) < 0.0:
+        try:
+            elapsed_f = float(elapsed)
+        except (OverflowError, ValueError):
+            return False
+        if not math.isfinite(elapsed_f) or elapsed_f < 0.0:
             return False
     raw_sec = result.get("sections")
     if raw_sec is not None:
@@ -660,10 +717,18 @@ def _validate_review_result_dict(result: Any) -> bool:
             iv = raw_sec.get(int_key)
             if iv is not None and not _is_valid_sqlite_int(iv):
                 return False
-        try:
-            json.dumps(raw_sec, ensure_ascii=False, allow_nan=False)
-        except (TypeError, ValueError):
+        if not _validate_json_value_for_sqlite(raw_sec):
             return False
+    try:
+        sec, norm_rec = _normalize_sections_and_recommend(result)
+        sec_json = json.dumps(sec, ensure_ascii=False, allow_nan=False)
+        sec_json.encode("utf-8", errors="strict")
+        if "\x00" in sec_json:
+            return False
+        if norm_rec is not None and not _is_valid_utf8_text(norm_rec):
+            return False
+    except (TypeError, ValueError, UnicodeEncodeError, OverflowError):
+        return False
     return True
 
 
@@ -712,7 +777,7 @@ def _validate_cleanup_record(rec: Any) -> dict[str, Any] | None:
             return None
         if not isinstance(outcome, str) or outcome not in _VALID_CLEANUP_OUTCOMES:
             return None
-        if outcome == "success" and not _validate_review_result_dict(result):
+        if outcome == "success" and (att_id is None or not _validate_review_result_dict(result)):
             return None
 
     return {
@@ -732,22 +797,52 @@ def replay_pending_review_cleanups_in_tx(
     store_dir: str | None = None,
     reservation_key: tuple[str, str, str, str] | None = None,
     deadline_mono: float | None = None,
+    max_files: int | None = 32,
 ) -> list[str]:
-    """Replay validated Review cleanup records inside a publish.lock write tx (key-indexed on hot path)."""
+    """Replay validated Review cleanup records inside a publish.lock write tx (per-key subdir on hot path)."""
     if deadline_mono is not None and (deadline_mono - time.monotonic()) <= 0:
         raise LockAcquisitionError("Stage budget exhausted before pending Review cleanup replay")
     sdir = store_dir or _resolve_store_dir()
-    files = list_confined_files(sdir, REVIEW_CLEANUP_SUBDIR, suffix=".json")
     if reservation_key is not None:
-        key_prefix = f"rk-{_cleanup_key_tag(*reservation_key)}-"
-        files = [f for f in files if f.startswith(key_prefix)]
+        tag = _cleanup_key_tag(*reservation_key)
+        files = list_confined_files(
+            sdir,
+            REVIEW_CLEANUP_SUBDIR,
+            suffix=".json",
+            subdir_rel=tag,
+            recursive=False,
+            deadline_mono=deadline_mono,
+        )
+    else:
+        files = list_confined_files(
+            sdir,
+            REVIEW_CLEANUP_SUBDIR,
+            suffix=".json",
+            recursive=True,
+            deadline_mono=deadline_mono,
+        )
+    if max_files is not None and max_files > 0:
+        files = files[:max_files]
 
     validated_records: list[tuple[str, dict[str, Any]]] = []
     for fname in files:
         if deadline_mono is not None and (deadline_mono - time.monotonic()) <= 0:
             raise LockAcquisitionError("Stage budget exhausted while reading pending Review cleanup records")
         try:
-            raw = read_confined_file_bytes(sdir, REVIEW_CLEANUP_SUBDIR, fname)
+            raw = read_confined_file_bytes(
+                sdir,
+                REVIEW_CLEANUP_SUBDIR,
+                fname,
+                deadline_mono=deadline_mono,
+            )
+        except BoundedIOTimeoutError:
+            raise
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            logger.warning("Skipping corrupt Review cleanup record %r: %s", fname, exc)
+            continue
+        try:
             raw_obj = json.loads(raw.decode("utf-8"))
         except Exception as exc:
             logger.warning("Skipping corrupt Review cleanup record %r: %s", fname, exc)
@@ -789,14 +884,26 @@ def unlink_replayed_review_cleanups(
     filenames: list[str],
     *,
     store_dir: str | None = None,
+    deadline_mono: float | None = None,
+    async_unlink: bool = False,
 ) -> int:
-    """Best-effort removal of replayed Review cleanup files after COMMIT without failing caller reservations."""
+    """Remove replayed Review cleanup files after COMMIT, offloaded when async_unlink=True."""
     sdir = store_dir or _resolve_store_dir()
+    if async_unlink:
+        dispatch_confined_unlink_async(sdir, REVIEW_CLEANUP_SUBDIR, filenames)
+        return 0
     removed = 0
     for fname in filenames:
         try:
-            if unlink_confined_file(sdir, REVIEW_CLEANUP_SUBDIR, fname):
+            if unlink_confined_file(
+                sdir,
+                REVIEW_CLEANUP_SUBDIR,
+                fname,
+                deadline_mono=deadline_mono,
+            ):
                 removed += 1
+        except BoundedIOTimeoutError:
+            raise
         except Exception as exc:
             logger.warning(
                 "Post-COMMIT cleanup unlink failed for %r (%s); retaining for idempotent retry",
@@ -817,11 +924,14 @@ def drain_pending_review_cleanups_locked(
     sdir = store_dir or _resolve_store_dir()
     with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_timeout_ms):
         applied = replay_pending_review_cleanups_in_tx(
-            c, store_dir=sdir, deadline_mono=deadline_mono
+            c,
+            store_dir=sdir,
+            deadline_mono=deadline_mono,
+            max_files=None,
         )
     if not applied:
         return 0
-    unlink_replayed_review_cleanups(applied, store_dir=sdir)
+    unlink_replayed_review_cleanups(applied, store_dir=sdir, deadline_mono=deadline_mono, async_unlink=False)
     return len(applied)
 
 
@@ -835,6 +945,7 @@ def reserve_review_inflight(
     lock_timeout: float = 2.0,
     busy_timeout_ms: int = 3000,
     deadline_mono: float | None = None,
+    async_unlink: bool = True,
 ) -> tuple[str, dict | None, str | None]:
     """Replay deferred cleanups, check latest SQLite paper, cache, and inflight reservation under publish.lock."""
     base_id = normalize_arxiv_id(pid)
@@ -933,7 +1044,7 @@ def reserve_review_inflight(
                         }
                         outcome_tuple = ("reserved", paper_info, request_id)
         if replayed:
-            unlink_replayed_review_cleanups(replayed, store_dir=sdir)
+            unlink_replayed_review_cleanups(replayed, store_dir=sdir, async_unlink=async_unlink)
         assert outcome_tuple is not None
         return outcome_tuple
 

@@ -10,9 +10,12 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Any, Callable, Iterator, TypeVar
 
 from storage.config import get_lock_path
+
+
+_T = TypeVar("_T")
 
 
 class LockAcquisitionError(RuntimeError):
@@ -21,6 +24,82 @@ class LockAcquisitionError(RuntimeError):
 
 class LockOrderError(RuntimeError):
     """Raised when lock acquisition violates the global lock hierarchy."""
+
+
+class BoundedIOTimeoutError(TimeoutError):
+    """Raised when a bounded confined filesystem I/O operation exceeds its monotonic deadline."""
+
+
+class BoundedIOHandle:
+    """Thread handle tracking an in-flight bounded filesystem operation."""
+
+    def __init__(self) -> None:
+        self._done = threading.Event()
+        self._val: Any = None
+        self._err: BaseException | None = None
+
+    def set_result(self, val: Any) -> None:
+        self._val = val
+        self._done.set()
+
+    def set_exception(self, err: BaseException) -> None:
+        self._err = err
+        self._done.set()
+
+    def done(self) -> bool:
+        return self._done.is_set()
+
+    def wait(
+        self,
+        *,
+        deadline_mono: float | None = None,
+        mono_fn: Callable[[], float] = time.monotonic,
+        op_name: str = "confined_io",
+    ) -> Any:
+        if not self._done.is_set():
+            if deadline_mono is None:
+                self._done.wait()
+            else:
+                while not self._done.is_set():
+                    rem = float(deadline_mono) - float(mono_fn())
+                    if rem <= 0:
+                        raise BoundedIOTimeoutError(f"{op_name} exceeded deadline")
+                    self._done.wait(timeout=min(rem, 0.05))
+        if self._err is not None:
+            raise self._err
+        return self._val
+
+
+def run_io_bounded(
+    fn: Callable[[], _T],
+    *,
+    deadline_mono: float | None,
+    mono_fn: Callable[[], float] = time.monotonic,
+    op_name: str = "confined_io",
+    on_timeout: Callable[[BoundedIOHandle], None] | None = None,
+) -> _T:
+    """Execute fn on a daemon worker under deadline_mono, raising BoundedIOTimeoutError on timeout."""
+    if deadline_mono is None:
+        return fn()
+    rem = float(deadline_mono) - float(mono_fn())
+    if rem <= 0:
+        raise BoundedIOTimeoutError(f"{op_name} deadline already expired")
+    handle = BoundedIOHandle()
+
+    def _worker() -> None:
+        try:
+            handle.set_result(fn())
+        except BaseException as exc:
+            handle.set_exception(exc)
+
+    t = threading.Thread(target=_worker, name=f"bounded-io-{op_name}", daemon=True)
+    t.start()
+    try:
+        return handle.wait(deadline_mono=deadline_mono, mono_fn=mono_fn, op_name=op_name)
+    except BoundedIOTimeoutError:
+        if on_timeout is not None:
+            on_timeout(handle)
+        raise
 
 
 _lock_state = threading.local()
@@ -182,84 +261,196 @@ def resolve_confined_store_subpath(
     return resolved
 
 
+def _open_or_create_confined_subpath_fds(
+    root_fd: int,
+    base_dir: Path,
+    sub_parts: tuple[str, ...],
+    *,
+    dir_mode: int,
+) -> tuple[list[int], Path]:
+    """Open or create relative directory segments strictly inside root_fd without following symlinks."""
+    opened: list[int] = []
+    cur_fd = root_fd
+    cur_path = base_dir
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        for seg in sub_parts:
+            created = False
+            try:
+                st = os.lstat(seg, dir_fd=cur_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(seg, dir_mode, dir_fd=cur_fd)
+                    created = True
+                except FileExistsError:
+                    pass
+                st = os.lstat(seg, dir_fd=cur_fd)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Refusing symlink at confined subdirectory {cur_path / seg}")
+            if not stat.S_ISDIR(st.st_mode):
+                raise NotADirectoryError(f"Expected directory at {cur_path / seg}")
+            nxt_fd = os.open(seg, flags, dir_fd=cur_fd)
+            opened.append(nxt_fd)
+            os.fchmod(nxt_fd, dir_mode)
+            if created:
+                os.fsync(cur_fd)
+            cur_fd = nxt_fd
+            cur_path = cur_path / seg
+        return opened, cur_path
+    except BaseException:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+
+
 def write_confined_file(
     store_dir: str | os.PathLike[str],
     subdir_name: str,
     filename: str,
     data: bytes,
     *,
+    subdir_rel: str | None = None,
     dir_mode: int = 0o700,
     file_mode: int = 0o600,
+    deadline_mono: float | None = None,
+    mono_fn: Callable[[], float] = time.monotonic,
+    on_timeout: Callable[[BoundedIOHandle], None] | None = None,
 ) -> Path:
     """Atomically write filename inside a verified non-symlink store subdirectory using dir_fd."""
     safe_name = _validate_single_segment(filename, label="filename")
-    with open_confined_private_subdir(
-        store_dir, subdir_name, create=True, dir_mode=dir_mode
-    ) as (base_dir, dir_fd):
-        try:
-            st_leaf = os.lstat(safe_name, dir_fd=dir_fd)
-            if stat.S_ISLNK(st_leaf.st_mode):
-                raise ValueError(f"Refusing overwrite of symlink leaf {base_dir / safe_name}")
-        except FileNotFoundError:
-            pass
-        tmp_name = f".{safe_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-        fd = os.open(
-            tmp_name,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-            file_mode,
-            dir_fd=dir_fd,
-        )
-        replaced = False
-        try:
+    sub_parts = _validate_relative_subpath(subdir_rel) if subdir_rel is not None else ()
+
+    def _do_write() -> Path:
+        with open_confined_private_subdir(
+            store_dir, subdir_name, create=True, dir_mode=dir_mode
+        ) as (base_dir, root_fd):
+            sub_fds: list[int] = []
+            target_dir = base_dir
+            dir_fd = root_fd
             try:
-                os.fchmod(fd, file_mode)
-                view = memoryview(data)
-                written = 0
-                while written < len(view):
-                    written += os.write(fd, view[written:])
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(tmp_name, safe_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            replaced = True
-            os.fsync(dir_fd)
-        finally:
-            if not replaced:
+                if sub_parts:
+                    sub_fds, target_dir = _open_or_create_confined_subpath_fds(
+                        root_fd, base_dir, sub_parts, dir_mode=dir_mode
+                    )
+                    dir_fd = sub_fds[-1]
                 try:
-                    os.unlink(tmp_name, dir_fd=dir_fd)
-                except OSError:
+                    st_leaf = os.lstat(safe_name, dir_fd=dir_fd)
+                    if stat.S_ISLNK(st_leaf.st_mode):
+                        raise ValueError(f"Refusing overwrite of symlink leaf {target_dir / safe_name}")
+                except FileNotFoundError:
                     pass
-        return base_dir / safe_name
+                tmp_name = f".{safe_name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+                fd = os.open(
+                    tmp_name,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                    file_mode,
+                    dir_fd=dir_fd,
+                )
+                replaced = False
+                try:
+                    try:
+                        os.fchmod(fd, file_mode)
+                        view = memoryview(data)
+                        written = 0
+                        while written < len(view):
+                            written += os.write(fd, view[written:])
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    os.replace(tmp_name, safe_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    replaced = True
+                    os.fsync(dir_fd)
+                finally:
+                    if not replaced:
+                        try:
+                            os.unlink(tmp_name, dir_fd=dir_fd)
+                        except OSError:
+                            pass
+                return target_dir / safe_name
+            finally:
+                for sfd in sub_fds:
+                    try:
+                        os.close(sfd)
+                    except OSError:
+                        pass
+
+    return run_io_bounded(
+        _do_write,
+        deadline_mono=deadline_mono,
+        mono_fn=mono_fn,
+        op_name="write_confined_file",
+        on_timeout=on_timeout,
+    )
 
 
 def read_confined_file_bytes(
     store_dir: str | os.PathLike[str],
     subdir_name: str,
     rel_path: str,
+    *,
+    deadline_mono: float | None = None,
+    mono_fn: Callable[[], float] = time.monotonic,
 ) -> bytes:
     """Read a regular file strictly inside store_dir/subdir_name using O_NOFOLLOW dir_fds."""
     parts = _validate_relative_subpath(rel_path)
-    with open_confined_private_subdir(store_dir, subdir_name, create=False) as (_base, root_fd):
-        parent_fds = _walk_parent_dir_fds(root_fd, parts)
-        leaf_dir_fd = parent_fds[-1] if parent_fds else root_fd
-        try:
-            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=leaf_dir_fd)
+
+    def _do_read() -> bytes:
+        with open_confined_private_subdir(store_dir, subdir_name, create=False) as (_base, root_fd):
+            parent_fds = _walk_parent_dir_fds(root_fd, parts)
+            leaf_dir_fd = parent_fds[-1] if parent_fds else root_fd
             try:
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    raise ValueError(f"Expected regular file for {rel_path!r}")
-                chunks: list[bytes] = []
-                while True:
-                    buf = os.read(fd, 65536)
-                    if not buf:
-                        break
-                    chunks.append(buf)
-                return b"".join(chunks)
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=leaf_dir_fd)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f"Expected regular file for {rel_path!r}")
+                    chunks: list[bytes] = []
+                    while True:
+                        buf = os.read(fd, 65536)
+                        if not buf:
+                            break
+                        chunks.append(buf)
+                    return b"".join(chunks)
+                finally:
+                    os.close(fd)
             finally:
-                os.close(fd)
-        finally:
-            for pfd in parent_fds:
-                os.close(pfd)
+                for pfd in parent_fds:
+                    os.close(pfd)
+
+    return run_io_bounded(
+        _do_read,
+        deadline_mono=deadline_mono,
+        mono_fn=mono_fn,
+        op_name="read_confined_file_bytes",
+    )
+
+
+def _scan_dir_regular_files(dir_fd: int, prefix: str, suffix: str | None) -> tuple[list[str], list[str]]:
+    """Return (matching regular file rel_paths, child dir names) inside dir_fd via O_NOFOLLOW."""
+    files: list[str] = []
+    dirs: list[str] = []
+    for entry in os.scandir(dir_fd):
+        name = entry.name
+        if name.startswith("."):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            dirs.append(name)
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if suffix is not None and not name.endswith(suffix):
+            continue
+        files.append(f"{prefix}{name}")
+    return files, dirs
 
 
 def list_confined_files(
@@ -267,56 +458,117 @@ def list_confined_files(
     subdir_name: str,
     *,
     suffix: str | None = None,
+    subdir_rel: str | None = None,
+    recursive: bool = True,
+    deadline_mono: float | None = None,
+    mono_fn: Callable[[], float] = time.monotonic,
 ) -> list[str]:
-    """List non-symlink regular file names inside a verified store_dir/subdir_name."""
-    try:
-        with open_confined_private_subdir(store_dir, subdir_name, create=False) as (_base_dir, dir_fd):
-            names: list[str] = []
-            for entry in os.scandir(dir_fd):
-                name = entry.name
-                if name.startswith("."):
-                    continue
-                if suffix is not None and not name.endswith(suffix):
-                    continue
+    """List non-symlink regular file relative paths inside a verified store_dir/subdir_name."""
+    sub_parts = _validate_relative_subpath(subdir_rel) if subdir_rel is not None else ()
+
+    def _do_list() -> list[str]:
+        try:
+            with open_confined_private_subdir(store_dir, subdir_name, create=False) as (_base_dir, root_fd):
+                scan_fd = root_fd
+                opened: list[int] = []
+                prefix = ""
                 try:
-                    st = os.lstat(name, dir_fd=dir_fd)
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-                    continue
-                names.append(name)
-            return sorted(names)
-    except FileNotFoundError:
-        return []
+                    if sub_parts:
+                        opened = _walk_parent_dir_fds(root_fd, sub_parts + ("_",))
+                        scan_fd = opened[-1]
+                        prefix = "/".join(sub_parts) + "/"
+                    names, child_dirs = _scan_dir_regular_files(scan_fd, prefix, suffix)
+                    if recursive and not sub_parts:
+                        dflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                        for dname in child_dirs:
+                            try:
+                                cfd = os.open(dname, dflags, dir_fd=scan_fd)
+                            except (FileNotFoundError, NotADirectoryError):
+                                continue
+                            try:
+                                child_files, _ = _scan_dir_regular_files(cfd, f"{prefix}{dname}/", suffix)
+                                names.extend(child_files)
+                            finally:
+                                os.close(cfd)
+                    return sorted(names)
+                finally:
+                    for fd in opened:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+        except FileNotFoundError:
+            return []
+
+    return run_io_bounded(
+        _do_list,
+        deadline_mono=deadline_mono,
+        mono_fn=mono_fn,
+        op_name="list_confined_files",
+    )
 
 
 def unlink_confined_file(
     store_dir: str | os.PathLike[str],
     subdir_name: str,
     rel_path: str,
+    *,
+    deadline_mono: float | None = None,
+    mono_fn: Callable[[], float] = time.monotonic,
 ) -> bool:
     """Safely unlink a confined regular file (treating ENOENT as False and refusing symlinks)."""
     parts = _validate_relative_subpath(rel_path)
-    try:
-        with open_confined_private_subdir(store_dir, subdir_name, create=False) as (_base, root_fd):
-            parent_fds = _walk_parent_dir_fds(root_fd, parts)
-            leaf_dir_fd = parent_fds[-1] if parent_fds else root_fd
+
+    def _do_unlink() -> bool:
+        try:
+            with open_confined_private_subdir(store_dir, subdir_name, create=False) as (_base, root_fd):
+                parent_fds = _walk_parent_dir_fds(root_fd, parts)
+                leaf_dir_fd = parent_fds[-1] if parent_fds else root_fd
+                try:
+                    leaf = parts[-1]
+                    st = os.lstat(leaf, dir_fd=leaf_dir_fd)
+                    if stat.S_ISLNK(st.st_mode):
+                        raise ValueError(f"Refusing to unlink symlink {rel_path!r}")
+                    if not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f"Refusing to unlink non-regular entry {rel_path!r}")
+                    os.unlink(leaf, dir_fd=leaf_dir_fd)
+                    return True
+                except FileNotFoundError:
+                    return False
+                finally:
+                    for pfd in parent_fds:
+                        os.close(pfd)
+        except FileNotFoundError:
+            return False
+
+    return run_io_bounded(
+        _do_unlink,
+        deadline_mono=deadline_mono,
+        mono_fn=mono_fn,
+        op_name="unlink_confined_file",
+    )
+
+
+def dispatch_confined_unlink_async(
+    store_dir: str | os.PathLike[str],
+    subdir_name: str,
+    rel_paths: list[str] | tuple[str, ...],
+) -> None:
+    """Best-effort asynchronous removal of committed confined records off latency-sensitive paths."""
+    paths = [str(p) for p in rel_paths if str(p or "").strip()]
+    if not paths:
+        return
+    resolved_store = str(store_dir)
+
+    def _bg() -> None:
+        for rel in paths:
             try:
-                leaf = parts[-1]
-                st = os.lstat(leaf, dir_fd=leaf_dir_fd)
-                if stat.S_ISLNK(st.st_mode):
-                    raise ValueError(f"Refusing to unlink symlink {rel_path!r}")
-                if not stat.S_ISREG(st.st_mode):
-                    raise ValueError(f"Refusing to unlink non-regular entry {rel_path!r}")
-                os.unlink(leaf, dir_fd=leaf_dir_fd)
-                return True
-            except FileNotFoundError:
-                return False
-            finally:
-                for pfd in parent_fds:
-                    os.close(pfd)
-    except FileNotFoundError:
-        return False
+                unlink_confined_file(resolved_store, subdir_name, rel)
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_bg, name=f"async-unlink-{subdir_name}", daemon=True)
+    t.start()
 
 
 def _canonical_lock_name(lock_name_or_path: str | os.PathLike[str]) -> str:

@@ -52,7 +52,7 @@ from consumer.queue import (  # noqa: E402
 )
 from consumer.scheduler import schedule_consumer_from_state  # noqa: E402
 from deploy.api import store  # noqa: E402
-from storage.locks import LockAcquisitionError  # noqa: E402
+from storage.locks import BoundedIOTimeoutError, LockAcquisitionError  # noqa: E402
 from storage.schema import LEGACY_REC, normalize_arxiv_id  # noqa: E402
 
 DATA_DIR = os.environ.get("REVIEW_DATA_DIR", os.path.join(REPO, "data"))
@@ -537,8 +537,9 @@ class Handler(BaseHTTPRequestHandler):
                 lock_timeout=STAGE1_LOCK_CAP_SECONDS,
                 busy_timeout_ms=STAGE1_SQLITE_CAP_MS,
                 deadline_mono=stage1_deadline,
+                async_unlink=True,
             )
-        except (LockAcquisitionError, sqlite3.OperationalError):
+        except (LockAcquisitionError, BoundedIOTimeoutError, sqlite3.OperationalError):
             return self._json(409, {"error": "store_busy"})
 
         if status == "cached":
@@ -726,6 +727,7 @@ class Handler(BaseHTTPRequestHandler):
                                     call_seq=call_seq,
                                     connectivity_proved=True,
                                     outcome_at=_now_ms(),
+                                    deadline_mono=stage4_dl,
                                 )
                         except CodexError as exc:
                             stage4_dl = _get_stage4_deadline()
@@ -753,6 +755,7 @@ class Handler(BaseHTTPRequestHandler):
                                         now_ms=now_val,
                                         schedule_source="api_review",
                                         deadline_mono=phase_a_dl,
+                                        intake_deadline_mono=stage4_dl,
                                         busy_cap_ms=STAGE2_SQLITE_CAP_MS,
                                         request_id=request_id,
                                         store_dir=store_dir,
@@ -761,7 +764,7 @@ class Handler(BaseHTTPRequestHandler):
                                         persist_fn=persist_attempt_outcome,
                                         finalize_fn=finalize_account_error,
                                         outcome_durable_out=outcome_durable,
-                                        allow_finalize_db_fallback=False,
+                                        allow_finalize_db_fallback=True,
                                     )
                                     account_outcome_persisted = True
                                     schedule_needed = True
@@ -790,6 +793,7 @@ class Handler(BaseHTTPRequestHandler):
                                     call_seq=call_seq,
                                     connectivity_proved=bool(exc.connectivity_proved),
                                     outcome_at=_now_ms(),
+                                    deadline_mono=stage4_dl,
                                 )
                             raise
                 except QuotaPausedError as exc:
@@ -840,7 +844,7 @@ class Handler(BaseHTTPRequestHandler):
                     if is_store_busy:
                         return self._json(503, {"error": "store_busy"})
                     return self._json(409, {"error": "codex_busy"})
-                except sqlite3.DatabaseError:
+                except (sqlite3.DatabaseError, BoundedIOTimeoutError):
                     stage4_dl = _get_stage4_deadline()
                     if account_outcome_persisted or attempt_id is None:
                         _release_res(stage4_dl)
@@ -1009,6 +1013,7 @@ class Handler(BaseHTTPRequestHandler):
                     mode=mode,
                     lang=lang,
                     store_dir=store_dir,
+                    deadline_mono=stage4_deadline,
                 )
             except Exception as pexc:
                 log(f"failed to persist pending Review release (request_id={request_id}): {pexc}")
@@ -1064,6 +1069,7 @@ class Handler(BaseHTTPRequestHandler):
                     outcome=outcome,
                     error_class=error_class,
                     store_dir=store_dir,
+                    deadline_mono=stage4_deadline,
                 )
             except Exception as pexc:
                 log(f"failed to persist pending Review completion (request_id={request_id}): {pexc}")

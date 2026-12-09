@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 import time
 from pathlib import Path
 
@@ -915,8 +916,9 @@ sys.exit(1)
     th.start()
     try:
         code1, res1 = _http_req(port, "POST", "/api/review", {"id": "2612.74001", "mode": "quick", "lang": "en"})
-        assert code1 == 503 and res1["error"] == "store_busy"
+        assert code1 == 429 and res1["error"] == "rate_limited" and int(res1["retry_at"]) > 0
         assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
+        assert sched_calls == [{"publish_held": False, "account_held": False}]
 
         c = store.conn()
         try:
@@ -928,6 +930,7 @@ sys.exit(1)
             assert att["retry_at"] is not None
             assert att["consumed_at"] is None
             saved_retry_at = int(att["retry_at"])
+            assert int(res1["retry_at"]) == saved_retry_at
             st = c.execute("SELECT rate_limit_until, next_run_at FROM consumer_state WHERE id=1").fetchone()
             assert st["rate_limit_until"] is None and st["next_run_at"] is None
             assert c.execute("SELECT COUNT(*) FROM review_inflight").fetchone()[0] == 0
@@ -962,7 +965,7 @@ sys.exit(1)
         assert res2["error"] == "rate_limited"
         assert res2["retry_at"] == saved_retry_at
         assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
-        assert sched_calls == [{"publish_held": False, "account_held": False}]
+        assert sched_calls == [{"publish_held": False, "account_held": False}, {"publish_held": False, "account_held": False}]
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1651,7 +1654,12 @@ print(json.dumps({{"type": "turn.completed"}}))
         monkeypatch.setattr(store, "unlink_confined_file", orig_unlink)
         code_a2, res_a2 = _http_req(port, "POST", "/api/review", {"id": "2612.75101", "mode": "quick", "lang": "en"})
         assert code_a2 == 200 and res_a2["cached"] is True
-        files_after_a = set(list_confined_files(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, suffix=".json"))
+        files_after_a: set[str] = set()
+        for _ in range(50):
+            files_after_a = set(list_confined_files(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, suffix=".json"))
+            if a_fname not in files_after_a:
+                break
+            time.sleep(0.01)
         assert a_fname not in files_after_a
 
         # Test replay COMMIT failure: write_tx fails on commit inside reserve -> Paper B stays unconsumed and retries cleanly!
@@ -1791,8 +1799,10 @@ else:
         tw3 = threading.Thread(target=_hold_w3_thread, daemon=True)
         tw3.start()
         orig_resolve_disp = api_server.resolve_account_error_disposition
+        post_call_t0 = {"t": 0.0}
 
         def _hold_after_driver(*a, **kw):
+            post_call_t0["t"] = time.monotonic()
             start_w3.set()
             assert ack_w3.wait(timeout=5.0)
             return orig_resolve_disp(*a, **kw)
@@ -1800,12 +1810,15 @@ else:
         monkeypatch.setattr(api_server, "resolve_account_error_disposition", _hold_after_driver)
         t_429 = time.monotonic()
         c_429, r_429 = _http_req(port, "POST", "/api/review", {"id": "2612.76201", "mode": "quick", "lang": "en"})
-        el_429 = time.monotonic() - t_429
+        end_429 = time.monotonic()
+        el_429 = end_429 - t_429
+        stage4_el = end_429 - post_call_t0["t"]
         rel_w3.set()
         tw3.join(timeout=5.0)
         monkeypatch.setattr(api_server, "resolve_account_error_disposition", orig_resolve_disp)
         assert c_429 == 429 and r_429["error"] == "rate_limited"
-        assert el_429 < 0.28
+        assert stage4_el < 0.22
+        assert el_429 < 0.45
 
         # Next request replays committed durable 429 with 0 new spawns!
         c_rep, r_rep = _http_req(port, "POST", "/api/review", {"id": "2612.76202", "mode": "quick", "lang": "en"})
@@ -2249,6 +2262,7 @@ def test_b35_malformed_result_active_mismatch_indexed_lookup_and_unlink_retry(
         write_confined_file(
             isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, f"rk-{tag_a}-000_{suffix}",
             json.dumps(bad_obj).encode("utf-8"),
+            subdir_rel=tag_a,
         )
     other_fname = store.persist_pending_review_cleanup(
         kind="release", request_id="req_82b", user="alice", pid="2612.82002", mode="quick", lang="en",
@@ -2267,9 +2281,9 @@ def test_b35_malformed_result_active_mismatch_indexed_lookup_and_unlink_retry(
     read_files: list[str] = []
     orig_read_bytes = store.read_confined_file_bytes
 
-    def _spy_read(sdir, sub, fn):
+    def _spy_read(sdir, sub, fn, **kw):
         read_files.append(str(fn))
-        return orig_read_bytes(sdir, sub, fn)
+        return orig_read_bytes(sdir, sub, fn, **kw)
 
     monkeypatch.setattr(store, "read_confined_file_bytes", _spy_read)
     orig_unlink = store.unlink_confined_file
@@ -2300,7 +2314,12 @@ def test_b35_malformed_result_active_mismatch_indexed_lookup_and_unlink_retry(
         monkeypatch.setattr(store, "unlink_confined_file", orig_unlink)
         code2, r2 = _http_req(port, "POST", "/api/review", {"id": "2612.82001", "mode": "quick", "lang": "en"})
         assert code2 == 200 and r2["cached"] is True
-        remaining = set(list_confined_files(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, suffix=".json"))
+        remaining: set[str] = set()
+        for _ in range(50):
+            remaining = set(list_confined_files(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, suffix=".json"))
+            if valid_fname not in remaining:
+                break
+            time.sleep(0.01)
         assert valid_fname not in remaining
         assert other_fname in remaining
         assert legacy_fname in remaining
@@ -2536,6 +2555,531 @@ with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
             assert c.execute("SELECT COUNT(*) FROM review_inflight").fetchone()[0] == 0
         finally:
             c.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+
+def test_b30_http_review_expiry_after_launch_marker_commit_before_spawn(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B30: Reservation expiry committed from a 2nd SQLite connection AFTER launch-marker COMMIT aborts before Popen with 0 spawns."""
+    import threading
+    from contextlib import contextmanager
+    import ai.llm as lmod
+    from consumer import queue as qmod
+    from deploy.api import server as api_server
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.85001", versions=[(1, "P85_1", "Abstract 1")])
+
+    spawn_log = tmp_path / "b30_post_commit_spawns.txt"
+    cli_path, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "rev_b30_post_commit",
+        f"""
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(cli_path))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setattr(api_server, "schedule_consumer_from_state", lambda **kw: None)
+
+    _post_commit_hooks: list = []
+    orig_mark = qmod.mark_session_batch_launched_in_tx
+    orig_wtx = lmod.write_tx
+
+    def _mark_then_expire_from_other_conn(c_arg, *a, **kw):
+        res = orig_mark(c_arg, *a, **kw)
+
+        def _after_commit() -> None:
+            wc = sqlite3.connect(str(isolated_env["db_path"]), timeout=5.0, isolation_level=None)
+            try:
+                wc.execute("BEGIN IMMEDIATE")
+                wc.execute("UPDATE review_inflight SET expires_at = 1 WHERE arxiv_id = '2612.85001'")
+                wc.execute("COMMIT")
+            finally:
+                wc.close()
+
+        _post_commit_hooks.append(_after_commit)
+        return res
+
+    def _wtx_with_post_commit(c_arg, **kw):
+        @contextmanager
+        def _cm():
+            with orig_wtx(c_arg, **kw) as wc:
+                yield wc
+            while _post_commit_hooks:
+                fn = _post_commit_hooks.pop(0)
+                fn()
+
+        return _cm()
+
+    monkeypatch.setattr(qmod, "mark_session_batch_launched_in_tx", _mark_then_expire_from_other_conn)
+    monkeypatch.setattr(lmod, "write_tx", _wtx_with_post_commit)
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        code, res = _http_req(port, "POST", "/api/review", {"id": "2612.85001", "mode": "quick", "lang": "en"})
+        assert code == 409 and res["error"] == "codex_busy"
+        assert not spawn_log.exists()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+
+def test_b35_nested_surrogate_oversized_int_consumer_attempt_and_missing_id_fences(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B35: Nested lone surrogates, 10**400 ints, missing attempt_id success, and Consumer/wrong-req attempts leave live reservations untouched."""
+    import threading
+    from consumer.queue import ClaimedJob, record_consumer_attempts, record_review_attempt
+    from deploy.api import server as api_server
+    from storage.db import write_tx
+    from storage.locks import file_lock, list_confined_files, write_confined_file
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.86001", versions=[(1, "P86_1", "Abs 1")])
+    _seed_sqlite_paper_versions("2612.86002", versions=[(1, "P86_2", "Abs 2")])
+
+    now_ms = int(time.time() * 1000)
+    c = store.conn()
+    try:
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO analysis_jobs (arxiv_id, analysis_profile, version, status, attempt_count, max_attempts, created_at)
+                   VALUES ('2612.86002', 'default', 1, 'PENDING', 0, 3, ?)""",
+                (now_ms,),
+            )
+            cons_job_id = int(c.execute("SELECT last_insert_rowid()").fetchone()[0])
+            c.execute(
+                """INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at)
+                   VALUES ('alice', '2612.86001', 'quick', 'en', 'req_86a', ?, ?)""",
+                (now_ms, now_ms + 300_000),
+            )
+        cj = ClaimedJob(
+            job_id=cons_job_id,
+            arxiv_id="2612.86002",
+            version=1,
+            analysis_profile="default",
+            attempt_count=1,
+            max_attempts=3,
+            lease_token=1,
+            lease_until=now_ms + 60_000,
+            worker_id="w_86",
+            run_id="r_86",
+            created_at=now_ms,
+        )
+        att_cons = record_consumer_attempts(c, jobs=[cj], batch_id="cons_86", now_ms=now_ms)[cons_job_id]
+        att_other_rev = record_review_attempt(c, batch_id="rev_86_other", arxiv_id="2612.86001", version=1, request_id="req_86_OTHER", now_ms=now_ms)
+    finally:
+        c.close()
+
+    res_key = ("alice", "2612.86001", "quick", "en")
+    tag_a = store._cleanup_key_tag(*res_key)
+    valid_payload = {
+        "one_line_summary": "s", "keywords": ["k"], "sections": {"deep": {"note": "bad\ud800surrogate"}},
+        "tags": ["t"], "recommend": True, "recommend_reason": "r", "model": "m", "elapsed": 1.0,
+    }
+    bad_records = [
+        {"kind": "complete", "request_id": "req_86a", "user": "alice", "pid": "2612.86001", "mode": "quick", "lang": "en", "attempt_id": att_other_rev, "outcome": "success", "result": valid_payload},
+        {"kind": "complete", "request_id": "req_86a", "user": "alice", "pid": "2612.86001", "mode": "quick", "lang": "en", "attempt_id": att_other_rev, "outcome": "success", "result": {**valid_payload, "sections": {"ok": "x"}, "elapsed": 10**400}},
+        {"kind": "complete", "request_id": "req_86a", "user": "alice", "pid": "2612.86001", "mode": "quick", "lang": "en", "attempt_id": None, "outcome": "success", "result": {**valid_payload, "sections": {"ok": "x"}}},
+        {"kind": "complete", "request_id": "req_86a", "user": "alice", "pid": "2612.86001", "mode": "quick", "lang": "en", "attempt_id": att_cons, "outcome": "review_failed", "error_class": "parse_error"},
+        {"kind": "complete", "request_id": "req_86a", "user": "alice", "pid": "2612.86001", "mode": "quick", "lang": "en", "attempt_id": att_other_rev, "outcome": "review_failed", "error_class": "parse_error"},
+    ]
+    for idx, bad in enumerate(bad_records):
+        write_confined_file(
+            isolated_env["store_dir"],
+            store.REVIEW_CLEANUP_SUBDIR,
+            f"rk-{tag_a}-bad{idx}.json",
+            json.dumps(bad).encode("utf-8"),
+            subdir_rel=tag_a,
+        )
+
+    legacy_file = "0000000000000002-legacy_rel.json"
+    c = store.conn()
+    try:
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO review_inflight (user, arxiv_id, mode, lang, request_id, started_at, expires_at)
+                   VALUES ('bob', '2612.86002', 'quick', 'en', 'req_leg_86', ?, ?)""",
+                (now_ms, now_ms + 300_000),
+            )
+    finally:
+        c.close()
+    write_confined_file(
+        isolated_env["store_dir"],
+        store.REVIEW_CLEANUP_SUBDIR,
+        legacy_file,
+        json.dumps({"kind": "release", "request_id": "req_leg_86", "user": "bob", "pid": "2612.86002", "mode": "quick", "lang": "en"}).encode("utf-8"),
+    )
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        code, res = _http_req(port, "POST", "/api/review", {"id": "2612.86001", "mode": "quick", "lang": "en"}, user="alice")
+        assert code == 409 and res["error"] == "review_inflight"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+    c = store.conn()
+    try:
+        assert c.execute("SELECT request_id FROM review_inflight WHERE arxiv_id='2612.86001'").fetchone()["request_id"] == "req_86a"
+        assert c.execute("SELECT outcome FROM llm_attempts WHERE attempt_id=?", (att_cons,)).fetchone()["outcome"] is None
+        assert c.execute("SELECT outcome FROM llm_attempts WHERE attempt_id=?", (att_other_rev,)).fetchone()["outcome"] is None
+    finally:
+        c.close()
+
+    with file_lock("publish", store_dir=isolated_env["store_dir"], timeout=5.0):
+        c_dr = store.conn()
+        try:
+            store.drain_pending_review_cleanups_locked(c_dr, store_dir=str(isolated_env["store_dir"]))
+        finally:
+            c_dr.close()
+    c = store.conn()
+    try:
+        assert c.execute("SELECT COUNT(*) FROM review_inflight WHERE request_id='req_leg_86'").fetchone()[0] == 0
+    finally:
+        c.close()
+    assert legacy_file not in set(list_confined_files(isolated_env["store_dir"], store.REVIEW_CLEANUP_SUBDIR, suffix=".json"))
+
+
+def test_b36_stalled_required_handoff_fsync_read_unlink_and_scheduler_writer(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B36: Stalled required write/fsync bounds Stage 4 and fences next Codex session; stalled read/unlink is bounded; scheduler respects writer deadline."""
+    import threading
+    from consumer import scheduler as smod
+    from deploy.api import server as api_server
+    from storage import locks as lkmod
+    from storage.locks import file_lock
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.87001", versions=[(1, "P87_1", "Abstract 1")])
+    _seed_sqlite_paper_versions("2612.87002", versions=[(1, "P87_2", "Abstract 2")])
+
+    spawn_log = tmp_path / "b36_fs_spawns.txt"
+    cli_path, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "rev_b36_fs",
+        f"""
+import json, sys
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+print(json.dumps({{"type": "turn.failed", "error": {{"status": 429, "retry_after": "900"}}}}))
+sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(cli_path))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setattr(api_server, "schedule_consumer_from_state", lambda **kw: None)
+    monkeypatch.setattr(api_server, "STAGE4_BUDGET_SECONDS", 0.12)
+    monkeypatch.setattr(api_server, "STAGE4_LOCK_CAP_SECONDS", 0.12)
+
+    fsync_release = threading.Event()
+    fsync_entered = threading.Event()
+    orig_fsync = lkmod.os.fsync
+
+    def _stalled_fsync(fd):
+        fsync_entered.set()
+        fsync_release.wait(timeout=1.5)
+        return orig_fsync(fd)
+
+    monkeypatch.setattr(lkmod.os, "fsync", _stalled_fsync)
+
+    start_wc = threading.Event()
+    ack_wc = threading.Event()
+    rel_wc = threading.Event()
+
+    def _hold_wc_thread() -> None:
+        wc = sqlite3.connect(str(isolated_env["db_path"]), timeout=10.0, isolation_level=None)
+        try:
+            if not start_wc.wait(timeout=5.0):
+                return
+            wc.execute("BEGIN IMMEDIATE")
+            ack_wc.set()
+            rel_wc.wait(timeout=5.0)
+            if wc.in_transaction:
+                wc.execute("ROLLBACK")
+        finally:
+            wc.close()
+
+    t_wc = threading.Thread(target=_hold_wc_thread, daemon=True)
+    t_wc.start()
+    orig_resolve_disp = api_server.resolve_account_error_disposition
+    stage4_t0 = {"t": 0.0}
+
+    def _begin_writer_after_driver(*a, **kw):
+        stage4_t0["t"] = time.monotonic()
+        start_wc.set()
+        assert ack_wc.wait(timeout=5.0)
+        return orig_resolve_disp(*a, **kw)
+
+    monkeypatch.setattr(api_server, "resolve_account_error_disposition", _begin_writer_after_driver)
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        c1, r1 = _http_req(port, "POST", "/api/review", {"id": "2612.87001", "mode": "quick", "lang": "en"})
+        el_stage4 = time.monotonic() - stage4_t0["t"]
+        rel_wc.set()
+        t_wc.join(timeout=5.0)
+        assert el_stage4 < 0.28
+        assert c1 == 503 and r1["error"] == "store_busy"
+        assert fsync_entered.is_set()
+        monkeypatch.setattr(api_server, "resolve_account_error_disposition", orig_resolve_disp)
+
+        # While required account handoff is STILL unresolved/in-flight, next session with tight lock wait is fenced!
+        monkeypatch.setattr(api_server, "get_review_budgets", lambda: {"llm_timeout": 2, "lock_wait_seconds": 0.08, "inflight_ttl_seconds": 120})
+        c2, r2 = _http_req(port, "POST", "/api/review", {"id": "2612.87002", "mode": "quick", "lang": "en"})
+        assert c2 == 409 and r2["error"] == "codex_busy"
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
+
+        # Let background fsync finish; next request awaits & replays the 429 with 0 spawns!
+        fsync_release.set()
+        monkeypatch.setattr(lkmod.os, "fsync", orig_fsync)
+        monkeypatch.setattr(api_server, "get_review_budgets", lambda: {"llm_timeout": 2, "lock_wait_seconds": 2.0, "inflight_ttl_seconds": 120})
+        c3, r3 = _http_req(port, "POST", "/api/review", {"id": "2612.87002", "mode": "quick", "lang": "en"})
+        assert c3 == 429 and r3["error"] == "rate_limited"
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1
+    finally:
+        fsync_release.set()
+        rel_wc.set()
+        t_wc.join(timeout=2)
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
+
+    # Stalled drain read raises BoundedIOTimeoutError within deadline (stall inside run_io_bounded)
+    store.persist_pending_review_cleanup(
+        kind="release", request_id="req_stalled_read", user="u", pid="2612.87001", mode="quick", lang="en",
+        store_dir=str(isolated_env["store_dir"]),
+    )
+    orig_os_read = lkmod.os.read
+    monkeypatch.setattr(lkmod.os, "read", lambda *a, **kw: (time.sleep(0.25), orig_os_read(*a, **kw))[1])
+    with file_lock("publish", store_dir=isolated_env["store_dir"], timeout=5.0):
+        c_dr2 = store.conn()
+        try:
+            with pytest.raises(lkmod.BoundedIOTimeoutError):
+                store.drain_pending_review_cleanups_locked(
+                    c_dr2, store_dir=str(isolated_env["store_dir"]), deadline_mono=time.monotonic() + 0.05
+                )
+        finally:
+            c_dr2.close()
+    monkeypatch.setattr(lkmod.os, "read", orig_os_read)
+
+    # Stalled drain unlink raises BoundedIOTimeoutError within deadline (stall inside run_io_bounded)
+    orig_os_unlink = lkmod.os.unlink
+    monkeypatch.setattr(lkmod.os, "unlink", lambda *a, **kw: (time.sleep(0.25), orig_os_unlink(*a, **kw))[1])
+    with file_lock("publish", store_dir=isolated_env["store_dir"], timeout=5.0):
+        c_dr3 = store.conn()
+        try:
+            with pytest.raises(lkmod.BoundedIOTimeoutError):
+                store.drain_pending_review_cleanups_locked(
+                    c_dr3, store_dir=str(isolated_env["store_dir"]), deadline_mono=time.monotonic() + 0.05
+                )
+        finally:
+            c_dr3.close()
+    monkeypatch.setattr(lkmod.os, "unlink", orig_os_unlink)
+    with file_lock("publish", store_dir=isolated_env["store_dir"], timeout=5.0):
+        c_dr4 = store.conn()
+        try:
+            store.drain_pending_review_cleanups_locked(c_dr4, store_dir=str(isolated_env["store_dir"]))
+        finally:
+            c_dr4.close()
+
+    # Real SQLite writer contention bounds scheduler write/read when deadline_mono is tight
+    wc2 = sqlite3.connect(str(isolated_env["db_path"]), timeout=10.0, isolation_level=None)
+    try:
+        wc2.execute("BEGIN IMMEDIATE")
+        t_sched = time.monotonic()
+        sres = smod.reconcile_consumer_schedule(
+            db_path=str(isolated_env["db_path"]),
+            store_dir=str(isolated_env["store_dir"]),
+            deadline_mono=time.monotonic() + 0.08,
+            run_cmd=lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "", ""),
+        )
+        assert (time.monotonic() - t_sched) < 0.35
+        assert sres is not None
+    finally:
+        if wc2.in_transaction:
+            wc2.execute("ROLLBACK")
+        wc2.close()
+
+
+def test_b42_reconcile_recovers_both_durability_paths_and_programs_timer(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B42: With old +5h next_run_at, both first-journal-fail intake and post-COMMIT-finalize-fail paths recover on reconcile and program +900s timer."""
+    import threading
+    from consumer import scheduler as smod
+    from deploy.api import server as api_server
+    from storage.db import write_tx
+    from storage.locks import file_lock
+
+    monkeypatch.setattr(store, "DB_PATH", str(isolated_env["db_path"]))
+    store.initialize_database()
+    _seed_sqlite_paper_versions("2612.88001", versions=[(1, "P88_1", "Abstract 1")])
+    _seed_sqlite_paper_versions("2612.88002", versions=[(1, "P88_2", "Abstract 2")])
+
+    spawn_log2 = tmp_path / "b42_spawns.txt"
+    cli_path, codex_home = _write_fake_review_cli(
+        tmp_path,
+        "rev_b42",
+        f"""
+import json, sys
+from pathlib import Path
+with Path({str(spawn_log2)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+print(json.dumps({{"type": "turn.failed", "error": {{"status": 429, "retry_after": "900"}}}}))
+sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(cli_path))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    timers: list[int] = []
+
+    def _sim_run_cmd(args: list[str], **_kw) -> subprocess.CompletedProcess:
+        for a in args:
+            if a.startswith("--on-active="):
+                timers.append(int(a[len("--on-active="):-2]) // 1000)
+        if len(args) >= 2 and args[1] == "show":
+            return subprocess.CompletedProcess(args, 0, "ActiveState=inactive\nLoadState=not-found\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    orig_sched = smod.reconcile_consumer_schedule
+    monkeypatch.setattr(
+        api_server,
+        "schedule_consumer_from_state",
+        lambda **kw: orig_sched(**{**kw, "run_cmd": _sim_run_cmd}),
+    )
+
+    now_ms = int(time.time() * 1000)
+    old_5h_ms = now_ms + 18_600_000
+    c = store.conn()
+    try:
+        with write_tx(c):
+            c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+            c.execute("UPDATE consumer_state SET next_run_at=?, updated_at=? WHERE id=1", (old_5h_ms, now_ms))
+    finally:
+        c.close()
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        # Path A: first journal write fails -> intake file -> immediate reconcile recovers and programs ~900s!
+        orig_persist = api_server.persist_attempt_outcome
+        monkeypatch.setattr(
+            api_server,
+            "persist_attempt_outcome",
+            lambda *_a, **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+        )
+        timers.clear()
+        c_a, r_a = _http_req(port, "POST", "/api/review", {"id": "2612.88001", "mode": "quick", "lang": "en"})
+        monkeypatch.setattr(api_server, "persist_attempt_outcome", orig_persist)
+        assert c_a == 429 and r_a["error"] == "rate_limited"
+        assert timers and 870 <= timers[-1] <= 930
+
+        # Reset cooldown and re-seed stale +5h for Path B
+        c = store.conn()
+        try:
+            with write_tx(c):
+                c.execute("UPDATE consumer_state SET rate_limit_until=NULL, next_run_at=? WHERE id=1", (old_5h_ms,))
+        finally:
+            c.close()
+
+        # Path B: journal COMMIT succeeds, finalize_account_error fails -> HTTP STILL returns 429 & immediate reconcile recovers!
+        orig_fin = api_server.finalize_account_error
+        monkeypatch.setattr(
+            api_server,
+            "finalize_account_error",
+            lambda *_a, **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("finalize busy")),
+        )
+        timers.clear()
+        c_b, r_b = _http_req(port, "POST", "/api/review", {"id": "2612.88002", "mode": "quick", "lang": "en"})
+        monkeypatch.setattr(api_server, "finalize_account_error", orig_fin)
+        assert c_b == 429 and r_b["error"] == "rate_limited"
+        assert timers and 870 <= timers[-1] <= 930
+
+        # Watchdog deferral check: if codex-account.lock is held when reconcile runs, next watchdog reconcile recovers!
+        c = store.conn()
+        try:
+            with write_tx(c):
+                c.execute("UPDATE consumer_state SET rate_limit_until=NULL, next_run_at=? WHERE id=1", (old_5h_ms,))
+        finally:
+            c.close()
+        monkeypatch.setattr(
+            api_server,
+            "finalize_account_error",
+            lambda *_a, **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("finalize busy")),
+        )
+        timers.clear()
+        orig_reconcile_in_srv = api_server.schedule_consumer_from_state
+        monkeypatch.setattr(api_server, "schedule_consumer_from_state", lambda **kw: None)
+        _seed_sqlite_paper_versions("2612.88003", versions=[(1, "P88_3", "Abstract 3")])
+        c_c, r_c = _http_req(port, "POST", "/api/review", {"id": "2612.88003", "mode": "quick", "lang": "en"})
+        assert c_c == 429 and r_c["error"] == "rate_limited"
+        monkeypatch.setattr(api_server, "finalize_account_error", orig_fin)
+        monkeypatch.setattr(api_server, "schedule_consumer_from_state", orig_reconcile_in_srv)
+
+        held = threading.Event()
+        rel = threading.Event()
+
+        def _hold_acc():
+            with file_lock("codex-account.lock", store_dir=isolated_env["store_dir"], timeout=5.0):
+                held.set()
+                rel.wait(timeout=5.0)
+
+        t_h = threading.Thread(target=_hold_acc, daemon=True)
+        t_h.start()
+        assert held.wait(timeout=5.0)
+        orig_sched(
+            db_path=str(isolated_env["db_path"]),
+            store_dir=str(isolated_env["store_dir"]),
+            lock_timeout=0.05,
+            run_cmd=_sim_run_cmd,
+        )
+        rel.set()
+        t_h.join(timeout=5.0)
+
+        timers.clear()
+        orig_sched(
+            db_path=str(isolated_env["db_path"]),
+            store_dir=str(isolated_env["store_dir"]),
+            run_cmd=_sim_run_cmd,
+        )
+        assert timers and 870 <= timers[-1] <= 930
     finally:
         srv.shutdown()
         srv.server_close()

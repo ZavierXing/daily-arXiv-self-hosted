@@ -1542,12 +1542,9 @@ print(json.dumps({{"type": "turn.completed"}}))
         c.close()
 
     # Case 2: Split batch (3) -> B1 succeeds, B2 fails on RO query inside ro_conn -> B2+B3 refunded at attempt 2/3, B1 stays SUCCEEDED!
-    ro_open_cnt = {"n": 0}
-
     def _fail_ro_query_on_b2(*a, **kw):
         if kw.get("uri") and a and "?mode=ro" in str(a[0]):
-            ro_open_cnt["n"] += 1
-            if ro_open_cnt["n"] == 3:
+            if spawn_log.exists() and len(spawn_log.read_text(encoding="utf-8").splitlines()) >= 2:
                 class _BadRoConn:
                     def __init__(self, real):
                         self._real = real
@@ -1600,7 +1597,7 @@ def test_b40_consumer_first_journal_authorizer_rejects_commit_refunds_max_attemp
     """B40: SQLite authorizer rejecting COMMIT on Consumer persist_attempt_outcome saves durable intake for active max_attempts batch and uncalled siblings."""
     import sqlite3
     from consumer.queue import prepare_consumer_startup
-    from storage.locks import list_confined_files
+    from storage.locks import file_lock, list_confined_files
     from tests.test_llm_and_backfill import _setup_codex_home, _write_fake_codex
 
     db_path = isolated_env["db_path"]
@@ -1649,12 +1646,15 @@ sys.exit(1)
 
     # Install SQLite authorizer on the Consumer connection to deny UPDATE llm_attempts after Codex returns 429 (first outcome write)
     import consumer.consumer as cmod
+    import consumer.scheduler as smod
     orig_db_conn = cmod.db_conn
+    orig_sched_fn = smod.reconcile_consumer_schedule
+    monkeypatch.setattr(smod, "reconcile_consumer_schedule", lambda **_kw: None)
 
     def _conn_with_outcome_authorizer(*a, **kw):
         raw_c = orig_db_conn(*a, **kw)
         def _auth(action, arg1, arg2, db_name, trigger_name):
-            # Deny updating llm_attempts outcome (persist_attempt_outcome) when rate429 is active!
+            # Deny updating llm_attempts outcome (persist_attempt_outcome + exit recovery on same conn) when rate429 is active!
             if action == sqlite3.SQLITE_UPDATE and arg1 == "llm_attempts" and arg2 == "outcome":
                 if mode_file.read_text(encoding="utf-8").strip() == "rate429":
                     return sqlite3.SQLITE_DENY
@@ -1672,6 +1672,7 @@ sys.exit(1)
         now_ms_fn=lambda: now_ms,
     )
     monkeypatch.setattr(cmod, "db_conn", orig_db_conn)
+    monkeypatch.setattr(smod, "reconcile_consumer_schedule", orig_sched_fn)
 
     assert rep.status == "account_error_rate_limited"
     assert rep.jobs_failed == 0
@@ -1708,3 +1709,394 @@ sys.exit(1)
             )
     finally:
         c_rec.close()
+
+
+
+def test_b33_discovery_authorizer_rejection_at_max_attempts_refunds_batch_and_siblings(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B33: SQLite authorizer rejecting PRAGMA database_list inside default session aborts safely with 0 spawns and refunds active batch + split siblings."""
+    import sqlite3
+    import consumer.consumer as cmod
+    import consumer.scheduler as smod
+    from tests.test_llm_and_backfill import _setup_codex_home, _write_fake_codex
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    codex_home = _setup_codex_home(tmp_path / "b33_disc_home")
+    spawn_log = tmp_path / "b33_disc_spawns.txt"
+    mode_file = tmp_path / "b33_disc_mode.txt"
+    mode_file.write_text("split", encoding="utf-8")
+    fake_cli = _write_fake_codex(
+        tmp_path / "b33_disc_codex",
+        f"""
+import json, sys
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+Path({str(mode_file)!r}).write_text("after_split", encoding="utf-8")
+print(json.dumps({{"type": "error", "message": "codex ran out of room in the model's context window"}}))
+sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setattr(smod, "reconcile_consumer_schedule", lambda **_kw: None)
+
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    now_ms = 1_765_810_000_000
+    _seed_pending_papers(
+        db_path, store_dir, cfg.analysis_profile, ["2612.64301", "2612.64302", "2612.64303"], now_ms
+    )
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                "UPDATE analysis_jobs SET attempt_count = 2, max_attempts = 3 WHERE arxiv_id IN ('2612.64301', '2612.64302', '2612.64303')"
+            )
+    finally:
+        c.close()
+
+    orig_db_conn = cmod.db_conn
+    denied = {"n": 0}
+
+    def _conn_deny_db_list(*a, **kw):
+        raw_c = orig_db_conn(*a, **kw)
+
+        def _auth(action, arg1, arg2, db_name, trigger_name):
+            if action == sqlite3.SQLITE_PRAGMA and str(arg1).lower() == "database_list":
+                if mode_file.read_text(encoding="utf-8").strip() == "after_split":
+                    denied["n"] += 1
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        raw_c.set_authorizer(_auth)
+        return raw_c
+
+    monkeypatch.setattr(cmod, "db_conn", _conn_deny_db_list)
+    rep = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3}),
+        runner=None,
+        account_lock_timeout=5.0,
+        now_ms_fn=lambda: now_ms,
+    )
+    monkeypatch.setattr(cmod, "db_conn", orig_db_conn)
+
+    assert denied["n"] >= 1
+    assert rep.batches_run == 1
+    assert rep.jobs_failed == 0
+    assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 1  # Only initial parent before split
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        for aid in ("2612.64301", "2612.64302", "2612.64303"):
+            rj = c.execute(
+                "SELECT status, attempt_count, max_attempts FROM analysis_jobs WHERE arxiv_id=?",
+                (aid,),
+            ).fetchone()
+            assert (rj["status"], rj["attempt_count"], rj["max_attempts"]) == ("PENDING", 2, 3)
+    finally:
+        c.close()
+
+
+def test_b40_roster_rejects_extra_jobs_expired_only_precedes_lease_recovery_and_deleted_attempt_intake(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B40: Committed roster rejects injected extra jobs/siblings; expired_only consumes before lease recovery at 3/3; genuine intake survives deleted attempts and failed unlink."""
+    from consumer import queue as qmod
+    from consumer.queue import (
+        ClaimedJob,
+        persist_pending_account_intake,
+        record_consumer_attempts,
+        recover_expired_leases,
+        recover_pending_account_outcomes,
+    )
+    from storage.locks import file_lock, list_confined_files
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+
+    now_ms = 1_765_820_000_000
+    _seed_pending_papers(
+        db_path, store_dir, "default", ["2612.64401", "2612.64402", "2612.64403", "2612.64404"], now_ms
+    )
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                """UPDATE analysis_jobs SET status='PROCESSING', attempt_count=3, max_attempts=3,
+                                            worker_id='w_batch', lease_token=1, lease_until=?, run_id='r1'
+                   WHERE arxiv_id='2612.64401'""",
+                (now_ms + 60_000,),
+            )
+            c.execute(
+                """UPDATE analysis_jobs SET status='PROCESSING', attempt_count=3, max_attempts=3,
+                                            worker_id='w_other', lease_token=2, lease_until=?, run_id='r2'
+                   WHERE arxiv_id='2612.64402'""",
+                (now_ms + 60_000,),
+            )
+            c.execute(
+                """UPDATE analysis_jobs SET status='PROCESSING', attempt_count=3, max_attempts=3,
+                                            worker_id='w_sib', lease_token=3, lease_until=?, run_id='r3'
+                   WHERE arxiv_id='2612.64403'""",
+                (now_ms + 60_000,),
+            )
+            j1 = int(c.execute("SELECT job_id FROM analysis_jobs WHERE arxiv_id='2612.64401'").fetchone()[0])
+            j2 = int(c.execute("SELECT job_id FROM analysis_jobs WHERE arxiv_id='2612.64402'").fetchone()[0])
+            j3 = int(c.execute("SELECT job_id FROM analysis_jobs WHERE arxiv_id='2612.64403'").fetchone()[0])
+            j4 = int(c.execute("SELECT job_id FROM analysis_jobs WHERE arxiv_id='2612.64404'").fetchone()[0])
+
+        cj1 = ClaimedJob(job_id=j1, arxiv_id="2612.64401", version=1, analysis_profile="default", attempt_count=3, max_attempts=3, lease_token=1, lease_until=now_ms + 60_000, worker_id="w_batch", run_id="r1", created_at=now_ms)
+        cj2 = ClaimedJob(job_id=j2, arxiv_id="2612.64402", version=1, analysis_profile="default", attempt_count=3, max_attempts=3, lease_token=2, lease_until=now_ms + 60_000, worker_id="w_other", run_id="r2", created_at=now_ms)
+        cj3 = ClaimedJob(job_id=j3, arxiv_id="2612.64403", version=1, analysis_profile="default", attempt_count=3, max_attempts=3, lease_token=3, lease_until=now_ms + 60_000, worker_id="w_sib", run_id="r3", created_at=now_ms)
+        cj4 = ClaimedJob(job_id=j4, arxiv_id="2612.64404", version=1, analysis_profile="default", attempt_count=3, max_attempts=3, lease_token=4, lease_until=now_ms + 60_000, worker_id="w_exp", run_id="r4", created_at=now_ms)
+
+        # Record authentic batch roster containing ONLY j1!
+        att1 = record_consumer_attempts(c, jobs=[cj1], batch_id="b_auth_1", now_ms=now_ms)[j1]
+        seq1 = qmod.read_batch_call_seq_readonly(c, batch_id="b_auth_1")
+
+        # 1. Inject extra foreign job j2 in jobs AND foreign sibling j3 in uncalled_siblings -> rejected completely!
+        with file_lock("codex-account", store_dir=store_dir, timeout=5.0):
+            persist_pending_account_intake(
+                store_dir,
+                kind="account_error",
+                source="consumer",
+                batch_id="b_auth_1",
+                call_seq=seq1,
+                outcome_at=now_ms,
+                attempt_ids=[att1],
+                error_class="rate_limited",
+                last_error="tampered extra job",
+                retry_at=now_ms + 900_000,
+                connectivity_proved=True,
+                jobs=[cj1, cj2],
+                uncalled_siblings=[cj3],
+                register_inflight=False,
+            )
+        # While tampered intake cannot apply, notice recover_expired_leases ALSO protects unresolved j1 until expired_only consumes/rejects!
+        # Let's check full recovery rejects tampered file & leaves j2/j3 untouched in PROCESSING at 3/3!
+        with file_lock("codex-account", store_dir=store_dir, timeout=5.0):
+            applied_bad = recover_pending_account_outcomes(c, now_ms=now_ms + 1_000, expired_only=False, store_dir=store_dir)
+        assert applied_bad == 0
+        for aid in ("2612.64402", "2612.64403"):
+            r = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (aid,)).fetchone()
+            assert (r["status"], r["attempt_count"]) == ("PROCESSING", 3)
+        assert c.execute("SELECT rate_limit_until FROM consumer_state WHERE id=1").fetchone() is None or c.execute("SELECT rate_limit_until FROM consumer_state WHERE id=1").fetchone()["rate_limit_until"] is None
+
+        # 2. Retention expired_only sequence at 3/3 on an expired lease:
+        # Authentic intake for expired j4 -> expired_only=True applies cooldown & refunds j4 BEFORE lease recovery!
+        with write_tx(c):
+            c.execute(
+                """UPDATE analysis_jobs SET status='PROCESSING', attempt_count=3, max_attempts=3,
+                                            worker_id='w_exp', lease_token=4, lease_until=?, run_id='r4'
+                   WHERE job_id=?""",
+                (now_ms + 60_000, j4),
+            )
+        att4 = record_consumer_attempts(c, jobs=[cj4], batch_id="b_ret_exp", now_ms=now_ms)[j4]
+        seq4 = qmod.read_batch_call_seq_readonly(c, batch_id="b_ret_exp")
+        with file_lock("codex-account", store_dir=store_dir, timeout=5.0):
+            persist_pending_account_intake(
+                store_dir,
+                kind="account_error",
+                source="consumer",
+                batch_id="b_ret_exp",
+                call_seq=seq4,
+                outcome_at=now_ms,
+                attempt_ids=[att4],
+                error_class="rate_limited",
+                last_error="429 expired lease",
+                retry_at=now_ms + 900_000,
+                connectivity_proved=True,
+                jobs=[cj4],
+                register_inflight=False,
+            )
+        # First check: recover_expired_leases BEFORE account replay skips unresolved j4 (does NOT fail it as FAILED/timeout!)
+        leaked = recover_expired_leases(c, current_profile="default", now_ms=now_ms + 120_000, store_dir=store_dir)
+        assert leaked == 3  # j1, j2, j3 failed (tampered b_auth_1 already rejected), while valid unresolved j4 stays protected!
+        r4_protected = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE job_id=?", (j4,)).fetchone()
+        assert (r4_protected["status"], r4_protected["attempt_count"]) == ("PROCESSING", 3)
+
+        # Now run Retention's exact ordering: expired_only=True THEN recover_expired_leases -> j4 refunded to RETRY_WAIT 2/3 & 900s cooldown set!
+        app_exp = recover_pending_account_outcomes(c, now_ms=now_ms + 120_000, expired_only=True, store_dir=store_dir)
+        assert app_exp == 1
+        recover_expired_leases(c, current_profile="default", now_ms=now_ms + 120_000, store_dir=store_dir)
+        r4_refunded = c.execute(
+            "SELECT status, attempt_count, max_attempts, next_retry_at FROM analysis_jobs WHERE job_id=?",
+            (j4,),
+        ).fetchone()
+        assert (r4_refunded["status"], r4_refunded["attempt_count"], r4_refunded["max_attempts"], int(r4_refunded["next_retry_at"])) == (
+            "RETRY_WAIT",
+            2,
+            3,
+            now_ms + 900_000,
+        )
+        assert int(c.execute("SELECT rate_limit_until FROM consumer_state WHERE id=1").fetchone()["rate_limit_until"]) == now_ms + 900_000
+
+        # 3. Genuine intake still applies cooldown EVEN AFTER its paper attempts are deleted, and repeat replay after unlink failure is idempotent!
+        _seed_pending_papers(db_path, store_dir, "default", ["2612.64405"], now_ms)
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET rate_limit_until=NULL, next_run_at=NULL WHERE id=1")
+            c.execute(
+                """UPDATE analysis_jobs SET status='PROCESSING', attempt_count=1, max_attempts=3,
+                                            worker_id='w5', lease_token=5, lease_until=?, run_id='r5'
+                   WHERE arxiv_id='2612.64405'""",
+                (now_ms + 60_000,),
+            )
+            j5 = int(c.execute("SELECT job_id FROM analysis_jobs WHERE arxiv_id='2612.64405'").fetchone()[0])
+        cj5 = ClaimedJob(job_id=j5, arxiv_id="2612.64405", version=1, analysis_profile="default", attempt_count=1, max_attempts=3, lease_token=5, lease_until=now_ms + 60_000, worker_id="w5", run_id="r5", created_at=now_ms)
+        att5 = record_consumer_attempts(c, jobs=[cj5], batch_id="b_del_att", now_ms=now_ms + 500_000)[j5]
+        seq5 = qmod.read_batch_call_seq_readonly(c, batch_id="b_del_att")
+        with file_lock("codex-account", store_dir=store_dir, timeout=5.0):
+            fn5 = persist_pending_account_intake(
+                store_dir,
+                kind="account_error",
+                source="consumer",
+                batch_id="b_del_att",
+                call_seq=seq5,
+                outcome_at=now_ms + 500_000,
+                attempt_ids=[att5],
+                error_class="rate_limited",
+                last_error="429 after attempt deleted",
+                retry_at=now_ms + 1_400_000,
+                connectivity_proved=True,
+                jobs=[cj5],
+                register_inflight=False,
+            )
+        # Simulate Retention deleting old paper + its llm_attempts row before replay
+        with write_tx(c):
+            c.execute("DELETE FROM llm_attempts WHERE attempt_id=?", (att5,))
+            c.execute("DELETE FROM analysis_jobs WHERE job_id=?", (j5,))
+
+        orig_unlink = qmod.unlink_confined_file
+        monkeypatch.setattr(qmod, "unlink_confined_file", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("deny")))
+        with file_lock("codex-account", store_dir=store_dir, timeout=5.0):
+            applied_del = recover_pending_account_outcomes(c, now_ms=now_ms + 600_000, expired_only=False, store_dir=store_dir)
+            assert applied_del == 1
+            assert int(c.execute("SELECT rate_limit_until FROM consumer_state WHERE id=1").fetchone()["rate_limit_until"]) == now_ms + 1_400_000
+            # Replay again with unlink still failing / then restored -> idempotent, applied once, cleanly unlinked once restored
+            applied_dup = recover_pending_account_outcomes(c, now_ms=now_ms + 600_100, expired_only=False, store_dir=store_dir)
+            assert applied_dup == 0
+            monkeypatch.setattr(qmod, "unlink_confined_file", orig_unlink)
+            recover_pending_account_outcomes(c, now_ms=now_ms + 600_200, expired_only=False, store_dir=store_dir)
+        assert fn5 not in set(list_confined_files(store_dir, qmod._ACCOUNT_INTAKE_DIR, suffix=".json"))
+    finally:
+        c.close()
+
+
+def test_b42_consumer_exit_uses_recovered_and_fallback_retry_over_old_next_run_at(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B42: With old +5h next_run_at seeded, Consumer exit + reconcile recover intake or honor fallback_next_run_at instead of stale +5h."""
+    import sqlite3
+    import threading
+    import consumer.consumer as cmod
+    import consumer.scheduler as smod
+    from consumer.queue import finalize_consumer_run_exit, init_consumer_run
+    from storage.locks import file_lock
+    from tests.test_llm_and_backfill import _setup_codex_home, _write_fake_codex
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    codex_home = _setup_codex_home(tmp_path / "b42_cons_home")
+    fake_cli = _write_fake_codex(
+        tmp_path / "b42_cons_codex",
+        """
+import json, sys
+print(json.dumps({"type": "turn.failed", "error": {"status": 429, "retry_after": "900", "message": "Rate limit"}}))
+sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    now_ms = int(time.time() * 1000)
+    old_5h_ms = now_ms + 18_600_000
+    _seed_pending_papers(db_path, store_dir, cfg.analysis_profile, ["2612.64501"], now_ms)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+            c.execute("UPDATE consumer_state SET next_run_at=?, updated_at=? WHERE id=1", (old_5h_ms, now_ms))
+    finally:
+        c.close()
+
+    timers: list[int] = []
+
+    def _sim_cmd(args: list[str], **_kw) -> subprocess.CompletedProcess:
+        for a in args:
+            if a.startswith("--on-active="):
+                timers.append(int(a[len("--on-active="):-2]) // 1000)
+        if len(args) >= 2 and args[1] == "show":
+            return subprocess.CompletedProcess(args, 0, "ActiveState=inactive\nLoadState=not-found\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    orig_sched = smod.reconcile_consumer_schedule
+    monkeypatch.setattr(smod, "reconcile_consumer_schedule", lambda **kw: orig_sched(**{**kw, "run_cmd": _sim_cmd}))
+
+    orig_db_conn = cmod.db_conn
+
+    def _deny_outcome_update(*a, **kw):
+        raw_c = orig_db_conn(*a, **kw)
+        raw_c.set_authorizer(
+            lambda action, arg1, arg2, *_r: (
+                sqlite3.SQLITE_DENY
+                if (action == sqlite3.SQLITE_UPDATE and arg1 == "llm_attempts" and arg2 == "outcome")
+                else sqlite3.SQLITE_OK
+            )
+        )
+        return raw_c
+
+    monkeypatch.setattr(cmod, "db_conn", _deny_outcome_update)
+    rep = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 1}),
+        runner=None,
+        account_lock_timeout=5.0,
+        now_ms_fn=lambda: now_ms,
+    )
+    monkeypatch.setattr(cmod, "db_conn", orig_db_conn)
+    assert rep.status == "account_error_rate_limited"
+    assert timers and 870 <= timers[-1] <= 930
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        st = c.execute("SELECT rate_limit_until, next_run_at FROM consumer_state WHERE id=1").fetchone()
+        assert int(st["rate_limit_until"]) == now_ms + 900_000
+        assert int(st["next_run_at"]) == now_ms + 900_000
+
+        # Direct exit fallback test when codex-account.lock recovery could not run: fallback_next_run_at STILL beats stale +5h!
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET rate_limit_until=NULL, next_run_at=?, updated_at=? WHERE id=1", (old_5h_ms, now_ms))
+        ext_seq: list[int] = []
+        init_consumer_run(c, run_id="b42_direct_exit", now_ms=now_ms, baseline_ext_seq_out=ext_seq)
+        merged_next = finalize_consumer_run_exit(
+            c,
+            current_profile=cfg.analysis_profile,
+            baseline_ext_seq=ext_seq[0],
+            finish_ms=now_ms + 1_000,
+            queue_status="account_error_rate_limited",
+            fallback_next_run_at=now_ms + 900_000,
+        )
+        assert merged_next == now_ms + 900_000
+    finally:
+        c.close()

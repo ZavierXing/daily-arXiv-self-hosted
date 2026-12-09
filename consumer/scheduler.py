@@ -12,11 +12,12 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from storage.config import get_db_path, get_store_dir
 from storage.db import apply_busy_timeout, conn as db_conn, read_tx
-from storage.locks import LockAcquisitionError, file_lock
+from storage.locks import BoundedIOTimeoutError, LockAcquisitionError, file_lock, is_lock_held
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +168,58 @@ def _parse_timer_show_output(stdout: str) -> tuple[str | None, int | None]:
     return active_state, pending_us
 
 
+def _recover_pending_account_before_schedule(
+    *,
+    db_path: str | os.PathLike[str],
+    store_dir: str | os.PathLike[str],
+    deadline_mono: float | None,
+    now_ms: int,
+) -> None:
+    """Opportunistically recover durable account outcomes before reading schedule state; defer busy recovery to watchdog."""
+    if not Path(db_path).exists():
+        return
+    if any(
+        is_lock_held(name)
+        for name in ("codex-account", "consumer-scheduler", "publish", "producer")
+    ):
+        return
+    now_m = time.monotonic()
+    if deadline_mono is not None:
+        rem = float(deadline_mono) - now_m
+        if rem <= 0.02:
+            return
+        rec_dl: float | None = now_m + min(0.5, rem * 0.4)
+    else:
+        rec_dl = now_m + 0.5
+
+    from consumer.queue import (
+        await_inflight_account_handoffs,
+        recover_pending_account_outcomes,
+    )
+
+    with file_lock("codex-account", store_dir=store_dir, blocking=False):
+        await_inflight_account_handoffs(store_dir, deadline_mono=rec_dl)
+        cap_ms = max(10, min(500, int(max(0.01, rec_dl - time.monotonic()) * 1000)))
+        rc = db_conn(
+            db_path=db_path,
+            store_dir=store_dir,
+            busy_timeout_ms=cap_ms,
+            deadline_mono=rec_dl,
+        )
+        try:
+            apply_busy_timeout(rc, rec_dl, cap_ms=cap_ms)
+            recover_pending_account_outcomes(
+                rc,
+                now_ms=now_ms,
+                expired_only=False,
+                store_dir=store_dir,
+                deadline_mono=rec_dl,
+                busy_cap_ms=cap_ms,
+            )
+        finally:
+            rc.close()
+
+
 def reconcile_consumer_schedule(
     *,
     db_path: str | os.PathLike[str] | None = None,
@@ -181,6 +234,22 @@ def reconcile_consumer_schedule(
     """Reconcile consumer_state.next_run_at with systemd --user resume timer under consumer-scheduler.lock."""
     resolved_store_dir = get_store_dir(store_dir)
     resolved_db_path = get_db_path(db_path=db_path, store_dir=resolved_store_dir)
+    if deadline_mono is not None and (deadline_mono - time.monotonic()) <= 0:
+        raise LockAcquisitionError("Scheduler deadline exhausted before lock acquisition")
+
+    try:
+        _recover_pending_account_before_schedule(
+            db_path=resolved_db_path,
+            store_dir=resolved_store_dir,
+            deadline_mono=deadline_mono,
+            now_ms=int(now_ms_fn()),
+        )
+    except (LockAcquisitionError, sqlite3.DatabaseError, BoundedIOTimeoutError) as exc:
+        logger.debug(
+            "Deferring pending account recovery before schedule reconcile (watchdog will retry): %s",
+            exc,
+        )
+
     eff_timeout = _get_scheduler_lock_timeout(lock_timeout)
     if deadline_mono is not None:
         rem_lock = deadline_mono - time.monotonic()

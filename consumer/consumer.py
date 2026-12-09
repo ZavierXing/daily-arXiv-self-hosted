@@ -61,7 +61,7 @@ from storage.config import (
     get_store_dir,
 )
 from storage.db import conn as db_conn, write_tx
-from storage.locks import LockAcquisitionError, file_lock
+from storage.locks import LockAcquisitionError, file_lock, is_lock_held
 from storage.migrate import initialize_database
 
 logger = logging.getLogger(__name__)
@@ -1241,6 +1241,22 @@ def run_consumer_once(
                         break
 
                 finish_ms = int(now_ms_fn())
+                if report.status.startswith("account_error_") and not is_lock_held("codex-account"):
+                    try:
+                        with file_lock("codex-account", store_dir=resolved_store_dir, timeout=1.0):
+                            recover_pending_account_outcomes(
+                                c,
+                                now_ms=finish_ms,
+                                expired_only=False,
+                                store_dir=resolved_store_dir,
+                                deadline_mono=time.monotonic() + 1.0,
+                                busy_cap_ms=1000,
+                            )
+                    except Exception as rec_exc:
+                        logger.warning(
+                            "Deferring Consumer exit account recovery to scheduler watchdog: %s",
+                            rec_exc,
+                        )
                 was_capped = (
                     (remaining is not None and remaining <= 0)
                     or _runtime_budget_exceeded()

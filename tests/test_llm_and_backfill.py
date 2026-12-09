@@ -4518,3 +4518,211 @@ print(json.dumps({"type": "turn.completed"}))
             )
     finally:
         c.close()
+
+
+
+def test_b30_consumer_expiry_during_and_after_launch_marker_commit_refunds(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B30: Consumer lease expiry during launch-marker COMMIT and post-COMMIT before Popen aborts with 0 spawns and refunds jobs."""
+    from contextlib import contextmanager
+    import ai.llm as lmod
+    from ai.llm import PreSpawnAbortError
+    from consumer import consumer as cmod, queue as qmod, scheduler as smod
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    codex_home = _setup_codex_home(tmp_path / "b30_cons_post_home")
+    spawn_log = tmp_path / "b30_cons_post_spawns.txt"
+    fake_cli = _write_fake_codex(
+        tmp_path / "b30_cons_post_codex",
+        f"""
+from pathlib import Path
+with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
+    fh.write("spawn\\n")
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setattr(smod, "reconcile_consumer_schedule", lambda **_kw: None)
+
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    now_ms = 1_765_800_000_000
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            for aid in ("2612.89001", "2612.89002"):
+                c.execute(
+                    """INSERT INTO papers (
+                           arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                           first_seen_at, latest_version_first_seen_at, latest_version,
+                           categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                       ) VALUES (?, '2026-12-08', ?, ?, ?, ?, 1, '["cs.AI"]', 'cs.AI', 'a', 'b', ?, ?)""",
+                    (aid, now_ms, now_ms, now_ms, now_ms, now_ms, now_ms),
+                )
+                c.execute(
+                    """INSERT INTO paper_versions (
+                           arxiv_id, version, title, summary, authors_json, content_hash, content_source,
+                           arxiv_published_at, arxiv_updated_at, first_seen_at
+                       ) VALUES (?, 1, 'T', 'A', '["Au"]', 'h', 'arxiv_api', ?, ?, ?)""",
+                    (aid, now_ms, now_ms, now_ms),
+                )
+                c.execute(
+                    """INSERT INTO analysis_jobs (
+                           arxiv_id, version, analysis_profile, status, attempt_count, max_attempts, created_at
+                       ) VALUES (?, 1, ?, 'PENDING', 2, 3, ?)""",
+                    (aid, cfg.analysis_profile, now_ms),
+                )
+    finally:
+        c.close()
+
+    # Case 1: Lease expires from 2nd SQLite connection AFTER launch-marker COMMIT (before Popen)!
+    _hooks: list = []
+    orig_mark = qmod.mark_session_batch_launched_in_tx
+    orig_wtx = lmod.write_tx
+
+    def _mark_then_expire_lease(c_arg, *a, **kw):
+        res = orig_mark(c_arg, *a, **kw)
+
+        def _after_commit() -> None:
+            wc = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+            try:
+                wc.execute("BEGIN IMMEDIATE")
+                wc.execute(
+                    "UPDATE analysis_jobs SET lease_until = 1 WHERE arxiv_id = '2612.89001'"
+                )
+                wc.execute("COMMIT")
+            finally:
+                wc.close()
+
+        _hooks.append(_after_commit)
+        return res
+
+    def _wtx_hook(c_arg, **kw):
+        @contextmanager
+        def _cm():
+            with orig_wtx(c_arg, **kw) as wc:
+                yield wc
+            while _hooks:
+                fn = _hooks.pop(0)
+                fn()
+
+        return _cm()
+
+    monkeypatch.setattr(qmod, "mark_session_batch_launched_in_tx", _mark_then_expire_lease)
+    monkeypatch.setattr(lmod, "write_tx", _wtx_hook)
+    rep = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 1}),
+        runner=None,
+        account_lock_timeout=5.0,
+        now_ms_fn=lambda: now_ms,
+    )
+    monkeypatch.setattr(qmod, "mark_session_batch_launched_in_tx", orig_mark)
+    monkeypatch.setattr(lmod, "write_tx", orig_wtx)
+    assert rep.batches_run == 0
+    assert rep.jobs_failed == 0
+    assert not spawn_log.exists()
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        r1 = c.execute(
+            "SELECT status, attempt_count, max_attempts FROM analysis_jobs WHERE arxiv_id='2612.89001'"
+        ).fetchone()
+        assert (r1["status"], r1["attempt_count"], r1["max_attempts"]) in (("PENDING", 2, 3), ("RETRY_WAIT", 2, 3))
+    finally:
+        c.close()
+
+    # Case 2: Wall clock expires during marker COMMIT lock wait (on :memory: session too, B33 clamping check)
+    mem_c = sqlite3.connect(":memory:", isolation_level=None)
+    from storage.db import configure_connection
+    from storage.schema import TARGET_SCHEMA_VERSION, TARGET_TABLES
+    configure_connection(mem_c)
+    for spec in TARGET_TABLES:
+        mem_c.execute(spec.create_sql)
+        for idx_sql in spec.indexes_sql:
+            mem_c.execute(idx_sql)
+    mem_c.execute(
+        "INSERT INTO schema_meta (key, value) VALUES ('target_schema_version', ?)",
+        (TARGET_SCHEMA_VERSION,),
+    )
+    mem_c.execute(
+        """INSERT INTO papers (
+               arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+               first_seen_at, latest_version_first_seen_at, latest_version,
+               categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+           ) VALUES ('2612.89099', '2026-12-08', ?, ?, ?, ?, 1, '["cs.AI"]', 'cs.AI', 'a', 'b', ?, ?)""",
+        (now_ms, now_ms, now_ms, now_ms, now_ms, now_ms),
+    )
+    mem_c.execute(
+        """INSERT INTO paper_versions (
+               arxiv_id, version, title, summary, authors_json, content_hash, content_source,
+               arxiv_published_at, arxiv_updated_at, first_seen_at
+           ) VALUES ('2612.89099', 1, 'T', 'A', '["Au"]', 'h', 'arxiv_api', ?, ?, ?)""",
+        (now_ms, now_ms, now_ms),
+    )
+    mem_c.execute(
+        """INSERT INTO analysis_jobs (
+               arxiv_id, version, analysis_profile, status, attempt_count, max_attempts,
+               worker_id, lease_token, lease_until, run_id, created_at
+           ) VALUES ('2612.89099', 1, 'default', 'PROCESSING', 1, 3, 'w', 1, ?, 'r_mem', ?)""",
+        (now_ms + 60_000, now_ms),
+    )
+    jid_mem = int(mem_c.execute("SELECT last_insert_rowid()").fetchone()[0])
+    from consumer.queue import ClaimedJob, record_consumer_attempts
+    cj_mem = ClaimedJob(
+        job_id=jid_mem,
+        arxiv_id="2612.89099",
+        version=1,
+        analysis_profile="default",
+        attempt_count=1,
+        max_attempts=3,
+        lease_token=1,
+        lease_until=now_ms + 60_000,
+        worker_id="w",
+        run_id="r_mem",
+        created_at=now_ms,
+    )
+    base_mono = time.monotonic()
+    mono_clock = {"t": base_mono}
+    busy_history: list[int] = []
+    orig_apply_busy = lmod.apply_busy_timeout
+
+    def _spy_apply_busy(conn_a, dl, *, cap_ms=None, mono_fn=time.monotonic):
+        ret = orig_apply_busy(conn_a, dl, cap_ms=cap_ms, mono_fn=lambda: mono_clock["t"])
+        if ret is not None and dl is not None:
+            busy_history.append(int(ret))
+            if len(busy_history) == 1:
+                mono_clock["t"] = base_mono + 0.08  # Shrink remaining budget after first clamped query!
+        return ret
+
+    monkeypatch.setattr(lmod, "apply_busy_timeout", _spy_apply_busy)
+    with lmod.codex_session(mem_c, store_dir=store_dir, now_ms_fn=lambda: now_ms) as smem:
+        amem = record_consumer_attempts(mem_c, jobs=[cj_mem], batch_id="b_mem_clamp", now_ms=now_ms, session_token=smem.session_token)
+        orig_mark_mem = qmod.mark_session_batch_launched_in_tx
+
+        def _expire_mono_mem(*a, **kw):
+            time.sleep(0.15)
+            return orig_mark_mem(*a, **kw)
+
+        monkeypatch.setattr(qmod, "mark_session_batch_launched_in_tx", _expire_mono_mem)
+        with pytest.raises(PreSpawnAbortError):
+            smem.run(
+                "p",
+                config=load_codex_config(),
+                attempt_ids=[amem[jid_mem]],
+                expected_batch_id="b_mem_clamp",
+                expected_source="consumer",
+                expected_jobs=[cj_mem],
+                pre_spawn_deadline_mono=base_mono + 0.12,
+            )
+    mem_c.close()
+    assert len(busy_history) >= 2 and busy_history[0] >= 100 and busy_history[-1] <= 45
+    assert not spawn_log.exists()
