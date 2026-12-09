@@ -757,12 +757,17 @@ def _validate_cleanup_record(rec: Any) -> dict[str, Any] | None:
             return None
 
     res_key: tuple[str, str, str, str] | None = None
-    if (
-        _is_valid_utf8_text(user, max_len=256, require_nonempty=True)
-        and norm_pid is not None
-        and _is_valid_utf8_text(mode, max_len=64, require_nonempty=True)
-        and _is_valid_utf8_text(lang, max_len=64, require_nonempty=True)
-    ):
+    has_any_key_field = any(v is not None for v in (user, pid, mode, lang))
+    if has_any_key_field:
+        if not (
+            _is_valid_utf8_text(user, max_len=256, require_nonempty=True)
+            and norm_pid is not None
+            and _is_valid_utf8_text(mode, max_len=64, require_nonempty=True)
+            and _is_valid_utf8_text(lang, max_len=64, require_nonempty=True)
+            and mode.strip() in MODE_RANK
+            and lang.strip() in _VALID_CLEANUP_LANGS
+        ):
+            return None
         res_key = (user.strip(), norm_pid, mode.strip(), lang.strip())
 
     outcome = rec.get("outcome")

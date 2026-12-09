@@ -443,6 +443,7 @@ def _execute_subcall_in_session(
     runtime_budget_exceeded_fn: Callable[[], bool] | None = None,
     runtime_deadline_mono: float | None = None,
     runtime_mono_fn: Callable[[], float] = time.monotonic,
+    account_fallback_out: list[int] | None = None,
 ) -> tuple[Sequence[JobSuccessOutput | JobFailureOutput] | None, dict[int, int], LeaseHeartbeat | None, Exception | None, bool]:
     """Execute one sub-batch call inside an active codex-account.lock session."""
     hb = LeaseHeartbeat(
@@ -699,6 +700,8 @@ def _execute_subcall_in_session(
                 )
                 sub_queue.clear()
                 report.status = f"account_error_{eff_cls}"
+                if account_fallback_out is not None:
+                    account_fallback_out.append(int(cooldown_until))
                 if eff_cls in (
                     "quota_exhausted",
                     "suspected_quota",
@@ -938,6 +941,7 @@ def run_consumer_once(
                 )
                 report.run_id = startup.run_id
                 remaining = cfg.max_papers_per_trigger
+                account_fallback_holder: list[int] = []
                 run_start_mono = float(now_mono_fn())
                 runtime_deadline_mono = (
                     run_start_mono + float(cfg.max_runtime_seconds)
@@ -1058,6 +1062,7 @@ def run_consumer_once(
                                     runtime_budget_exceeded_fn=_runtime_budget_exceeded,
                                     runtime_deadline_mono=runtime_deadline_mono,
                                     runtime_mono_fn=now_mono_fn,
+                                    account_fallback_out=account_fallback_holder,
                                 )
                     except QuotaPausedError as exc:
                         report.status = "paused_quota"
@@ -1184,6 +1189,7 @@ def run_consumer_once(
                                     runtime_budget_exceeded_fn=_runtime_budget_exceeded,
                                     runtime_deadline_mono=runtime_deadline_mono,
                                     runtime_mono_fn=now_mono_fn,
+                                    account_fallback_out=account_fallback_holder,
                                 )
                         except QuotaPausedError as exc:
                             report.status = "paused_quota"
@@ -1268,7 +1274,11 @@ def run_consumer_once(
                     finish_ms=finish_ms,
                     queue_status=report.status,
                     capped=was_capped,
-                    fallback_next_run_at=report.cooldown_resume_at,
+                    fallback_next_run_at=(
+                        account_fallback_holder[-1]
+                        if account_fallback_holder
+                        else report.cooldown_resume_at
+                    ),
                 )
             except BaseException:
                 unwinding_exc = True

@@ -3381,6 +3381,7 @@ def finalize_consumer_run_exit(
             short_candidates.append(earliest_retry)
 
         if queue_status.startswith("account_error_"):
+            err_outcome = queue_status[len("account_error_"):]
             if cur_ext_seq != int(baseline_ext_seq) and cur_next is not None:
                 eff_next = max(int(cur_next), int(confirmed_quota_active or 0))
             elif confirmed_quota_active is not None:
@@ -3390,7 +3391,12 @@ def finalize_consumer_run_exit(
             elif r_active is not None:
                 eff_next = r_active
             elif fallback_next_run_at is not None:
-                eff_next = max(int(finish_ms), int(fallback_next_run_at))
+                eff_next = compute_schedule_after_outcome(
+                    outcome=err_outcome,
+                    baseline=cur_next,
+                    retry_at=int(fallback_next_run_at),
+                    now_ms=int(finish_ms),
+                )
             elif cur_next is not None:
                 eff_next = int(cur_next)
             else:

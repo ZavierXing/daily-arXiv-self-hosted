@@ -1681,7 +1681,9 @@ class CodexAccountSession:
                 if (
                     len(post_rows) != len(att_list)
                     or any(
-                        r["outcome"] is not None
+                        str(r["batch_id"] or "") != batch_id
+                        or str(r["source"] or "") != source
+                        or r["outcome"] is not None
                         or r["consumed_at"] is not None
                         or r["response_path"] is not None
                         for r in post_rows
@@ -1738,7 +1740,9 @@ class CodexAccountSession:
                     ).fetchone()
                     for r in post_rows:
                         if (
-                            inf_row is None
+                            str(r["run_id"] or "") != exp_req
+                            or str(r["worker_id"] or "") != exp_req
+                            or inf_row is None
                             or inf_row["request_id"] != exp_req
                             or inf_row["arxiv_id"] != r["arxiv_id"]
                             or int(inf_row["expires_at"]) < spawn_now_ms

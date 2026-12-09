@@ -2700,6 +2700,7 @@ def test_b35_nested_surrogate_oversized_int_consumer_attempt_and_missing_id_fenc
         {"kind": "complete", "request_id": "req_86a", "user": "alice", "pid": "2612.86001", "mode": "quick", "lang": "en", "attempt_id": None, "outcome": "success", "result": {**valid_payload, "sections": {"ok": "x"}}},
         {"kind": "complete", "request_id": "req_86a", "user": "alice", "pid": "2612.86001", "mode": "quick", "lang": "en", "attempt_id": att_cons, "outcome": "review_failed", "error_class": "parse_error"},
         {"kind": "complete", "request_id": "req_86a", "user": "alice", "pid": "2612.86001", "mode": "quick", "lang": "en", "attempt_id": att_other_rev, "outcome": "review_failed", "error_class": "parse_error"},
+        {"kind": "release", "request_id": "req_86a", "user": "alice", "pid": "2612.86001", "mode": "quick", "lang": "bad\ud800lang"},
     ]
     for idx, bad in enumerate(bad_records):
         write_confined_file(
@@ -3079,6 +3080,25 @@ sys.exit(1)
             store_dir=str(isolated_env["store_dir"]),
             run_cmd=_sim_run_cmd,
         )
+        assert timers and 870 <= timers[-1] <= 930
+
+        # Missing next_run_at (NULL) on Path A also recovers exact +900s timer cleanly!
+        _seed_sqlite_paper_versions("2612.88004", versions=[(1, "P88_4", "Abstract 4")])
+        c = store.conn()
+        try:
+            with write_tx(c):
+                c.execute("UPDATE consumer_state SET rate_limit_until=NULL, next_run_at=NULL WHERE id=1")
+        finally:
+            c.close()
+        monkeypatch.setattr(
+            api_server,
+            "persist_attempt_outcome",
+            lambda *_a, **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+        )
+        timers.clear()
+        c_d, r_d = _http_req(port, "POST", "/api/review", {"id": "2612.88004", "mode": "quick", "lang": "en"})
+        monkeypatch.setattr(api_server, "persist_attempt_outcome", orig_persist)
+        assert c_d == 429 and r_d["error"] == "rate_limited"
         assert timers and 870 <= timers[-1] <= 930
     finally:
         srv.shutdown()

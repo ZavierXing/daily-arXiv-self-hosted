@@ -2098,5 +2098,34 @@ sys.exit(1)
             fallback_next_run_at=now_ms + 900_000,
         )
         assert merged_next == now_ms + 900_000
+
+        # Non-cooldown account_error_service_unavailable fallback beats stale +5h and missing next_run_at
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET next_run_at=?, updated_at=? WHERE id=1", (old_5h_ms, now_ms))
+        ext_seq_svc: list[int] = []
+        init_consumer_run(c, run_id="b42_svc_exit", now_ms=now_ms, baseline_ext_seq_out=ext_seq_svc)
+        svc_next = finalize_consumer_run_exit(
+            c,
+            current_profile=cfg.analysis_profile,
+            baseline_ext_seq=ext_seq_svc[0],
+            finish_ms=now_ms + 1_000,
+            queue_status="account_error_service_unavailable",
+            fallback_next_run_at=now_ms + 60_000,
+        )
+        assert svc_next == now_ms + 60_000
+
+        with write_tx(c):
+            c.execute("UPDATE consumer_state SET next_run_at=NULL, updated_at=? WHERE id=1", (now_ms,))
+        ext_seq_none: list[int] = []
+        init_consumer_run(c, run_id="b42_none_exit", now_ms=now_ms, baseline_ext_seq_out=ext_seq_none)
+        none_next = finalize_consumer_run_exit(
+            c,
+            current_profile=cfg.analysis_profile,
+            baseline_ext_seq=ext_seq_none[0],
+            finish_ms=now_ms + 1_000,
+            queue_status="account_error_service_unavailable",
+            fallback_next_run_at=now_ms + 60_000,
+        )
+        assert none_next == now_ms + 60_000
     finally:
         c.close()
