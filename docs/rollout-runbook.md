@@ -111,13 +111,11 @@ chmod 600 "$STAGE/var/store.sqlite3"
    grammar, filesystem/permissions, API bind, and the actual Codex config loader
    plus `auth.json` / `OPENAI_API_KEY`, creating the configured store if needed:
    ```bash
-   ./scripts/check-env.sh --create-store
-   "$CODEX_CLI_PATH" --version
+   ./scripts/check-env.sh --create-store sh -c 'exec "$CODEX_CLI_PATH" --version'
    ```
 3. Quiesce every legacy writer before touching the live store:
    ```bash
    set -euo pipefail
-   shopt -s nullglob
    CRON_TMP="$(mktemp)"
    if crontab -l > "$CRON_TMP" 2>/dev/null; then
      grep -v 'cron-wrapper.sh' "$CRON_TMP" > "$CRON_TMP.new" || true
@@ -132,7 +130,6 @@ chmod 600 "$STAGE/var/store.sqlite3"
                arxiv-consumer-boot.service arxiv-consumer-boot.timer \
                arxiv-consumer-scheduler.service arxiv-consumer-scheduler.timer \
                arxiv-consumer-resume.service arxiv-consumer-resume.timer \
-               arxiv-consumer-*.timer \
                arxiv-publisher.service arxiv-publisher.timer \
                arxiv-retention.service arxiv-retention.timer \
                arxiv-retention-resume.service arxiv-retention-resume.timer; do

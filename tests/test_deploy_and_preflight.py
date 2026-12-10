@@ -645,7 +645,9 @@ def test_compose_port_substitution_uses_review_port() -> None:
     assert resolved_override == "10.1.2.3:1234"
 
 
-def test_runbook_cutover_fails_fast_and_uses_configured_paths() -> None:
+def test_runbook_cutover_fails_fast_and_uses_configured_paths(
+    tmp_path: Path,
+) -> None:
     text = (REPO_ROOT / "docs" / "rollout-runbook.md").read_text(encoding="utf-8")
     assert text.count("set -euo pipefail") >= 5
     assert "--source-data-dir" in text and "--source-assets-dir" in text
@@ -653,9 +655,45 @@ def test_runbook_cutover_fails_fast_and_uses_configured_paths() -> None:
     assert "pgrep -f 'scripts/(cron-wrapper|run-local)" in text
     assert ". ./.env.local" not in text
     assert "docker compose --env-file .env.local -f deploy/docker-compose.yml" in text
+    assert "arxiv-consumer-*.timer" not in text
+    assert not re.search(r'^\s*"\$CODEX_CLI_PATH"\s+--version\s*$', text, re.M)
+    assert (
+        "./scripts/check-env.sh --create-store sh -c 'exec \"$CODEX_CLI_PATH\" --version'"
+        in text
+    )
     self_hosted = (REPO_ROOT / "SELF-HOSTED.md").read_text(encoding="utf-8")
     assert "cd deploy && docker compose" not in self_hosted
     assert "docker compose --env-file .env.local -f deploy/docker-compose.yml" in self_hosted
+
+    _, codex_home = _make_codex_fixture(tmp_path)
+    version_cli = tmp_path / "codex-version"
+    version_cli.write_text("#!/bin/sh\necho 'codex-cli 9.9.9'\n", encoding="utf-8")
+    version_cli.chmod(0o755)
+    store = tmp_path / "runbook_store"
+    env_file = _write_env(tmp_path / "runbook_env", store, version_cli, codex_home)
+    clean_env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "ENV_FILE": str(env_file),
+        "LANG": "C.UTF-8",
+    }
+    version = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "check-env.sh"),
+            "--create-store",
+            "sh",
+            "-c",
+            'exec "$CODEX_CLI_PATH" --version',
+        ],
+        cwd=str(REPO_ROOT),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+    )
+    assert version.returncode == 0, version.stderr
+    assert "codex-cli 9.9.9" in version.stdout
+    assert (store.stat().st_mode & 0o777) == 0o700
 
 
 def test_removed_provider_tokens_across_templates_and_docs() -> None:
