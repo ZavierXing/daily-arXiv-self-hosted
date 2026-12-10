@@ -215,9 +215,9 @@ def validate_and_parse_historical_line(
     c_hash = compute_content_hash(title, summary, authors)
     abs_url = str(item.get("abs") or f"https://arxiv.org/abs/{base_id}")
     pdf_url = str(item.get("pdf") or f"https://arxiv.org/pdf/{base_id}")
-    decision = item.get("decision")
-    if decision not in ("INCLUDE", "EXCLUDE", "UNCERTAIN"):
-        decision = "INCLUDE"
+    diag_decision = item.get("decision")
+    decision_explicit = diag_decision in ("INCLUDE", "EXCLUDE", "UNCERTAIN")
+    decision = diag_decision if decision_explicit else "INCLUDE"
 
     normalized = {
         "base_id": base_id,
@@ -233,6 +233,7 @@ def validate_and_parse_historical_line(
         "abs_url": abs_url,
         "pdf_url": pdf_url,
         "decision": decision,
+        "decision_explicit": decision_explicit,
         "relevance": relevance,
         "payload_json": payload_json,
     }

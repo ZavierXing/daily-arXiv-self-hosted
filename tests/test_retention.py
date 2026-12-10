@@ -2965,3 +2965,52 @@ def test_queued_response_drain_scans_references_once(
         )
     finally:
         c.close()
+
+
+def test_attach_response_path_stat_bounded_by_deadline(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from storage.locks import BoundedIOTimeoutError
+    import storage.locks as locks
+
+    profile = _setup_store(isolated_env, monkeypatch)
+    _, _, fresh_date, fresh_ms = _dates()
+    resp_dir = isolated_env["store_dir"] / "llm_responses"
+    resp_dir.mkdir(mode=0o700, exist_ok=True)
+    (resp_dir / "artifact.txt").write_text("artifact", encoding="utf-8")
+
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(
+            c,
+            "2601.00921",
+            paper_date=fresh_date,
+            seen_ms=fresh_ms,
+            profile=profile,
+            response_rel_path="artifact.txt",
+        )
+        att_row = c.execute(
+            "SELECT attempt_id FROM llm_attempts WHERE arxiv_id='2601.00921'"
+        ).fetchone()
+        assert att_row is not None
+        attempt_id = int(att_row["attempt_id"])
+
+        real_lstat = locks.os.lstat
+
+        def _slow_lstat(*args: Any, **kwargs: Any) -> Any:
+            time.sleep(2)
+            return real_lstat(*args, **kwargs)
+
+        monkeypatch.setattr(locks.os, "lstat", _slow_lstat)
+        started = time.monotonic()
+        with pytest.raises(BoundedIOTimeoutError):
+            attach_attempt_response_path(
+                c,
+                [attempt_id],
+                response_path="artifact.txt",
+                store_dir=isolated_env["store_dir"],
+                deadline_mono=time.monotonic() + 0.2,
+            )
+        assert time.monotonic() - started < 2.0
+    finally:
+        c.close()

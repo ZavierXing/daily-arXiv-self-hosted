@@ -109,9 +109,15 @@ chmod 600 "$STAGE/var/store.sqlite3"
    ```
 2. Run the real preflight **as the service user**. It validates the strict env
    grammar, filesystem/permissions, API bind, and the actual Codex config loader
-   plus `auth.json` / `OPENAI_API_KEY`, creating the configured store if needed:
+   plus `auth.json` / `OPENAI_API_KEY`, creating the configured store if needed.
+   Repeat it under the user manager's `PATH` so launcher dependencies match the
+   installed units:
    ```bash
+   set -euo pipefail
    ./scripts/check-env.sh --create-store sh -c 'exec "$CODEX_CLI_PATH" --version'
+   SERVICE_PATH="$(systemctl --user show-environment | sed -n 's/^PATH=//p')"
+   test -n "$SERVICE_PATH"
+   PATH="$SERVICE_PATH" ./scripts/check-env.sh --create-store sh -c 'exec "$CODEX_CLI_PATH" --version'
    ```
 3. Quiesce every legacy writer before touching the live store:
    ```bash
@@ -121,35 +127,74 @@ chmod 600 "$STAGE/var/store.sqlite3"
      echo "ERROR: run this block from the deployment repository root" >&2
      exit 1
    fi
-   DEPLOY_ROOT_RE="$(printf '%s' "$DEPLOY_ROOT" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
-   DEPLOY_PATH_RE="(${DEPLOY_ROOT_RE}"
-   HOME_REL=""
-   case "$DEPLOY_ROOT" in
-     "${HOME:-}/"*) HOME_REL="${DEPLOY_ROOT#"${HOME:-}"/}" ;;
-   esac
-   if [ -n "$HOME_REL" ]; then
-     HOME_REL_RE="$(printf '%s' "$HOME_REL" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
-     DEPLOY_PATH_RE="${DEPLOY_PATH_RE}"'|\$HOME/'"${HOME_REL_RE}"'|\$\{HOME\}/'"${HOME_REL_RE}"'|~/'"${HOME_REL_RE}"
-   fi
-   DEPLOY_PATH_RE="${DEPLOY_PATH_RE})"
-   CRON_MATCH_RE="(^|[^[:alnum:]_./-])${DEPLOY_PATH_RE}([/\"'[:space:];&]).*(cron-wrapper\\.sh|run-local\\.sh)"
+   CRON_FILTER="$(mktemp)"
+   cat > "$CRON_FILTER" <<'PY'
+import re
+import sys
+
+root, home, path = sys.argv[1], sys.argv[2], sys.argv[3]
+check = len(sys.argv) > 4 and sys.argv[4] == "--check"
+home = home.rstrip("/")
+
+
+def normalize(line: str) -> str:
+    text = line.replace('"', "").replace("'", "")
+    text = re.sub(r"\$\{HOME\}", home, text)
+    text = re.sub(r"\$HOME(?![A-Za-z0-9_])", home, text)
+    text = re.sub(
+        r"(^|[\s;&|])~(?=/|\s|$)", lambda match: match.group(1) + home, text
+    )
+    return text
+
+
+wrapper_re = re.compile(
+    r"(^|[^A-Za-z0-9_./-])"
+    + re.escape(root)
+    + r"/scripts/cron-wrapper\.sh(?=\s|$|[;&|])"
+)
+run_local_re = re.compile(
+    r"(^|[\s;&|])cd\s+"
+    + re.escape(root)
+    + r"(?=\s|;|&|$).*?(?:^|&&?|\|\||;)\s*(?:\./)?run-local\.sh(?=\s|$|[;&|])"
+)
+
+
+def should_remove(line: str) -> bool:
+    normalized = normalize(line)
+    return bool(wrapper_re.search(normalized) or run_local_re.search(normalized))
+
+
+removed = False
+with open(path, encoding="utf-8") as fh:
+    for line in fh:
+        if should_remove(line):
+            removed = True
+            if check:
+                sys.stderr.write(line)
+            continue
+        if not check:
+            sys.stdout.write(line)
+
+if check and removed:
+    sys.exit(1)
+PY
    CRON_TMP="$(mktemp)"
    CRON_ERR="$(mktemp)"
    if crontab -l > "$CRON_TMP" 2>"$CRON_ERR"; then
-     grep -Ev "$CRON_MATCH_RE" "$CRON_TMP" > "$CRON_TMP.new" || true
+     .venv/bin/python "$CRON_FILTER" "$DEPLOY_ROOT" "$HOME" "$CRON_TMP" > "$CRON_TMP.new"
    elif grep -qi 'no crontab for' "$CRON_ERR"; then
      : > "$CRON_TMP.new"
    else
      echo "ERROR: cannot read the existing crontab; refusing to replace it:" >&2
      cat "$CRON_ERR" >&2
-     rm -f "$CRON_TMP" "$CRON_TMP.new" "$CRON_ERR"
+     rm -f "$CRON_TMP" "$CRON_TMP.new" "$CRON_ERR" "$CRON_FILTER"
      exit 1
    fi
    crontab "$CRON_TMP.new"
    CRON_VERIFY="$(mktemp)"
    CRON_VERIFY_ERR="$(mktemp)"
    if crontab -l > "$CRON_VERIFY" 2>"$CRON_VERIFY_ERR"; then
-     if grep -Eq "$CRON_MATCH_RE" "$CRON_VERIFY"; then
+     if ! .venv/bin/python "$CRON_FILTER" "$DEPLOY_ROOT" "$HOME" "$CRON_VERIFY" --check; then
        echo "ERROR: this deployment's cron entries are still armed" >&2
        exit 1
      fi
@@ -158,7 +203,7 @@ chmod 600 "$STAGE/var/store.sqlite3"
      cat "$CRON_VERIFY_ERR" >&2
      exit 1
    fi
-   rm -f "$CRON_TMP" "$CRON_TMP.new" "$CRON_ERR" "$CRON_VERIFY" "$CRON_VERIFY_ERR"
+   rm -f "$CRON_TMP" "$CRON_TMP.new" "$CRON_ERR" "$CRON_VERIFY" "$CRON_VERIFY_ERR" "$CRON_FILTER"
    timer_units=(
      arxiv-producer.timer
      arxiv-consumer.timer

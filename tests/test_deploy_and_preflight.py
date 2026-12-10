@@ -194,6 +194,56 @@ def test_preflight_rejects_launcher_that_cannot_run(tmp_path: Path) -> None:
     assert "failed to run --version" in result.stderr
 
 
+def test_runbook_preflight_probes_service_manager_path(tmp_path: Path) -> None:
+    text = (REPO_ROOT / "docs" / "rollout-runbook.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```bash\n(.*?)```", text, re.S)
+    block = next(
+        candidate
+        for candidate in blocks
+        if "SERVICE_PATH=" in candidate and "--create-store" in candidate
+    )
+
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    cli, home = _make_codex_fixture(tmp_path)
+    cli.write_text("#!/bin/sh\nexec node --version\n", encoding="utf-8")
+    cli.chmod(0o755)
+    env_file = _write_env(tmp_path / "env", store, cli, home)
+
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    node = shim_dir / "node"
+    node.write_text("#!/bin/sh\necho v20.0.0\n", encoding="utf-8")
+    node.chmod(0o755)
+    systemctl = shim_dir / "systemctl"
+    systemctl.write_text(
+        """#!/bin/sh
+if [ "$1" = "--user" ] && [ "$2" = "show-environment" ]; then
+  echo "PATH=/usr/bin:/bin"
+  exit 0
+fi
+exit 1
+""",
+        encoding="utf-8",
+    )
+    systemctl.chmod(0o755)
+    env = {
+        "PATH": f"{shim_dir}:/usr/local/bin:/usr/bin:/bin",
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "ENV_FILE": str(env_file),
+        "LANG": "C.UTF-8",
+    }
+    result = subprocess.run(
+        ["bash", "-c", block],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert "failed to run --version" in result.stderr
+
+
 def test_preflight_command_mode_uses_validated_file_environment(tmp_path: Path) -> None:
     store = tmp_path / "store"
     store.mkdir(mode=0o700)
@@ -718,6 +768,8 @@ def test_runbook_cutover_fails_fast_and_uses_configured_paths(
     assert "systemctl --user list-jobs --no-legend" in text
     assert "systemctl --user list-timers --no-legend 'arxiv-*'" in text
     assert "export DATA_DIR ASSETS_DIR" in text
+    assert "SERVICE_PATH=" in text
+    assert "systemctl --user show-environment" in text
     assert "RUN_ID=" in text
     assert "assert row[0] == 'ok'" in text
     assert "(expected ok)" in text
@@ -841,8 +893,10 @@ def test_runbook_cron_removal_is_scoped_to_deployment(tmp_path: Path) -> None:
                 f"* * * * * {REPO_ROOT}/scripts/cron-wrapper.sh",
                 f'* * * * * cd "{REPO_ROOT}" && ./run-local.sh',
                 f'* * * * * cd "$HOME/{REPO_ROOT.name}" && ./run-local.sh',
+                f'* * * * * cd "$HOME"/{REPO_ROOT.name} && ./run-local.sh',
                 f"* * * * * ${{HOME}}/{REPO_ROOT.name}/scripts/cron-wrapper.sh",
                 f"* * * * * /archive{REPO_ROOT}/scripts/cron-wrapper.sh",
+                f"* * * * * cd {REPO_ROOT} && /other/project/scripts/cron-wrapper.sh",
                 "* * * * * /usr/bin/true",
             )
         )
@@ -885,6 +939,11 @@ cp "$1" "$STATE_FILE"
     assert any(
         f"/archive{REPO_ROOT}/scripts/cron-wrapper.sh" in line for line in lines
     )
+    assert any(
+        f"* * * * * cd {REPO_ROOT} && /other/project/scripts/cron-wrapper.sh"
+        in line
+        for line in lines
+    )
     assert any("/usr/bin/true" in line for line in lines)
     assert not any(
         f"* * * * * {REPO_ROOT}/scripts/cron-wrapper.sh" in line
@@ -893,6 +952,9 @@ cp "$1" "$STATE_FILE"
     assert not any(f'cd "{REPO_ROOT}"' in line for line in lines)
     assert not any(
         f'cd "$HOME/{REPO_ROOT.name}"' in line for line in lines
+    )
+    assert not any(
+        f'cd "$HOME"/{REPO_ROOT.name}' in line for line in lines
     )
     assert not any(
         f"${{HOME}}/{REPO_ROOT.name}/scripts/cron-wrapper.sh" in line
@@ -1573,7 +1635,7 @@ def test_shadow_resolves_implicit_published_version_from_backup_db(
                 parsed["base_id"],
                 2,
                 "current_profile",
-                parsed["decision"],
+                "UNCERTAIN",
                 parsed["relevance"],
                 parsed["payload_json"],
             ),
@@ -1582,6 +1644,16 @@ def test_shadow_resolves_implicit_published_version_from_backup_db(
         assert (
             module._verify_backup_english_content(target, by_id, versions) == 1
         )
+        target.execute(
+            "UPDATE analysis_results SET decision = 'EXCLUDE' WHERE arxiv_id = ?",
+            (parsed["base_id"],),
+        )
+        target.commit()
+        with pytest.raises(
+            module.ShadowVerificationError,
+            match="published analysis content missing",
+        ):
+            module._verify_backup_english_content(target, by_id, versions)
         target.execute(
             "DELETE FROM analysis_results WHERE arxiv_id = ?",
             (parsed["base_id"],),
@@ -1621,6 +1693,10 @@ def test_shadow_inventory_rejects_removed_unpublished_paper_and_job(
                 "CREATE TABLE analysis_jobs (arxiv_id TEXT, version INTEGER, "
                 "analysis_profile TEXT)"
             )
+            conn.execute(
+                "CREATE TABLE analysis_results (arxiv_id TEXT, version INTEGER, "
+                "analysis_profile TEXT, decision TEXT)"
+            )
         source.execute("INSERT INTO papers VALUES ('2512.30001')")
         source.execute(
             "INSERT INTO paper_versions VALUES ('2512.30001', 1)"
@@ -1628,9 +1704,24 @@ def test_shadow_inventory_rejects_removed_unpublished_paper_and_job(
         source.execute(
             "INSERT INTO analysis_jobs VALUES ('2512.30001', 1, 'profile')"
         )
+        source.execute(
+            "INSERT INTO analysis_results VALUES ('2512.30001', 1, 'profile', 'EXCLUDE')"
+        )
         source.commit()
         with pytest.raises(
             module.ShadowVerificationError, match="missing source key"
+        ):
+            module._verify_sqlite_inventory(source, target)
+        target.execute("INSERT INTO papers VALUES ('2512.30001')")
+        target.execute(
+            "INSERT INTO paper_versions VALUES ('2512.30001', 1)"
+        )
+        target.execute(
+            "INSERT INTO analysis_jobs VALUES ('2512.30001', 1, 'profile')"
+        )
+        target.commit()
+        with pytest.raises(
+            module.ShadowVerificationError, match="analysis_results"
         ):
             module._verify_sqlite_inventory(source, target)
     finally:

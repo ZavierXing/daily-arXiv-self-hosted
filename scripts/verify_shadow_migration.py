@@ -490,6 +490,7 @@ def _verify_backup_english_content(
                 f"cannot query migrated analysis rows for {paper_id} v{version}: {exc}"
             ) from exc
         matched = False
+        explicit_decision = bool(record.get("decision_explicit", True))
         version_fields = (
             "title",
             "summary",
@@ -503,7 +504,11 @@ def _verify_backup_english_content(
         )
         expected_version = {key: expected_public[key] for key in version_fields}
         for candidate in candidates:
-            if str(candidate["decision"] or "") != str(record["decision"] or ""):
+            candidate_decision = str(candidate["decision"] or "")
+            if explicit_decision:
+                if candidate_decision != str(record["decision"] or ""):
+                    continue
+            elif candidate_decision not in ("INCLUDE", "UNCERTAIN"):
                 continue
             try:
                 candidate_public = format_jsonl_record(candidate)
@@ -533,6 +538,11 @@ def _verify_sqlite_inventory(
         (
             "analysis_jobs",
             "SELECT arxiv_id, version, analysis_profile FROM analysis_jobs",
+        ),
+        (
+            "analysis_results",
+            "SELECT arxiv_id, version, analysis_profile, decision "
+            "FROM analysis_results",
         ),
     )
     checked = 0

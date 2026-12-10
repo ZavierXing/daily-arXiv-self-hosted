@@ -4061,7 +4061,15 @@ def attach_attempt_response_path(
     canonical = canonical_confined_relpath(response_path)
     updated = 0
     with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_cap_ms):
-        if stat_confined_file(store_dir, "llm_responses", canonical) is None:
+        if (
+            stat_confined_file(
+                store_dir,
+                "llm_responses",
+                canonical,
+                deadline_mono=deadline_mono,
+            )
+            is None
+        ):
             raise FileNotFoundError(
                 f"Response artifact disappeared before attachment: {canonical!r}"
             )
