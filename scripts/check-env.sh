@@ -52,6 +52,12 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
     fi
     key="${BASH_REMATCH[1]}"
     val="${BASH_REMATCH[2]}"
+    case "$key" in
+        PATH|HOME|PYTHONPATH|LD_PRELOAD|ENV_FILE)
+            echo "ERROR: $key is managed by preflight and may not be set in $ENV_FILE:$lineno" >&2
+            exit 1
+            ;;
+    esac
     if [[ "$val" =~ [[:cntrl:]] ]] || [[ "$val" =~ [\;\|\&\`\$\(\)\<\>\\] ]]; then
         echo "ERROR: Unsafe value in $ENV_FILE:$lineno" >&2
         exit 1
@@ -83,6 +89,12 @@ for override in "${OVERRIDES[@]}"; do
         echo "ERROR: Invalid --set override: $override" >&2
         exit 1
     fi
+    case "${BASH_REMATCH[1]}" in
+        PATH|HOME|PYTHONPATH|LD_PRELOAD|ENV_FILE)
+            echo "ERROR: ${BASH_REMATCH[1]} is managed by preflight and may not be overridden" >&2
+            exit 1
+            ;;
+    esac
     ENV_MAP["${BASH_REMATCH[1]}"]="${BASH_REMATCH[2]}"
 done
 
@@ -135,6 +147,17 @@ if [ -e "$DB_PATH" ] || [ -L "$DB_PATH" ]; then
 fi
 
 REVIEW_BIND_VAL="$(resolve_var REVIEW_BIND "127.0.0.1")"
+REVIEW_PORT_VAL="$(resolve_var REVIEW_PORT "8801")"
+case "$REVIEW_PORT_VAL" in
+    ''|*[!0-9]*)
+        echo "ERROR: REVIEW_PORT must be an integer between 1 and 65535, got '$REVIEW_PORT_VAL'" >&2
+        exit 1
+        ;;
+esac
+if [ "${#REVIEW_PORT_VAL}" -gt 5 ] || [ "$((10#$REVIEW_PORT_VAL))" -lt 1 ] || [ "$((10#$REVIEW_PORT_VAL))" -gt 65535 ]; then
+    echo "ERROR: REVIEW_PORT must be an integer between 1 and 65535, got '$REVIEW_PORT_VAL'" >&2
+    exit 1
+fi
 
 PY_BIN="$ROOT/.venv/bin/python"
 if [ ! -x "$PY_BIN" ]; then

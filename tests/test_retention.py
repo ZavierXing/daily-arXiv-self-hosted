@@ -1263,18 +1263,28 @@ r.run_retention(dry_run=False, run_cmd=fake)
 
         port = _free_port_for_http()
         api_script = f"""
-import sys
+import os, sys
 from pathlib import Path
 sys.path.insert(0, {str(REPO_ROOT)!r})
 from deploy.api import server as s
 from deploy.api import store
+from storage.locks import LockAcquisitionError, file_lock
 _put = store.mark_put_checked
 _reserve = store.reserve_review_inflight
 boundary = Path({str(boundary_dir)!r})
+def _require_contended_publish_lock():
+    try:
+        with file_lock('publish', store_dir=os.environ['ARXIV_STORE_DIR'], blocking=False):
+            pass
+    except LockAcquisitionError:
+        return
+    raise RuntimeError('retention did not hold publish.lock')
 def _put_track(*args, **kwargs):
+    _require_contended_publish_lock()
     (boundary / 'put_2601.00311').write_text('1')
     return _put(*args, **kwargs)
 def _reserve_track(*args, **kwargs):
+    _require_contended_publish_lock()
     paper_id = args[1] if len(args) > 1 else kwargs.get('paper_id')
     (boundary / f'review_{{paper_id}}').write_text('1')
     return _reserve(*args, **kwargs)
@@ -1744,6 +1754,72 @@ def test_attach_rejects_missing_artifact_without_updating_attempt(
         assert row["response_path"] == "present.txt"
     finally:
         c2.close()
+
+
+def test_attachment_committed_before_gc_keeps_artifact(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    _, _, fresh_date, fresh_ms = _dates()
+    resp_dir = isolated_env["store_dir"] / "llm_responses"
+    resp_dir.mkdir(parents=True, exist_ok=True)
+    contended = resp_dir / "attached-first.txt"
+    contended.write_text("attached first", encoding="utf-8")
+    (resp_dir / "other.txt").write_text("other", encoding="utf-8")
+
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(
+            c,
+            "2601.00518",
+            paper_date=fresh_date,
+            seen_ms=fresh_ms,
+            profile=profile,
+            response_rel_path="other.txt",
+        )
+        att_id = int(
+            c.execute(
+                "SELECT attempt_id FROM llm_attempts WHERE arxiv_id='2601.00518'"
+            ).fetchone()["attempt_id"]
+        )
+        with write_tx(c):
+            c.execute(
+                "UPDATE llm_attempts SET response_path=NULL WHERE attempt_id=?", (att_id,)
+            )
+            c.execute(
+                "INSERT INTO response_gc_queue (response_path, enqueued_at) VALUES (?,?)",
+                ("attached-first.txt", fresh_ms),
+            )
+    finally:
+        c.close()
+
+    c2 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        assert (
+            attach_attempt_response_path(
+                c2,
+                [att_id],
+                response_path="attached-first.txt",
+                store_dir=isolated_env["store_dir"],
+            )
+            == 1
+        )
+    finally:
+        c2.close()
+
+    rc, report = _run_live()
+    assert rc == 0
+    assert report["gc_removed"] == 0
+    assert contended.exists()
+    c3 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        row = c3.execute(
+            "SELECT response_path FROM llm_attempts WHERE attempt_id=?", (att_id,)
+        ).fetchone()
+        assert row["response_path"] == "attached-first.txt"
+        assert c3.execute("SELECT 1 FROM response_gc_queue").fetchone() is None
+    finally:
+        c3.close()
 
 
 def test_gc_wins_or_attachment_wins_without_leaving_a_live_reference(

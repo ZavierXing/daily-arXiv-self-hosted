@@ -10,7 +10,7 @@ import sqlite3
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -35,84 +35,249 @@ def _open_ro(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _normalize_mark(row: sqlite3.Row) -> tuple[str, str, tuple[Any, ...]]:
-    user = str(row["user"])
-    base_id = normalize_arxiv_id(str(row["id"]))
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
+def _canonical_categories(raw: Any) -> tuple[str, str] | None:
+    if raw is None:
+        return None
     try:
-        categories = json.loads(row["categories"]) if row["categories"] else None
+        parsed = json.loads(raw)
     except (TypeError, ValueError):
-        categories = row["categories"]
-    payload = (
+        return ("raw", str(raw))
+    return ("json", _canonical_json(parsed))
+
+
+def _canonical_sections(raw: Any) -> tuple[str, str]:
+    """Match storage.migrate: invalid JSON stays raw; a parsed recommendation is normalized."""
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return ("raw", "" if raw is None else str(raw))
+    if isinstance(parsed, dict) and parsed.get("recommend") is not None:
+        mapped = LEGACY_REC.get(parsed["recommend"], parsed["recommend"])
+        if mapped != parsed["recommend"]:
+            parsed = dict(parsed)
+            parsed["recommend"] = mapped
+    return ("json", _canonical_json(parsed))
+
+
+def _mark_payload(row: sqlite3.Row) -> tuple[Any, ...]:
+    return (
         row["title"],
         row["url"],
         row["date"],
-        json.dumps(categories, sort_keys=True, ensure_ascii=False) if categories is not None else None,
+        _canonical_categories(row["categories"]),
         row["relevance_score"],
         row["topic"],
         row["marked_at"],
     )
-    return user, base_id, payload
 
 
-def _normalize_review(row: sqlite3.Row) -> tuple[str, str, str, str, tuple[Any, ...]]:
-    user = str(row["user"])
-    base_id = normalize_arxiv_id(str(row["id"]))
-    mode = str(row["mode"])
-    lang = str(row["lang"])
-    try:
-        sections = json.loads(row["sections"]) if row["sections"] else {}
-    except (TypeError, ValueError):
-        sections = {}
-    if isinstance(sections, dict) and sections.get("recommend") is not None:
-        sections["recommend"] = LEGACY_REC.get(sections["recommend"], sections["recommend"])
-    recommend = LEGACY_REC.get(row["recommend"], row["recommend"])
-    payload = (
+def _review_payload(row: sqlite3.Row) -> tuple[Any, ...]:
+    recommend = row["recommend"]
+    if recommend is not None:
+        recommend = LEGACY_REC.get(recommend, recommend)
+    return (
         row["venue"],
         row["model"],
         row["title"],
-        json.dumps(sections, sort_keys=True, ensure_ascii=False),
+        _canonical_sections(row["sections"]),
         row["rating"],
         recommend,
         row["confidence"],
         row["elapsed"],
         row["created_at"],
     )
-    return user, base_id, mode, lang, payload
 
 
-def _verify_legacy_rows(source: sqlite3.Connection, target: sqlite3.Connection) -> dict[str, int]:
-    source_marks: dict[tuple[str, str], Counter[tuple[Any, ...]]] = defaultdict(Counter)
-    for row in source.execute("SELECT * FROM marks"):
-        user, base_id, payload = _normalize_mark(row)
-        source_marks[(user, base_id)][payload] += 1
-    target_marks: dict[tuple[str, str], Counter[tuple[Any, ...]]] = defaultdict(Counter)
-    for row in target.execute("SELECT * FROM marks"):
-        user, base_id, payload = _normalize_mark(row)
-        target_marks[(user, base_id)][payload] += 1
-    for key, payloads in source_marks.items():
-        if key not in target_marks:
-            raise ShadowVerificationError(f"migrated marks missing key {key!r}")
-        if payloads - target_marks[key]:
-            raise ShadowVerificationError(f"migrated mark payload mismatch for {key!r}")
+_MARK_COLUMNS = (
+    "rowid, user, id, title, url, date, categories, relevance_score, topic, marked_at"
+)
 
-    source_reviews: dict[tuple[str, str, str, str], Counter[tuple[Any, ...]]] = defaultdict(Counter)
-    for row in source.execute("SELECT * FROM reviews"):
-        user, base_id, mode, lang, payload = _normalize_review(row)
-        source_reviews[(user, base_id, mode, lang)][payload] += 1
-    target_reviews: dict[tuple[str, str, str, str], Counter[tuple[Any, ...]]] = defaultdict(Counter)
-    for row in target.execute("SELECT * FROM reviews"):
-        user, base_id, mode, lang, payload = _normalize_review(row)
-        target_reviews[(user, base_id, mode, lang)][payload] += 1
-    for key, payloads in source_reviews.items():
-        if key not in target_reviews:
-            raise ShadowVerificationError(f"migrated reviews missing key {key!r}")
-        if payloads - target_reviews[key]:
-            raise ShadowVerificationError(f"migrated review payload mismatch for {key!r}")
+
+def _expected_marks(source: sqlite3.Connection) -> tuple[dict[tuple[str, str], tuple[Any, ...]], int]:
+    """Apply the migrator's (marked_at, rowid) first-wins coalescing rule."""
+    rows = source.execute(
+        f"SELECT {_MARK_COLUMNS} FROM marks ORDER BY marked_at ASC, rowid ASC"
+    ).fetchall()
+    kept: dict[tuple[str, str], tuple[Any, ...]] = {}
+    merged = 0
+    for row in rows:
+        key = (str(row["user"]), normalize_arxiv_id(str(row["id"])))
+        if key in kept:
+            merged += 1
+            continue
+        kept[key] = _mark_payload(row)
+    return kept, merged
+
+
+def _target_marks(target: sqlite3.Connection) -> dict[tuple[str, str], tuple[Any, ...]]:
+    actual: dict[tuple[str, str], tuple[Any, ...]] = {}
+    for row in target.execute(f"SELECT {_MARK_COLUMNS} FROM marks"):
+        raw_id = str(row["id"])
+        if normalize_arxiv_id(raw_id) != raw_id:
+            raise ShadowVerificationError(f"target mark id was not normalized: {raw_id!r}")
+        key = (str(row["user"]), raw_id)
+        if key in actual:
+            raise ShadowVerificationError(f"duplicate target mark key {key!r}")
+        actual[key] = _mark_payload(row)
+    return actual
+
+
+def _review_lang_select(source: sqlite3.Connection) -> str:
+    columns = {row["name"] for row in source.execute("PRAGMA table_info(reviews)")}
+    return "COALESCE(NULLIF(lang, ''), 'zh-CN')" if "lang" in columns else "'zh-CN'"
+
+
+def _review_rows(source: sqlite3.Connection) -> list[sqlite3.Row]:
+    lang_select = _review_lang_select(source)
+    return source.execute(
+        "SELECT rowid, user, id, mode, "
+        f"{lang_select} AS lang, venue, model, title, sections, rating, "
+        "recommend, confidence, elapsed, created_at FROM reviews"
+    ).fetchall()
+
+
+def _review_sort_key(row: sqlite3.Row) -> tuple[int, int, str, int]:
+    non_empty = sum(1 for field in ("venue", "model", "sections") if row[field])
+    return (
+        -int(row["created_at"] or 0),
+        -non_empty,
+        str(row["id"]),
+        int(row["rowid"]),
+    )
+
+
+def _expected_reviews(source: sqlite3.Connection) -> tuple[dict[tuple[str, str, str, str], tuple[Any, ...]], int]:
+    """Apply the migrator's newest/most-populated first-wins coalescing rule."""
+    kept: dict[tuple[str, str, str, str], tuple[Any, ...]] = {}
+    merged = 0
+    for row in sorted(_review_rows(source), key=_review_sort_key):
+        key = (
+            str(row["user"]),
+            normalize_arxiv_id(str(row["id"])),
+            str(row["mode"]),
+            str(row["lang"]),
+        )
+        if key in kept:
+            merged += 1
+            continue
+        kept[key] = _review_payload(row)
+    return kept, merged
+
+
+def _target_reviews(target: sqlite3.Connection) -> dict[tuple[str, str, str, str], tuple[Any, ...]]:
+    actual: dict[tuple[str, str, str, str], tuple[Any, ...]] = {}
+    for row in _review_rows(target):
+        raw_id = str(row["id"])
+        if normalize_arxiv_id(raw_id) != raw_id:
+            raise ShadowVerificationError(f"target review id was not normalized: {raw_id!r}")
+        key = (str(row["user"]), raw_id, str(row["mode"]), str(row["lang"]))
+        if key in actual:
+            raise ShadowVerificationError(f"duplicate target review key {key!r}")
+        actual[key] = _review_payload(row)
+    return actual
+
+
+def _compare_rows(
+    kind: str,
+    expected: dict[Any, tuple[Any, ...]],
+    actual: dict[Any, tuple[Any, ...]],
+) -> None:
+    missing = sorted(set(expected) - set(actual))
+    extra = sorted(set(actual) - set(expected))
+    if missing:
+        raise ShadowVerificationError(f"migrated {kind} missing key(s): {missing!r}")
+    if extra:
+        raise ShadowVerificationError(f"migrated {kind} has unexpected key(s): {extra!r}")
+    mismatched = [key for key, payload in expected.items() if actual[key] != payload]
+    if mismatched:
+        raise ShadowVerificationError(
+            f"migrated {kind} payload mismatch for key(s): {mismatched!r}"
+        )
+
+
+def _verify_legacy_rows(
+    source: sqlite3.Connection, target: sqlite3.Connection
+) -> dict[str, int]:
+    expected_marks, marks_merged = _expected_marks(source)
+    actual_marks = _target_marks(target)
+    _compare_rows("marks", expected_marks, actual_marks)
+
+    expected_reviews, reviews_merged = _expected_reviews(source)
+    actual_reviews = _target_reviews(target)
+    _compare_rows("reviews", expected_reviews, actual_reviews)
 
     return {
-        "marks": sum(sum(c.values()) for c in target_marks.values()),
-        "reviews": sum(sum(c.values()) for c in target_reviews.values()),
+        "marks": len(actual_marks),
+        "reviews": len(actual_reviews),
+        "marks_merged": marks_merged,
+        "reviews_merged": reviews_merged,
     }
+
+
+def _read_manifest(path: Path) -> list[str]:
+    if not path.is_file():
+        raise ShadowVerificationError(f"missing manifest: {path}")
+    entries = [
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    duplicates = sorted(name for name, count in Counter(entries).items() if count > 1)
+    if duplicates:
+        raise ShadowVerificationError(f"duplicate manifest entries: {duplicates}")
+    return entries
+
+
+def _managed_english_files(data_dir: Path) -> set[str]:
+    return {
+        entry.name
+        for entry in data_dir.iterdir()
+        if entry.is_file() and parse_managed_english_filename(entry.name) is not None
+    }
+
+
+def _preserved_names(manifest: Iterable[str]) -> list[str]:
+    return [name for name in manifest if parse_managed_english_filename(name) is None]
+
+
+def _existing_file(data_dir: Path, assets_dir: Path, name: str) -> Path | None:
+    for base in (data_dir, assets_dir):
+        candidate = base / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _verify_preserved_against_backup(
+    *,
+    source_data_dir: Path,
+    source_assets_dir: Path,
+    target_data_dir: Path,
+    target_assets_dir: Path,
+    target_manifest: Iterable[str],
+) -> int:
+    source_manifest = _read_manifest(source_assets_dir / "file-list.txt")
+    source_preserved = _preserved_names(source_manifest)
+    target_manifest_set = set(target_manifest)
+    missing_from_manifest = sorted(set(source_preserved) - target_manifest_set)
+    if missing_from_manifest:
+        raise ShadowVerificationError(
+            f"manifest lost preserved entries: {missing_from_manifest!r}"
+        )
+    for name in source_preserved:
+        source_file = _existing_file(source_data_dir, source_assets_dir, name)
+        if source_file is None:
+            raise ShadowVerificationError(f"backup manifest references missing file: {name}")
+        target_file = _existing_file(target_data_dir, target_assets_dir, name)
+        if target_file is None:
+            raise ShadowVerificationError(f"migrated tree lost preserved file: {name}")
+        if source_file.read_bytes() != target_file.read_bytes():
+            raise ShadowVerificationError(f"preserved file content changed: {name}")
+    return len(source_preserved)
 
 
 def _verify_public_projection(
@@ -120,6 +285,8 @@ def _verify_public_projection(
     *,
     data_dir: Path,
     assets_dir: Path,
+    source_data_dir: Path | None = None,
+    source_assets_dir: Path | None = None,
 ) -> dict[str, int]:
     current_profile = os.environ.get("PUBLISH_PROFILE", "").strip() or get_analysis_profile()
     legacy_profiles = get_publish_legacy_profiles()
@@ -135,20 +302,14 @@ def _verify_public_projection(
         expected[str(row["paper_date"])].add(str(row["arxiv_id"]))
 
     expected_files = {f"{date}_AI_enhanced_English.jsonl" for date in expected}
-    managed_english = {
-        entry.name
-        for entry in data_dir.iterdir()
-        if entry.is_file() and parse_managed_english_filename(entry.name) is not None
-    }
+    managed_english = _managed_english_files(data_dir)
     if managed_english != expected_files:
         raise ShadowVerificationError(
             f"managed English file set mismatch: expected={sorted(expected_files)} actual={sorted(managed_english)}"
         )
     for date, expected_ids in expected.items():
         path = data_dir / f"{date}_AI_enhanced_English.jsonl"
-        if not path.is_file():
-            raise ShadowVerificationError(f"missing managed JSONL {path}")
-        actual_ids: set[str] = set()
+        actual_ids: Counter[str] = Counter()
         for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
             if not raw.strip():
                 continue
@@ -156,32 +317,55 @@ def _verify_public_projection(
                 record = json.loads(raw)
             except json.JSONDecodeError as exc:
                 raise ShadowVerificationError(f"invalid JSON in {path}:{line_no}: {exc}") from exc
-            actual_ids.add(str(record.get("id")))
-        if actual_ids != expected_ids:
+            if not isinstance(record, dict) or record.get("id") is None:
+                raise ShadowVerificationError(f"missing record id in {path}:{line_no}")
+            actual_ids[str(record["id"])] += 1
+        duplicated = sorted(paper_id for paper_id, count in actual_ids.items() if count > 1)
+        if duplicated:
+            raise ShadowVerificationError(f"duplicate JSONL ids in {path}: {duplicated}")
+        if set(actual_ids) != expected_ids:
             raise ShadowVerificationError(
                 f"JSONL ids mismatch for {path}: expected={sorted(expected_ids)} actual={sorted(actual_ids)}"
             )
 
-    manifest_path = assets_dir / "file-list.txt"
-    manifest = [
-        line.strip()
-        for line in manifest_path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
-    preserved_non_english = [
-        name for name in manifest if parse_managed_english_filename(name) is None
-    ]
-    required = expected_files | set(preserved_non_english)
-    missing = sorted(required - set(manifest))
-    if missing:
-        raise ShadowVerificationError(f"manifest missing entries: {missing}")
-    for name in preserved_non_english:
-        if not (data_dir / name).is_file() and not (assets_dir / name).is_file():
-            raise ShadowVerificationError(f"manifest references missing preserved file: {name}")
+    manifest = _read_manifest(assets_dir / "file-list.txt")
+    manifest_set = set(manifest)
+    missing_english = sorted(expected_files - manifest_set)
+    if missing_english:
+        raise ShadowVerificationError(f"manifest missing English entries: {missing_english}")
+    stale_english = sorted(
+        name
+        for name in manifest
+        if parse_managed_english_filename(name) is not None and name not in expected_files
+    )
+    if stale_english:
+        raise ShadowVerificationError(f"manifest contains stale English entries: {stale_english}")
+    preserved_non_english = _preserved_names(manifest)
+    missing_preserved = sorted(
+        name for name in preserved_non_english if _existing_file(data_dir, assets_dir, name) is None
+    )
+    if missing_preserved:
+        raise ShadowVerificationError(
+            f"manifest references missing preserved file(s): {missing_preserved}"
+        )
+
+    preserved_verified = 0
+    if (source_data_dir is None) != (source_assets_dir is None):
+        raise ShadowVerificationError(
+            "source data and source assets directories must be supplied together"
+        )
+    if source_data_dir is not None and source_assets_dir is not None:
+        preserved_verified = _verify_preserved_against_backup(
+            source_data_dir=source_data_dir,
+            source_assets_dir=source_assets_dir,
+            target_data_dir=data_dir,
+            target_assets_dir=assets_dir,
+            target_manifest=manifest,
+        )
     return {
         "english_files": len(expected_files),
         "manifest_entries": len(manifest),
-        "preserved_non_english": len(preserved_non_english),
+        "preserved_non_english": preserved_verified or len(preserved_non_english),
     }
 
 
@@ -191,15 +375,23 @@ def verify_shadow_migration(
     target_db: str | Path,
     data_dir: str | Path,
     assets_dir: str | Path,
+    source_data_dir: str | Path | None = None,
+    source_assets_dir: str | Path | None = None,
 ) -> dict[str, int]:
     source_path = Path(source_db)
     target_path = Path(target_db)
     data_path = Path(data_dir)
     assets_path = Path(assets_dir)
+    source_data_path = Path(source_data_dir) if source_data_dir is not None else None
+    source_assets_path = Path(source_assets_dir) if source_assets_dir is not None else None
     if not source_path.is_file():
         raise ShadowVerificationError(f"missing immutable backup: {source_path}")
     if not target_path.is_file():
         raise ShadowVerificationError(f"missing migrated database: {target_path}")
+    if source_data_path is not None and not source_data_path.is_dir():
+        raise ShadowVerificationError(f"missing backup data directory: {source_data_path}")
+    if source_assets_path is not None and not source_assets_path.is_dir():
+        raise ShadowVerificationError(f"missing backup assets directory: {source_assets_path}")
     source = _open_ro(source_path)
     target = _open_ro(target_path)
     try:
@@ -208,6 +400,8 @@ def verify_shadow_migration(
             target,
             data_dir=data_path,
             assets_dir=assets_path,
+            source_data_dir=source_data_path,
+            source_assets_dir=source_assets_path,
         )
     finally:
         source.close()
@@ -221,6 +415,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target-db", required=True)
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("--assets-dir", required=True)
+    parser.add_argument("--source-data-dir")
+    parser.add_argument("--source-assets-dir")
     args = parser.parse_args(argv)
     try:
         report = verify_shadow_migration(
@@ -228,6 +424,8 @@ def main(argv: list[str] | None = None) -> int:
             target_db=args.target_db,
             data_dir=args.data_dir,
             assets_dir=args.assets_dir,
+            source_data_dir=args.source_data_dir,
+            source_assets_dir=args.source_assets_dir,
         )
     except ShadowVerificationError as exc:
         print(f"SHADOW VERIFICATION FAILED: {exc}", file=sys.stderr)

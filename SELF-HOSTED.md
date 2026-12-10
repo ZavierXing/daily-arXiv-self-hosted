@@ -56,15 +56,17 @@ docker exec nginx-gateway nginx -s reload
 cd ~/GithubProject/daily-arXiv-ai-enhanced
 systemctl --user start arxiv-producer.service   # 抓取 + staging/jobs
 systemctl --user start arxiv-consumer.service   # Codex 分析队列
-./scripts/retention-wrapper.sh --dry-run        # 零写入清理采样
+./scripts/check-env.sh ./scripts/retention-wrapper.sh --dry-run  # 零写入清理采样
 ```
 日志:`journalctl --user -u 'arxiv-*' -f`。
 
 ## 5. 运维
 
-- 重启前端容器:`cd deploy && docker compose restart`
-- 更新前端代码后:`cd deploy && docker compose up -d`
-- **改了 `deploy/web.conf` 后**:必须 `cd deploy && docker compose up -d --force-recreate`
+以下 Compose 命令都在仓库根目录执行,并复用 `.env.local` 的 `REVIEW_PORT`/`API_UPSTREAM`:
+
+- 重启前端容器:`docker compose --env-file .env.local -f deploy/docker-compose.yml restart`
+- 更新前端代码后:`docker compose --env-file .env.local -f deploy/docker-compose.yml up -d`
+- **改了 `deploy/web.conf` 后**:必须 `docker compose --env-file .env.local -f deploy/docker-compose.yml up -d --force-recreate`
   (单文件挂载有 inode 陷阱,改文件后容器还绑旧 inode,普通 reload 看不到改动)
 
 ## 跨设备标记(已标记论文)
@@ -167,7 +169,7 @@ docker compose --env-file .env.local -f deploy/docker-compose.yml up -d
 `deploy/web.conf.template` 的 `location /api/`(`1860s`)和网关
 `~/runtime/nginx-gateway/conf.d/arxiv.conf` 的同名 block(`>= 1860s`)。
 网关默认 `proxy_read_timeout` 是 60s,只改里面那层的话深度审稿照样 504。
-两个 conf 都是 bind mount,`docker compose up -d` 不会重建容器,**必须显式 reload**:
+两个 conf 都是 bind mount,`docker compose --env-file .env.local -f deploy/docker-compose.yml up -d` 不会重建容器,**必须显式 reload**:
 
 ```bash
 docker exec daily-arxiv-web nginx -s reload
@@ -195,7 +197,7 @@ docker exec nginx-gateway  nginx -s reload
 - 支持"添加到主屏"(PWA `manifest.webmanifest`):iOS Safari 分享→添加到主屏幕,Android Chrome 菜单→安装/添加到主屏,
   之后像 App 一样全屏打开。改图标:换 `assets/logo.png`。
 - 网关重载(仅改 conf):`docker exec nginx-gateway nginx -t && docker exec nginx-gateway nginx -s reload`
-- **Codex 认证过期或预检失败**:运行 `./scripts/check-env.sh` 检查 `CODEX_CLI_PATH`、`CODEX_HOME` 与目录权限,必要时重新执行 `codex login`。参见 [docs/rollout-runbook.md](docs/rollout-runbook.md)。
+- **Codex 认证过期或预检失败**:运行 `./scripts/check-env.sh` 检查 `CODEX_CLI_PATH`、`CODEX_HOME` 与目录权限,必要时用同一个 `CODEX_HOME` 重新执行 `CODEX_HOME=<配置值> codex login`。参见 [docs/rollout-runbook.md](docs/rollout-runbook.md)。
 
 ## 6. 成本
 

@@ -268,10 +268,13 @@ def _purge_orphan_responses(
         return 0
 
     with read_tx(c):
-        queued = {
-            str(r["response_path"])
-            for r in c.execute("SELECT response_path FROM response_gc_queue").fetchall()
-        }
+        queued: set[str] = set()
+        for queue_row in c.execute("SELECT response_path FROM response_gc_queue").fetchall():
+            raw_path = str(queue_row["response_path"] or "")
+            try:
+                queued.add(canonical_confined_relpath(raw_path))
+            except ValueError:
+                queued.add(raw_path)
 
     cutoff_ns = (int(now_ms) - int(retention_days) * 86400 * 1000) * 1_000_000
     removed = 0

@@ -19,6 +19,7 @@ with live WAL writers), and the data/assets paths are resolved from the same
 environment the services use:
 
 ```bash
+set -euo pipefail
 STAGE="$(mktemp -d /tmp/arxiv-shadow-stage.XXXXXX)"
 BACKUP="$(mktemp -d /tmp/arxiv-shadow-backup.XXXXXX)"
 mkdir -p "$STAGE/var" "$STAGE/data" "$STAGE/assets" "$BACKUP/data" "$BACKUP/assets"
@@ -85,8 +86,8 @@ chmod 600 "$STAGE/var/store.sqlite3"
   --set ASSETS_DIR="$STAGE/assets" \
   .venv/bin/python -m publisher.publisher --rebuild-all
 
-# Verify normalized legacy marks/reviews, coalesced keys, complete JSONL row
-# sets, and the manifest (including preserved Chinese entries).
+# Verify normalized legacy marks/reviews, coalesced winners, complete JSONL row
+# sets, and the manifest/Chinese files against the immutable backup.
 ./scripts/check-env.sh \
   --set ARXIV_STORE_DIR="$STAGE/var" \
   --set DATA_DIR="$STAGE/data" \
@@ -95,7 +96,9 @@ chmod 600 "$STAGE/var/store.sqlite3"
     --source-db "$BACKUP/store.sqlite3" \
     --target-db "$STAGE/var/store.sqlite3" \
     --data-dir "$STAGE/data" \
-    --assets-dir "$STAGE/assets"
+    --assets-dir "$STAGE/assets" \
+    --source-data-dir "$BACKUP/data" \
+    --source-assets-dir "$BACKUP/assets"
 ```
 
 ## 2. Host Enablement & `systemd --user` Installation
@@ -113,19 +116,49 @@ chmod 600 "$STAGE/var/store.sqlite3"
    ```
 3. Quiesce every legacy writer before touching the live store:
    ```bash
-   crontab -l | grep -v 'cron-wrapper.sh' | crontab -
-   for unit in arxiv-api.service arxiv-producer.timer arxiv-consumer.timer \
-               arxiv-consumer-boot.timer arxiv-consumer-scheduler.timer \
-               arxiv-publisher.timer arxiv-retention.timer; do
+   CRON_TMP="$(mktemp)"
+   if crontab -l > "$CRON_TMP" 2>/dev/null; then
+     grep -v 'cron-wrapper.sh' "$CRON_TMP" > "$CRON_TMP.new" || true
+   else
+     : > "$CRON_TMP.new"
+   fi
+   crontab "$CRON_TMP.new"
+   rm -f "$CRON_TMP" "$CRON_TMP.new"
+   for unit in arxiv-api.service \
+               arxiv-producer.service arxiv-producer.timer \
+               arxiv-consumer.service arxiv-consumer.timer \
+               arxiv-consumer-boot.service arxiv-consumer-boot.timer \
+               arxiv-consumer-scheduler.service arxiv-consumer-scheduler.timer \
+               arxiv-consumer-resume.service arxiv-consumer-resume.timer \
+               arxiv-consumer-*.timer \
+               arxiv-publisher.service arxiv-publisher.timer \
+               arxiv-retention.service arxiv-retention.timer \
+               arxiv-retention-resume.service arxiv-retention-resume.timer; do
      systemctl --user stop "$unit" 2>/dev/null || true
    done
    ```
 4. Take the final SQLite-consistent backup of the configured live store and
-   public tree; fail visibly if any required input is missing:
+   public tree; fail visibly if any required input is missing or a writer still
+   holds a business lock:
    ```bash
+   set -euo pipefail
    LIVE_STORE="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_store_dir; print(get_store_dir())')"
    LIVE_DATA="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')"
    LIVE_ASSETS="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
+   for lock in producer publish; do
+     if ! flock -n "$LIVE_STORE/$lock.lock" true; then
+       echo "ERROR: writer still holds $lock.lock; stop it before cutover" >&2
+       exit 1
+     fi
+   done
+   if pgrep -f 'scripts/(cron-wrapper|run-local)\.sh' >/dev/null; then
+     echo "ERROR: legacy cron pipeline still running; wait for it to finish" >&2
+     exit 1
+   fi
+   if pgrep -f 'deploy/api/server\.py|-m (producer\.producer|consumer\.consumer|publisher\.publisher|retention\.retention)' >/dev/null; then
+     echo "ERROR: an API/writer process is still running; stop it before cutover" >&2
+     exit 1
+   fi
    LIVE_BACKUP="$(mktemp -d /tmp/arxiv-live-backup.XXXXXX)"
    mkdir -p "$LIVE_BACKUP/data" "$LIVE_BACKUP/assets"
    test -f "$LIVE_STORE/store.sqlite3"
@@ -149,6 +182,7 @@ chmod 600 "$LIVE_BACKUP/store.sqlite3"
 5. Apply the migration/import/rebuild and the same backup-relative verification
    on the configured live paths **before enabling any new writer**:
    ```bash
+   set -euo pipefail
    ./scripts/check-env.sh .venv/bin/python -m storage.migrate
    ./scripts/check-env.sh .venv/bin/python scripts/migrate_jsonl_to_db.py --dry-run
    ./scripts/check-env.sh .venv/bin/python scripts/migrate_jsonl_to_db.py
@@ -157,7 +191,9 @@ chmod 600 "$LIVE_BACKUP/store.sqlite3"
      --source-db "$LIVE_BACKUP/store.sqlite3" \
      --target-db "$LIVE_STORE/store.sqlite3" \
      --data-dir "$LIVE_DATA" \
-     --assets-dir "$LIVE_ASSETS"
+     --assets-dir "$LIVE_ASSETS" \
+     --source-data-dir "$LIVE_BACKUP/data" \
+     --source-assets-dir "$LIVE_BACKUP/assets"
    ```
    A failed command or verifier stops the rollout; do not enable timers.
 6. Install `deploy/systemd/*` units (adjust paths if the repository is not at `$HOME/daily-arXiv-self-hosted`):
@@ -206,6 +242,7 @@ done
 2. Execute one supervised live retention run, inspect the audit row and rebuilt
    `data/` + `assets/file-list.txt`, and require the pending flag to clear:
    ```bash
+   set -euo pipefail
    ./scripts/check-env.sh ./scripts/retention-wrapper.sh --live
    ./scripts/check-env.sh .venv/bin/python -c "
    import sqlite3

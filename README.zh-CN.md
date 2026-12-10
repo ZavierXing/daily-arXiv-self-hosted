@@ -107,10 +107,10 @@ ICSE / NeurIPS …），再按 **快速 / 正常 / 深度** 选模型，以该�
 
 ```bash
 # Codex CLI —— https://developers.openai.com/codex/cli
-npm i -g @openai/codex && codex login
+npm i -g @openai/codex
 ```
 
-登录信息在 `~/.codex`，项目直接复用，**不需要第三方 API key**。
+登录信息放在 `CODEX_HOME`（默认 `~/.codex`），项目直接复用，**不需要第三方 API key**。
 
 ### 2. 装依赖
 
@@ -128,7 +128,18 @@ $EDITOR .env.local                              # 改 CATEGORIES 和 CODEX_CLI_P
 
 cp ai/research_focus.example.txt ai/research_focus.txt
 $EDITOR ai/research_focus.txt                   # 写你的研究方向
-# CODEX_HOME/config.toml 必须配置零重试 custom provider，并先执行 `codex login`。
+# 在 .env.local 指定的 CODEX_HOME 里写 config.toml，再用同一个 CODEX_HOME 登录：
+#   model = "gpt-6-luna"
+#   model_reasoning_effort = "max"
+#   model_provider = "openai_no_retry"
+#
+#   [model_providers.openai_no_retry]
+#   name = "OpenAI Zero Retry"
+#   wire_api = "responses"
+#   request_max_retries = 0
+#   stream_max_retries = 0
+#   requires_openai_auth = true
+CODEX_HOME=/absolute/path/to/.codex codex login
 ./scripts/check-env.sh --create-store
 ```
 

@@ -116,8 +116,8 @@ applied before first paint, so dark-mode users never see a white flash.
 ## Quick start
 
 ```bash
-# 1. Install and log into Codex CLI
-npm i -g @openai/codex && codex login            # https://developers.openai.com/codex/cli
+# 1. Install Codex CLI (https://developers.openai.com/codex/cli)
+npm i -g @openai/codex
 
 # 2. Install from the lockfile, from the repository root
 git clone https://github.com/springkill/daily-arXiv-ai-enhanced.git
@@ -127,7 +127,19 @@ uv sync --locked --no-install-project
 # 3. Configure the Codex provider and preflight
 cp .env.local.example .env.local && $EDITOR .env.local
 cp ai/research_focus.example.txt ai/research_focus.txt && $EDITOR ai/research_focus.txt
-# CODEX_HOME/config.toml must define the zero-retry custom provider; run `codex login`.
+# Write this to the CODEX_HOME/config.toml selected in .env.local, then log in
+# to that same CODEX_HOME (the CLI defaults to ~/.codex when it is unset):
+#   model = "gpt-6-luna"
+#   model_reasoning_effort = "max"
+#   model_provider = "openai_no_retry"
+#
+#   [model_providers.openai_no_retry]
+#   name = "OpenAI Zero Retry"
+#   wire_api = "responses"
+#   request_max_retries = 0
+#   stream_max_retries = 0
+#   requires_openai_auth = true
+CODEX_HOME=/absolute/path/to/.codex codex login
 ./scripts/check-env.sh --create-store
 
 # 4. Initialize the SQLite store and run the supported pipeline

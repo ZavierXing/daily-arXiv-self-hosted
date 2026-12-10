@@ -209,6 +209,23 @@ def test_preflight_command_mode_uses_validated_file_environment(tmp_path: Path) 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == str(override_store.resolve())
 
+    result = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "check-env.sh"),
+            "--set",
+            "PATH=/tmp/unvalidated-bin",
+            sys.executable,
+            "-c",
+            "print('should not run')",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+
     sentinel = tmp_path / "command-ran"
     bad_file = tmp_path / "bad_env"
     bad_file.write_text('REVIEW_BIND="127.0.0.1\n', encoding="utf-8")
@@ -230,6 +247,105 @@ def test_preflight_command_mode_uses_validated_file_environment(tmp_path: Path) 
     assert not sentinel.exists()
 
 
+def test_documented_fresh_checkout_startup_uses_nondefault_store_and_port(
+    tmp_path: Path,
+) -> None:
+    checkout = tmp_path / "checkout"
+    ignore = shutil.ignore_patterns(
+        ".git",
+        ".venv",
+        ".hmz",
+        ".pytest_cache",
+        "__pycache__",
+        "*.pyc",
+        "var",
+        "data",
+        "assets",
+        "logs",
+    )
+    shutil.copytree(REPO_ROOT, checkout, ignore=ignore)
+    (checkout / ".venv").symlink_to(
+        (REPO_ROOT / ".venv").resolve(), target_is_directory=True
+    )
+
+    store = tmp_path / "configured_store"
+    port = _free_port()
+    cli, home = _make_codex_fixture(tmp_path)
+    _write_env(
+        checkout / ".env.local",
+        store,
+        cli,
+        home,
+        extra={"REVIEW_PORT": str(port)},
+    )
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "LANG": "C.UTF-8",
+    }
+    check_env = ["bash", str(checkout / "scripts" / "check-env.sh")]
+
+    preflight = subprocess.run(
+        [*check_env, "--create-store"],
+        cwd=str(checkout),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert preflight.returncode == 0, preflight.stderr
+    assert store.is_dir()
+    assert (store.stat().st_mode & 0o777) == 0o700
+
+    migrate = subprocess.run(
+        [
+            *check_env,
+            str(checkout / ".venv" / "bin" / "python"),
+            "-m",
+            "storage.migrate",
+        ],
+        cwd=str(checkout),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert migrate.returncode == 0, migrate.stderr
+    assert (store / "store.sqlite3").is_file()
+    assert not (checkout / "var" / "store.sqlite3").exists()
+
+    api = subprocess.Popen(
+        [
+            *check_env,
+            str(checkout / ".venv" / "bin" / "python"),
+            "deploy/api/server.py",
+        ],
+        cwd=str(checkout),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_http(port)
+        status, body = _http(port, "GET", "/api/marks")
+        assert status == 200
+        assert body == {"marks": []}
+    finally:
+        api.terminate()
+        try:
+            api.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            api.kill()
+            api.wait(timeout=5)
+
+    c = sqlite3.connect(store / "store.sqlite3")
+    try:
+        assert c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='marks'"
+        ).fetchone() is not None
+    finally:
+        c.close()
+
+
 @pytest.mark.parametrize(
     "line",
     [
@@ -237,6 +353,9 @@ def test_preflight_command_mode_uses_validated_file_environment(tmp_path: Path) 
         'REVIEW_BIND="127.0.0.1',
         "CATEGORIES=$(touch /tmp/pwned)",
         "CATEGORIES=cs.LG;rm -rf /",
+        "PATH=/tmp/unvalidated-bin",
+        "LD_PRELOAD=/tmp/unvalidated.so",
+        "REVIEW_PORT=99999",
     ],
 )
 def test_preflight_rejects_malformed_or_unsafe_lines(tmp_path: Path, line: str) -> None:
@@ -488,11 +607,20 @@ def test_proxy_timeouts_and_deny_paths() -> None:
 
 def test_compose_port_substitution_uses_review_port() -> None:
     text = (REPO_ROOT / "deploy" / "docker-compose.yml").read_text(encoding="utf-8")
-    assert re.search(
-        r"services:\s*\n\s+web:.*?\n\s+environment:.*?API_UPSTREAM:\s*\"?\$\{API_UPSTREAM:-172\.17\.0\.1:\$\{REVIEW_PORT:-8801\}\}",
-        text,
-        re.S,
+    assert re.search(r"^services:\s*$", text, re.M)
+    web_block = re.search(
+        r"^  web:\s*$(.*?)(?=^  [A-Za-z0-9_-]+:\s*$|\Z)", text, re.M | re.S
     )
+    assert web_block, "web service must exist"
+    match = re.search(
+        r"^\s+API_UPSTREAM:\s*(.*?)\s*$", web_block.group(1), re.M
+    )
+    assert match, "web service must set API_UPSTREAM"
+    raw_value = match.group(1).strip()
+    if len(raw_value) >= 2 and raw_value[0] == raw_value[-1] and raw_value[0] in "\"'":
+        raw_value = raw_value[1:-1]
+    assert "${REVIEW_PORT" in raw_value
+    assert "${API_UPSTREAM" in raw_value
 
     def resolve(value: str, env: dict[str, str]) -> str:
         pattern = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^{}]*))?\}")
@@ -508,13 +636,26 @@ def test_compose_port_substitution_uses_review_port() -> None:
             value = pattern.sub(repl, value)
         return value
 
-    resolved = resolve("${API_UPSTREAM:-172.17.0.1:${REVIEW_PORT:-8801}}", {"REVIEW_PORT": "9999"})
+    resolved = resolve(raw_value, {"REVIEW_PORT": "9999"})
     assert resolved == "172.17.0.1:9999"
     resolved_override = resolve(
-        "${API_UPSTREAM:-172.17.0.1:${REVIEW_PORT:-8801}}",
+        raw_value,
         {"REVIEW_PORT": "9999", "API_UPSTREAM": "10.1.2.3:1234"},
     )
     assert resolved_override == "10.1.2.3:1234"
+
+
+def test_runbook_cutover_fails_fast_and_uses_configured_paths() -> None:
+    text = (REPO_ROOT / "docs" / "rollout-runbook.md").read_text(encoding="utf-8")
+    assert text.count("set -euo pipefail") >= 3
+    assert "--source-data-dir" in text and "--source-assets-dir" in text
+    assert 'flock -n "$LIVE_STORE/$lock.lock"' in text
+    assert "pgrep -f 'scripts/(cron-wrapper|run-local)" in text
+    assert ". ./.env.local" not in text
+    assert "docker compose --env-file .env.local -f deploy/docker-compose.yml" in text
+    self_hosted = (REPO_ROOT / "SELF-HOSTED.md").read_text(encoding="utf-8")
+    assert "cd deploy && docker compose" not in self_hosted
+    assert "docker compose --env-file .env.local -f deploy/docker-compose.yml" in self_hosted
 
 
 def test_removed_provider_tokens_across_templates_and_docs() -> None:
@@ -879,7 +1020,7 @@ def test_runbook_legacy_shadow_migration_preserves_baseline_state(
     src_data.mkdir()
     src_assets.mkdir()
     seed = """
-import sys
+import os, sqlite3, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from deploy.api import store
@@ -887,10 +1028,25 @@ store.mark_put("alice", "2512.10001v2", {
     "title": "Legacy Keep", "url": "https://arxiv.org/abs/2512.10001v2",
     "date": "2025-12-01", "categories": ["cs.LG"], "relevance_score": 8, "topic": "ML",
 })
+store.mark_put("alice", "2512.10001", {
+    "title": "Duplicate Mark Should Lose", "url": "https://arxiv.org/abs/2512.10001",
+    "date": "2025-12-01", "categories": ["cs.LG"], "relevance_score": 5, "topic": "ML",
+})
 store.review_put("alice", "2512.10001v2", "quick", "en", {
     "venue": "ICML", "model": "codex", "title": "Legacy Keep", "elapsed": 3.0,
     "sections": {"summary": "Legacy review", "rating": 7, "recommend": "接收", "confidence": 4},
 })
+store.review_put("alice", "2512.10001", "quick", "en", {
+    "venue": "ICML", "model": "codex", "title": "Legacy Keep", "elapsed": 4.0,
+    "sections": {"summary": "Newer duplicate review", "rating": 8, "recommend": "accept", "confidence": 5},
+})
+c = sqlite3.connect(Path(os.environ["ARXIV_STORE_DIR"]) / "store.sqlite3")
+c.execute("UPDATE marks SET marked_at=1000 WHERE user='alice' AND id='2512.10001v2'")
+c.execute("UPDATE marks SET marked_at=2000 WHERE user='alice' AND id='2512.10001'")
+c.execute("UPDATE reviews SET created_at=1000 WHERE user='alice' AND id='2512.10001v2'")
+c.execute("UPDATE reviews SET created_at=2000 WHERE user='alice' AND id='2512.10001'")
+c.commit()
+c.close()
 """
     env_seed = os.environ.copy()
     env_seed["ARXIV_STORE_DIR"] = str(src_store)
@@ -923,11 +1079,9 @@ store.review_put("alice", "2512.10001v2", "quick", "en", {
         jsonl.name + "\n" + chinese.name + "\n", encoding="utf-8"
     )
 
-    stage = tmp_path / "stage"
-    (stage / "var").mkdir(parents=True)
-    (stage / "var").chmod(0o700)
-    (stage / "data").mkdir()
-    (stage / "assets").mkdir()
+    backup = tmp_path / "backup"
+    (backup / "data").mkdir(parents=True)
+    (backup / "assets").mkdir()
     subprocess.run(
         [
             sys.executable,
@@ -939,14 +1093,25 @@ store.review_put("alice", "2512.10001v2", "quick", "en", {
                 "d.__enter__(); s.backup(d); d.commit(); s.close(); d.close()"
             ),
             str(src_store / "store.sqlite3"),
-            str(stage / "var" / "store.sqlite3"),
+            str(backup / "store.sqlite3"),
         ],
         check=True,
     )
+    (backup / "store.sqlite3").chmod(0o600)
+    shutil.copy2(jsonl, backup / "data" / jsonl.name)
+    shutil.copy2(chinese, backup / "data" / chinese.name)
+    shutil.copy2(src_assets / "file-list.txt", backup / "assets" / "file-list.txt")
+
+    stage = tmp_path / "stage"
+    (stage / "var").mkdir(parents=True)
+    (stage / "var").chmod(0o700)
+    (stage / "data").mkdir()
+    (stage / "assets").mkdir()
+    shutil.copy2(backup / "store.sqlite3", stage / "var" / "store.sqlite3")
     (stage / "var" / "store.sqlite3").chmod(0o600)
-    shutil.copy2(jsonl, stage / "data" / jsonl.name)
-    shutil.copy2(chinese, stage / "data" / chinese.name)
-    shutil.copy2(src_assets / "file-list.txt", stage / "assets" / "file-list.txt")
+    shutil.copy2(backup / "data" / jsonl.name, stage / "data" / jsonl.name)
+    shutil.copy2(backup / "data" / chinese.name, stage / "data" / chinese.name)
+    shutil.copy2(backup / "assets" / "file-list.txt", stage / "assets" / "file-list.txt")
 
     cli, codex_home = _make_codex_fixture(tmp_path)
     env_file = _write_env(
@@ -1006,13 +1171,17 @@ store.review_put("alice", "2512.10001v2", "quick", "en", {
             sys.executable,
             str(REPO_ROOT / "scripts" / "verify_shadow_migration.py"),
             "--source-db",
-            str(src_store / "store.sqlite3"),
+            str(backup / "store.sqlite3"),
             "--target-db",
             str(stage / "var" / "store.sqlite3"),
             "--data-dir",
             str(stage / "data"),
             "--assets-dir",
             str(stage / "assets"),
+            "--source-data-dir",
+            str(backup / "data"),
+            "--source-assets-dir",
+            str(backup / "assets"),
         ],
         cwd=str(REPO_ROOT),
         env=env_stage,
@@ -1020,20 +1189,62 @@ store.review_put("alice", "2512.10001v2", "quick", "en", {
         text=True,
     )
     assert verify.returncode == 0, verify.stderr
+    report = json.loads(verify.stdout)
+    assert report["marks_merged"] == 1
+    assert report["reviews_merged"] == 1
 
     c = sqlite3.connect(stage / "var" / "store.sqlite3")
     marks = {(r[0], r[1]) for r in c.execute("SELECT user, id FROM marks")}
     reviews = {(r[0], r[1], r[2], r[3]) for r in c.execute("SELECT user, id, mode, lang FROM reviews")}
-    recommend = c.execute("SELECT recommend FROM reviews WHERE id='2512.10001'").fetchone()[0]
+    mark_title = c.execute("SELECT title FROM marks WHERE id='2512.10001'").fetchone()[0]
+    review_row = c.execute(
+        "SELECT recommend, sections FROM reviews WHERE id='2512.10001'"
+    ).fetchone()
     c.close()
     assert ("alice", "2512.10001") in marks
     assert ("alice", "2512.10001", "quick", "en") in reviews
-    assert recommend == "accept"
+    assert mark_title == "Legacy Keep"
+    assert review_row[0] == "accept"
+    assert json.loads(review_row[1])["summary"] == "Newer duplicate review"
     assert (stage / "data" / jsonl.name).is_file()
     assert (stage / "data" / chinese.name).is_file()
     manifest = (stage / "assets" / "file-list.txt").read_text(encoding="utf-8").splitlines()
     assert jsonl.name in manifest and chinese.name in manifest
     assert "2512.10001" in (stage / "data" / jsonl.name).read_text(encoding="utf-8")
+
+    tampered_db = tmp_path / "tampered.sqlite3"
+    shutil.copy2(stage / "var" / "store.sqlite3", tampered_db)
+    tc = sqlite3.connect(tampered_db)
+    tc.execute(
+        "INSERT INTO marks (user, id, marked_at) VALUES ('bob', '2512.99999', 1)"
+    )
+    tc.commit()
+    tc.close()
+    tampered = subprocess.run(
+        [
+            *check_env,
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "verify_shadow_migration.py"),
+            "--source-db",
+            str(backup / "store.sqlite3"),
+            "--target-db",
+            str(tampered_db),
+            "--data-dir",
+            str(stage / "data"),
+            "--assets-dir",
+            str(stage / "assets"),
+            "--source-data-dir",
+            str(backup / "data"),
+            "--source-assets-dir",
+            str(backup / "assets"),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env_stage,
+        capture_output=True,
+        text=True,
+    )
+    assert tampered.returncode != 0
+    assert "unexpected key" in tampered.stderr
 
 
 # ---------------------------------------------------------------------------
