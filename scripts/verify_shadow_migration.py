@@ -21,7 +21,11 @@ from publisher.publisher import (  # noqa: E402
     build_appendix_c_sql,
     format_jsonl_record,
 )
-from storage.config import get_analysis_profile, get_publish_legacy_profiles  # noqa: E402
+from storage.config import (  # noqa: E402
+    LEGACY_IMPORT_PROFILE,
+    get_analysis_profile,
+    get_publish_legacy_profiles,
+)
 from storage.jsonl import (  # noqa: E402
     StrictJsonlError,
     iter_jsonl_file_lines,
@@ -320,8 +324,8 @@ def _verify_preserved_against_backup(
 
 def _backup_english_projection(
     source: sqlite3.Connection, source_data_dir: Path
-) -> dict[str, str]:
-    """Return base ID -> expected paper_date for English snapshots in the immutable backup.
+) -> dict[str, dict[str, Any]]:
+    """Return base ID -> expected paper_date and normalized record from the immutable backup.
 
     Files are processed in the importer's ascending filename order, so the first
     dated file wins unless the source database already has a paper row for the ID.
@@ -331,14 +335,14 @@ def _backup_english_projection(
     except (LegacyImportError, OSError) as exc:
         raise ShadowVerificationError(f"invalid backup English JSONL set: {exc}") from exc
 
-    first_date_by_id: dict[str, str] = {}
+    first_record_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
     for file_date, file_path in files:
         try:
             for line_no, raw_line in iter_jsonl_file_lines(file_path):
                 record, _ = validate_and_parse_historical_line(
                     raw_line, file_path, line_no, file_date=file_date
                 )
-                first_date_by_id.setdefault(str(record["base_id"]), file_date)
+                first_record_by_id.setdefault(str(record["base_id"]), (file_date, record))
         except StrictJsonlError as exc:
             raise ShadowVerificationError(str(exc)) from exc
 
@@ -353,9 +357,108 @@ def _backup_english_projection(
         pass
 
     return {
-        paper_id: source_dates.get(paper_id) or file_date
-        for paper_id, file_date in first_date_by_id.items()
+        paper_id: {
+            "paper_date": source_dates.get(paper_id) or file_date,
+            "record": record,
+        }
+        for paper_id, (file_date, record) in first_record_by_id.items()
     }
+
+
+def _parse_json_value(raw: Any, label: str) -> Any:
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ShadowVerificationError(f"invalid {label} JSON: {exc}") from exc
+
+
+def _verify_backup_english_content(
+    target: sqlite3.Connection,
+    backup_english: dict[str, dict[str, Any]],
+) -> int:
+    """Require migrated paper/version/legacy-analysis rows to preserve backup English content."""
+    verified = 0
+    for paper_id, entry in backup_english.items():
+        record = entry["record"]
+        version = int(record["version"])
+        pv = target.execute(
+            """SELECT title, summary, authors_json
+               FROM paper_versions WHERE arxiv_id = ? AND version = ?""",
+            (paper_id, version),
+        ).fetchone()
+        if pv is None:
+            raise ShadowVerificationError(
+                f"backup English paper version missing from migrated DB: {paper_id} v{version}"
+            )
+        if str(pv["title"]) != str(record["title"]):
+            raise ShadowVerificationError(
+                f"backup English title changed in migrated DB: {paper_id} v{version}"
+            )
+        if str(pv["summary"]) != str(record["summary"]):
+            raise ShadowVerificationError(
+                f"backup English summary changed in migrated DB: {paper_id} v{version}"
+            )
+        if _parse_json_value(pv["authors_json"], "paper authors") != _parse_json_value(
+            record["authors_json"], "backup authors"
+        ):
+            raise ShadowVerificationError(
+                f"backup English authors changed in migrated DB: {paper_id} v{version}"
+            )
+
+        paper = target.execute(
+            """SELECT categories_json, primary_category, abs_url, pdf_url
+               FROM papers WHERE arxiv_id = ?""",
+            (paper_id,),
+        ).fetchone()
+        if paper is None:
+            raise ShadowVerificationError(
+                f"backup English paper missing from migrated DB: {paper_id}"
+            )
+        if _parse_json_value(
+            paper["categories_json"], "paper categories"
+        ) != _parse_json_value(record["cats_json"], "backup categories"):
+            raise ShadowVerificationError(
+                f"backup English categories changed in migrated DB: {paper_id}"
+            )
+        if str(paper["primary_category"] or "") != str(record["primary_cat"] or ""):
+            raise ShadowVerificationError(
+                f"backup English primary category changed in migrated DB: {paper_id}"
+            )
+        if str(paper["abs_url"] or "") != str(record["abs_url"] or ""):
+            raise ShadowVerificationError(
+                f"backup English abs URL changed in migrated DB: {paper_id}"
+            )
+        if str(paper["pdf_url"] or "") != str(record["pdf_url"] or ""):
+            raise ShadowVerificationError(
+                f"backup English pdf URL changed in migrated DB: {paper_id}"
+            )
+
+        analysis = target.execute(
+            """SELECT decision, relevance, payload_json
+               FROM analysis_results
+               WHERE arxiv_id = ? AND version = ? AND analysis_profile = ?""",
+            (paper_id, version, LEGACY_IMPORT_PROFILE),
+        ).fetchone()
+        if analysis is None:
+            raise ShadowVerificationError(
+                f"backup English legacy analysis missing from migrated DB: {paper_id} v{version}"
+            )
+        if str(analysis["decision"] or "") != str(record["decision"] or ""):
+            raise ShadowVerificationError(
+                f"backup English decision changed in migrated DB: {paper_id} v{version}"
+            )
+        if analysis["relevance"] != record["relevance"]:
+            raise ShadowVerificationError(
+                f"backup English relevance changed in migrated DB: {paper_id} v{version}"
+            )
+        if _parse_json_value(
+            analysis["payload_json"], "analysis payload"
+        ) != _parse_json_value(record["payload_json"], "backup payload"):
+            raise ShadowVerificationError(
+                f"backup English analysis payload changed in migrated DB: {paper_id} v{version}"
+            )
+        verified += 1
+    return verified
 
 
 def _verify_public_projection(
@@ -365,7 +468,7 @@ def _verify_public_projection(
     assets_dir: Path,
     source_data_dir: Path | None = None,
     source_assets_dir: Path | None = None,
-    backup_english: dict[str, str] | None = None,
+    backup_english: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, int]:
     current_profile = os.environ.get("PUBLISH_PROFILE", "").strip() or get_analysis_profile()
     legacy_profiles = get_publish_legacy_profiles()
@@ -398,10 +501,10 @@ def _verify_public_projection(
                 f"backup English paper IDs missing from migrated projection: {missing_backup_ids}"
             )
         missing_backup_dates = sorted(
-            (paper_id, expected_date)
-            for paper_id, expected_date in backup_english.items()
+            (paper_id, str(entry["paper_date"]))
+            for paper_id, entry in backup_english.items()
             if paper_id in projected_ids
-            and (expected_date, paper_id) not in projected_pairs
+            and (str(entry["paper_date"]), paper_id) not in projected_pairs
         )
         if missing_backup_dates:
             raise ShadowVerificationError(
@@ -529,10 +632,15 @@ def verify_shadow_migration(
             source_assets_dir=source_assets_path,
             backup_english=backup_english,
         )
+        backup_verified = (
+            _verify_backup_english_content(target, backup_english)
+            if backup_english is not None
+            else 0
+        )
     finally:
         source.close()
         target.close()
-    return {**legacy, **public}
+    return {**legacy, **public, "backup_english_records": backup_verified}
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -99,6 +99,26 @@ WHERE e.effective_date < :cutoff_date
 """.strip()
 
 
+def _apply_pre_candidate_recovery(
+    c: sqlite3.Connection,
+    *,
+    now_ms: int,
+    current_profile: str,
+    store_dir: Path,
+) -> list[tuple[Path, str]]:
+    """Apply the live pre-candidate supersede/lease projection to a connection."""
+    supersede_stale_profiles_in_tx(c, current_profile=current_profile)
+    supersede_obsolete_versions_in_tx(c)
+    _, to_unlink = recover_expired_leases_in_tx(
+        c,
+        current_profile=current_profile,
+        now_ms=now_ms,
+        store_dir=store_dir,
+    )
+    c.execute("DELETE FROM review_inflight WHERE expires_at < ?", (now_ms,))
+    return to_unlink
+
+
 def _default_now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -157,8 +177,9 @@ def _run_dry_run(
     cutoff_date: str,
     now_ms: int,
     staging_ttl_hours: int,
+    current_profile: str,
 ) -> tuple[int, dict[str, Any]]:
-    """Evaluate retention candidates on an isolated read-only temp copy without touching store_dir."""
+    """Evaluate retention candidates on an isolated snapshot without touching store_dir."""
     staging_cutoff_ms = int(now_ms) - int(staging_ttl_hours) * 3600 * 1000
     with _dry_run_tempdir(store_dir) as td:
         tmp_db = copy_sqlite_snapshot_verified(
@@ -167,8 +188,20 @@ def _run_dry_run(
         ro_uri = tmp_db.as_uri() + "?mode=ro"
         ro_conn = sqlite3.connect(ro_uri, uri=True, timeout=5.0)
         ro_conn.row_factory = sqlite3.Row
+        mem_conn = sqlite3.connect(":memory:")
+        mem_conn.row_factory = sqlite3.Row
         try:
-            rows = ro_conn.execute(
+            # Project the live pre-candidate recovery onto the in-memory copy so the
+            # dry run reports the same candidate set the live transaction would delete.
+            ro_conn.backup(mem_conn)
+            with mem_conn:
+                _apply_pre_candidate_recovery(
+                    mem_conn,
+                    now_ms=now_ms,
+                    current_profile=current_profile,
+                    store_dir=Path(td),
+                )
+            rows = mem_conn.execute(
                 f"{_CANDIDATES_CTE_SQL} ORDER BY e.paper_date ASC, e.arxiv_id ASC",
                 {
                     "cutoff_date": cutoff_date,
@@ -178,6 +211,7 @@ def _run_dry_run(
             ).fetchall()
             candidate_ids = [str(r["arxiv_id"]) for r in rows]
         finally:
+            mem_conn.close()
             ro_conn.close()
 
     report = {
@@ -281,7 +315,7 @@ def _purge_orphan_responses(
                 continue
 
     cutoff_ns = (int(now_ms) - int(retention_days) * 86400 * 1000) * 1_000_000
-    removed = 0
+    old_candidates: list[str] = []
     for rel_path in rel_files:
         try:
             canonical_confined_relpath(rel_path, strip=False)
@@ -289,22 +323,35 @@ def _purge_orphan_responses(
             continue
         if rel_path in queued:
             continue
-        with write_tx(c):
-            referenced = False
-            for ref_row in c.execute(
-                "SELECT response_path FROM llm_attempts WHERE response_path IS NOT NULL"
-            ).fetchall():
-                raw_ref = str(ref_row["response_path"] or "")
-                if raw_ref == rel_path:
-                    referenced = True
-                    break
-                try:
-                    if canonical_confined_relpath(raw_ref) == rel_path:
-                        referenced = True
-                        break
-                except ValueError:
-                    continue
-            if referenced:
+        try:
+            st = stat_confined_file(
+                store_dir,
+                _LLM_RESPONSES_DIR,
+                rel_path,
+                preserve_whitespace=True,
+            )
+        except (ValueError, NotADirectoryError):
+            continue
+        if st is None or int(st.st_mtime_ns) >= cutoff_ns:
+            continue
+        old_candidates.append(rel_path)
+    if not old_candidates:
+        return 0
+
+    removed = 0
+    with write_tx(c):
+        references: set[str] = set()
+        for ref_row in c.execute(
+            "SELECT response_path FROM llm_attempts WHERE response_path IS NOT NULL"
+        ).fetchall():
+            raw_ref = str(ref_row["response_path"] or "")
+            references.add(raw_ref)
+            try:
+                references.add(canonical_confined_relpath(raw_ref))
+            except ValueError:
+                continue
+        for rel_path in old_candidates:
+            if rel_path in references:
                 continue
             try:
                 st = stat_confined_file(
@@ -457,6 +504,12 @@ def run_retention(
         - timedelta(days=eff_retention_days)
     ).isoformat()
 
+    eff_profile = (
+        current_profile
+        if current_profile is not None
+        else capture_profile_snapshot().analysis_profile
+    )
+
     if eff_dry_run:
         try:
             return _run_dry_run(
@@ -465,16 +518,12 @@ def run_retention(
                 cutoff_date=cutoff_date,
                 now_ms=now_ms,
                 staging_ttl_hours=eff_staging_ttl,
+                current_profile=eff_profile,
             )
         except Exception as exc:
             logger.error("Retention dry-run failed: %s", exc)
             return 1, {"dry_run": True, "cutoff_date": cutoff_date, "error": str(exc)}
 
-    eff_profile = (
-        current_profile
-        if current_profile is not None
-        else capture_profile_snapshot().analysis_profile
-    )
     try:
         c = db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir)
     except (DatabaseNotInitializedError, sqlite3.Error) as exc:
@@ -537,17 +586,11 @@ def run_retention(
                             store_dir=resolved_store_dir,
                             replayed_files_out=replayed_intake,
                         )
-                        supersede_stale_profiles_in_tx(c, current_profile=eff_profile)
-                        supersede_obsolete_versions_in_tx(c)
-                        _, proof_to_unlink = recover_expired_leases_in_tx(
+                        proof_to_unlink = _apply_pre_candidate_recovery(
                             c,
-                            current_profile=eff_profile,
                             now_ms=now_ms,
+                            current_profile=eff_profile,
                             store_dir=resolved_store_dir,
-                        )
-                        c.execute(
-                            "DELETE FROM review_inflight WHERE expires_at < ?",
-                            (now_ms,),
                         )
 
                         c.execute("DROP TABLE IF EXISTS temp.expired_candidates")
@@ -745,23 +788,30 @@ def run_retention(
                     )
         except LockAcquisitionError as exc:
             logger.info("Retention skipped because business lock is busy: %s", exc)
-            with write_tx(c):
-                _record_retention_run(
-                    c,
-                    run_id=run_id,
-                    started_at=now_ms,
-                    finished_at=int(now_ms_fn()),
-                    cutoff_date=cutoff_date,
-                    status="skipped",
-                    error=str(exc)[:500],
-                )
-            _schedule_retention_resume(run_cmd)
-            return 0, {
+            result: dict[str, Any] = {
                 "dry_run": False,
                 "run_id": run_id,
                 "cutoff_date": cutoff_date,
                 "status": "skipped",
             }
+            try:
+                with write_tx(c):
+                    _record_retention_run(
+                        c,
+                        run_id=run_id,
+                        started_at=now_ms,
+                        finished_at=int(now_ms_fn()),
+                        cutoff_date=cutoff_date,
+                        status="skipped",
+                        error=str(exc)[:500],
+                    )
+            except sqlite3.Error as audit_exc:
+                result["audit_error"] = str(audit_exc)
+                logger.warning(
+                    "Failed to record skipped retention audit: %s", audit_exc
+                )
+            _schedule_retention_resume(run_cmd)
+            return 0, result
         except RetentionSchemaError as exc:
             err_msg = str(exc)
             logger.error(err_msg)

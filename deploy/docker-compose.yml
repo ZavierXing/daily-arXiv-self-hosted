@@ -11,7 +11,8 @@ services:
       - ../:/usr/share/nginx/html:ro
       # 发布目录以实际配置为准;自定义路径应使用绝对路径,否则相对 compose 文件解析
       - ${DATA_DIR:-../data}:/usr/share/nginx/html/data:ro
-      - ${ASSETS_DIR:-../assets}:/usr/share/nginx/html/assets:ro
+      # 只覆盖生成的清单,保留仓库自带的 logo/图标/种子 taxonomy
+      - ${ASSETS_DIR:-../assets}/file-list.txt:/usr/share/nginx/html/assets/file-list.txt:ro
       # 用模板而不是直接挂 conf:后端地址按各人的 docker 网桥不同,
       # 交给 nginx 镜像自带的 envsubst 渲染,不用改文件
       - ./web.conf.template:/etc/nginx/templates/default.conf.template:ro

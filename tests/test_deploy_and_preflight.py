@@ -162,6 +162,26 @@ def test_preflight_accepts_valid_config(tmp_path: Path) -> None:
     assert "Preflight OK" in result.stdout
 
 
+def test_preflight_rejects_store_path_with_surrounding_whitespace(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    cli, home = _make_codex_fixture(tmp_path)
+    env_file = tmp_path / "env"
+    env_file.write_text(
+        f'ARXIV_STORE_DIR="{store} "\n'
+        "REVIEW_BIND=127.0.0.1\n"
+        "REVIEW_PORT=8801\n"
+        f"CODEX_CLI_PATH={cli}\n"
+        f"CODEX_HOME={home}\n",
+        encoding="utf-8",
+    )
+    result = _run_check_env(env_file)
+    assert result.returncode != 0
+    assert "leading or trailing whitespace" in result.stderr
+
+
 def test_preflight_command_mode_uses_validated_file_environment(tmp_path: Path) -> None:
     store = tmp_path / "store"
     store.mkdir(mode=0o700)
@@ -656,7 +676,11 @@ def test_compose_port_substitution_uses_review_port() -> None:
 
     volumes = web_block.group(1)
     assert "${DATA_DIR:-../data}:/usr/share/nginx/html/data:ro" in volumes
-    assert "${ASSETS_DIR:-../assets}:/usr/share/nginx/html/assets:ro" in volumes
+    assert (
+        "${ASSETS_DIR:-../assets}/file-list.txt:/usr/share/nginx/html/assets/file-list.txt:ro"
+        in volumes
+    )
+    assert "${ASSETS_DIR:-../assets}:/usr/share/nginx/html/assets:ro" not in volumes
 
 
 def test_runbook_cutover_fails_fast_and_uses_configured_paths(
@@ -673,6 +697,7 @@ def test_runbook_cutover_fails_fast_and_uses_configured_paths(
     assert 'systemctl --user show "$unit" -p LoadState --value' in text
     assert 'systemctl --user show "$unit" -p ActiveState --value' in text
     assert "systemctl --user list-jobs --no-legend" in text
+    assert "systemctl --user list-timers --no-legend 'arxiv-*'" in text
     assert "export DATA_DIR ASSETS_DIR" in text
     assert (
         "docker compose --env-file .env.local -f deploy/docker-compose.yml up -d --force-recreate web"
@@ -686,10 +711,15 @@ def test_runbook_cutover_fails_fast_and_uses_configured_paths(
     )
     timer_start = text.index("timer_units=(")
     service_start = text.index("service_units=(")
-    loop_start = text.index('for unit in "${timer_units[@]}" "${service_units[@]}"')
-    assert timer_start < service_start < loop_start
+    timer_loop = 'for unit in "${timer_units[@]}"; do'
+    service_loop = 'for unit in "${service_units[@]}"; do'
+    first_timer_loop = text.index(timer_loop)
+    first_service_loop = text.index(service_loop)
+    second_timer_loop = text.index(timer_loop, first_timer_loop + 1)
+    assert timer_start < service_start
+    assert first_timer_loop < first_service_loop < second_timer_loop
     timer_block = text[timer_start:service_start]
-    service_block = text[service_start:loop_start]
+    service_block = text[service_start:first_timer_loop]
     for timer in (
         "arxiv-producer.timer",
         "arxiv-consumer.timer",
@@ -769,6 +799,114 @@ def test_runbook_cutover_fails_fast_and_uses_configured_paths(
     assert version.returncode == 0, version.stderr
     assert "codex-cli 9.9.9" in version.stdout
     assert (store.stat().st_mode & 0o777) == 0o700
+
+
+def test_runbook_quiesce_rechecks_rearmed_resume_timers(tmp_path: Path) -> None:
+    text = (REPO_ROOT / "docs" / "rollout-runbook.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```bash\n(.*?)```", text, re.S)
+    block = next(block for block in blocks if "timer_units=(" in block)
+    quiesce = "set -euo pipefail\n" + block[block.index("timer_units=(") :]
+    script = tmp_path / "quiesce.sh"
+    script.write_text(quiesce, encoding="utf-8")
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    systemctl = shim_dir / "systemctl"
+    systemctl.write_text(
+        """#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+args = [arg for arg in sys.argv[1:] if arg != "--user"]
+state_dir = Path(os.environ["STATE_DIR"])
+if not args:
+    sys.exit(2)
+cmd = args[0]
+
+
+def state_path(unit: str) -> Path:
+    return state_dir / f"{unit}.state"
+
+
+def read_state(unit: str) -> str:
+    path = state_path(unit)
+    return path.read_text(encoding="utf-8").strip() if path.is_file() else "inactive"
+
+
+if cmd == "show":
+    unit = None
+    prop = None
+    idx = 1
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "-p":
+            prop = args[idx + 1]
+            idx += 2
+            continue
+        if arg.startswith("--property="):
+            prop = arg.split("=", 1)[1]
+        elif arg != "--value":
+            unit = arg
+        idx += 1
+    if prop == "Version":
+        print("Version=255")
+        sys.exit(0)
+    if unit is None:
+        sys.exit(2)
+    if prop == "LoadState":
+        if unit.endswith("-resume.timer") or unit.endswith("-resume.service"):
+            print("loaded" if state_path(unit).is_file() else "not-found")
+        else:
+            print("loaded")
+        sys.exit(0)
+    if prop == "ActiveState":
+        print(read_state(unit))
+        sys.exit(0)
+    sys.exit(2)
+if cmd == "stop":
+    unit = args[1]
+    state_path(unit).write_text("inactive", encoding="utf-8")
+    if unit == "arxiv-consumer-scheduler.service":
+        state_path("arxiv-consumer-resume.timer").write_text("active", encoding="utf-8")
+    elif unit == "arxiv-retention.service":
+        state_path("arxiv-retention-resume.timer").write_text("active", encoding="utf-8")
+    sys.exit(0)
+if cmd == "list-jobs":
+    sys.exit(0)
+if cmd == "list-timers":
+    for path in sorted(state_dir.glob("*.timer.state")):
+        if path.read_text(encoding="utf-8").strip() == "active":
+            print(path.name[: -len(".state")])
+    sys.exit(0)
+if cmd in ("reset-failed", "daemon-reload", "start"):
+    sys.exit(0)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    systemctl.chmod(0o755)
+    env = {
+        "PATH": f"{shim_dir}:/usr/local/bin:/usr/bin:/bin",
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "STATE_DIR": str(state_dir),
+        "LANG": "C.UTF-8",
+    }
+    result = subprocess.run(
+        ["bash", str(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    for timer in (
+        "arxiv-consumer-resume.timer",
+        "arxiv-retention-resume.timer",
+    ):
+        state = state_dir / f"{timer}.state"
+        assert not state.is_file() or state.read_text(encoding="utf-8").strip() != "active"
 
 
 def test_removed_provider_tokens_across_templates_and_docs() -> None:
@@ -1283,6 +1421,9 @@ c.close()
         target_db: Path,
         data_dir: Path | None = None,
         assets_dir: Path | None = None,
+        *,
+        source_db: Path | None = None,
+        source_data_dir: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [
@@ -1290,7 +1431,7 @@ c.close()
                 sys.executable,
                 str(REPO_ROOT / "scripts" / "verify_shadow_migration.py"),
                 "--source-db",
-                str(backup / "store.sqlite3"),
+                str(source_db if source_db is not None else backup / "store.sqlite3"),
                 "--target-db",
                 str(target_db),
                 "--data-dir",
@@ -1298,7 +1439,11 @@ c.close()
                 "--assets-dir",
                 str(assets_dir if assets_dir is not None else stage / "assets"),
                 "--source-data-dir",
-                str(backup / "data"),
+                str(
+                    source_data_dir
+                    if source_data_dir is not None
+                    else backup / "data"
+                ),
                 "--source-assets-dir",
                 str(backup / "assets"),
             ],
@@ -1441,6 +1586,10 @@ c.close()
 
     unicode_data = tmp_path / "unicode_data"
     shutil.copytree(stage / "data", unicode_data)
+    unicode_backup_data = tmp_path / "unicode_backup_data"
+    shutil.copytree(backup / "data", unicode_backup_data)
+    unicode_source_db = tmp_path / "unicode_source.sqlite3"
+    shutil.copy2(backup / "store.sqlite3", unicode_source_db)
     unicode_db = tmp_path / "unicode.sqlite3"
     shutil.copy2(stage / "var" / "store.sqlite3", unicode_db)
     unicode_title = "Legacy\u2028Keep"
@@ -1451,20 +1600,53 @@ c.close()
     )
     uc.commit()
     uc.close()
-    unicode_records = [
+    for data_root in (unicode_data, unicode_backup_data):
+        records = [
+            json.loads(line)
+            for line in (data_root / jsonl.name).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        records[0]["title"] = unicode_title
+        (data_root / jsonl.name).write_text(
+            "".join(
+                json.dumps(record, ensure_ascii=False) + "\n" for record in records
+            ),
+            encoding="utf-8",
+        )
+    unicode_ok = run_verifier(
+        unicode_db,
+        unicode_data,
+        source_db=unicode_source_db,
+        source_data_dir=unicode_backup_data,
+    )
+    assert unicode_ok.returncode == 0, unicode_ok.stderr
+
+    blanked_db = tmp_path / "blanked.sqlite3"
+    shutil.copy2(stage / "var" / "store.sqlite3", blanked_db)
+    bc = sqlite3.connect(blanked_db)
+    bc.execute(
+        "UPDATE paper_versions SET title='', summary='' WHERE arxiv_id='2512.10001'"
+    )
+    bc.commit()
+    bc.close()
+    blanked_data = tmp_path / "blanked_data"
+    shutil.copytree(stage / "data", blanked_data)
+    blanked_records = [
         json.loads(line)
-        for line in (unicode_data / jsonl.name).read_text(encoding="utf-8").splitlines()
+        for line in (blanked_data / jsonl.name).read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
-    unicode_records[0]["title"] = unicode_title
-    (unicode_data / jsonl.name).write_text(
+    blanked_records[0]["title"] = ""
+    blanked_records[0]["summary"] = ""
+    (blanked_data / jsonl.name).write_text(
         "".join(
-            json.dumps(record, ensure_ascii=False) + "\n" for record in unicode_records
+            json.dumps(record, ensure_ascii=False) + "\n" for record in blanked_records
         ),
         encoding="utf-8",
     )
-    unicode_ok = run_verifier(unicode_db, unicode_data)
-    assert unicode_ok.returncode == 0, unicode_ok.stderr
+    blanked = run_verifier(blanked_db, blanked_data)
+    assert blanked.returncode != 0
+    assert "backup English title changed" in blanked.stderr
 
 
 # ---------------------------------------------------------------------------

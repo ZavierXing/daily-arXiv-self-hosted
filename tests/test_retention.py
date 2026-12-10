@@ -509,6 +509,34 @@ def test_dry_run_concurrent_wal_writer_consistent_and_never_opens_live_db(
         assert live_str not in t
 
 
+def test_dry_run_matches_live_after_null_lease_recovery(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    old_date, old_ms, _, _ = _dates()
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(
+            c,
+            "2601.00901",
+            paper_date=old_date,
+            seen_ms=old_ms,
+            profile=profile,
+            job_status="PROCESSING",
+            lease_until=None,
+        )
+    finally:
+        c.close()
+
+    rc, dry = ret_mod.run_retention(dry_run=True, run_cmd=_fake_run_cmd())
+    assert rc == 0
+    assert dry["candidate_ids"] == ["2601.00901"]
+
+    rc_live, live = _run_live()
+    assert rc_live == 0
+    assert live["deleted_papers"] == 1
+
+
 def test_dry_run_snapshot_includes_wal_only_eligible_row_and_stays_outside_store(
     isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1770,6 +1798,47 @@ def test_gc_revalidates_live_references_and_clears_stale_queue_rows(
         c2.close()
 
 
+def test_orphan_scan_skips_fresh_files_without_write_transactions(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    _, _, fresh_date, fresh_ms = _dates()
+    resp_dir = isolated_env["store_dir"] / "llm_responses"
+    resp_dir.mkdir(parents=True, exist_ok=True)
+
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    write_calls: list[int] = []
+    real_write_tx = ret_mod.write_tx
+    try:
+        for idx in range(40):
+            name = f"fresh-{idx}.txt"
+            (resp_dir / name).write_text("fresh response", encoding="utf-8")
+            _seed_paper(
+                c,
+                f"2601.01{idx:03d}",
+                paper_date=fresh_date,
+                seen_ms=fresh_ms,
+                profile=profile,
+                response_rel_path=name,
+            )
+
+        def _counting_write_tx(*args: Any, **kwargs: Any) -> Any:
+            write_calls.append(1)
+            return real_write_tx(*args, **kwargs)
+
+        monkeypatch.setattr(ret_mod, "write_tx", _counting_write_tx)
+        removed = ret_mod._purge_orphan_responses(
+            c,
+            isolated_env["store_dir"],
+            now_ms=int(time.time() * 1000),
+            retention_days=60,
+        )
+        assert removed == 0
+        assert write_calls == []
+    finally:
+        c.close()
+
+
 def test_gc_keeps_equivalent_alias_reference(
     isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2243,6 +2312,60 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
         assert [row["status"] for row in rows] == ["skipped", "skipped"]
     finally:
         c2.close()
+
+
+def test_lock_busy_audit_failure_still_schedules_resume(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    old_date, old_ms, _, _ = _dates()
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(c, "2601.00711", paper_date=old_date, seen_ms=old_ms, profile=profile)
+    finally:
+        c.close()
+
+    calls: list[list[str]] = []
+
+    def fake_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def _locked_write_tx(*args: Any, **kwargs: Any) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    locker_script = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from storage.locks import file_lock\n"
+        "with file_lock('publish', store_dir=sys.argv[2], blocking=True):\n"
+        "    print('LOCKED', flush=True)\n"
+        "    sys.stdin.read()\n"
+    )
+    locker = subprocess.Popen(
+        [sys.executable, "-c", locker_script, str(REPO_ROOT), str(isolated_env["store_dir"])],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert locker.stdout is not None and locker.stdout.readline().strip() == "LOCKED"
+        monkeypatch.setattr(ret_mod, "write_tx", _locked_write_tx)
+        rc, report = ret_mod.run_retention(dry_run=False, run_cmd=fake_run_cmd)
+    finally:
+        if locker.stdin is not None:
+            locker.stdin.close()
+        locker.wait(timeout=5)
+
+    assert rc == 0
+    assert report["status"] == "skipped"
+    assert "database is locked" in report["audit_error"]
+    assert any(cmd[0] == "systemd-run" for cmd in calls)
+    assert any(
+        cmd[:2] == ["systemd-run", "--user"]
+        and "arxiv-retention.service" in cmd
+        for cmd in calls
+    )
 
 
 def test_intake_recovery_respects_account_lock_and_expired_only(

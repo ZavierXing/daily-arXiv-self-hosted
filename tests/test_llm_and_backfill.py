@@ -5066,3 +5066,62 @@ def test_b36_thread_start_failure_releases_handoff_lock(
         deadline_mono=time.monotonic() + 1.0,
     )
     locks.release_handoff_lock_fd(probe_fd)
+
+
+def test_run_codex_exec_cleanup_failure_does_not_mask_result_or_typed_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B36: post-exit temp cleanup must never replace a successful result or a typed account error."""
+    codex_home = _setup_codex_home(tmp_path / "cleanup_home")
+    mode_file = tmp_path / "cleanup_mode.txt"
+    out_log = tmp_path / "cleanup_out_path.txt"
+    fake_bin = _write_fake_codex(
+        tmp_path / "cleanup_codex",
+        f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+if mode == "ok":
+    out_path = args[args.index("-o") + 1]
+    Path({str(out_log)!r}).write_text(out_path, encoding="utf-8")
+    Path(out_path).write_text("VALID_TEXT", encoding="utf-8")
+    print(json.dumps({{"type": "turn.completed"}}))
+    sys.exit(0)
+print(json.dumps({{"type": "error", "message": "exceeded retry limit, last status: 429 Too Many Requests"}}))
+sys.exit(1)
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_bin))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    import threading
+
+    real_start = threading.Thread.start
+
+    def _fail_cleanup_start(self: threading.Thread) -> None:
+        if self.name == "codex-out-unlink" or self.name.startswith(
+            "bounded-io-unlink"
+        ):
+            raise RuntimeError("thread start failed")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_cleanup_start)
+
+    mode_file.write_text("ok", encoding="utf-8")
+    text = run_codex_exec(
+        "p", post_call_deadline_fn=lambda: time.monotonic() + 5.0
+    )
+    assert text == "VALID_TEXT"
+    out_path = Path(out_log.read_text(encoding="utf-8"))
+    assert not out_path.exists()
+
+    mode_file.write_text("429", encoding="utf-8")
+    with pytest.raises(CodexError) as exc_info:
+        run_codex_exec(
+            "p", post_call_deadline_fn=lambda: time.monotonic() + 0.01
+        )
+    assert exc_info.value.error_class == "rate_limited"

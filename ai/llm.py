@@ -1094,27 +1094,39 @@ def run_codex_exec(
             except OSError:
                 pass
 
-        cleanup_dl = _resolve_post_call_deadline()
-        if cleanup_dl is not None:
-            rem_cleanup = float(cleanup_dl) - float(mono_fn())
-            if rem_cleanup <= 0.05:
-                threading.Thread(
-                    target=_unlink_out,
-                    name="codex-out-unlink",
-                    daemon=True,
-                ).start()
+        try:
+            cleanup_dl = _resolve_post_call_deadline()
+            if cleanup_dl is not None:
+                rem_cleanup = float(cleanup_dl) - float(mono_fn())
+                if rem_cleanup <= 0.05:
+                    try:
+                        threading.Thread(
+                            target=_unlink_out,
+                            name="codex-out-unlink",
+                            daemon=True,
+                        ).start()
+                    except Exception:
+                        _unlink_out()
+                else:
+                    try:
+                        run_io_bounded(
+                            _unlink_out,
+                            deadline_mono=cleanup_dl,
+                            mono_fn=mono_fn,
+                            op_name="unlink_codex_output",
+                        )
+                    except BoundedIOTimeoutError:
+                        pass
+                    except Exception:
+                        _unlink_out()
             else:
-                try:
-                    run_io_bounded(
-                        _unlink_out,
-                        deadline_mono=cleanup_dl,
-                        mono_fn=mono_fn,
-                        op_name="unlink_codex_output",
-                    )
-                except BoundedIOTimeoutError:
-                    pass
-        else:
-            _unlink_out()
+                _unlink_out()
+        except Exception:
+            logger.warning(
+                "Failed to clean up Codex output file %s",
+                out_path,
+                exc_info=True,
+            )
 
 
 _LLM_RESPONSES_DIR = "llm_responses"

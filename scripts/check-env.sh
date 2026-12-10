@@ -111,6 +111,12 @@ resolve_var() {
 }
 
 STORE_DIR="$(resolve_var ARXIV_STORE_DIR "$ROOT/var")"
+case "$STORE_DIR" in
+    [[:space:]]*|*[[:space:]])
+        echo "ERROR: ARXIV_STORE_DIR must not have leading or trailing whitespace: '$STORE_DIR'" >&2
+        exit 1
+        ;;
+esac
 if [ "$CREATE_STORE" = "1" ]; then
     mkdir -p -m 700 "$STORE_DIR"
 fi

@@ -149,10 +149,12 @@ chmod 600 "$STAGE/var/store.sqlite3"
      echo "ERROR: cannot query the systemd user manager" >&2
      exit 1
    fi
-   for unit in "${timer_units[@]}" "${service_units[@]}"; do
+   stop_unit() {
+     local unit="$1"
+     local load_state active_state
      load_state="$(systemctl --user show "$unit" -p LoadState --value)"
      if [ "$load_state" = "not-found" ]; then
-       continue
+       return 0
      fi
      systemctl --user stop "$unit"
      active_state="$(systemctl --user show "$unit" -p ActiveState --value)"
@@ -164,7 +166,22 @@ chmod 600 "$STAGE/var/store.sqlite3"
          exit 1
          ;;
      esac
+   }
+   for unit in "${timer_units[@]}"; do
+     stop_unit "$unit"
    done
+   for unit in "${service_units[@]}"; do
+     stop_unit "$unit"
+   done
+   # In-flight scheduler/retention services can re-arm transient resume timers
+   # after the first timer pass, and an armed timer is not a list-jobs entry.
+   for unit in "${timer_units[@]}"; do
+     stop_unit "$unit"
+   done
+   if systemctl --user list-timers --no-legend 'arxiv-*' | grep -q 'arxiv-'; then
+     echo "ERROR: an arxiv timer is still armed after quiesce" >&2
+     exit 1
+   fi
    if systemctl --user list-jobs --no-legend \
      | grep -Eq 'arxiv-(api|producer|consumer|consumer-boot|consumer-scheduler|consumer-resume|publisher|retention|retention-resume)\.(service|timer)'; then
      echo "ERROR: pending systemd jobs remain for writer units" >&2
