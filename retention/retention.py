@@ -328,7 +328,12 @@ def _purge_orphan_responses(
 ) -> int:
     """Remove unreferenced regular files inside llm_responses/ older than retention_days."""
     try:
-        rel_files = list_confined_files(store_dir, _LLM_RESPONSES_DIR, recursive=True)
+        rel_files = list_confined_files(
+            store_dir,
+            _LLM_RESPONSES_DIR,
+            recursive=True,
+            include_hidden=True,
+        )
     except Exception as exc:
         logger.warning("Failed listing %s for orphan cleanup: %s", _LLM_RESPONSES_DIR, exc)
         return 0

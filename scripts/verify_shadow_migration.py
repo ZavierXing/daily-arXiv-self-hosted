@@ -380,36 +380,12 @@ def _parse_json_value(raw: Any, label: str) -> Any:
 
 def _verify_backup_english_content(
     target: sqlite3.Connection,
+    backup_by_id: dict[str, dict[str, Any]],
     backup_versions: dict[tuple[str, int], dict[str, Any]],
 ) -> int:
     """Require migrated paper/version/legacy-analysis rows to preserve backup English content."""
-    verified = 0
-    for (paper_id, version), record in backup_versions.items():
-        version = int(version)
-        pv = target.execute(
-            """SELECT title, summary, authors_json
-               FROM paper_versions WHERE arxiv_id = ? AND version = ?""",
-            (paper_id, version),
-        ).fetchone()
-        if pv is None:
-            raise ShadowVerificationError(
-                f"backup English paper version missing from migrated DB: {paper_id} v{version}"
-            )
-        if str(pv["title"]) != str(record["title"]):
-            raise ShadowVerificationError(
-                f"backup English title changed in migrated DB: {paper_id} v{version}"
-            )
-        if str(pv["summary"]) != str(record["summary"]):
-            raise ShadowVerificationError(
-                f"backup English summary changed in migrated DB: {paper_id} v{version}"
-            )
-        if _parse_json_value(pv["authors_json"], "paper authors") != _parse_json_value(
-            record["authors_json"], "backup authors"
-        ):
-            raise ShadowVerificationError(
-                f"backup English authors changed in migrated DB: {paper_id} v{version}"
-            )
-
+    for paper_id, entry in backup_by_id.items():
+        record = entry["record"]
         paper = target.execute(
             """SELECT categories_json, primary_category, abs_url, pdf_url
                FROM papers WHERE arxiv_id = ?""",
@@ -438,6 +414,33 @@ def _verify_backup_english_content(
                 f"backup English pdf URL changed in migrated DB: {paper_id}"
             )
 
+    verified = 0
+    for (paper_id, version), record in backup_versions.items():
+        version = int(version)
+        pv = target.execute(
+            """SELECT title, summary, authors_json
+               FROM paper_versions WHERE arxiv_id = ? AND version = ?""",
+            (paper_id, version),
+        ).fetchone()
+        if pv is None:
+            raise ShadowVerificationError(
+                f"backup English paper version missing from migrated DB: {paper_id} v{version}"
+            )
+        if str(pv["title"]) != str(record["title"]):
+            raise ShadowVerificationError(
+                f"backup English title changed in migrated DB: {paper_id} v{version}"
+            )
+        if str(pv["summary"]) != str(record["summary"]):
+            raise ShadowVerificationError(
+                f"backup English summary changed in migrated DB: {paper_id} v{version}"
+            )
+        if _parse_json_value(pv["authors_json"], "paper authors") != _parse_json_value(
+            record["authors_json"], "backup authors"
+        ):
+            raise ShadowVerificationError(
+                f"backup English authors changed in migrated DB: {paper_id} v{version}"
+            )
+
         analysis = target.execute(
             """SELECT decision, relevance, payload_json
                FROM analysis_results
@@ -464,6 +467,25 @@ def _verify_backup_english_content(
             )
         verified += 1
     return verified
+
+
+def _verify_latest_version_pointers(target: sqlite3.Connection) -> int:
+    """Require papers.latest_version to match the highest stored paper version."""
+    rows = target.execute(
+        """SELECT p.arxiv_id, p.latest_version, MAX(pv.version) AS max_version
+           FROM papers p
+           LEFT JOIN paper_versions pv ON pv.arxiv_id = p.arxiv_id
+           GROUP BY p.arxiv_id, p.latest_version"""
+    ).fetchall()
+    for row in rows:
+        latest = int(row["latest_version"] or 0)
+        max_version = int(row["max_version"] or 0)
+        if latest != max_version:
+            raise ShadowVerificationError(
+                f"latest-version pointer mismatch for {row['arxiv_id']}: "
+                f"papers.latest_version={latest} max(paper_versions.version)={max_version}"
+            )
+    return len(rows)
 
 
 def _verify_public_projection(
@@ -500,14 +522,19 @@ def _verify_public_projection(
             for paper_id in paper_records
         }
         projected_ids = {paper_id for _, paper_id in projected_pairs}
-        missing_backup_ids = sorted(set(backup_english) - projected_ids)
+        eligible_backup = {
+            paper_id: entry
+            for paper_id, entry in backup_english.items()
+            if str(entry["record"].get("decision") or "INCLUDE") != "EXCLUDE"
+        }
+        missing_backup_ids = sorted(set(eligible_backup) - projected_ids)
         if missing_backup_ids:
             raise ShadowVerificationError(
                 f"backup English paper IDs missing from migrated projection: {missing_backup_ids}"
             )
         missing_backup_dates = sorted(
             (paper_id, str(entry["paper_date"]))
-            for paper_id, entry in backup_english.items()
+            for paper_id, entry in eligible_backup.items()
             if paper_id in projected_ids
             and (str(entry["paper_date"]), paper_id) not in projected_pairs
         )
@@ -639,14 +666,20 @@ def verify_shadow_migration(
             backup_english=backup_english,
         )
         backup_verified = (
-            _verify_backup_english_content(target, backup_versions)
-            if backup_versions is not None
+            _verify_backup_english_content(target, backup_english, backup_versions)
+            if backup_versions is not None and backup_english is not None
             else 0
         )
+        latest_version_papers = _verify_latest_version_pointers(target)
     finally:
         source.close()
         target.close()
-    return {**legacy, **public, "backup_english_versions": backup_verified}
+    return {
+        **legacy,
+        **public,
+        "backup_english_versions": backup_verified,
+        "latest_version_papers": latest_version_papers,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -116,13 +116,23 @@ chmod 600 "$STAGE/var/store.sqlite3"
 3. Quiesce every legacy writer before touching the live store:
    ```bash
    set -euo pipefail
+   DEPLOY_ROOT="$(pwd -P)"
+   if [ ! -x "$DEPLOY_ROOT/scripts/cron-wrapper.sh" ] || [ ! -x "$DEPLOY_ROOT/run-local.sh" ]; then
+     echo "ERROR: run this block from the deployment repository root" >&2
+     exit 1
+   fi
+   DEPLOY_ROOT_RE="$(printf '%s' "$DEPLOY_ROOT" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
    CRON_TMP="$(mktemp)"
    if crontab -l > "$CRON_TMP" 2>/dev/null; then
-     grep -v 'cron-wrapper.sh' "$CRON_TMP" > "$CRON_TMP.new" || true
+     grep -Ev "${DEPLOY_ROOT_RE}(/|[[:space:]]).*(cron-wrapper\\.sh|run-local\\.sh)" "$CRON_TMP" > "$CRON_TMP.new" || true
    else
      : > "$CRON_TMP.new"
    fi
    crontab "$CRON_TMP.new"
+   if crontab -l 2>/dev/null | grep -Eq "${DEPLOY_ROOT_RE}(/|[[:space:]]).*(cron-wrapper\\.sh|run-local\\.sh)"; then
+     echo "ERROR: this deployment's cron entries are still armed" >&2
+     exit 1
+   fi
    rm -f "$CRON_TMP" "$CRON_TMP.new"
    timer_units=(
      arxiv-producer.timer

@@ -811,6 +811,66 @@ def test_runbook_cutover_fails_fast_and_uses_configured_paths(
     assert (store.stat().st_mode & 0o777) == 0o700
 
 
+def test_runbook_cron_removal_is_scoped_to_deployment(tmp_path: Path) -> None:
+    text = (REPO_ROOT / "docs" / "rollout-runbook.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```bash\n(.*?)```", text, re.S)
+    block = next(
+        candidate
+        for candidate in blocks
+        if "DEPLOY_ROOT=" in candidate and "timer_units=(" in candidate
+    )
+    cron_code = block[: block.index("timer_units=(")]
+
+    state_file = tmp_path / "crontab.txt"
+    state_file.write_text(
+        "\n".join(
+            (
+                "* * * * * /other/project/scripts/cron-wrapper.sh",
+                f"* * * * * {REPO_ROOT}/scripts/cron-wrapper.sh",
+                f"* * * * * cd {REPO_ROOT} && ./run-local.sh",
+                "* * * * * /usr/bin/true",
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    crontab = shim_dir / "crontab"
+    crontab.write_text(
+        """#!/bin/sh
+STATE_FILE="${STATE_FILE:?}"
+if [ "$1" = "-l" ]; then
+  [ -f "$STATE_FILE" ] || exit 1
+  cat "$STATE_FILE"
+  exit 0
+fi
+cp "$1" "$STATE_FILE"
+""",
+        encoding="utf-8",
+    )
+    crontab.chmod(0o755)
+    env = {
+        "PATH": f"{shim_dir}:/usr/local/bin:/usr/bin:/bin",
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "STATE_FILE": str(state_file),
+        "LANG": "C.UTF-8",
+    }
+    result = subprocess.run(
+        ["bash", "-c", cron_code],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    remaining = state_file.read_text(encoding="utf-8")
+    assert "/other/project/scripts/cron-wrapper.sh" in remaining
+    assert "/usr/bin/true" in remaining
+    assert f"{REPO_ROOT}/scripts/cron-wrapper.sh" not in remaining
+    assert "run-local.sh" not in remaining
+
+
 def test_runbook_quiesce_rechecks_rearmed_resume_timers(tmp_path: Path) -> None:
     text = (REPO_ROOT / "docs" / "rollout-runbook.md").read_text(encoding="utf-8")
     blocks = re.findall(r"```bash\n(.*?)```", text, re.S)
@@ -1554,8 +1614,8 @@ c.close()
         "title": "Legacy Keep v2",
         "summary": "Abstract v2",
         "authors": ["Author A"],
-        "categories": ["cs.LG"],
-        "primary_category": "cs.LG",
+        "categories": ["cs.AI"],
+        "primary_category": "cs.AI",
         "abs": "https://arxiv.org/abs/2512.10001",
         "pdf": "https://arxiv.org/pdf/2512.10001",
         "date": "2025-12-01",
@@ -1576,6 +1636,37 @@ c.close()
         v2_line,
         multi_backup_data / jsonl.name,
         2,
+        file_date="2025-12-01",
+    )
+
+    exclude_payload = {
+        "id": "2512.10002",
+        "title": "Excluded Paper",
+        "summary": "Excluded abstract",
+        "authors": ["Author B"],
+        "categories": ["cs.LG"],
+        "primary_category": "cs.LG",
+        "abs": "https://arxiv.org/abs/2512.10002",
+        "pdf": "https://arxiv.org/pdf/2512.10002",
+        "date": "2025-12-01",
+        "AI": {
+            "tldr": "Excluded tldr",
+            "motivation": "",
+            "method": "",
+            "result": "",
+            "conclusion": "",
+        },
+        "relevance_score": 1,
+        "topic": "ML",
+        "decision": "EXCLUDE",
+    }
+    exclude_line = json.dumps(exclude_payload, ensure_ascii=False)
+    with (multi_backup_data / jsonl.name).open("a", encoding="utf-8") as fh:
+        fh.write(exclude_line + "\n")
+    exclude_record, _ = validate_and_parse_historical_line(
+        exclude_line,
+        multi_backup_data / jsonl.name,
+        3,
         file_date="2025-12-01",
     )
 
@@ -1613,6 +1704,68 @@ c.close()
             v2_record["payload_json"],
         ),
     )
+    mc.execute(
+        "UPDATE papers SET latest_version = 2 WHERE arxiv_id = '2512.10001'"
+    )
+    mc.execute(
+        """INSERT INTO papers (
+               arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+               first_seen_at, latest_version_first_seen_at, latest_version,
+               categories_json, primary_category, abs_url, pdf_url,
+               created_at, updated_at
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            exclude_record["base_id"],
+            "2025-12-01",
+            exclude_record["ts_ms"],
+            exclude_record["ts_ms"],
+            exclude_record["ts_ms"],
+            exclude_record["ts_ms"],
+            0,
+            exclude_record["cats_json"],
+            exclude_record["primary_cat"],
+            exclude_record["abs_url"],
+            exclude_record["pdf_url"],
+            exclude_record["ts_ms"],
+            exclude_record["ts_ms"],
+        ),
+    )
+    mc.execute(
+        """INSERT INTO paper_versions (
+               arxiv_id, version, title, summary, authors_json, content_hash,
+               content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+           ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (
+            exclude_record["base_id"],
+            0,
+            exclude_record["title"],
+            exclude_record["summary"],
+            exclude_record["authors_json"],
+            exclude_record["content_hash"],
+            "legacy_inferred",
+            exclude_record["ts_ms"],
+            exclude_record["ts_ms"],
+            exclude_record["ts_ms"],
+        ),
+    )
+    mc.execute(
+        """INSERT INTO analysis_results (
+               arxiv_id, version, analysis_profile, input_hash, prompt_version,
+               decision, relevance, payload_json, created_at, updated_at
+           ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (
+            exclude_record["base_id"],
+            0,
+            "legacy_import_v1",
+            "in_exclude",
+            "v1",
+            exclude_record["decision"],
+            exclude_record["relevance"],
+            exclude_record["payload_json"],
+            exclude_record["ts_ms"],
+            exclude_record["ts_ms"],
+        ),
+    )
     mc.commit()
     mc.close()
 
@@ -1647,6 +1800,23 @@ c.close()
         source_data_dir=multi_backup_data,
     )
     assert multi_verify.returncode == 0, multi_verify.stderr
+
+    pointer_db = tmp_path / "pointer.sqlite3"
+    shutil.copy2(multi_db, pointer_db)
+    pc = sqlite3.connect(pointer_db)
+    pc.execute(
+        "UPDATE papers SET latest_version = 1 WHERE arxiv_id = '2512.10001'"
+    )
+    pc.commit()
+    pc.close()
+    pointer = run_verifier(
+        pointer_db,
+        multi_data,
+        multi_assets,
+        source_data_dir=multi_backup_data,
+    )
+    assert pointer.returncode != 0
+    assert "latest-version pointer mismatch" in pointer.stderr
 
     missing_v2_db = tmp_path / "missing_v2.sqlite3"
     shutil.copy2(multi_db, missing_v2_db)

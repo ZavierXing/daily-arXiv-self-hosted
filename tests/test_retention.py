@@ -1738,6 +1738,9 @@ def test_shared_batch_gc_safety_and_path_confinement_and_orphan_cleanup(
     whitespace_orphan = resp_dir / " active.txt"
     whitespace_orphan.write_text("orphan with leading space", encoding="utf-8")
     os.utime(whitespace_orphan, (old_epoch_sec, old_epoch_sec))
+    old_temp = resp_dir / ".partial-123-deadbeef.tmp"
+    old_temp.write_text("partial response", encoding="utf-8")
+    os.utime(old_temp, (old_epoch_sec, old_epoch_sec))
 
     fresh_orphan = resp_dir / "orphan_fresh.txt"
     fresh_orphan.write_text("fresh orphan", encoding="utf-8")
@@ -1793,6 +1796,7 @@ def test_shared_batch_gc_safety_and_path_confinement_and_orphan_cleanup(
     assert outside_target.exists()
     assert not old_orphan.exists()
     assert not whitespace_orphan.exists()
+    assert not old_temp.exists()
     assert fresh_orphan.exists()
 
     # Traversal and symlink queue rows were rejected and dropped cleanly

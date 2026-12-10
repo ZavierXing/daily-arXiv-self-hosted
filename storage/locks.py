@@ -458,13 +458,20 @@ def read_confined_file_bytes(
     )
 
 
-def _scan_dir_regular_files(dir_fd: int, prefix: str, suffix: str | None) -> tuple[list[str], list[str]]:
+def _scan_dir_regular_files(
+    dir_fd: int,
+    prefix: str,
+    suffix: str | None,
+    *,
+    include_hidden: bool = False,
+) -> tuple[list[str], list[str]]:
     """Return (matching regular file rel_paths, child dir names) inside dir_fd via O_NOFOLLOW."""
     files: list[str] = []
     dirs: list[str] = []
     for entry in os.scandir(dir_fd):
         name = entry.name
-        if name.startswith("."):
+        hidden = name.startswith(".")
+        if hidden and not include_hidden:
             continue
         try:
             st = os.lstat(name, dir_fd=dir_fd)
@@ -473,7 +480,8 @@ def _scan_dir_regular_files(dir_fd: int, prefix: str, suffix: str | None) -> tup
         if stat.S_ISLNK(st.st_mode):
             continue
         if stat.S_ISDIR(st.st_mode):
-            dirs.append(name)
+            if not hidden:
+                dirs.append(name)
             continue
         if not stat.S_ISREG(st.st_mode):
             continue
@@ -490,6 +498,7 @@ def list_confined_files(
     suffix: str | None = None,
     subdir_rel: str | None = None,
     recursive: bool = True,
+    include_hidden: bool = False,
     deadline_mono: float | None = None,
     mono_fn: Callable[[], float] = time.monotonic,
 ) -> list[str]:
@@ -507,7 +516,9 @@ def list_confined_files(
                         opened = _walk_parent_dir_fds(root_fd, sub_parts + ("_",))
                         scan_fd = opened[-1]
                         prefix = "/".join(sub_parts) + "/"
-                    names, child_dirs = _scan_dir_regular_files(scan_fd, prefix, suffix)
+                    names, child_dirs = _scan_dir_regular_files(
+                        scan_fd, prefix, suffix, include_hidden=include_hidden
+                    )
                     if recursive and not sub_parts:
                         dflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
                         for dname in child_dirs:
@@ -516,7 +527,12 @@ def list_confined_files(
                             except (FileNotFoundError, NotADirectoryError):
                                 continue
                             try:
-                                child_files, _ = _scan_dir_regular_files(cfd, f"{prefix}{dname}/", suffix)
+                                child_files, _ = _scan_dir_regular_files(
+                                    cfd,
+                                    f"{prefix}{dname}/",
+                                    suffix,
+                                    include_hidden=include_hidden,
+                                )
                                 names.extend(child_files)
                             finally:
                                 os.close(cfd)
