@@ -556,13 +556,16 @@ def test_systemd_unit_invariants() -> None:
         assert "network-online.target" not in text
         assert "REVIEW_MAX_CONCURRENT" not in text
         assert "claude" not in text.lower()
-        for service in path.parent.glob("*.service"):
-            parsed = _parse_unit(service)
-            assert parsed["Service"].get("Slice") == "daily-arxiv.slice"
-            assert "EnvironmentFile" in parsed["Service"]
-            assert parsed["Service"].get("ExecStartPre", "").endswith(
-                "scripts/check-env.sh"
-            )
+
+    service_units = sorted(SYSTEMD_DIR.glob("*.service"))
+    assert service_units, "expected deploy/systemd service units"
+    for service in service_units:
+        parsed = _parse_unit(service)
+        assert parsed["Service"].get("Slice") == "daily-arxiv.slice"
+        assert "EnvironmentFile" in parsed["Service"]
+        assert parsed["Service"].get("ExecStartPre", "").endswith(
+            "scripts/check-env.sh"
+        )
 
 
 def test_api_units_are_effectively_equivalent() -> None:
