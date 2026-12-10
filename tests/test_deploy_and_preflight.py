@@ -506,6 +506,9 @@ def test_systemd_unit_invariants() -> None:
     assert "Persistent" not in boot_timer["Timer"]
 
     scheduler_service = _parse_unit(SYSTEMD_DIR / "arxiv-consumer-scheduler.service")
+    assert scheduler_service["Service"]["ExecStartPre"].endswith(
+        "scripts/check-env.sh"
+    )
     assert scheduler_service["Service"]["ExecStart"].endswith(
         "-m consumer.scheduler reconcile"
     )
@@ -557,6 +560,9 @@ def test_systemd_unit_invariants() -> None:
             parsed = _parse_unit(service)
             assert parsed["Service"].get("Slice") == "daily-arxiv.slice"
             assert "EnvironmentFile" in parsed["Service"]
+            assert parsed["Service"].get("ExecStartPre", "").endswith(
+                "scripts/check-env.sh"
+            )
 
 
 def test_api_units_are_effectively_equivalent() -> None:
