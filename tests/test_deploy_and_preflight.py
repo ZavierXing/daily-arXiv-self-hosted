@@ -652,7 +652,8 @@ def test_runbook_cutover_fails_fast_and_uses_configured_paths(
     assert text.count("set -euo pipefail") >= 5
     assert "--source-data-dir" in text and "--source-assets-dir" in text
     assert 'flock -n "$LIVE_STORE/$lock.lock"' in text
-    assert "pgrep -f 'scripts/(cron-wrapper|run-local)" in text
+    cron_pattern = r"(^|/)run-local\.sh|scripts/cron-wrapper\.sh"
+    assert f"pgrep -f '{cron_pattern}'" in text
     assert ". ./.env.local" not in text
     assert "docker compose --env-file .env.local -f deploy/docker-compose.yml" in text
     assert "arxiv-consumer-*.timer" not in text
@@ -661,6 +662,58 @@ def test_runbook_cutover_fails_fast_and_uses_configured_paths(
         "./scripts/check-env.sh --create-store sh -c 'exec \"$CODEX_CLI_PATH\" --version'"
         in text
     )
+    timer_start = text.index("timer_units=(")
+    service_start = text.index("service_units=(")
+    loop_start = text.index('for unit in "${timer_units[@]}" "${service_units[@]}"')
+    assert timer_start < service_start < loop_start
+    timer_block = text[timer_start:service_start]
+    service_block = text[service_start:loop_start]
+    for timer in (
+        "arxiv-producer.timer",
+        "arxiv-consumer.timer",
+        "arxiv-consumer-boot.timer",
+        "arxiv-consumer-scheduler.timer",
+        "arxiv-consumer-resume.timer",
+        "arxiv-publisher.timer",
+        "arxiv-retention.timer",
+        "arxiv-retention-resume.timer",
+    ):
+        assert timer in timer_block
+        assert timer not in service_block
+    for service in (
+        "arxiv-api.service",
+        "arxiv-producer.service",
+        "arxiv-consumer.service",
+        "arxiv-consumer-boot.service",
+        "arxiv-consumer-scheduler.service",
+        "arxiv-consumer-resume.service",
+        "arxiv-publisher.service",
+        "arxiv-retention.service",
+        "arxiv-retention-resume.service",
+    ):
+        assert service in service_block
+        assert service not in timer_block
+
+    run_local = subprocess.Popen(
+        ["/bin/bash", "-c", "exec -a ./run-local.sh sleep 30"]
+    )
+    try:
+        deadline = time.monotonic() + 5
+        found = False
+        while time.monotonic() < deadline:
+            pgrep = subprocess.run(
+                ["pgrep", "-f", cron_pattern],
+                capture_output=True,
+                text=True,
+            )
+            if str(run_local.pid) in pgrep.stdout.split():
+                found = True
+                break
+            time.sleep(0.02)
+        assert found, "runbook cron gate did not match a real ./run-local.sh command line"
+    finally:
+        run_local.terminate()
+        run_local.wait(timeout=5)
     self_hosted = (REPO_ROOT / "SELF-HOSTED.md").read_text(encoding="utf-8")
     assert "cd deploy && docker compose" not in self_hosted
     assert "docker compose --env-file .env.local -f deploy/docker-compose.yml" in self_hosted

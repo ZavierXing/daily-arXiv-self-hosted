@@ -124,15 +124,28 @@ chmod 600 "$STAGE/var/store.sqlite3"
    fi
    crontab "$CRON_TMP.new"
    rm -f "$CRON_TMP" "$CRON_TMP.new"
-   for unit in arxiv-api.service \
-               arxiv-producer.service arxiv-producer.timer \
-               arxiv-consumer.service arxiv-consumer.timer \
-               arxiv-consumer-boot.service arxiv-consumer-boot.timer \
-               arxiv-consumer-scheduler.service arxiv-consumer-scheduler.timer \
-               arxiv-consumer-resume.service arxiv-consumer-resume.timer \
-               arxiv-publisher.service arxiv-publisher.timer \
-               arxiv-retention.service arxiv-retention.timer \
-               arxiv-retention-resume.service arxiv-retention-resume.timer; do
+   timer_units=(
+     arxiv-producer.timer
+     arxiv-consumer.timer
+     arxiv-consumer-boot.timer
+     arxiv-consumer-scheduler.timer
+     arxiv-consumer-resume.timer
+     arxiv-publisher.timer
+     arxiv-retention.timer
+     arxiv-retention-resume.timer
+   )
+   service_units=(
+     arxiv-api.service
+     arxiv-producer.service
+     arxiv-consumer.service
+     arxiv-consumer-boot.service
+     arxiv-consumer-scheduler.service
+     arxiv-consumer-resume.service
+     arxiv-publisher.service
+     arxiv-retention.service
+     arxiv-retention-resume.service
+   )
+   for unit in "${timer_units[@]}" "${service_units[@]}"; do
      if systemctl --user is-active --quiet "$unit"; then
        systemctl --user stop "$unit"
      fi
@@ -156,7 +169,7 @@ chmod 600 "$STAGE/var/store.sqlite3"
        exit 1
      fi
    done
-   if pgrep -f 'scripts/(cron-wrapper|run-local)\.sh' >/dev/null; then
+   if pgrep -f '(^|/)run-local\.sh|scripts/cron-wrapper\.sh' >/dev/null; then
      echo "ERROR: legacy cron pipeline still running; wait for it to finish" >&2
      exit 1
    fi
