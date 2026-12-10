@@ -36,7 +36,11 @@ the host instead.
 Bookmarks and reviews share one database on purpose: "what did the review say
 about this paper I saved?" is then a single SQL join instead of two round trips.
 
-## Daily pipeline
+## Legacy local pipeline (`run-local.sh`)
+
+The supported SQLite queue runs `producer` → `consumer` → `publisher` through the
+`systemd --user` units and does not use the two-tier local summarizer below.
+`run-local.sh` is retained for backwards-compatible one-off local runs.
 
 `run-local.sh`: auth preflight → crawl `arxiv.org/list/<cat>/new` → dedupe against
 the last 7 days → score + summarize → tag sub-directions → render Markdown →
@@ -198,8 +202,9 @@ Everything lives in `.env.local` (copy from `.env.local.example`).
 | `LLM_CALL_TIMEOUT` | `1800` | per-call hard timeout (seconds, `1..1800`) |
 | `CLEANUP_DRY_RUN` | `true` | set `false` after sampling before enabling `arxiv-retention.timer` |
 | `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `60` / `24` | retention window and staging protection TTL |
-| `RELEVANCE_THRESHOLD` | `6` | below this, no deep-tier rewrite |
-| `DEEP_TOP_K` | `60` | **cost gate**: how many papers get the deep tier per day |
+| `MAX_PAPERS_PER_TRIGGER` | unset | optional cap on papers claimed per Consumer trigger |
+| `LLM_BATCH_SIZE` | `5` | papers per Codex request |
+| `MAX_JOB_ATTEMPTS` | `3` | attempts before a job is marked failed |
 | `REVIEW_BIND` | `127.0.0.1` | bind the docker bridge address if nginx is containerised; **never `0.0.0.0`** |
 | `REVIEW_PORT` | `8801` | |
 | `ARXIV_STORE_DIR` | `<repo>/var` | sqlite directory, local disk only |

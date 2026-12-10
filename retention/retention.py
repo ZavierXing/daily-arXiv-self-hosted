@@ -6,9 +6,7 @@ import argparse
 import json
 import logging
 import os
-import shutil
 import sqlite3
-import stat
 import subprocess
 import tempfile
 import time
@@ -16,7 +14,6 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import quote
 
 from consumer.queue import (
     _unlink_confined_account_intake_entries,
@@ -28,7 +25,7 @@ from consumer.queue import (
 )
 from consumer.scheduler import reconcile_consumer_schedule
 from producer.producer import DEFAULT_STAGING_TTL_HOURS, _parse_pos_int
-from publisher.publisher import rebuild_all_from_db
+from publisher.publisher import rebuild_all_from_db, validate_existing_managed_jsonl
 from storage.config import (
     capture_profile_snapshot,
     get_assets_dir,
@@ -36,15 +33,20 @@ from storage.config import (
     get_db_path,
     get_store_dir,
 )
-from storage.db import conn as db_conn, read_tx, write_tx
+from storage.db import (
+    conn as db_conn,
+    copy_sqlite_snapshot_verified,
+    read_tx,
+    write_tx,
+)
 from storage.locks import (
     LockAcquisitionError,
     file_lock,
     list_confined_files,
-    resolve_confined_store_subpath,
+    stat_confined_file,
+    unlink_confined_file,
 )
 from storage.migrate import initialize_database
-from storage.schema import parse_json_strict, parse_managed_english_filename
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +55,6 @@ _LLM_RESPONSES_DIR = "llm_responses"
 # Cover short concurrent WAL commits with a bounded retry window; a writer that
 # never pauses still fails closed instead of reading a torn snapshot.
 _DRY_RUN_COPY_MAX_ATTEMPTS = 20
-_DRY_RUN_COPY_RETRY_BASE_S = 0.01
-_DRY_RUN_COPY_RETRY_MAX_S = 0.1
 
 _CANDIDATES_CTE_SQL = """
 WITH effective AS (
@@ -108,72 +108,56 @@ def _parse_bool_env(name: str, default: bool) -> bool:
     raise ValueError(f"Invalid boolean value for {name}={raw!r}")
 
 
-def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+def _is_within(path: Path, base: Path) -> bool:
     try:
-        st = path.stat()
-        return (int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
-    except FileNotFoundError:
-        return None
+        path.relative_to(base)
+        return True
+    except ValueError:
+        return False
 
 
-def _snapshot_sqlite_to_tempdir(
-    db_path: Path, tmp_dir: Path
-) -> Path:
-    """Copy store.sqlite3 (+ -wal/-shm if present) consistently without modifying source dir."""
-    wal_path = Path(f"{db_path}-wal")
-    shm_path = Path(f"{db_path}-shm")
-    dst_db = tmp_dir / db_path.name
-    dst_wal = tmp_dir / wal_path.name
-    dst_shm = tmp_dir / shm_path.name
-
-    for attempt in range(_DRY_RUN_COPY_MAX_ATTEMPTS):
-        pre_db = _stat_sig(db_path)
-        pre_wal = _stat_sig(wal_path)
-        if pre_db is None:
-            raise FileNotFoundError(f"Database file not found: {db_path}")
-
-        for dst in (dst_db, dst_wal, dst_shm):
-            if dst.exists():
-                dst.unlink()
-
-        shutil.copyfile(db_path, dst_db)
-        if pre_wal is not None and wal_path.is_file():
-            shutil.copyfile(wal_path, dst_wal)
-        if shm_path.is_file():
-            try:
-                shutil.copyfile(shm_path, dst_shm)
-            except FileNotFoundError:
-                pass
-
-        post_db = _stat_sig(db_path)
-        post_wal = _stat_sig(wal_path)
-        if pre_db == post_db and pre_wal == post_wal:
-            return dst_db
-        if attempt + 1 < _DRY_RUN_COPY_MAX_ATTEMPTS:
-            time.sleep(
-                min(
-                    _DRY_RUN_COPY_RETRY_BASE_S * (attempt + 1),
-                    _DRY_RUN_COPY_RETRY_MAX_S,
-                )
+def _dry_run_tempdir(store_dir: Path) -> tempfile.TemporaryDirectory[str]:
+    """Create a private temp dir that is provably outside the resolved store directory."""
+    store_resolved = store_dir.resolve()
+    candidates: list[Path] = []
+    for raw in (os.environ.get("TMPDIR"), "/tmp", "/var/tmp"):
+        if raw:
+            candidates.append(Path(raw))
+    for base in candidates:
+        try:
+            base_resolved = base.resolve()
+        except OSError:
+            continue
+        if not base_resolved.is_dir():
+            continue
+        if base_resolved == store_resolved or _is_within(base_resolved, store_resolved):
+            continue
+        try:
+            return tempfile.TemporaryDirectory(
+                prefix="arxiv-retention-dry-", dir=str(base_resolved)
             )
-
+        except OSError:
+            continue
     raise RuntimeError(
-        f"Could not capture a consistent snapshot of {db_path} and its WAL after {_DRY_RUN_COPY_MAX_ATTEMPTS} attempts"
+        f"Unable to create a retention dry-run temp directory outside store {store_resolved}"
     )
 
 
 def _run_dry_run(
     *,
     db_path: Path,
+    store_dir: Path,
     cutoff_date: str,
     now_ms: int,
     staging_ttl_hours: int,
 ) -> tuple[int, dict[str, Any]]:
     """Evaluate retention candidates on an isolated read-only temp copy without touching store_dir."""
     staging_cutoff_ms = int(now_ms) - int(staging_ttl_hours) * 3600 * 1000
-    with tempfile.TemporaryDirectory(prefix="arxiv-retention-dry-") as td:
-        tmp_db = _snapshot_sqlite_to_tempdir(db_path, Path(td))
-        ro_uri = f"file:{quote(str(tmp_db.resolve()), safe='/')}?mode=ro"
+    with _dry_run_tempdir(store_dir) as td:
+        tmp_db = copy_sqlite_snapshot_verified(
+            db_path, td, max_attempts=_DRY_RUN_COPY_MAX_ATTEMPTS
+        )
+        ro_uri = tmp_db.as_uri() + "?mode=ro"
         ro_conn = sqlite3.connect(ro_uri, uri=True, timeout=5.0)
         ro_conn.row_factory = sqlite3.Row
         try:
@@ -209,8 +193,20 @@ def drain_response_gc_queue(
     removed = 0
     for row in rows:
         rel_path = str(row["response_path"] or "")
+        with write_tx(c):
+            referenced = c.execute(
+                "SELECT 1 FROM llm_attempts WHERE response_path = ? LIMIT 1",
+                (rel_path,),
+            ).fetchone()
+            if referenced is not None:
+                logger.info("Dropping stale response_gc_queue row with live reference: %r", rel_path)
+                c.execute(
+                    "DELETE FROM response_gc_queue WHERE response_path = ?",
+                    (rel_path,),
+                )
+                continue
         try:
-            target = resolve_confined_store_subpath(store_dir, _LLM_RESPONSES_DIR, rel_path)
+            unlinked = unlink_confined_file(store_dir, _LLM_RESPONSES_DIR, rel_path)
         except (ValueError, NotADirectoryError) as exc:
             logger.warning("Dropping unsafe response_gc_queue path %r: %s", rel_path, exc)
             with write_tx(c):
@@ -219,38 +215,11 @@ def drain_response_gc_queue(
                     (rel_path,),
                 )
             continue
-
-        try:
-            st = os.lstat(target)
-        except FileNotFoundError:
-            with write_tx(c):
-                c.execute(
-                    "DELETE FROM response_gc_queue WHERE response_path = ?",
-                    (rel_path,),
-                )
-            continue
-
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            logger.warning(
-                "Refusing non-regular or symlink response_gc_queue target %r; dropping row",
-                rel_path,
-            )
-            with write_tx(c):
-                c.execute(
-                    "DELETE FROM response_gc_queue WHERE response_path = ?",
-                    (rel_path,),
-                )
-            continue
-
-        try:
-            os.unlink(target)
-            removed += 1
-        except FileNotFoundError:
-            pass
         except OSError as exc:
             logger.warning("Failed to unlink queued response %r: %s", rel_path, exc)
             continue
-
+        if unlinked:
+            removed += 1
         with write_tx(c):
             c.execute(
                 "DELETE FROM response_gc_queue WHERE response_path = ?",
@@ -276,12 +245,6 @@ def _purge_orphan_responses(
         return 0
 
     with read_tx(c):
-        referenced = {
-            str(r["response_path"])
-            for r in c.execute(
-                "SELECT DISTINCT response_path FROM llm_attempts WHERE response_path IS NOT NULL"
-            ).fetchall()
-        }
         queued = {
             str(r["response_path"])
             for r in c.execute("SELECT response_path FROM response_gc_queue").fetchall()
@@ -290,43 +253,29 @@ def _purge_orphan_responses(
     cutoff_ns = (int(now_ms) - int(retention_days) * 86400 * 1000) * 1_000_000
     removed = 0
     for rel_path in rel_files:
-        if rel_path in referenced or rel_path in queued:
+        if rel_path in queued:
             continue
         try:
-            target = resolve_confined_store_subpath(store_dir, _LLM_RESPONSES_DIR, rel_path)
-            st = os.lstat(target)
-        except (FileNotFoundError, ValueError, NotADirectoryError):
+            st = stat_confined_file(store_dir, _LLM_RESPONSES_DIR, rel_path)
+        except (ValueError, NotADirectoryError):
             continue
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        if st is None or int(st.st_mtime_ns) >= cutoff_ns:
             continue
-        if int(st.st_mtime_ns) >= cutoff_ns:
+        with read_tx(c):
+            referenced = c.execute(
+                "SELECT 1 FROM llm_attempts WHERE response_path = ? LIMIT 1",
+                (rel_path,),
+            ).fetchone()
+        if referenced is not None:
             continue
         try:
-            os.unlink(target)
-            removed += 1
+            if unlink_confined_file(store_dir, _LLM_RESPONSES_DIR, rel_path):
+                removed += 1
+        except (ValueError, NotADirectoryError):
+            continue
         except OSError as exc:
             logger.warning("Failed removing orphan response %r: %s", rel_path, exc)
     return removed
-
-
-def _validate_managed_english_jsonl_files(data_dir: Path) -> None:
-    """Validate every managed English JSONL file line by line before deleting any DB rows."""
-    if not data_dir.is_dir():
-        return
-    entries = sorted(data_dir.iterdir(), key=lambda p: p.name)
-    for entry in entries:
-        if not entry.is_file() or parse_managed_english_filename(entry.name) is None:
-            continue
-        with entry.open("r", encoding="utf-8") as fh:
-            for lineno, raw_line in enumerate(fh, start=1):
-                line = raw_line.strip()
-                if not line:
-                    continue
-                obj = parse_json_strict(line)
-                if not isinstance(obj, dict) or not str(obj.get("id") or "").strip():
-                    raise ValueError(
-                        f"Malformed record in {entry.name}:{lineno}: expected JSON object with non-empty 'id'"
-                    )
 
 
 def _record_retention_run(
@@ -427,6 +376,7 @@ def run_retention(
         try:
             return _run_dry_run(
                 db_path=resolved_db_path,
+                store_dir=resolved_store_dir,
                 cutoff_date=cutoff_date,
                 now_ms=now_ms,
                 staging_ttl_hours=eff_staging_ttl,
@@ -460,10 +410,8 @@ def run_retention(
         try:
             with file_lock("producer", store_dir=resolved_store_dir, blocking=False):
                 with file_lock("publish", store_dir=resolved_store_dir, blocking=False):
-                    gc_removed += drain_response_gc_queue(c, resolved_store_dir)
-
                     try:
-                        _validate_managed_english_jsonl_files(resolved_data_dir)
+                        validate_existing_managed_jsonl(resolved_data_dir)
                     except Exception as exc:
                         err_msg = f"Managed JSONL pre-delete validation failed: {exc}"
                         logger.error(err_msg)
@@ -484,6 +432,7 @@ def run_retention(
                             "error": err_msg,
                         }
 
+                    gc_removed += drain_response_gc_queue(c, resolved_store_dir)
                     staging_cutoff_ms = int(now_ms) - int(eff_staging_ttl) * 3600 * 1000
                     needs_rebuild = False
                     with write_tx(c):
@@ -643,7 +592,6 @@ def run_retention(
                             data_dir=resolved_data_dir,
                             assets_dir=resolved_assets_dir,
                             assume_locked=True,
-                            current_profile=eff_profile,
                         )
                         rebuilt_files = len(rep.dates_written)
                         with write_tx(c):

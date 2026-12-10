@@ -124,22 +124,23 @@ git clone https://github.com/springkill/daily-arXiv-ai-enhanced.git
 cd daily-arXiv-ai-enhanced
 python3 -m venv .venv && source .venv/bin/activate && pip install -e .
 
-# 3. Configure
+# 3. Configure and preflight
 cp .env.local.example .env.local && $EDITOR .env.local
 cp ai/research_focus.example.txt ai/research_focus.txt && $EDITOR ai/research_focus.txt
-python3 ai/llm.py "reply with exactly: OK"       # smoke-test the CLI
+./scripts/check-env.sh
 
-# 4. Run
-./run-local.sh
+# 4. Initialize the SQLite store and run the supported pipeline
+.venv/bin/python -m storage.migrate
+./scripts/producer-wrapper.sh
+./scripts/consumer-wrapper.sh
+./scripts/publisher-wrapper.sh --drain-dirty
 python3 -m http.server 8000                      # http://localhost:8000
 ```
 
-Bookmarks and reviews need the backend (optional — everything else works without it):
-
-```bash
-ln -sf "$PWD/deploy/api/arxiv-api.service" ~/.config/systemd/user/
-systemctl --user daemon-reload && systemctl --user enable --now arxiv-api
-```
+For scheduled operation, install the `systemd --user` units and follow the
+**[rollout runbook](./docs/rollout-runbook.md)**. It covers preflight, unit
+installation, backend activation, nginx/proxy checks, and the sequenced
+Retention cutover.
 
 For production deployment see **[SELF-HOSTED.md](./SELF-HOSTED.md)**;
 for how it works and every config knob see **[docs/GUIDE.md](./docs/GUIDE.md)**.

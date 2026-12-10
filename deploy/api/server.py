@@ -53,12 +53,12 @@ from consumer.queue import (  # noqa: E402
 from consumer.scheduler import schedule_consumer_from_state  # noqa: E402
 from deploy.api import store  # noqa: E402
 from storage.locks import BoundedIOTimeoutError, LockAcquisitionError  # noqa: E402
+from storage.net import FORBIDDEN_BINDS, validate_review_bind  # noqa: E402
 from storage.schema import LEGACY_REC, normalize_arxiv_id  # noqa: E402
 
 DATA_DIR = os.environ.get("REVIEW_DATA_DIR", os.path.join(REPO, "data"))
 PORT = int(os.environ.get("REVIEW_PORT", "8801"))
 BIND = os.environ.get("REVIEW_BIND", "127.0.0.1").strip()
-FORBIDDEN_BINDS = frozenset({"", "0.0.0.0", "::", "[::]", "::0"})
 
 DEFAULT_REVIEW_LLM_TIMEOUT = 1800
 DEFAULT_REVIEW_LOCK_WAIT_SECONDS = 30
@@ -147,29 +147,6 @@ class ReviewParseError(ValueError):
 
 def log(msg: str) -> None:
     print(f"[review] {msg}", flush=True)
-
-
-def validate_review_bind(bind: str | None) -> str:
-    """Require an explicit numeric non-unspecified IP address and return its canonical literal."""
-    raw = (bind or "").strip()
-    if raw.startswith("[") and raw.endswith("]"):
-        raw = raw[1:-1].strip()
-    if not raw or raw in FORBIDDEN_BINDS:
-        raise ValueError(
-            f"Refusing wildcard or empty REVIEW_BIND={bind!r}; bind to loopback or bridge host IP"
-        )
-    try:
-        ip = ipaddress.ip_address(raw)
-    except ValueError as exc:
-        raise ValueError(
-            f"REVIEW_BIND={bind!r} must be an explicit numeric IP address"
-        ) from exc
-    mapped = getattr(ip, "ipv4_mapped", None)
-    if ip.is_unspecified or (mapped is not None and mapped.is_unspecified):
-        raise ValueError(
-            f"Refusing unspecified/wildcard REVIEW_BIND={bind!r}; bind to loopback or bridge host IP"
-        )
-    return str(ip)
 
 
 def _env_bounded_int(name: str, default: int, *, min_val: int, max_val: int | None = None) -> int:

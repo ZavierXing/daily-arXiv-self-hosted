@@ -59,7 +59,11 @@
 **标记和审稿在同一个库里。** 分开存的话，「这篇收藏的论文审稿结论是什么」
 就得前端自己拼两次请求。放一起，一条 SQL 就出来了。
 
-## 每日流水线
+## 旧版本地流水线（`run-local.sh`）
+
+受支持的 SQLite 队列由 `systemd --user` 单元依次运行 `producer` → `consumer` →
+`publisher`，不使用下面这套两档本地总结器。`run-local.sh` 仅保留给需要一次性
+本地运行的旧流程。
 
 `run-local.sh` 按顺序做六件事：
 
@@ -305,12 +309,14 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 | `CLEANUP_DRY_RUN` | `true` | 采样确认后设为 `false` 再启用 `arxiv-retention.timer` |
 | `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `60` / `24` | 保留天数与暂存保护时长 |
 
-### 流水线
+### 队列
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `RELEVANCE_THRESHOLD` | `6` | 低于此分不进 deep 档 |
-| `DEEP_TOP_K` | `60` | **成本闸门**，当天最多几篇走 deep |
+| `MAX_PAPERS_PER_TRIGGER` | 不设 | 单次 Consumer 触发的论文上限（可选） |
+| `LLM_BATCH_SIZE` | `5` | 每次 Codex 请求处理的论文数 |
+| `MAX_JOB_ATTEMPTS` | `3` | 任务失败前的最多尝试次数 |
+| `CONSUMER_MAX_RUNTIME_SECONDS` | 不设/`0` | 单次 Consumer 运行的墙钟上限（可选） |
 
 ### 后端
 

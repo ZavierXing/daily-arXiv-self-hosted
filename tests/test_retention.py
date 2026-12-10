@@ -29,6 +29,7 @@ from consumer.queue import (
 from deploy.api import server as api_server, store
 from publisher import publisher as pub_mod
 from retention import retention as ret_mod
+from storage import db as storage_db
 from storage.config import get_analysis_profile
 from storage.db import conn as db_conn, write_tx
 from storage.locks import file_lock
@@ -70,6 +71,20 @@ def _http_req(
         c.close()
 
 
+def _fake_run_cmd(commands: list[list[str]] | None = None) -> Any:
+    def runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if commands is not None:
+            commands.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    return runner
+
+
+def _run_live(**kwargs: Any) -> tuple[int, dict[str, Any]]:
+    kwargs.setdefault("run_cmd", _fake_run_cmd())
+    return ret_mod.run_retention(dry_run=False, **kwargs)
+
+
 def _write_fake_review_cli(tmp_path: Path, name: str) -> tuple[Path, Path]:
     codex_home = tmp_path / f"{name}_home"
     codex_home.mkdir(parents=True, exist_ok=True)
@@ -87,13 +102,16 @@ def _write_fake_review_cli(tmp_path: Path, name: str) -> tuple[Path, Path]:
         encoding="utf-8",
     )
     cli_path = tmp_path / f"{name}_cli"
+    cli_log = tmp_path / f"{name}_calls.log"
     cli_path.write_text(
         "#!/usr/bin/env python3\n"
         "import json, sys\n"
         "from pathlib import Path\n"
         "args = sys.argv[1:]\n"
         "out_path = args[args.index('-o') + 1]\n"
-        "_ = sys.stdin.read()\n"
+        "_prompt = sys.stdin.read()\n"
+        f"with open({str(cli_log)!r}, 'a', encoding='utf-8') as _fh:\n"
+        "    _fh.write(_prompt + '\\n---CALL---\\n')\n"
         "Path(out_path).write_text('''@@VENUE_INDEX@@\n"
         "3\n"
         "@@SUMMARY@@\n"
@@ -468,6 +486,114 @@ def test_dry_run_concurrent_wal_writer_consistent_and_never_opens_live_db(
         assert live_str not in t
 
 
+def test_dry_run_snapshot_includes_wal_only_eligible_row_and_stays_outside_store(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    old_date, old_ms, _, _ = _dates()
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(c, "2601.00030", paper_date=old_date, seen_ms=old_ms, profile=profile)
+    finally:
+        c.close()
+
+    commit_signal = tmp_path / "commit.signal"
+    parked_signal = tmp_path / "parked.signal"
+    release_signal = tmp_path / "release.signal"
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            """
+import sqlite3, sys, time
+from pathlib import Path
+db, commit, parked, release, old_date, old_ms = sys.argv[1:7]
+c = sqlite3.connect(db, isolation_level=None)
+c.execute("PRAGMA wal_autocheckpoint=0")
+while not Path(commit).exists():
+    time.sleep(0.005)
+c.execute(
+    """ + '"""' + """
+    INSERT INTO papers (
+        arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+        first_seen_at, latest_version_first_seen_at, latest_version,
+        categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+    ) VALUES ('2601.00031', ?, ?, ?, ?, ?, 1, '["cs.LG"]', 'cs.LG', 'a', 'p', ?, ?)
+    """ + '"""' + """,
+    (old_date, old_ms, old_ms, old_ms, old_ms, old_ms, old_ms),
+)
+c.commit()
+Path(parked).write_text("1")
+while not Path(release).exists():
+    time.sleep(0.005)
+c.close()
+""",
+            str(isolated_env["db_path"]),
+            str(commit_signal),
+            str(parked_signal),
+            str(release_signal),
+            old_date,
+            str(old_ms),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    real_copy2 = storage_db.shutil.copy2
+    first_main_copy = [True]
+
+    def coordinated_copy2(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        result = real_copy2(src, dst, *args, **kwargs)
+        src_s = str(src)
+        if (
+            first_main_copy[0]
+            and src_s.endswith("store.sqlite3")
+            and not src_s.endswith(("-wal", "-shm"))
+        ):
+            first_main_copy[0] = False
+            commit_signal.write_text("1")
+            deadline = time.monotonic() + 10
+            while not parked_signal.exists():
+                if time.monotonic() > deadline:
+                    raise TimeoutError("WAL writer did not park")
+                time.sleep(0.005)
+        return result
+
+    monkeypatch.setattr(storage_db.shutil, "copy2", coordinated_copy2)
+
+    recorded_temp_dirs: list[str | None] = []
+    real_tempdir = tempfile.TemporaryDirectory
+
+    def tracking_tempdir(*args: Any, **kwargs: Any) -> Any:
+        recorded_temp_dirs.append(kwargs.get("dir"))
+        return real_tempdir(*args, **kwargs)
+
+    monkeypatch.setattr(ret_mod.tempfile, "TemporaryDirectory", tracking_tempdir)
+    monkeypatch.setenv("TMPDIR", str(isolated_env["store_dir"]))
+
+    try:
+        before = _snapshot_tree(isolated_env["store_dir"])
+        rc, report = ret_mod.run_retention(dry_run=True, run_cmd=_fake_run_cmd())
+        after = _snapshot_tree(isolated_env["store_dir"])
+    finally:
+        release_signal.write_text("1")
+        child.wait(timeout=10)
+        if child.returncode != 0:
+            err = child.stderr.read() if child.stderr else ""
+            raise AssertionError(f"WAL writer failed: {err}")
+
+    assert rc == 0, report
+    assert report["candidate_ids"] == ["2601.00030", "2601.00031"]
+    assert after["store.sqlite3"] == before["store.sqlite3"]
+    assert set(after) - set(before) <= {"store.sqlite3-wal", "store.sqlite3-shm"}
+    assert recorded_temp_dirs, "Expected a retention temp directory"
+    store_resolved = isolated_env["store_dir"].resolve()
+    for raw_dir in recorded_temp_dirs:
+        assert raw_dir is not None
+        assert not Path(raw_dir).resolve().is_relative_to(store_resolved)
+
+
 # ---------------------------------------------------------------------------
 # 2. Mark/review preservation + orphan marks HTTP + PUT 409/410 + PRAGMA FKs
 # ---------------------------------------------------------------------------
@@ -487,7 +613,7 @@ def test_expired_starred_paper_and_mark_preserved(
     finally:
         c.close()
 
-    rc, report = ret_mod.run_retention(dry_run=False)
+    rc, report = _run_live()
     assert rc == 0
     assert report["status"] == "ok"
     assert report["deleted_papers"] == 0
@@ -514,7 +640,7 @@ def test_expired_unstarred_paper_and_review_deleted_with_deleted_put_guard(
     finally:
         c.close()
 
-    rc, report = ret_mod.run_retention(dry_run=False)
+    rc, report = _run_live()
     assert rc == 0
     assert report["status"] == "ok"
     assert report["deleted_papers"] == 1
@@ -565,7 +691,7 @@ def test_orphan_mark_survives_and_is_http_readable_and_deletable(
     finally:
         c.close()
 
-    rc, report = ret_mod.run_retention(dry_run=False)
+    rc, report = _run_live()
     assert rc == 0
     assert report["status"] == "ok"
     assert report["deleted_papers"] == 0
@@ -693,7 +819,7 @@ def test_protection_rules_and_mixed_date_jsonl_rebuild(
         "2601.00206",
     }
 
-    rc, report = ret_mod.run_retention(dry_run=False, staging_ttl_hours=24)
+    rc, report = _run_live(staging_ttl_hours=24)
     assert rc == 0
     assert report["deleted_papers"] == 1
 
@@ -724,6 +850,41 @@ def test_protection_rules_and_mixed_date_jsonl_rebuild(
 # ---------------------------------------------------------------------------
 
 
+def test_retention_rebuild_uses_configured_publish_profile(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    analysis_profile = _setup_store(isolated_env, monkeypatch)
+    old_date, old_ms, fresh_date, fresh_ms = _dates()
+    publish_profile = "publish_only_profile"
+    monkeypatch.setenv("PUBLISH_PROFILE", publish_profile)
+
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(c, "2601.00901", paper_date=old_date, seen_ms=old_ms, profile=analysis_profile)
+        _seed_paper(c, "2601.00902", paper_date=fresh_date, seen_ms=fresh_ms, profile=publish_profile)
+        pub_mod.rebuild_all_from_db(
+            c,
+            db_path=isolated_env["db_path"],
+            store_dir=isolated_env["store_dir"],
+            data_dir=isolated_env["data_dir"],
+            assets_dir=isolated_env["assets_dir"],
+        )
+    finally:
+        c.close()
+
+    fresh_jsonl = isolated_env["data_dir"] / f"{fresh_date}_AI_enhanced_English.jsonl"
+    assert fresh_jsonl.exists()
+    assert "2601.00902" in fresh_jsonl.read_text(encoding="utf-8")
+
+    rc, report = _run_live()
+    assert rc == 0
+    assert report["deleted_papers"] == 1
+    assert fresh_jsonl.exists()
+    assert "2601.00902" in fresh_jsonl.read_text(encoding="utf-8")
+    manifest = (isolated_env["assets_dir"] / "file-list.txt").read_text(encoding="utf-8")
+    assert f"{fresh_date}_AI_enhanced_English.jsonl" in manifest
+
+
 def test_concurrent_http_marks_and_review_during_retention(
     isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -746,16 +907,34 @@ def test_concurrent_http_marks_and_review_during_retention(
     finally:
         c.close()
 
-    entered_rebuild = threading.Event()
-    allow_rebuild = threading.Event()
-    orig_rebuild = ret_mod.rebuild_all_from_db
+    entered_tx = threading.Event()
+    allow_tx = threading.Event()
+    orig_recover = ret_mod.recover_pending_account_outcomes_in_tx
 
-    def gated_rebuild(*args: Any, **kwargs: Any) -> Any:
-        entered_rebuild.set()
-        assert allow_rebuild.wait(timeout=10)
-        return orig_rebuild(*args, **kwargs)
+    def gated_recover(*args: Any, **kwargs: Any) -> Any:
+        entered_tx.set()
+        assert allow_tx.wait(timeout=10)
+        return orig_recover(*args, **kwargs)
 
-    monkeypatch.setattr(ret_mod, "rebuild_all_from_db", gated_rebuild)
+    monkeypatch.setattr(ret_mod, "recover_pending_account_outcomes_in_tx", gated_recover)
+
+    put_at_boundary = threading.Event()
+    review_at_boundary = threading.Event()
+    orig_mark_put = store.mark_put_checked
+
+    def mark_put_tracking(*args: Any, **kwargs: Any) -> Any:
+        put_at_boundary.set()
+        return orig_mark_put(*args, **kwargs)
+
+    orig_reserve = store.reserve_review_inflight
+
+    def reserve_tracking(*args: Any, **kwargs: Any) -> Any:
+        review_at_boundary.set()
+        return orig_reserve(*args, **kwargs)
+
+    monkeypatch.setattr(store, "mark_put_checked", mark_put_tracking)
+    monkeypatch.setattr(store, "reserve_review_inflight", reserve_tracking)
+    cli_log = tmp_path / "ret_conc_calls.log"
 
     srv = api_server.create_http_server("127.0.0.1", 0)
     port = srv.server_address[1]
@@ -764,15 +943,26 @@ def test_concurrent_http_marks_and_review_during_retention(
 
     ret_result: list[tuple[int, dict[str, Any]]] = []
     ret_th = threading.Thread(
-        target=lambda: ret_result.append(ret_mod.run_retention(dry_run=False)),
+        target=lambda: ret_result.append(_run_live()),
         daemon=True,
     )
     try:
         ret_th.start()
-        assert entered_rebuild.wait(timeout=10)
+        assert entered_tx.wait(timeout=10)
 
-        # While Retention holds publish.lock inside rebuild, concurrent PUT /api/marks
-        # and POST /api/review must not deadlock or resurrect the expired candidate.
+        # Retention is inside its BEGIN IMMEDIATE deletion transaction with
+        # publish.lock held. The expired paper is still visible to readers.
+        c_visible = db_conn(
+            db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"]
+        )
+        try:
+            assert (
+                c_visible.execute("SELECT 1 FROM papers WHERE arxiv_id='2601.00301'").fetchone()
+                is not None
+            )
+        finally:
+            c_visible.close()
+
         put_expired: list[tuple[int, dict[str, Any]]] = []
         rev_fresh: list[tuple[int, dict[str, Any]]] = []
         rev_expired: list[tuple[int, dict[str, Any]]] = []
@@ -810,9 +1000,9 @@ def test_concurrent_http_marks_and_review_during_retention(
         t_put.start()
         t_rev_fresh.start()
         t_rev_expired.start()
-        # Let Stage-1/Stage-2 hit the held publish.lock, then release Retention
-        time.sleep(0.15)
-        allow_rebuild.set()
+        assert put_at_boundary.wait(timeout=10)
+        assert review_at_boundary.wait(timeout=10)
+        allow_tx.set()
         ret_th.join(timeout=10)
         t_put.join(timeout=15)
         t_rev_fresh.join(timeout=30)
@@ -825,6 +1015,8 @@ def test_concurrent_http_marks_and_review_during_retention(
         assert rev_fresh[0][1]["id"] == "2601.00303"
         assert rev_expired and rev_expired[0][0] == 404
         assert rev_expired[0][1].get("error") == "paper_not_found"
+        assert cli_log.exists()
+        assert cli_log.read_text(encoding="utf-8").count("---CALL---") == 1
 
         # A retry after Retention finishes confirms the expired paper stays unmarked.
         code2, put_err2 = _http_req(
@@ -855,10 +1047,16 @@ def test_concurrent_http_marks_and_review_during_retention(
                 ).fetchone()
                 is not None
             )
+            assert (
+                c_chk.execute(
+                    "SELECT 1 FROM review_inflight WHERE arxiv_id IN ('2601.00301','2601.00303')"
+                ).fetchone()
+                is None
+            )
         finally:
             c_chk.close()
     finally:
-        allow_rebuild.set()
+        allow_tx.set()
         srv.shutdown()
         srv.server_close()
         srv_th.join(timeout=5)
@@ -869,6 +1067,10 @@ def test_post_commit_crash_before_rebuild_and_mid_jsonl_rewrite_recovery(
 ) -> None:
     profile = _setup_store(isolated_env, monkeypatch)
     old_date, old_ms, fresh_date, fresh_ms = _dates()
+    fresh2_date = (datetime.now(timezone.utc) - timedelta(days=4)).date().isoformat()
+    fresh2_ms = int(
+        (datetime.now(timezone.utc) - timedelta(days=4)).timestamp() * 1000
+    )
     resp_dir = isolated_env["store_dir"] / "llm_responses"
     resp_dir.mkdir(parents=True, exist_ok=True)
     unshared_resp = resp_dir / "unshared.txt"
@@ -885,6 +1087,7 @@ def test_post_commit_crash_before_rebuild_and_mid_jsonl_rewrite_recovery(
             response_rel_path="unshared.txt",
         )
         _seed_paper(c, "2601.00402", paper_date=fresh_date, seen_ms=fresh_ms, profile=profile)
+        _seed_paper(c, "2601.00403", paper_date=fresh2_date, seen_ms=fresh2_ms, profile=profile)
         pub_mod.rebuild_all_from_db(
             c,
             db_path=isolated_env["db_path"],
@@ -897,15 +1100,42 @@ def test_post_commit_crash_before_rebuild_and_mid_jsonl_rewrite_recovery(
         c.close()
 
     old_jsonl = isolated_env["data_dir"] / f"{old_date}_AI_enhanced_English.jsonl"
-    assert old_jsonl.exists()
+    fresh_jsonl = isolated_env["data_dir"] / f"{fresh_date}_AI_enhanced_English.jsonl"
+    fresh2_jsonl = isolated_env["data_dir"] / f"{fresh2_date}_AI_enhanced_English.jsonl"
+    assert old_jsonl.exists() and fresh_jsonl.exists() and fresh2_jsonl.exists()
 
-    # Fault injection (4): post-COMMIT crash before JSONL rebuild and before GC drain
-    def crash_rebuild(*args: Any, **kwargs: Any) -> Any:
-        raise RuntimeError("simulated post-commit rebuild crash")
-
-    monkeypatch.setattr(ret_mod, "rebuild_all_from_db", crash_rebuild)
-    with pytest.raises(RuntimeError, match="simulated post-commit rebuild crash"):
-        ret_mod.run_retention(dry_run=False)
+    child_env = os.environ.copy()
+    child_env.update(
+        {
+            "PYTHONPATH": str(REPO_ROOT),
+            "ARXIV_STORE_DIR": str(isolated_env["store_dir"]),
+            "DATA_DIR": str(isolated_env["data_dir"]),
+            "ASSETS_DIR": str(isolated_env["assets_dir"]),
+            "RESEARCH_FOCUS_PATH": str(isolated_env["focus_file"]),
+            "PUBLISH_PROFILE": profile,
+            "CLEANUP_DRY_RUN": "false",
+        }
+    )
+    common_child = f"""
+import os, subprocess, sys
+sys.path.insert(0, {str(REPO_ROOT)!r})
+from retention import retention as r
+def fake(cmd, **kwargs):
+    return subprocess.CompletedProcess(cmd, 0, '', '')
+"""
+    # Fault injection (4): abrupt process exit right after the DB COMMIT, before rebuild/GC.
+    crash_after_commit = common_child + """
+r.rebuild_all_from_db = lambda *a, **k: os._exit(97)
+r.run_retention(dry_run=False, run_cmd=fake)
+"""
+    p1 = subprocess.run(
+        [sys.executable, "-c", crash_after_commit],
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert p1.returncode == 97, p1.stderr
 
     c2 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
     try:
@@ -920,29 +1150,55 @@ def test_post_commit_crash_before_rebuild_and_mid_jsonl_rewrite_recovery(
     assert old_jsonl.exists()
     assert unshared_resp.exists()
 
-    # Fault injection (5): recover with real rebuild_all_from_db, but crash mid-JSONL rewrite
-    monkeypatch.setattr(ret_mod, "rebuild_all_from_db", pub_mod.rebuild_all_from_db)
-    real_replace = pub_mod.os.replace
-    replace_calls = 0
+    # Fault injection (5): abrupt exit after the first of two JSONL replacements.
+    crash_mid_rewrite = common_child + f"""
+from publisher import publisher as p
+_real = p.os.replace
+_count = [0]
+def _replace(src, dst):
+    _real(src, dst)
+    if str(dst).endswith('.jsonl'):
+        _count[0] += 1
+        if _count[0] == 1:
+            os._exit(98)
+p.os.replace = _replace
+r.run_retention(dry_run=False, run_cmd=fake)
+"""
+    before_inodes = {
+        "fresh": fresh_jsonl.stat().st_ino,
+        "fresh2": fresh2_jsonl.stat().st_ino,
+    }
+    p2 = subprocess.run(
+        [sys.executable, "-c", crash_mid_rewrite],
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert p2.returncode == 98, p2.stderr
+    assert old_jsonl.exists()
+    changed = sum(
+        1
+        for path, old_inode in (
+            (fresh_jsonl, before_inodes["fresh"]),
+            (fresh2_jsonl, before_inodes["fresh2"]),
+        )
+        if path.exists() and path.stat().st_ino != old_inode
+    )
+    assert changed == 1
 
-    def crash_mid_rewrite(src: Any, dst: Any) -> None:
-        nonlocal replace_calls
-        replace_calls += 1
-        real_replace(src, dst)
-        if str(dst).endswith(".jsonl") and replace_calls == 1:
-            raise OSError("simulated mid-jsonl crash")
-
-    monkeypatch.setattr(pub_mod.os, "replace", crash_mid_rewrite)
-    with pytest.raises(OSError, match="simulated mid-jsonl crash"):
-        ret_mod.run_retention(dry_run=False)
-
-    # Restore os.replace and run next Retention: recovers publisher_rebuild_pending and drains unshared GC
-    monkeypatch.setattr(pub_mod.os, "replace", real_replace)
-    rc, report = ret_mod.run_retention(dry_run=False)
+    # Next canonical run recovers the pending rebuild, drains GC, and is idempotent.
+    rc, report = _run_live()
     assert rc == 0
     assert report["deleted_papers"] == 0
     assert not old_jsonl.exists()
     assert not unshared_resp.exists()
+    manifest = (isolated_env["assets_dir"] / "file-list.txt").read_text(encoding="utf-8").splitlines()
+    assert manifest == sorted(
+        [f"{fresh_date}_AI_enhanced_English.jsonl", f"{fresh2_date}_AI_enhanced_English.jsonl"]
+    )
+    assert "2601.00402" in fresh_jsonl.read_text(encoding="utf-8")
+    assert "2601.00403" in fresh2_jsonl.read_text(encoding="utf-8")
 
     c3 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
     try:
@@ -953,6 +1209,11 @@ def test_post_commit_crash_before_rebuild_and_mid_jsonl_rewrite_recovery(
         assert c3.execute("SELECT 1 FROM response_gc_queue").fetchone() is None
     finally:
         c3.close()
+
+    snapshot = _snapshot_tree(isolated_env["data_dir"])
+    rc2, report2 = _run_live()
+    assert rc2 == 0 and report2["deleted_papers"] == 0
+    assert _snapshot_tree(isolated_env["data_dir"]) == snapshot
 
 
 # ---------------------------------------------------------------------------
@@ -1018,7 +1279,7 @@ def test_shared_batch_gc_safety_and_path_confinement_and_orphan_cleanup(
     finally:
         c.close()
 
-    rc, report = ret_mod.run_retention(dry_run=False)
+    rc, report = _run_live()
     assert rc == 0
     assert report["deleted_papers"] == 1
     assert shared_resp.exists()
@@ -1039,14 +1300,59 @@ def test_shared_batch_gc_safety_and_path_confinement_and_orphan_cleanup(
     finally:
         c2.close()
 
-    rc2, report2 = ret_mod.run_retention(dry_run=False)
+    rc2, report2 = _run_live()
     assert rc2 == 0
     assert report2["deleted_papers"] == 1
     assert not shared_resp.exists()
 
 
-def test_corrupt_managed_jsonl_aborts_before_any_deletion(
+def test_gc_revalidates_live_references_and_clears_stale_queue_rows(
     isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    _, _, fresh_date, fresh_ms = _dates()
+    resp_dir = isolated_env["store_dir"] / "llm_responses"
+    resp_dir.mkdir(parents=True, exist_ok=True)
+    live_resp = resp_dir / "live-reference.txt"
+    live_resp.write_text("still referenced", encoding="utf-8")
+
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(
+            c,
+            "2601.00510",
+            paper_date=fresh_date,
+            seen_ms=fresh_ms,
+            profile=profile,
+            response_rel_path="live-reference.txt",
+        )
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO response_gc_queue (response_path, enqueued_at) VALUES (?,?)",
+                ("live-reference.txt", fresh_ms),
+            )
+    finally:
+        c.close()
+
+    rc, report = _run_live()
+    assert rc == 0
+    assert report["deleted_papers"] == 0
+    assert report["gc_removed"] == 0
+    assert live_resp.exists()
+
+    c2 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        assert c2.execute("SELECT 1 FROM response_gc_queue").fetchone() is None
+        assert c2.execute("SELECT 1 FROM llm_attempts WHERE response_path='live-reference.txt'").fetchone() is not None
+    finally:
+        c2.close()
+
+
+@pytest.mark.parametrize("payload_kind", ["malformed", "invalid_fields", "non_regular"])
+def test_corrupt_managed_jsonl_aborts_before_any_deletion(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    payload_kind: str,
 ) -> None:
     profile = _setup_store(isolated_env, monkeypatch)
     old_date, old_ms, _, _ = _dates()
@@ -1058,15 +1364,29 @@ def test_corrupt_managed_jsonl_aborts_before_any_deletion(
         c.close()
 
     bad_jsonl = isolated_env["data_dir"] / f"{old_date}_AI_enhanced_English.jsonl"
-    bad_jsonl.write_text('{"id": "2601.00601"}\n{not valid json\n', encoding="utf-8")
+    if payload_kind == "malformed":
+        bad_jsonl.write_text('{"id": "2601.00601"}\n{not valid json\n', encoding="utf-8")
+    elif payload_kind == "invalid_fields":
+        bad_jsonl.write_text(json.dumps({"id": "not-an-arxiv-id", "title": "x"}) + "\n", encoding="utf-8")
+    else:
+        bad_jsonl.mkdir()
 
-    rc, report = ret_mod.run_retention(dry_run=False)
+    rc, report = _run_live()
     assert rc == 3
     assert report["status"] == "failed"
 
     c2 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
     try:
         assert c2.execute("SELECT 1 FROM papers WHERE arxiv_id='2601.00601'").fetchone() is not None
+        assert c2.execute("SELECT 1 FROM paper_versions WHERE arxiv_id='2601.00601'").fetchone() is not None
+        assert c2.execute("SELECT 1 FROM analysis_results WHERE arxiv_id='2601.00601'").fetchone() is not None
+        assert c2.execute("SELECT 1 FROM analysis_jobs WHERE arxiv_id='2601.00601'").fetchone() is not None
+        assert (
+            c2.execute(
+                "SELECT 1 FROM schema_meta WHERE key='publisher_rebuild_pending'"
+            ).fetchone()
+            is None
+        )
         row = c2.execute("SELECT status FROM retention_runs ORDER BY started_at DESC LIMIT 1").fetchone()
         assert row is not None and row["status"] == "failed"
     finally:
@@ -1149,6 +1469,7 @@ def test_intake_recovery_respects_account_lock_and_expired_only(
     try:
         _seed_paper(c, "2601.00801", paper_date=old_date, seen_ms=old_ms, profile=profile)
         _seed_paper(c, "2601.00802", paper_date=fresh_date, seen_ms=fresh_ms, profile=profile)
+        _seed_paper(c, "2601.00803", paper_date=fresh_date, seen_ms=fresh_ms, profile=profile)
         att1 = record_review_attempt(
             c,
             batch_id="batch-ret-intake",
@@ -1157,13 +1478,28 @@ def test_intake_recovery_respects_account_lock_and_expired_only(
             request_id="req-expired-owner",
             now_ms=now_ms - 20_000,
         )
+        att2 = record_review_attempt(
+            c,
+            batch_id="batch-ret-live",
+            arxiv_id="2601.00803",
+            version=1,
+            request_id="req-live-owner",
+            now_ms=now_ms - 20_000,
+        )
         call_seq_1 = read_batch_call_seq_readonly(c, batch_id="batch-ret-intake")
+        call_seq_2 = read_batch_call_seq_readonly(c, batch_id="batch-ret-live")
         with write_tx(c):
             c.execute(
                 """INSERT INTO review_inflight (
                        user, arxiv_id, mode, lang, request_id, started_at, expires_at
                    ) VALUES ('alice', '2601.00802', 'deep', 'en', 'req-expired-owner', ?, ?)""",
                 (now_ms - 20_000, now_ms - 1_000),  # already expired
+            )
+            c.execute(
+                """INSERT INTO review_inflight (
+                       user, arxiv_id, mode, lang, request_id, started_at, expires_at
+                   ) VALUES ('alice', '2601.00803', 'deep', 'en', 'req-live-owner', ?, ?)""",
+                (now_ms - 20_000, now_ms + 600_000),  # live
             )
             c.execute(
                 """INSERT INTO consumer_state (
@@ -1180,9 +1516,8 @@ def test_intake_recovery_respects_account_lock_and_expired_only(
     finally:
         c.close()
 
-    # Pending intake for an expired review reservation is recovered cleanly under expired_only=True
     with file_lock("codex-account", store_dir=isolated_env["store_dir"]):
-        persist_pending_account_intake(
+        expired_file = persist_pending_account_intake(
             isolated_env["store_dir"],
             kind="account_error",
             batch_id="batch-ret-intake",
@@ -1196,11 +1531,53 @@ def test_intake_recovery_respects_account_lock_and_expired_only(
             request_id="req-expired-owner",
             register_inflight=False,
         )
+        live_file = persist_pending_account_intake(
+            isolated_env["store_dir"],
+            kind="account_error",
+            batch_id="batch-ret-live",
+            call_seq=call_seq_2,
+            outcome_at=now_ms - 5_000,
+            source="api_review",
+            attempt_ids=[att2],
+            error_class="rate_limited",
+            last_error="429",
+            retry_at=now_ms + 900_000,
+            request_id="req-live-owner",
+            register_inflight=False,
+        )
 
-    rc, report = ret_mod.run_retention(dry_run=False)
+    # Hold codex-account.lock in a separate process so post-commit scheduler
+    # recovery cannot replay unrestricted intake on Retention's behalf.
+    locker_script = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        "from storage.locks import file_lock\n"
+        "with file_lock('codex-account', store_dir=sys.argv[2], blocking=True):\n"
+        "    print('LOCKED', flush=True)\n"
+        "    sys.stdin.read()\n"
+    )
+    locker = subprocess.Popen(
+        [sys.executable, "-c", locker_script, str(REPO_ROOT), str(isolated_env["store_dir"])],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert locker.stdout is not None and locker.stdout.readline().strip() == "LOCKED"
+        rc, report = _run_live()
+    finally:
+        if locker.stdin is not None:
+            locker.stdin.close()
+        locker.wait(timeout=5)
+
     assert rc == 0
     assert report["status"] == "ok"
     assert report["deleted_papers"] == 1
+
+    intake_dir = isolated_env["store_dir"] / "account_intake_pending"
+    assert not (intake_dir / expired_file).exists()
+    assert (intake_dir / live_file).exists()
+
     c_chk = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
     try:
         cs = c_chk.execute(
@@ -1209,6 +1586,14 @@ def test_intake_recovery_respects_account_lock_and_expired_only(
         assert cs is not None and cs["quota_scope"] == "account"
         assert int(cs["rate_limit_until"]) >= now_ms + 800_000
         assert int(cs["next_run_at"]) >= now_ms + 800_000
+        live_res = c_chk.execute(
+            "SELECT request_id FROM review_inflight WHERE request_id='req-live-owner'"
+        ).fetchone()
+        assert live_res is not None
+        expired_res = c_chk.execute(
+            "SELECT 1 FROM review_inflight WHERE request_id='req-expired-owner'"
+        ).fetchone()
+        assert expired_res is None
     finally:
         c_chk.close()
 
@@ -1218,7 +1603,11 @@ def test_intake_recovery_respects_account_lock_and_expired_only(
 # ---------------------------------------------------------------------------
 
 
-def test_isolated_tmp_git_archive_writer_paused_delta_rollback_drill() -> None:
+def test_isolated_tmp_git_archive_writer_paused_delta_rollback_drill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from storage.legacy_import import import_legacy_jsonl
+
     head_before = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
     ).strip()
@@ -1242,7 +1631,6 @@ def test_isolated_tmp_git_archive_writer_paused_delta_rollback_drill() -> None:
         base_data_dir.mkdir()
         base_assets_dir.mkdir()
 
-        # Seed baseline store.sqlite3 using baseline deploy/api/store.py (022dc34 schema)
         seed_base_script = """
 import json, sys
 from pathlib import Path
@@ -1282,7 +1670,6 @@ store.review_put("alice", "2512.00001", "quick", "en", {
             check=True,
         )
 
-        # Baseline static data/ & assets/file-list.txt
         base_jsonl = base_data_dir / "2025-12-01_AI_enhanced_English.jsonl"
         base_jsonl.write_text(
             "\n".join(
@@ -1322,13 +1709,11 @@ store.review_put("alice", "2512.00001", "quick", "en", {
             "2025-12-01_AI_enhanced_English.jsonl\n", encoding="utf-8"
         )
 
-        # Take baseline backup snapshot before cutover
         backup_dir = root / "backup"
         shutil.copytree(base_store_dir, backup_dir / "var")
         shutil.copytree(base_data_dir, backup_dir / "data")
         shutil.copytree(base_assets_dir, backup_dir / "assets")
 
-        # Cutover in live_dir copy
         live_var = root / "live_var"
         live_data = root / "live_data"
         live_assets = root / "live_assets"
@@ -1336,81 +1721,111 @@ store.review_put("alice", "2512.00001", "quick", "en", {
         shutil.copytree(base_data_dir, live_data)
         shutil.copytree(base_assets_dir, live_assets)
 
-        cutover_and_delta_script = """
-import json, sqlite3, sys
-from pathlib import Path
-repo = Path(sys.argv[1])
-sys.path.insert(0, str(repo))
-from deploy.api import store
-from storage.legacy_import import import_legacy_jsonl
-from storage.locks import file_lock
-from storage.migrate import initialize_database
-from storage.schema import normalize_arxiv_id
+        live_db = live_var / "store.sqlite3"
+        monkeypatch.setenv("ARXIV_STORE_DIR", str(live_var))
+        monkeypatch.setenv("DATA_DIR", str(live_data))
+        monkeypatch.setenv("ASSETS_DIR", str(live_assets))
+        monkeypatch.setenv("PUBLISH_PROFILE", "legacy_import_v1")
+        monkeypatch.setattr(store, "DB_PATH", str(live_db))
+        monkeypatch.setattr(api_server, "DATA_DIR", str(live_data))
+        monkeypatch.setattr(api_server, "schedule_consumer_from_state", lambda **kw: None)
 
-initialize_database()
-# Import legacy JSONL records into refactored DB & run post-cutover mutations
-import_legacy_jsonl()
-# Seed post-cutover paper for delta review check
-c = sqlite3.connect(store._resolve_db_path())
-c.row_factory = sqlite3.Row
-# Capture pre-delta baseline state to compute delta at pause
-pre_marks = {(r["user"], r["id"]): dict(r) for r in c.execute("SELECT * FROM marks")}
-pre_reviews = {(r["user"], r["id"], r["mode"], r["lang"]): dict(r) for r in c.execute("SELECT * FROM reviews")}
+        cli_path, codex_home = _write_fake_review_cli(tmp_path, "rollback")
+        monkeypatch.setenv("LLM_PROVIDER", "codex")
+        monkeypatch.setenv("CODEX_CLI_PATH", str(cli_path))
+        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+        monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+        monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
 
-# Post-cutover delta:
-# 1) Same-key mark update
-store.mark_put("alice", "2512.00001", {
-    "title": "Keep & Update Mark (Post-Cutover)",
-    "url": "https://arxiv.org/abs/2512.00001",
-    "date": "2025-12-01",
-    "categories": ["cs.LG", "cs.DC"],
-    "relevance_score": 10,
-    "topic": "Distributed ML",
-})
-# 2) Mark DELETE (un-mark)
-store.mark_delete("alice", "2512.00002")
-# 3) New review
-store.review_put("alice", "2512.00002", "deep", "en", {
-    "venue": "NeurIPS",
-    "model": "gpt-6-luna",
-    "title": "Will Be Unmarked",
-    "elapsed": 18.0,
-    "sections": {"summary": "Post-cutover review", "rating": 9, "recommend": "accept", "confidence": 5},
-})
+        initialize_database(db_path=live_db, store_dir=live_var)
+        import_legacy_jsonl(db_path=live_db, store_dir=live_var, data_dir=live_data)
 
-# Writer-paused delta capture under business locks
-with file_lock("producer", blocking=True), file_lock("publish", blocking=True):
-    assert c.execute("SELECT COUNT(*) FROM analysis_jobs WHERE status='PROCESSING'").fetchone()[0] == 0
-    post_marks = {(r["user"], r["id"]): dict(r) for r in c.execute("SELECT * FROM marks")}
-    post_reviews = {(r["user"], r["id"], r["mode"], r["lang"]): dict(r) for r in c.execute("SELECT * FROM reviews")}
+        srv = api_server.create_http_server("127.0.0.1", 0)
+        port = srv.server_address[1]
+        srv_th = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_th.start()
+        try:
+            code, _ = _http_req(
+                port,
+                "PUT",
+                "/api/marks/2512.00001",
+                {
+                    "title": "Keep & Update Mark (Post-Cutover)",
+                    "url": "https://arxiv.org/abs/2512.00001",
+                    "date": "2025-12-01",
+                    "categories": ["cs.LG", "cs.DC"],
+                    "relevance_score": 10,
+                    "topic": "Distributed ML",
+                },
+            )
+            assert code == 200
+            code, _ = _http_req(port, "DELETE", "/api/marks/2512.00002")
+            assert code == 200
+            code, review_body = _http_req(
+                port,
+                "POST",
+                "/api/review",
+                {"id": "2512.00002", "mode": "deep", "lang": "en"},
+                timeout=30.0,
+            )
+            assert code == 200
+            assert review_body["id"] == "2512.00002"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            srv_th.join(timeout=5)
 
-upserts = []
-for k, row in post_marks.items():
-    if k not in pre_marks or row != pre_marks[k]:
-        row_copy = dict(row)
-        row_copy["categories"] = json.loads(row_copy["categories"]) if row_copy["categories"] else None
-        upserts.append(row_copy)
-deletes = [list(k) for k in pre_marks if k not in post_marks]
-new_reviews = [dict(row) for k, row in post_reviews.items() if k not in pre_reviews or row != pre_reviews[k]]
-Path(sys.argv[2]).write_text(json.dumps({
-    "mark_upserts": upserts,
-    "mark_deletes": deletes,
-    "review_upserts": new_reviews,
-}), encoding="utf-8")
-c.close()
-"""
+        baseline_marks = {
+            (r[0], r[1])
+            for r in sqlite3.connect(base_store_dir / "store.sqlite3").execute(
+                "SELECT user, id FROM marks"
+            )
+        }
+        with file_lock("producer", store_dir=live_var), file_lock("publish", store_dir=live_var):
+            c = sqlite3.connect(live_db)
+            c.row_factory = sqlite3.Row
+            c.execute("BEGIN")
+            mark_rows = [dict(r) for r in c.execute("SELECT * FROM marks")]
+            review_rows = [dict(r) for r in c.execute("SELECT * FROM reviews")]
+            c.rollback()
+            c.close()
+
+        mark_upserts = []
+        for row in mark_rows:
+            md = dict(row)
+            md["categories"] = json.loads(md["categories"]) if md.get("categories") else None
+            mark_upserts.append(md)
+        current_marks = {(m["user"], m["id"]) for m in mark_rows}
+        mark_deletes = [list(k) for k in sorted(baseline_marks - current_marks)]
+        review_upserts = []
+        for row in review_rows:
+            rv = dict(row)
+            rv["sections"] = json.loads(rv["sections"]) if rv.get("sections") else {}
+            review_upserts.append(rv)
+
         delta_path = root / "delta.json"
-        env_live = os.environ.copy()
-        env_live["ARXIV_STORE_DIR"] = str(live_var)
-        env_live["DATA_DIR"] = str(live_data)
-        env_live["ASSETS_DIR"] = str(live_assets)
-        subprocess.run(
-            [sys.executable, "-c", cutover_and_delta_script, str(REPO_ROOT), str(delta_path)],
-            env=env_live,
-            check=True,
+        delta_path.write_text(
+            json.dumps(
+                {
+                    "mark_upserts": mark_upserts,
+                    "mark_deletes": mark_deletes,
+                    "review_upserts": review_upserts,
+                }
+            ),
+            encoding="utf-8",
         )
 
-        # Restore baseline snapshot and replay delta against baseline deploy/api/store.py
+        pub_mod.rebuild_all_from_db(
+            db_path=live_db,
+            store_dir=live_var,
+            data_dir=live_data,
+            assets_dir=live_assets,
+            current_profile="legacy_import_v1",
+        )
+        live_jsonl = live_data / "2025-12-01_AI_enhanced_English.jsonl"
+        assert live_jsonl.exists()
+        assert live_jsonl.read_bytes() != (backup_dir / "data" / live_jsonl.name).read_bytes()
+
         rollback_var = root / "rollback_var"
         rollback_data = root / "rollback_data"
         rollback_assets = root / "rollback_assets"
@@ -1443,49 +1858,71 @@ for rv in delta["review_upserts"]:
         "model": rv["model"],
         "title": rv["title"],
         "elapsed": rv["elapsed"],
-        "sections": json.loads(rv["sections"]),
+        "sections": rv["sections"],
     })
-
-marks = store.mark_list("alice")
-rev_old = store.review_get("alice", "2512.00001", "quick", "en")
-rev_new = store.review_get("alice", "2512.00002", "deep", "en")
-# Verify baseline schema intact (only marks & reviews tables)
-tables = {r[0] for r in store.conn().execute("SELECT name FROM sqlite_master WHERE type='table'")}
-print(json.dumps({
-    "marks": marks,
-    "rev_old": rev_old,
-    "rev_new": rev_new,
-    "tables": sorted(tables),
-}))
+    c = sqlite3.connect(store.DB_PATH)
+    c.execute(
+        "UPDATE reviews SET created_at=? WHERE user=? AND id=? AND mode=? AND lang=?",
+        (rv["created_at"], rv["user"], rv["id"], rv["mode"], rv["lang"]),
+    )
+    c.commit()
+    c.close()
 """
         env_rb = os.environ.copy()
         env_rb["ARXIV_STORE_DIR"] = str(rollback_var)
-        out = subprocess.check_output(
+        env_rb["DATA_DIR"] = str(rollback_data)
+        env_rb["ASSETS_DIR"] = str(rollback_assets)
+        subprocess.run(
             [sys.executable, "-c", replay_script, str(baseline_repo), str(delta_path)],
             env=env_rb,
-            text=True,
+            check=True,
         )
-        res = json.loads(out)
 
-        assert res["tables"] == ["marks", "reviews"]
-        assert len(res["marks"]) == 1
-        assert res["marks"][0]["id"] == "2512.00001"
-        assert res["marks"][0]["title"] == "Keep & Update Mark (Post-Cutover)"
-        assert res["marks"][0]["relevance_score"] == 10
-        assert res["marks"][0]["categories"] == ["cs.LG", "cs.DC"]
-        assert res["rev_old"]["sections"]["summary"] == "Baseline review"
-        assert res["rev_new"]["sections"]["summary"] == "Post-cutover review"
-        assert res["rev_new"]["sections"]["recommend"] == "accept"
+        c_rb = sqlite3.connect(rollback_var / "store.sqlite3")
+        c_rb.row_factory = sqlite3.Row
+        actual_marks = {(r["user"], r["id"]): dict(r) for r in c_rb.execute("SELECT * FROM marks")}
+        actual_reviews = {
+            (r["user"], r["id"], r["mode"], r["lang"]): dict(r)
+            for r in c_rb.execute("SELECT * FROM reviews")
+        }
+        c_rb.close()
+        assert set(actual_marks) == {(m["user"], m["id"]) for m in mark_upserts}
+        for expected in mark_upserts:
+            got = actual_marks[(expected["user"], expected["id"])]
+            assert got["title"] == expected["title"]
+            assert got["url"] == expected["url"]
+            assert got["date"] == expected["date"]
+            assert json.loads(got["categories"]) == expected["categories"]
+            assert got["relevance_score"] == expected["relevance_score"]
+            assert got["topic"] == expected["topic"]
+            assert got["marked_at"] == expected["marked_at"]
+        for user, pid in mark_deletes:
+            assert (user, pid) not in actual_marks
+        assert set(actual_reviews) == {
+            (r["user"], r["id"], r["mode"], r["lang"]) for r in review_upserts
+        }
+        for expected in review_upserts:
+            key = (expected["user"], expected["id"], expected["mode"], expected["lang"])
+            got = actual_reviews[key]
+            for field in (
+                "venue",
+                "model",
+                "title",
+                "rating",
+                "recommend",
+                "confidence",
+                "elapsed",
+                "created_at",
+            ):
+                assert got[field] == expected[field]
+            assert json.loads(got["sections"]) == expected["sections"]
 
-        # Verify restored static assets/file-list.txt and JSONL match baseline snapshot
-        assert (rollback_assets / "file-list.txt").read_text(encoding="utf-8") == (
+        assert (rollback_data / "2025-12-01_AI_enhanced_English.jsonl").read_bytes() == (
+            backup_dir / "data" / "2025-12-01_AI_enhanced_English.jsonl"
+        ).read_bytes()
+        assert (rollback_assets / "file-list.txt").read_bytes() == (
             backup_dir / "assets" / "file-list.txt"
-        ).read_text(encoding="utf-8")
-        assert (rollback_data / "2025-12-01_AI_enhanced_English.jsonl").read_text(
-            encoding="utf-8"
-        ) == (backup_dir / "data" / "2025-12-01_AI_enhanced_English.jsonl").read_text(
-            encoding="utf-8"
-        )
+        ).read_bytes()
 
     head_after = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True

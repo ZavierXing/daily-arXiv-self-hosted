@@ -1,5 +1,12 @@
 # Phase 6 Verification Report — Account Session Lifecycle & Unified Consumer Scheduler
 
+## Current Tree Verification (Round 3)
+
+- **Runtime architecture:** `arxiv-producer.timer` → `producer` → SQLite staging/jobs; `arxiv-consumer.timer` → `consumer` → shared Codex session; `arxiv-publisher.timer` → `publisher --drain-dirty`; `arxiv-retention.timer` → retention cleanup + Publisher rebuild handoff. `arxiv-consumer-boot.timer` and `arxiv-consumer-scheduler.timer` reconcile schedules; `arxiv-api.service` serves marks/reviews on the host.
+- **Production entry points:** `scripts/check-env.sh`, `scripts/producer-wrapper.sh`, `scripts/consumer-wrapper.sh`, `scripts/publisher-wrapper.sh`, and `scripts/retention-wrapper.sh`; deployment steps live in `docs/rollout-runbook.md`.
+- **Verification:** `.venv/bin/pytest -q` → **169 passed in 359.93s** (0 failed, 0 skipped); `.venv/bin/python -m compileall .` → exit 0; `git diff --check` → exit 0; `python -W error -m storage.migrate --help` and `-m publisher.publisher --help` → exit 0.
+- **Deployment checks:** `tests/test_deploy_and_preflight.py` covers strict preflight, unit schedules/resources, both API units, nginx timeouts/denies, Compose port substitution, removed-provider tokens, real backfill/API concurrency, Node `marks.js`/`marked-page.js` rendering parity, legacy shadow migration, and the `papers#2026.sqlite3` URI regression.
+
 ## Architecture & Implementation
 - **Shared Account-Lock Session & Confined Subdir Anchors (`ai/llm.py`, `consumer/queue.py`, `consumer/consumer.py`, `storage/locks.py`)**:
   - `CodexAccountSession` (`codex_session()`) holds `codex-account.lock`, gates unrestricted pending account recovery (`recover_pending_account_outcomes_in_tx(..., expired_only=False)`), checks `quota_resume_at` / `rate_limit_until`, enforces at most one `run()` invocation per lock acquisition with one committed open batch verified across an independent read-only connection and bound to intended Consumer jobs or Review `request_id` (`B30`), and isolates optional artifact writes / `attach_attempt_response_path()` failures so connectivity observations and streak resets still commit (`B22`).

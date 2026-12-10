@@ -526,6 +526,45 @@ def list_confined_files(
     )
 
 
+def stat_confined_file(
+    store_dir: str | os.PathLike[str],
+    subdir_name: str,
+    rel_path: str,
+    *,
+    deadline_mono: float | None = None,
+    mono_fn: Callable[[], float] = time.monotonic,
+) -> os.stat_result | None:
+    """Return lstat metadata for a confined regular file, or None when it is absent."""
+    parts = _validate_relative_subpath(rel_path)
+
+    def _do_stat() -> os.stat_result | None:
+        try:
+            with open_confined_private_subdir(store_dir, subdir_name, create=False) as (_base, root_fd):
+                parent_fds = _walk_parent_dir_fds(root_fd, parts)
+                leaf_dir_fd = parent_fds[-1] if parent_fds else root_fd
+                try:
+                    st = os.lstat(parts[-1], dir_fd=leaf_dir_fd)
+                    if stat.S_ISLNK(st.st_mode):
+                        raise ValueError(f"Refusing symlink {rel_path!r}")
+                    if not stat.S_ISREG(st.st_mode):
+                        raise ValueError(f"Refusing non-regular entry {rel_path!r}")
+                    return st
+                except FileNotFoundError:
+                    return None
+                finally:
+                    for pfd in parent_fds:
+                        os.close(pfd)
+        except FileNotFoundError:
+            return None
+
+    return run_io_bounded(
+        _do_stat,
+        deadline_mono=deadline_mono,
+        mono_fn=mono_fn,
+        op_name="stat_confined_file",
+    )
+
+
 def unlink_confined_file(
     store_dir: str | os.PathLike[str],
     subdir_name: str,

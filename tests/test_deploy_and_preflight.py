@@ -1,0 +1,943 @@
+"""Deployment, preflight, unit/proxy, concurrency, and frontend-rendering contract tests."""
+
+from __future__ import annotations
+
+import hashlib
+import http.client
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from storage.config import get_analysis_profile
+from storage.db import conn as db_conn, write_tx
+from storage.migrate import initialize_database
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SYSTEMD_DIR = REPO_ROOT / "deploy" / "systemd"
+WRAPPERS = {
+    "producer": ("producer-wrapper.sh", ["-m", "producer.producer"]),
+    "consumer": ("consumer-wrapper.sh", ["-m", "consumer.consumer", "--once"]),
+    "publisher": ("publisher-wrapper.sh", ["-m", "publisher.publisher"]),
+    "retention": ("retention-wrapper.sh", ["-m", "retention.retention"]),
+}
+
+
+def _make_codex_fixture(tmp_path: Path) -> tuple[Path, Path]:
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text(
+        'model = "gpt-6-luna"\n'
+        'model_reasoning_effort = "max"\n'
+        'model_provider = "openai_no_retry"\n\n'
+        '[model_providers.openai_no_retry]\n'
+        'name = "OpenAI Zero Retry"\n'
+        'wire_api = "responses"\n'
+        'request_max_retries = 0\n'
+        'stream_max_retries = 0\n'
+        'requires_openai_auth = true\n',
+        encoding="utf-8",
+    )
+    (codex_home / "auth.json").write_text('{"tokens":{"access_token":"tok"}}', encoding="utf-8")
+    cli = tmp_path / "codex"
+    cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    cli.chmod(0o755)
+    return cli, codex_home
+
+
+def _write_env(
+    path: Path,
+    store: Path,
+    cli: Path,
+    codex_home: Path,
+    *,
+    bind: str = "127.0.0.1",
+    extra: dict[str, str] | None = None,
+) -> Path:
+    values = {
+        "ARXIV_STORE_DIR": str(store),
+        "REVIEW_BIND": bind,
+        "REVIEW_PORT": "8801",
+        "CODEX_CLI_PATH": str(cli),
+        "CODEX_HOME": str(codex_home),
+    }
+    if extra:
+        values.update(extra)
+    path.write_text("\n".join(f"{k}={v}" for k, v in values.items()) + "\n", encoding="utf-8")
+    return path
+
+
+def _run_check_env(
+    env_file: Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+    path_prefix: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = {
+        "PATH": (f"{path_prefix}:" if path_prefix else "")
+        + "/usr/local/bin:/usr/bin:/bin",
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "ENV_FILE": str(env_file),
+        "LANG": "C.UTF-8",
+    }
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "check-env.sh")],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _stat_shim(tmp_path: Path) -> Path:
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    shim = shim_dir / "stat"
+    shim.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-f" ] && [ "$2" = "-c" ] && [ "$3" = "%T" ]; then\n'
+        '  case "$4" in\n'
+        "    *fuse_store*) echo fuse.sshfs; exit 0 ;;\n"
+        "    *nfs_store*) echo nfs4; exit 0 ;;\n"
+        "  esac\n"
+        "fi\n"
+        'exec /usr/bin/stat "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    return shim_dir
+
+
+def _parse_unit(path: Path) -> dict[str, dict[str, str]]:
+    data: dict[str, dict[str, str]] = {}
+    section: str | None = None
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1]
+            data.setdefault(section, {})
+            continue
+        if section is None or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        data[section][key.strip()] = value.strip()
+    return data
+
+
+def _effective_unit_lines(path: Path) -> list[str]:
+    return [
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Preflight
+# ---------------------------------------------------------------------------
+
+
+def test_preflight_accepts_valid_config(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    cli, home = _make_codex_fixture(tmp_path)
+    env_file = _write_env(tmp_path / "env", store, cli, home)
+    result = _run_check_env(env_file)
+    assert result.returncode == 0, result.stderr
+    assert "Preflight OK" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "not an assignment",
+        'REVIEW_BIND="127.0.0.1',
+        "CATEGORIES=$(touch /tmp/pwned)",
+        "CATEGORIES=cs.LG;rm -rf /",
+    ],
+)
+def test_preflight_rejects_malformed_or_unsafe_lines(tmp_path: Path, line: str) -> None:
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    cli, home = _make_codex_fixture(tmp_path)
+    env_file = _write_env(
+        tmp_path / "env",
+        store,
+        cli,
+        home,
+        extra={"BAD_LINE": "placeholder"},
+    )
+    env_file.write_text(
+        env_file.read_text(encoding="utf-8").replace("BAD_LINE=placeholder", line) + "\n",
+        encoding="utf-8",
+    )
+    result = _run_check_env(env_file)
+    assert result.returncode != 0
+
+
+def test_preflight_rejects_loose_store_and_db_permissions(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    store.mkdir(mode=0o755)
+    cli, home = _make_codex_fixture(tmp_path)
+    env_file = _write_env(tmp_path / "env", store, cli, home)
+    assert _run_check_env(env_file).returncode != 0
+    store.chmod(0o700)
+    (store / "store.sqlite3").write_bytes(b"")
+    (store / "store.sqlite3").chmod(0o644)
+    assert _run_check_env(env_file).returncode != 0
+
+
+def test_preflight_rejects_broken_db_symlink_and_bad_codex_paths(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    cli, home = _make_codex_fixture(tmp_path)
+    (store / "store.sqlite3").symlink_to(tmp_path / "missing.sqlite3")
+    env_file = _write_env(tmp_path / "env", store, cli, home)
+    assert _run_check_env(env_file).returncode != 0
+
+    (store / "store.sqlite3").unlink()
+    bad_cli_env = _write_env(
+        tmp_path / "env_bad_cli",
+        store,
+        tmp_path / "missing_codex",
+        home,
+    )
+    assert _run_check_env(bad_cli_env).returncode != 0
+    bad_home_env = _write_env(
+        tmp_path / "env_bad_home",
+        store,
+        cli,
+        tmp_path / "missing_home",
+    )
+    assert _run_check_env(bad_home_env).returncode != 0
+
+
+@pytest.mark.parametrize("bind", ["0.0.0.0", "::", "::ffff:0.0.0.0", ""])
+def test_preflight_rejects_wildcard_and_mapped_wildcard_binds(
+    tmp_path: Path, bind: str
+) -> None:
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    cli, home = _make_codex_fixture(tmp_path)
+    env_file = _write_env(tmp_path / "env", store, cli, home, bind=bind)
+    assert _run_check_env(env_file).returncode != 0
+
+
+@pytest.mark.parametrize("marker", ["fuse_store", "nfs_store"])
+def test_preflight_rejects_network_filesystems(tmp_path: Path, marker: str) -> None:
+    store = tmp_path / f"{marker}_dir"
+    store.mkdir(mode=0o700)
+    cli, home = _make_codex_fixture(tmp_path)
+    env_file = _write_env(tmp_path / "env", store, cli, home)
+    result = _run_check_env(env_file, path_prefix=_stat_shim(tmp_path))
+    assert result.returncode != 0
+
+
+def test_wrappers_forward_exact_arguments(tmp_path: Path) -> None:
+    fake_root = tmp_path / "repo"
+    (fake_root / "scripts").mkdir(parents=True)
+    (fake_root / ".venv" / "bin").mkdir(parents=True)
+    (fake_root / ".venv" / "bin" / "activate").write_text(
+        f'export PATH="{fake_root / "fakebin"}:$PATH"\n', encoding="utf-8"
+    )
+    fakebin = fake_root / "fakebin"
+    fakebin.mkdir()
+    log = tmp_path / "python_args.json"
+    fake_python = fakebin / "python"
+    fake_python.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"open({str(log)!r}, 'w').write(json.dumps(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+    env = os.environ.copy()
+    env["HOME"] = str(tmp_path)
+    for name, (wrapper_name, expected) in WRAPPERS.items():
+        source = REPO_ROOT / "scripts" / wrapper_name
+        target = fake_root / "scripts" / wrapper_name
+        shutil.copy2(source, target)
+        target.chmod(0o755)
+        extra = ["--flag", "value"] if name != "consumer" else ["--flag", "value"]
+        result = subprocess.run(
+            [str(target), *extra],
+            cwd=str(fake_root),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert json.loads(log.read_text(encoding="utf-8")) == expected + extra
+
+
+# ---------------------------------------------------------------------------
+# Unit, proxy, compose, and docs invariants
+# ---------------------------------------------------------------------------
+
+
+def test_systemd_unit_invariants() -> None:
+    producer_service = _parse_unit(SYSTEMD_DIR / "arxiv-producer.service")
+    assert producer_service["Service"]["ExecStart"].endswith("scripts/producer-wrapper.sh")
+    assert producer_service["Service"]["CPUWeight"] == "50"
+    assert producer_service["Service"]["Nice"] == "10"
+    assert producer_service["Service"]["TimeoutStartSec"] == "2h"
+    producer_timer = _parse_unit(SYSTEMD_DIR / "arxiv-producer.timer")
+    assert producer_timer["Timer"]["OnCalendar"] == "*-*-* 09:00:00"
+    assert producer_timer["Timer"]["Persistent"] == "true"
+
+    consumer_service = _parse_unit(SYSTEMD_DIR / "arxiv-consumer.service")
+    assert consumer_service["Service"]["TimeoutStartSec"] == "infinity"
+    assert consumer_service["Service"]["ExecStart"].endswith("scripts/consumer-wrapper.sh")
+    consumer_timer = _parse_unit(SYSTEMD_DIR / "arxiv-consumer.timer")
+    assert consumer_timer["Timer"]["OnUnitInactiveSec"] == "5h10min"
+    assert "Persistent" not in consumer_timer["Timer"]
+
+    boot_service = _parse_unit(SYSTEMD_DIR / "arxiv-consumer-boot.service")
+    assert boot_service["Service"]["ExecStart"].endswith(
+        "-m consumer.scheduler reconcile"
+    )
+    boot_timer = _parse_unit(SYSTEMD_DIR / "arxiv-consumer-boot.timer")
+    assert boot_timer["Timer"]["OnStartupSec"] == "1min"
+
+    scheduler_timer = _parse_unit(SYSTEMD_DIR / "arxiv-consumer-scheduler.timer")
+    assert scheduler_timer["Timer"]["OnActiveSec"] == "60s"
+    assert scheduler_timer["Timer"]["OnUnitActiveSec"] == "60s"
+    assert "Persistent" not in scheduler_timer["Timer"]
+
+    publisher_service = _parse_unit(SYSTEMD_DIR / "arxiv-publisher.service")
+    assert publisher_service["Service"]["ExecStart"].endswith(
+        "scripts/publisher-wrapper.sh --drain-dirty"
+    )
+    assert publisher_service["Service"]["TimeoutStartSec"] == "30min"
+    publisher_timer = _parse_unit(SYSTEMD_DIR / "arxiv-publisher.timer")
+    assert publisher_timer["Timer"]["OnCalendar"] == "*:0/5"
+    assert publisher_timer["Timer"]["Persistent"] == "true"
+
+    retention_service = _parse_unit(SYSTEMD_DIR / "arxiv-retention.service")
+    assert retention_service["Service"]["TimeoutStartSec"] == "6h"
+    assert retention_service["Service"]["CPUWeight"] == "50"
+    assert retention_service["Service"]["Nice"] == "10"
+    retention_timer = _parse_unit(SYSTEMD_DIR / "arxiv-retention.timer")
+    assert retention_timer["Timer"]["OnCalendar"] == "*-*-* 03:40:00"
+    assert retention_timer["Timer"]["Persistent"] == "true"
+
+    slice_unit = _parse_unit(SYSTEMD_DIR / "daily-arxiv.slice")
+    assert slice_unit["Slice"]["MemoryAccounting"] == "yes"
+    assert slice_unit["Slice"]["CPUAccounting"] == "yes"
+    assert "MemoryHigh" not in slice_unit["Slice"]
+    assert "MemoryMax" not in slice_unit["Slice"]
+
+    for path in SYSTEMD_DIR.iterdir():
+        text = path.read_text(encoding="utf-8")
+        assert "network-online.target" not in text
+        assert "REVIEW_MAX_CONCURRENT" not in text
+        assert "claude" not in text.lower()
+        for service in path.parent.glob("*.service"):
+            parsed = _parse_unit(service)
+            assert parsed["Service"].get("Slice") == "daily-arxiv.slice"
+            assert "EnvironmentFile" in parsed["Service"]
+
+
+def test_api_units_are_effectively_equivalent() -> None:
+    assert _effective_unit_lines(REPO_ROOT / "deploy" / "api" / "arxiv-api.service") == (
+        _effective_unit_lines(SYSTEMD_DIR / "arxiv-api.service")
+    )
+
+
+def test_proxy_timeouts_and_deny_paths() -> None:
+    text = (REPO_ROOT / "deploy" / "web.conf.template").read_text(encoding="utf-8")
+    read_timeouts = [int(v) for v in re.findall(r"proxy_read_timeout\s+(\d+)s", text)]
+    send_timeouts = [int(v) for v in re.findall(r"proxy_send_timeout\s+(\d+)s", text)]
+    assert read_timeouts and min(read_timeouts) >= 1860
+    assert send_timeouts and min(send_timeouts) >= 1860
+    for pattern in (
+        r"location\s+\^~\s+/logs/",
+        r"\\\.log\$",
+        r"location\s+\^~\s+/tests/",
+        r"location\s+\^~\s+/var/",
+        r"location\s+\^~\s+/deploy/",
+        r"\\\.\(sqlite3\|sqlite\|db\)\$",
+    ):
+        assert re.search(pattern, text), pattern
+
+
+def test_compose_port_substitution_uses_review_port() -> None:
+    text = (REPO_ROOT / "deploy" / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "${API_UPSTREAM:-172.17.0.1:${REVIEW_PORT:-8801}}" in text
+
+    def resolve(value: str, env: dict[str, str]) -> str:
+        pattern = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^{}]*))?\}")
+
+        def repl(match: re.Match[str]) -> str:
+            name = match.group(1)
+            default = match.group(2) if match.group(2) is not None else ""
+            return env.get(name, default)
+
+        previous = None
+        while previous != value:
+            previous = value
+            value = pattern.sub(repl, value)
+        return value
+
+    resolved = resolve("${API_UPSTREAM:-172.17.0.1:${REVIEW_PORT:-8801}}", {"REVIEW_PORT": "9999"})
+    assert resolved == "172.17.0.1:9999"
+
+
+def test_removed_provider_tokens_across_templates_and_docs() -> None:
+    roots = [
+        REPO_ROOT / ".env.local.example",
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "README.zh-CN.md",
+        REPO_ROOT / "SELF-HOSTED.md",
+        *sorted((REPO_ROOT / "docs").rglob("*.md")),
+        *sorted((REPO_ROOT / "deploy").rglob("*")),
+    ]
+    forbidden = (
+        "REVIEW_MAX_CONCURRENT",
+        "LLM_PROVIDER=claude",
+        "CLAUDE_MODEL",
+        "CLAUDE_BIN",
+        "Claude Code",
+    )
+    for path in roots:
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for token in forbidden:
+            assert token not in text, f"{token} still present in {path}"
+
+
+# ---------------------------------------------------------------------------
+# Real backfill + API concurrency and Node rendering parity
+# ---------------------------------------------------------------------------
+
+
+def _seed_paper(c: sqlite3.Connection, arxiv_id: str, *, profile: str) -> None:
+    now_ms = int(time.time() * 1000)
+    with write_tx(c):
+        c.execute(
+            """INSERT INTO papers (
+                   arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                   first_seen_at, latest_version_first_seen_at, latest_version,
+                   categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                arxiv_id,
+                "2026-12-08",
+                now_ms,
+                now_ms,
+                now_ms,
+                now_ms,
+                1,
+                '["cs.LG"]',
+                "cs.LG",
+                f"https://arxiv.org/abs/{arxiv_id}",
+                f"https://arxiv.org/pdf/{arxiv_id}",
+                now_ms,
+                now_ms,
+            ),
+        )
+        c.execute(
+            """INSERT INTO paper_versions (
+                   arxiv_id, version, title, summary, authors_json, content_hash,
+                   content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+               ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (
+                arxiv_id,
+                1,
+                f"Title for {arxiv_id}",
+                f"Summary for {arxiv_id}",
+                '["Author A"]',
+                f"hash_{arxiv_id}",
+                "arxiv_api",
+                now_ms,
+                now_ms,
+                now_ms,
+            ),
+        )
+
+
+def _free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def _http(port: int, method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30.0)
+    try:
+        headers = {"X-Auth-User": "alice"}
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=payload, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+    finally:
+        conn.close()
+
+
+def _wait_http(port: int, path: str = "/api/health", timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            code, _ = _http(port, "GET", path)
+            if code == 200:
+                return
+        except OSError:
+            pass
+        time.sleep(0.05)
+    raise TimeoutError(f"API did not become ready on port {port}")
+
+
+def _systemd_shim(tmp_path: Path) -> Path:
+    shim = tmp_path / "sd_shim"
+    shim.mkdir()
+    for name in ("systemctl", "systemd-run", "loginctl"):
+        path = shim / name
+        path.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        path.chmod(0o755)
+    return shim
+
+
+def _write_review_cli(tmp_path: Path) -> tuple[Path, Path]:
+    cli, home = _make_codex_fixture(tmp_path)
+    cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "out = args[args.index('-o') + 1]\n"
+        "_ = sys.stdin.read()\n"
+        "Path(out).write_text('''@@VENUE_INDEX@@\n3\n@@SUMMARY@@\nGood.\n"
+        "@@STRENGTHS@@\n- A\n@@WEAKNESSES@@\n- B\n@@DETAILED@@\n- C\n"
+        "@@QUESTIONS@@\n- D\n@@RATING@@\n8\n@@RECOMMEND@@\naccept\n"
+        "@@CONFIDENCE@@\n4''', encoding='utf-8')\n"
+        "print(json.dumps({'type': 'turn.completed'}))\n",
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
+    return cli, home
+
+
+def test_backfill_and_api_concurrency_with_node_mark_rendering(
+    isolated_env: dict[str, Path], tmp_path: Path
+) -> None:
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    data_dir = isolated_env["data_dir"]
+    assets_dir = isolated_env["assets_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    profile = get_analysis_profile(isolated_env["focus_file"])
+
+    c = db_conn(db_path=db_path, store_dir=store_dir)
+    try:
+        for aid in ("2612.21001", "2612.21002", "2612.21003"):
+            _seed_paper(c, aid, profile=profile)
+        _seed_paper(c, "2612.20001", profile=profile)
+        _seed_paper(c, "2612.20002", profile=profile)
+    finally:
+        c.close()
+
+    sd_shim = _systemd_shim(tmp_path)
+    ready = tmp_path / "backfill_ready"
+    release = tmp_path / "backfill_release"
+    backfill_script = f"""
+import json, sys, time
+from contextlib import contextmanager
+from pathlib import Path
+sys.path.insert(0, {str(REPO_ROOT)!r})
+import producer.enqueue_profile_backfill as eb
+
+_real_lock = eb.file_lock
+
+@contextmanager
+def _parked(name, **kwargs):
+    with _real_lock(name, **kwargs):
+        Path({str(ready)!r}).write_text('1')
+        while not Path({str(release)!r}).exists():
+            time.sleep(0.01)
+        yield
+
+eb.file_lock = _parked
+rep = eb.enqueue_profile_backfill()
+print(json.dumps(rep.__dict__))
+"""
+    env_base = os.environ.copy()
+    env_base.update(
+        {
+            "PATH": f"{sd_shim}:{env_base.get('PATH', '')}",
+            "ARXIV_STORE_DIR": str(store_dir),
+            "DATA_DIR": str(data_dir),
+            "ASSETS_DIR": str(assets_dir),
+            "RESEARCH_FOCUS_PATH": str(isolated_env["focus_file"]),
+        }
+    )
+    backfill = subprocess.Popen(
+        [sys.executable, "-c", backfill_script],
+        cwd=str(REPO_ROOT),
+        env=env_base,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not ready.exists() and time.monotonic() < deadline:
+            if backfill.poll() is not None:
+                raise AssertionError(backfill.stderr.read() if backfill.stderr else "backfill exited")
+            time.sleep(0.02)
+        assert ready.exists()
+
+        cli, codex_home = _write_review_cli(tmp_path)
+        port = _free_port()
+        api_env = env_base.copy()
+        api_env.update(
+            {
+                "REVIEW_BIND": "127.0.0.1",
+                "REVIEW_PORT": str(port),
+                "LLM_PROVIDER": "codex",
+                "CODEX_CLI_PATH": str(cli),
+                "CODEX_HOME": str(codex_home),
+                "CODEX_MODEL": "gpt-6-luna",
+                "CODEX_REASONING_EFFORT": "max",
+            }
+        )
+        api = subprocess.Popen(
+            [sys.executable, str(REPO_ROOT / "deploy" / "api" / "server.py")],
+            cwd=str(REPO_ROOT),
+            env=api_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            _wait_http(port)
+            code, _ = _http(
+                port,
+                "PUT",
+                "/api/marks/2612.20001",
+                {
+                    "title": "Concurrent Mark",
+                    "url": "https://arxiv.org/abs/2612.20001",
+                    "date": "2026-12-08",
+                    "categories": ["cs.LG"],
+                    "relevance_score": 9,
+                    "topic": "ML Systems",
+                },
+            )
+            assert code == 200
+            code, review = _http(
+                port,
+                "POST",
+                "/api/review",
+                {"id": "2612.20001", "mode": "deep", "lang": "en"},
+            )
+            assert code == 200
+            assert review["id"] == "2612.20001"
+
+            code, marks = _http(port, "GET", "/api/marks")
+            assert code == 200
+            assert marks["marks"][0]["id"] == "2612.20001"
+        finally:
+            api.terminate()
+            api.wait(timeout=10)
+
+        release.write_text("1")
+        out, err = backfill.communicate(timeout=60)
+        assert backfill.returncode == 0, err
+        report = json.loads(out)
+        assert report["inserted"] >= 3
+    finally:
+        release.write_text("1")
+        if backfill.poll() is None:
+            backfill.terminate()
+            backfill.wait(timeout=10)
+
+    c2 = db_conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c2.execute("SELECT 1 FROM marks WHERE id='2612.20001'").fetchone() is not None
+        assert c2.execute("SELECT 1 FROM reviews WHERE id='2612.20001'").fetchone() is not None
+        pending = c2.execute(
+            "SELECT COUNT(*) FROM analysis_jobs WHERE status='PENDING' AND arxiv_id LIKE '2612.21%'"
+        ).fetchone()[0]
+        assert pending == 3
+    finally:
+        c2.close()
+
+    node = shutil.which("node")
+    assert node, "node is required for the marks renderer parity test"
+    api_marks = marks["marks"]
+    harness = tmp_path / "render.js"
+    harness.write_text(
+        """
+const fs = require('fs');
+const vm = require('vm');
+const apiData = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const elements = {};
+function el(id) {
+  if (!elements[id]) elements[id] = {
+    innerHTML: '', textContent: '', className: '', children: [],
+    appendChild() {}, addEventListener() {}, setAttribute() {},
+    querySelectorAll() { return []; }
+  };
+  return elements[id];
+}
+global.window = global;
+global.document = {
+  getElementById: el,
+  createElement() { return { innerHTML: '', textContent: '', className: '', appendChild() {}, addEventListener() {} }; },
+};
+global.I18n = { t: (key, vars) => key + (vars && vars.score != null ? ' ' + vars.score : '') };
+global.Router = { current: 'marked' };
+global.alert = () => {};
+global.fetch = async () => ({ ok: true, json: async () => apiData });
+vm.runInThisContext(fs.readFileSync(process.argv[3], 'utf8'));
+vm.runInThisContext(fs.readFileSync(process.argv[4], 'utf8'));
+(async () => {
+  await MarkedView.init();
+  process.stdout.write(JSON.stringify({ html: el('markedList').innerHTML }));
+})();
+""",
+        encoding="utf-8",
+    )
+    marks_json = tmp_path / "marks.json"
+    marks_json.write_text(json.dumps({"marks": api_marks}), encoding="utf-8")
+    out = subprocess.check_output(
+        [
+            node,
+            str(harness),
+            str(marks_json),
+            str(REPO_ROOT / "js" / "marks.js"),
+            str(REPO_ROOT / "js" / "marked-page.js"),
+        ],
+        cwd=str(REPO_ROOT),
+        text=True,
+    )
+    html = json.loads(out)["html"]
+    rendered = api_marks[0]
+    assert rendered["id"] in html
+    assert rendered["title"] in html
+    assert rendered["url"] in html
+    assert "cs.LG" in html
+    assert "rel-high" in html
+    assert "review.rec.accept" in html
+    assert "8/10" in html
+
+
+def test_runbook_legacy_shadow_migration_preserves_baseline_state(
+    tmp_path: Path,
+) -> None:
+    baseline_commit = "022dc344c8b4acc8e3e383ef82611451a14ef817"
+    baseline_repo = tmp_path / "baseline_repo"
+    baseline_repo.mkdir()
+    archive = subprocess.check_output(["git", "archive", baseline_commit], cwd=str(REPO_ROOT))
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tf:
+        tf.extractall(baseline_repo, filter="data")
+
+    src_store = tmp_path / "src_var"
+    src_data = tmp_path / "src_data"
+    src_assets = tmp_path / "src_assets"
+    src_store.mkdir()
+    src_data.mkdir()
+    src_assets.mkdir()
+    seed = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from deploy.api import store
+store.mark_put("alice", "2512.10001", {
+    "title": "Legacy Keep", "url": "https://arxiv.org/abs/2512.10001",
+    "date": "2025-12-01", "categories": ["cs.LG"], "relevance_score": 8, "topic": "ML",
+})
+store.review_put("alice", "2512.10001", "quick", "en", {
+    "venue": "ICML", "model": "codex", "title": "Legacy Keep", "elapsed": 3.0,
+    "sections": {"summary": "Legacy review", "rating": 7, "recommend": "minor", "confidence": 4},
+})
+"""
+    env_seed = os.environ.copy()
+    env_seed["ARXIV_STORE_DIR"] = str(src_store)
+    subprocess.run(
+        [sys.executable, "-c", seed, str(baseline_repo)],
+        env=env_seed,
+        check=True,
+    )
+    jsonl = src_data / "2025-12-01_AI_enhanced_English.jsonl"
+    jsonl.write_text(
+        json.dumps(
+            {
+                "id": "2512.10001",
+                "title": "Legacy Keep",
+                "abs": "https://arxiv.org/abs/2512.10001",
+                "pdf": "https://arxiv.org/pdf/2512.10001",
+                "date": "2025-12-01",
+                "categories": ["cs.LG"],
+                "AI": {"tldr": "Legacy tldr", "motivation": "", "method": "", "result": "", "conclusion": ""},
+                "relevance_score": 8,
+                "topic": "ML",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (src_assets / "file-list.txt").write_text(jsonl.name + "\n", encoding="utf-8")
+
+    stage = tmp_path / "stage"
+    (stage / "var").mkdir(parents=True)
+    (stage / "data").mkdir()
+    (stage / "assets").mkdir()
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sqlite3, sys; from pathlib import Path; "
+                "s=sqlite3.connect(Path(sys.argv[1]).as_uri()+'?mode=ro', uri=True); "
+                "d=sqlite3.connect(sys.argv[2]); "
+                "d.__enter__(); s.backup(d); d.commit(); s.close(); d.close()"
+            ),
+            str(src_store / "store.sqlite3"),
+            str(stage / "var" / "store.sqlite3"),
+        ],
+        check=True,
+    )
+    shutil.copy2(jsonl, stage / "data" / jsonl.name)
+    shutil.copy2(src_assets / "file-list.txt", stage / "assets" / "file-list.txt")
+
+    env_stage = os.environ.copy()
+    env_stage.update(
+        {
+            "ARXIV_STORE_DIR": str(stage / "var"),
+            "DATA_DIR": str(stage / "data"),
+            "ASSETS_DIR": str(stage / "assets"),
+        }
+    )
+    migrate = subprocess.run(
+        [sys.executable, "-m", "storage.migrate", "--store-dir", str(stage / "var")],
+        cwd=str(REPO_ROOT),
+        env=env_stage,
+        capture_output=True,
+        text=True,
+    )
+    assert migrate.returncode == 0, migrate.stderr
+    for dry in (True, False):
+        cmd = [sys.executable, str(REPO_ROOT / "scripts" / "migrate_jsonl_to_db.py")]
+        if dry:
+            cmd.append("--dry-run")
+        result = subprocess.run(
+            cmd,
+            cwd=str(REPO_ROOT),
+            env=env_stage,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+    publish = subprocess.run(
+        [sys.executable, "-m", "publisher.publisher", "--rebuild-all"],
+        cwd=str(REPO_ROOT),
+        env=env_stage,
+        capture_output=True,
+        text=True,
+    )
+    assert publish.returncode == 0, publish.stderr
+
+    c = sqlite3.connect(stage / "var" / "store.sqlite3")
+    marks = {(r[0], r[1]) for r in c.execute("SELECT user, id FROM marks")}
+    reviews = {(r[0], r[1], r[2], r[3]) for r in c.execute("SELECT user, id, mode, lang FROM reviews")}
+    c.close()
+    assert ("alice", "2512.10001") in marks
+    assert ("alice", "2512.10001", "quick", "en") in reviews
+    assert (stage / "data" / jsonl.name).is_file()
+    manifest = (stage / "assets" / "file-list.txt").read_text(encoding="utf-8").splitlines()
+    assert jsonl.name in manifest
+    assert "2512.10001" in (stage / "data" / jsonl.name).read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# AC-5 cleanups
+# ---------------------------------------------------------------------------
+
+
+def test_runpy_warnings_eliminated() -> None:
+    for module in ("storage.migrate", "publisher.publisher"):
+        result = subprocess.run(
+            [sys.executable, "-W", "error", "-m", module, "--help"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "RuntimeWarning" not in result.stderr
+
+
+def test_backfill_hash_uri_cli_and_source_unchanged(
+    isolated_env: dict[str, Path], tmp_path: Path
+) -> None:
+    store = tmp_path / "hash_store"
+    store.mkdir(mode=0o700)
+    db_path = store / "papers#2026.sqlite3"
+    initialize_database(db_path=db_path, store_dir=store)
+    c = db_conn(db_path=db_path, store_dir=store)
+    try:
+        _seed_paper(c, "2612.22001", profile=get_analysis_profile(isolated_env["focus_file"]))
+    finally:
+        c.close()
+
+    def snapshot() -> dict[str, tuple[int, int, str]]:
+        result = {}
+        for p in sorted(store.iterdir()):
+            if p.is_file() and not p.name.endswith(".lock"):
+                result[p.name] = (p.stat().st_size, p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest())
+        return result
+
+    before = snapshot()
+    env = os.environ.copy()
+    env.update(
+        {
+            "ARXIV_STORE_DIR": str(store),
+            "DATA_DIR": str(isolated_env["data_dir"]),
+            "ASSETS_DIR": str(isolated_env["assets_dir"]),
+            "RESEARCH_FOCUS_PATH": str(isolated_env["focus_file"]),
+        }
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "producer.enqueue_profile_backfill",
+            "--current-profile",
+            "--dry-run",
+            "--db-path",
+            str(db_path),
+            "--store-dir",
+            str(store),
+            "--focus-path",
+            str(isolated_env["focus_file"]),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["would_insert"] >= 1
+    assert snapshot() == before

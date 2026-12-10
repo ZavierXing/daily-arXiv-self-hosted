@@ -137,24 +137,19 @@ $EDITOR ai/research_focus.txt                   # 写你的研究方向
 python3 ai/llm.py "reply with exactly: OK"
 ```
 
-### 4. 跑起来
+### 4. 预检与本地流水线
 
 ```bash
-./run-local.sh                    # 爬取 → 总结 → 打标 → 出 Markdown
+./scripts/check-env.sh
+.venv/bin/python -m storage.migrate
+./scripts/producer-wrapper.sh
+./scripts/consumer-wrapper.sh
+./scripts/publisher-wrapper.sh --drain-dirty
 python3 -m http.server 8000       # 打开 http://localhost:8000
 ```
 
-### 5. 后端与定时（可选）
-
-「已标记」和「一键审稿」需要后端；不起后端其余功能照常可用。
-
-```bash
-ln -sf "$PWD/deploy/api/arxiv-api.service" ~/.config/systemd/user/
-systemctl --user daemon-reload && systemctl --user enable --now arxiv-api
-
-crontab -e
-# 0 9 * * * /abs/path/to/repo/scripts/cron-wrapper.sh >> /abs/path/to/repo/logs/cron.log 2>&1
-```
+定时运行请安装 `deploy/systemd/*`，按 **[rollout runbook](./docs/rollout-runbook.md)**
+完成预检、单元安装、后端启用、nginx 检查与 Retention 切换。
 
 生产部署（nginx / docker / HTTPS / 访问控制）见 **[SELF-HOSTED.md](./SELF-HOSTED.md)**，
 原理与配置详解见 **[docs/GUIDE.zh-CN.md](./docs/GUIDE.zh-CN.md)**。

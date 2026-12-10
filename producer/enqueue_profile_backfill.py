@@ -185,7 +185,12 @@ def _open_verified_snapshot(resolved_db_path: Path, tmp_dir: str) -> sqlite3.Con
         c.close()
         raise
     c.close()
-    ro = sqlite3.connect(f"file:{snap_path}?mode=ro", uri=True, timeout=15.0, isolation_level=None)
+    ro = sqlite3.connect(
+        snap_path.as_uri() + "?mode=ro",
+        uri=True,
+        timeout=15.0,
+        isolation_level=None,
+    )
     configure_connection(ro, busy_timeout_ms=15000, foreign_keys=True)
     return ro
 

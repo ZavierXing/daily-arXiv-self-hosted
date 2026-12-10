@@ -17,16 +17,34 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
     if [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]]; then
         continue
     fi
-    if [[ ! "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=([^[:cntrl:]\;\|\&\`\$\(\)\<\>\\]*)$ ]]; then
-        echo "ERROR: Invalid or unsafe line in $ENV_FILE:$lineno" >&2
+    if [[ ! "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+        echo "ERROR: Invalid assignment in $ENV_FILE:$lineno" >&2
         exit 1
     fi
     key="${BASH_REMATCH[1]}"
     val="${BASH_REMATCH[2]}"
-    if [[ "$val" =~ ^\"(.*)\"$ ]]; then
-        val="${BASH_REMATCH[1]}"
-    elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
-        val="${BASH_REMATCH[1]}"
+    if [[ "$val" =~ [[:cntrl:]] ]] || [[ "$val" =~ [\;\|\&\`\$\(\)\<\>\\] ]]; then
+        echo "ERROR: Unsafe value in $ENV_FILE:$lineno" >&2
+        exit 1
+    fi
+    quote_char=""
+    if [[ "$val" == \"* || "$val" == \'* ]]; then
+        quote_char="${val:0:1}"
+        if (( ${#val} < 2 )) || [[ "${val: -1}" != "$quote_char" ]]; then
+            echo "ERROR: Unterminated quoted value in $ENV_FILE:$lineno" >&2
+            exit 1
+        fi
+        val="${val:1:${#val}-2}"
+        if [[ "$val" == *"$quote_char"* ]]; then
+            echo "ERROR: Nested quote in $ENV_FILE:$lineno" >&2
+            exit 1
+        fi
+    elif [[ "$val" == *\"* || "$val" == *\'* ]]; then
+        echo "ERROR: Unbalanced quote in $ENV_FILE:$lineno" >&2
+        exit 1
+    elif [[ "$val" == *" "* ]]; then
+        echo "ERROR: Unquoted whitespace in $ENV_FILE:$lineno" >&2
+        exit 1
     fi
     ENV_MAP["$key"]="$val"
 done < "$ENV_FILE"
@@ -77,24 +95,18 @@ if [ -e "$DB_PATH" ] || [ -L "$DB_PATH" ]; then
 fi
 
 REVIEW_BIND_VAL="$(resolve_var REVIEW_BIND "127.0.0.1")"
-REVIEW_BIND_TRIM="${REVIEW_BIND_VAL#[}"
-REVIEW_BIND_TRIM="${REVIEW_BIND_TRIM%]}"
-case "$REVIEW_BIND_TRIM" in
-    ""|"0.0.0.0"|"::"|"::0"|"*")
-        echo "ERROR: Invalid or wildcard REVIEW_BIND='$REVIEW_BIND_VAL'" >&2
-        exit 1
-        ;;
-esac
 
 PY_BIN="$ROOT/.venv/bin/python"
 if [ ! -x "$PY_BIN" ]; then
     PY_BIN="$(command -v python3 || command -v python || true)"
 fi
-if [ -n "$PY_BIN" ]; then
-    if ! "$PY_BIN" -c 'import ipaddress, sys; ip = ipaddress.ip_address(sys.argv[1]); sys.exit(1 if ip.is_unspecified else 0)' "$REVIEW_BIND_TRIM"; then
-        echo "ERROR: REVIEW_BIND must be an explicit non-unspecified IP address: '$REVIEW_BIND_VAL'" >&2
-        exit 1
-    fi
+if [ -z "$PY_BIN" ]; then
+    echo "ERROR: Python interpreter not found for preflight checks" >&2
+    exit 1
+fi
+if ! (cd "$ROOT" && "$PY_BIN" -c 'from storage.net import validate_review_bind; import sys; validate_review_bind(sys.argv[1])' "$REVIEW_BIND_VAL") 2>/dev/null; then
+    echo "ERROR: REVIEW_BIND failed API bind validation: '$REVIEW_BIND_VAL'" >&2
+    exit 1
 fi
 
 CLI_PATH="$(resolve_var CODEX_CLI_PATH "")"
@@ -106,6 +118,30 @@ fi
 CODEX_HOME_VAL="$(resolve_var CODEX_HOME "")"
 if [ -z "$CODEX_HOME_VAL" ] || [[ "$CODEX_HOME_VAL" != /* ]] || [ ! -d "$CODEX_HOME_VAL" ]; then
     echo "ERROR: CODEX_HOME must point to an existing absolute directory: '$CODEX_HOME_VAL'" >&2
+    exit 1
+fi
+
+# Export parsed values only when the caller did not already provide them, then
+# validate the real Codex config/auth loader as the service user.
+for key in "${!ENV_MAP[@]}"; do
+    if [ "${!key+x}" != "x" ]; then
+        export "$key=${ENV_MAP[$key]}"
+    fi
+done
+if ! (cd "$ROOT" && "$PY_BIN" -c '
+import os
+from pathlib import Path
+from ai.llm import load_codex_config
+
+cfg = load_codex_config()
+if cfg.requires_openai_auth:
+    auth = Path(cfg.codex_home) / "auth.json"
+    if not auth.is_file() and not os.environ.get("OPENAI_API_KEY", "").strip():
+        raise SystemExit(
+            f"Missing Codex credentials: {auth} or OPENAI_API_KEY is required"
+        )
+'); then
+    echo "ERROR: Codex config/auth validation failed (run 'codex login' as the service user)" >&2
     exit 1
 fi
 
