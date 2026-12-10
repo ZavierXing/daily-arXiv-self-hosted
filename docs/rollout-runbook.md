@@ -116,6 +116,8 @@ chmod 600 "$STAGE/var/store.sqlite3"
    ```
 3. Quiesce every legacy writer before touching the live store:
    ```bash
+   set -euo pipefail
+   shopt -s nullglob
    CRON_TMP="$(mktemp)"
    if crontab -l > "$CRON_TMP" 2>/dev/null; then
      grep -v 'cron-wrapper.sh' "$CRON_TMP" > "$CRON_TMP.new" || true
@@ -134,7 +136,13 @@ chmod 600 "$STAGE/var/store.sqlite3"
                arxiv-publisher.service arxiv-publisher.timer \
                arxiv-retention.service arxiv-retention.timer \
                arxiv-retention-resume.service arxiv-retention-resume.timer; do
-     systemctl --user stop "$unit" 2>/dev/null || true
+     if systemctl --user is-active --quiet "$unit"; then
+       systemctl --user stop "$unit"
+     fi
+     if systemctl --user is-active --quiet "$unit"; then
+       echo "ERROR: failed to stop $unit" >&2
+       exit 1
+     fi
    done
    ```
 4. Take the final SQLite-consistent backup of the configured live store and

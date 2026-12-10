@@ -647,7 +647,7 @@ def test_compose_port_substitution_uses_review_port() -> None:
 
 def test_runbook_cutover_fails_fast_and_uses_configured_paths() -> None:
     text = (REPO_ROOT / "docs" / "rollout-runbook.md").read_text(encoding="utf-8")
-    assert text.count("set -euo pipefail") >= 3
+    assert text.count("set -euo pipefail") >= 5
     assert "--source-data-dir" in text and "--source-assets-dir" in text
     assert 'flock -n "$LIVE_STORE/$lock.lock"' in text
     assert "pgrep -f 'scripts/(cron-wrapper|run-local)" in text
@@ -1076,7 +1076,8 @@ c.close()
     chinese = src_data / "2025-12-01_AI_enhanced_Chinese.jsonl"
     chinese.write_text('{"id": "2512.10001", "title": "Legacy Keep"}\n', encoding="utf-8")
     (src_assets / "file-list.txt").write_text(
-        jsonl.name + "\n" + chinese.name + "\n", encoding="utf-8"
+        "data/" + jsonl.name + "\n" + "data/" + chinese.name + "\n",
+        encoding="utf-8",
     )
 
     backup = tmp_path / "backup"
@@ -1165,29 +1166,36 @@ c.close()
     )
     assert publish.returncode == 0, publish.stderr
 
-    verify = subprocess.run(
-        [
-            *check_env,
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "verify_shadow_migration.py"),
-            "--source-db",
-            str(backup / "store.sqlite3"),
-            "--target-db",
-            str(stage / "var" / "store.sqlite3"),
-            "--data-dir",
-            str(stage / "data"),
-            "--assets-dir",
-            str(stage / "assets"),
-            "--source-data-dir",
-            str(backup / "data"),
-            "--source-assets-dir",
-            str(backup / "assets"),
-        ],
-        cwd=str(REPO_ROOT),
-        env=env_stage,
-        capture_output=True,
-        text=True,
-    )
+    def run_verifier(
+        target_db: Path,
+        data_dir: Path | None = None,
+        assets_dir: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                *check_env,
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "verify_shadow_migration.py"),
+                "--source-db",
+                str(backup / "store.sqlite3"),
+                "--target-db",
+                str(target_db),
+                "--data-dir",
+                str(data_dir if data_dir is not None else stage / "data"),
+                "--assets-dir",
+                str(assets_dir if assets_dir is not None else stage / "assets"),
+                "--source-data-dir",
+                str(backup / "data"),
+                "--source-assets-dir",
+                str(backup / "assets"),
+            ],
+            cwd=str(REPO_ROOT),
+            env=env_stage,
+            capture_output=True,
+            text=True,
+        )
+
+    verify = run_verifier(stage / "var" / "store.sqlite3")
     assert verify.returncode == 0, verify.stderr
     report = json.loads(verify.stdout)
     assert report["marks_merged"] == 1
@@ -1220,31 +1228,50 @@ c.close()
     )
     tc.commit()
     tc.close()
-    tampered = subprocess.run(
-        [
-            *check_env,
-            sys.executable,
-            str(REPO_ROOT / "scripts" / "verify_shadow_migration.py"),
-            "--source-db",
-            str(backup / "store.sqlite3"),
-            "--target-db",
-            str(tampered_db),
-            "--data-dir",
-            str(stage / "data"),
-            "--assets-dir",
-            str(stage / "assets"),
-            "--source-data-dir",
-            str(backup / "data"),
-            "--source-assets-dir",
-            str(backup / "assets"),
-        ],
-        cwd=str(REPO_ROOT),
-        env=env_stage,
-        capture_output=True,
-        text=True,
-    )
+    tampered = run_verifier(tampered_db)
     assert tampered.returncode != 0
     assert "unexpected key" in tampered.stderr
+
+    legacy_db = tmp_path / "legacy_review.sqlite3"
+    shutil.copy2(stage / "var" / "store.sqlite3", legacy_db)
+    tc = sqlite3.connect(legacy_db)
+    tc.execute("UPDATE reviews SET recommend='接收' WHERE id='2512.10001'")
+    tc.commit()
+    tc.close()
+    legacy = run_verifier(legacy_db)
+    assert legacy.returncode != 0
+    assert "payload mismatch" in legacy.stderr
+
+    empty_lang_db = tmp_path / "empty_lang.sqlite3"
+    shutil.copy2(stage / "var" / "store.sqlite3", empty_lang_db)
+    tc = sqlite3.connect(empty_lang_db)
+    tc.execute("UPDATE reviews SET lang='' WHERE id='2512.10001'")
+    tc.commit()
+    tc.close()
+    empty_lang = run_verifier(empty_lang_db)
+    assert empty_lang.returncode != 0
+    assert "missing key" in empty_lang.stderr or "unexpected key" in empty_lang.stderr
+
+    tampered_data = tmp_path / "tampered_data"
+    shutil.copytree(stage / "data", tampered_data)
+    (tampered_data / chinese.name).write_text(
+        '{"id": "2512.10001", "title": "Tampered"}\n', encoding="utf-8"
+    )
+    changed_preserved = run_verifier(stage / "var" / "store.sqlite3", tampered_data)
+    assert changed_preserved.returncode != 0
+    assert "preserved file content changed" in changed_preserved.stderr
+
+    extra_manifest = tmp_path / "extra_manifest"
+    shutil.copytree(stage / "assets", extra_manifest)
+    extra_name = "2025-12-01_AI_enhanced_Chinese_extra.jsonl"
+    with (extra_manifest / "file-list.txt").open("a", encoding="utf-8") as fh:
+        fh.write(extra_name + "\n")
+    (tampered_data / extra_name).write_text("{}\n", encoding="utf-8")
+    extra_preserved = run_verifier(
+        stage / "var" / "store.sqlite3", tampered_data, extra_manifest
+    )
+    assert extra_preserved.returncode != 0
+    assert "gained unpreserved entries" in extra_preserved.stderr
 
 
 # ---------------------------------------------------------------------------

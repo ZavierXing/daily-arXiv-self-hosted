@@ -1762,9 +1762,12 @@ def test_attachment_committed_before_gc_keeps_artifact(
     profile = _setup_store(isolated_env, monkeypatch)
     _, _, fresh_date, fresh_ms = _dates()
     resp_dir = isolated_env["store_dir"] / "llm_responses"
-    resp_dir.mkdir(parents=True, exist_ok=True)
-    contended = resp_dir / "attached-first.txt"
+    nested = resp_dir / "nested"
+    nested.mkdir(parents=True, exist_ok=True)
+    contended = nested / "attached-first.txt"
     contended.write_text("attached first", encoding="utf-8")
+    old_epoch_sec = time.time() - (70 * 86400)
+    os.utime(contended, (old_epoch_sec, old_epoch_sec))
     (resp_dir / "other.txt").write_text("other", encoding="utf-8")
 
     c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
@@ -1788,7 +1791,7 @@ def test_attachment_committed_before_gc_keeps_artifact(
             )
             c.execute(
                 "INSERT INTO response_gc_queue (response_path, enqueued_at) VALUES (?,?)",
-                ("attached-first.txt", fresh_ms),
+                ("nested//attached-first.txt", fresh_ms),
             )
     finally:
         c.close()
@@ -1799,7 +1802,7 @@ def test_attachment_committed_before_gc_keeps_artifact(
             attach_attempt_response_path(
                 c2,
                 [att_id],
-                response_path="attached-first.txt",
+                response_path="nested//attached-first.txt",
                 store_dir=isolated_env["store_dir"],
             )
             == 1
@@ -1810,13 +1813,14 @@ def test_attachment_committed_before_gc_keeps_artifact(
     rc, report = _run_live()
     assert rc == 0
     assert report["gc_removed"] == 0
+    assert report["orphans_removed"] == 0
     assert contended.exists()
     c3 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
     try:
         row = c3.execute(
             "SELECT response_path FROM llm_attempts WHERE attempt_id=?", (att_id,)
         ).fetchone()
-        assert row["response_path"] == "attached-first.txt"
+        assert row["response_path"] == "nested/attached-first.txt"
         assert c3.execute("SELECT 1 FROM response_gc_queue").fetchone() is None
     finally:
         c3.close()

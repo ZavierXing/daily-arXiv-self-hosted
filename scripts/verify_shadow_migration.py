@@ -49,13 +49,17 @@ def _canonical_categories(raw: Any) -> tuple[str, str] | None:
     return ("json", _canonical_json(parsed))
 
 
-def _canonical_sections(raw: Any) -> tuple[str, str]:
-    """Match storage.migrate: invalid JSON stays raw; a parsed recommendation is normalized."""
+def _canonical_sections(raw: Any, *, normalize_legacy: bool) -> tuple[str, str]:
+    """Canonicalize JSON sections; only source expectations apply legacy recommendation mapping."""
     try:
         parsed = json.loads(raw)
     except (TypeError, ValueError):
         return ("raw", "" if raw is None else str(raw))
-    if isinstance(parsed, dict) and parsed.get("recommend") is not None:
+    if (
+        normalize_legacy
+        and isinstance(parsed, dict)
+        and parsed.get("recommend") is not None
+    ):
         mapped = LEGACY_REC.get(parsed["recommend"], parsed["recommend"])
         if mapped != parsed["recommend"]:
             parsed = dict(parsed)
@@ -75,15 +79,17 @@ def _mark_payload(row: sqlite3.Row) -> tuple[Any, ...]:
     )
 
 
-def _review_payload(row: sqlite3.Row) -> tuple[Any, ...]:
+def _review_payload(
+    row: sqlite3.Row, *, normalize_legacy: bool
+) -> tuple[Any, ...]:
     recommend = row["recommend"]
-    if recommend is not None:
+    if normalize_legacy and recommend is not None:
         recommend = LEGACY_REC.get(recommend, recommend)
     return (
         row["venue"],
         row["model"],
         row["title"],
-        _canonical_sections(row["sections"]),
+        _canonical_sections(row["sections"], normalize_legacy=normalize_legacy),
         row["rating"],
         recommend,
         row["confidence"],
@@ -126,13 +132,16 @@ def _target_marks(target: sqlite3.Connection) -> dict[tuple[str, str], tuple[Any
     return actual
 
 
-def _review_lang_select(source: sqlite3.Connection) -> str:
+def _review_rows(
+    source: sqlite3.Connection, *, coalesce_lang: bool
+) -> list[sqlite3.Row]:
     columns = {row["name"] for row in source.execute("PRAGMA table_info(reviews)")}
-    return "COALESCE(NULLIF(lang, ''), 'zh-CN')" if "lang" in columns else "'zh-CN'"
-
-
-def _review_rows(source: sqlite3.Connection) -> list[sqlite3.Row]:
-    lang_select = _review_lang_select(source)
+    if "lang" not in columns:
+        lang_select = "'zh-CN'" if coalesce_lang else "''"
+    elif coalesce_lang:
+        lang_select = "COALESCE(NULLIF(lang, ''), 'zh-CN')"
+    else:
+        lang_select = "lang"
     return source.execute(
         "SELECT rowid, user, id, mode, "
         f"{lang_select} AS lang, venue, model, title, sections, rating, "
@@ -154,7 +163,7 @@ def _expected_reviews(source: sqlite3.Connection) -> tuple[dict[tuple[str, str, 
     """Apply the migrator's newest/most-populated first-wins coalescing rule."""
     kept: dict[tuple[str, str, str, str], tuple[Any, ...]] = {}
     merged = 0
-    for row in sorted(_review_rows(source), key=_review_sort_key):
+    for row in sorted(_review_rows(source, coalesce_lang=True), key=_review_sort_key):
         key = (
             str(row["user"]),
             normalize_arxiv_id(str(row["id"])),
@@ -164,20 +173,20 @@ def _expected_reviews(source: sqlite3.Connection) -> tuple[dict[tuple[str, str, 
         if key in kept:
             merged += 1
             continue
-        kept[key] = _review_payload(row)
+        kept[key] = _review_payload(row, normalize_legacy=True)
     return kept, merged
 
 
 def _target_reviews(target: sqlite3.Connection) -> dict[tuple[str, str, str, str], tuple[Any, ...]]:
     actual: dict[tuple[str, str, str, str], tuple[Any, ...]] = {}
-    for row in _review_rows(target):
+    for row in _review_rows(target, coalesce_lang=False):
         raw_id = str(row["id"])
         if normalize_arxiv_id(raw_id) != raw_id:
             raise ShadowVerificationError(f"target review id was not normalized: {raw_id!r}")
         key = (str(row["user"]), raw_id, str(row["mode"]), str(row["lang"]))
         if key in actual:
             raise ShadowVerificationError(f"duplicate target review key {key!r}")
-        actual[key] = _review_payload(row)
+        actual[key] = _review_payload(row, normalize_legacy=False)
     return actual
 
 
@@ -218,11 +227,19 @@ def _verify_legacy_rows(
     }
 
 
+def _normalize_manifest_name(raw: str) -> str:
+    """Accept the legacy optional data/ prefix used by publisher manifest readers."""
+    name = raw.strip()
+    if name.startswith("data/"):
+        name = name[len("data/") :]
+    return name
+
+
 def _read_manifest(path: Path) -> list[str]:
     if not path.is_file():
         raise ShadowVerificationError(f"missing manifest: {path}")
     entries = [
-        line.strip()
+        _normalize_manifest_name(line)
         for line in path.read_text(encoding="utf-8").splitlines()
         if line.strip()
     ]
@@ -245,8 +262,11 @@ def _preserved_names(manifest: Iterable[str]) -> list[str]:
 
 
 def _existing_file(data_dir: Path, assets_dir: Path, name: str) -> Path | None:
+    rel = Path(name)
+    if rel.is_absolute() or any(part in ("", ".", "..") for part in rel.parts):
+        return None
     for base in (data_dir, assets_dir):
-        candidate = base / name
+        candidate = base / rel
         if candidate.is_file():
             return candidate
     return None
@@ -262,11 +282,16 @@ def _verify_preserved_against_backup(
 ) -> int:
     source_manifest = _read_manifest(source_assets_dir / "file-list.txt")
     source_preserved = _preserved_names(source_manifest)
-    target_manifest_set = set(target_manifest)
-    missing_from_manifest = sorted(set(source_preserved) - target_manifest_set)
+    target_preserved = set(_preserved_names(target_manifest))
+    missing_from_manifest = sorted(set(source_preserved) - target_preserved)
     if missing_from_manifest:
         raise ShadowVerificationError(
             f"manifest lost preserved entries: {missing_from_manifest!r}"
+        )
+    unexpected_preserved = sorted(target_preserved - set(source_preserved))
+    if unexpected_preserved:
+        raise ShadowVerificationError(
+            f"manifest gained unpreserved entries: {unexpected_preserved!r}"
         )
     for name in source_preserved:
         source_file = _existing_file(source_data_dir, source_assets_dir, name)
