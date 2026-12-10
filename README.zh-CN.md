@@ -125,7 +125,7 @@ pip install -e .
 
 ```bash
 cp .env.local.example .env.local
-$EDITOR .env.local                              # 改 CATEGORIES 和 LLM_PROVIDER
+$EDITOR .env.local                              # 改 CATEGORIES 和 CODEX_CLI_PATH / CODEX_HOME
 
 cp ai/research_focus.example.txt ai/research_focus.txt
 $EDITOR ai/research_focus.txt                   # 写你的研究方向

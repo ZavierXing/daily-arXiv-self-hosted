@@ -22,9 +22,10 @@
 
 ## Architecture
 
-A local cron job drives the pipeline; a single-page frontend reads the resulting
-`.jsonl`; a small backend on the **host** (not in a container) serves bookmarks
-and reviews from one sqlite file.
+A `systemd --user` timer set drives the production pipeline (`run-local.sh`
+remains available for one-off local runs); a single-page frontend reads the
+resulting `.jsonl`; a small backend on the **host** (not in a container) serves
+bookmarks and reviews from one sqlite file.
 
 The backend runs on the host because it shells out to the Codex CLI
 you are logged into — the credentials live in `~/.codex` and the
@@ -74,17 +75,18 @@ quotes, backslashes and LaTeX break JSON parsing but not markers.
 <img src="../images/ui-review.png" width="90%" alt="One-click review">
 </div>
 
-**Stage 1** (fast tier) reads the locally stored title and abstract and picks a
+A **single Codex call** reads the locally stored title and abstract and picks a
 venue from a **fixed whitelist of 27 venues**, returning **only an index**. The
 whitelist is the injection defence: arXiv abstracts are untrusted input, and
 constraining the output to an index means a prompt injection can at worst pick the
-wrong venue — it cannot change the output shape or reach the second prompt.
+wrong venue — it cannot change the output shape or reach another prompt.
 
-**Stage 2** writes the review as a reviewer *for that venue*, with Quick / Normal /
-Deep selecting the fast / mid / deep tier (180s / 300s / 600s timeouts and
-increasing required depth). Eight sections come back: summary, strengths,
-weaknesses, detailed comments, questions, rating (1–10), recommendation
-(accept / minor / major / reject) and confidence (1–5).
+The same call then writes the review as a reviewer *for that venue*. Quick /
+Normal / Deep select the requested depth (2–4 sentences, at least 4 detailed
+points, at least 8 detailed points); every mode uses the pinned `CODEX_MODEL` /
+`CODEX_REASONING_EFFORT` and the shared `LLM_CALL_TIMEOUT` budget. Eight sections
+come back: summary, strengths, weaknesses, detailed comments, questions, rating
+(1–10), recommendation (accept / minor / major / reject) and confidence (1–5).
 
 ### Security boundary
 

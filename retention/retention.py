@@ -50,7 +50,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RETENTION_DAYS = 60
 _LLM_RESPONSES_DIR = "llm_responses"
-_DRY_RUN_COPY_MAX_ATTEMPTS = 5
+# Cover short concurrent WAL commits with a bounded retry window; a writer that
+# never pauses still fails closed instead of reading a torn snapshot.
+_DRY_RUN_COPY_MAX_ATTEMPTS = 20
+_DRY_RUN_COPY_RETRY_BASE_S = 0.01
+_DRY_RUN_COPY_RETRY_MAX_S = 0.1
 
 _CANDIDATES_CTE_SQL = """
 WITH effective AS (
@@ -146,7 +150,12 @@ def _snapshot_sqlite_to_tempdir(
         if pre_db == post_db and pre_wal == post_wal:
             return dst_db
         if attempt + 1 < _DRY_RUN_COPY_MAX_ATTEMPTS:
-            time.sleep(0.02)
+            time.sleep(
+                min(
+                    _DRY_RUN_COPY_RETRY_BASE_S * (attempt + 1),
+                    _DRY_RUN_COPY_RETRY_MAX_S,
+                )
+            )
 
     raise RuntimeError(
         f"Could not capture a consistent snapshot of {db_path} and its WAL after {_DRY_RUN_COPY_MAX_ATTEMPTS} attempts"

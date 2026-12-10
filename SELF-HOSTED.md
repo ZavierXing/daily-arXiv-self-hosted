@@ -38,10 +38,10 @@ docker(deploy/docker-compose.yml): daily-arxiv-web (nginx:alpine)
 |----------|--------|
 | 研究关注点(打分依据) | `ai/research_focus.txt`,下次跑自动生效 |
 | 抓取的类别 | `.env.local` 的 `CATEGORIES`(逗号分隔) |
-| 深度总结模型 / 预筛模型 | `.env.local` 的 `DEEP_MODEL` / `PREFILTER_MODEL`(opus/sonnet/haiku) |
-| 深度总结范围 | `.env.local` 的 `RELEVANCE_THRESHOLD`(默认6)、`DEEP_TOP_K`(默认60) |
+| 队列模型 / 推理强度 | `.env.local` 的 `CODEX_MODEL` / `CODEX_REASONING_EFFORT` |
+| 单次队列并发 | `.env.local` 的 `CODEX_MAX_CONCURRENT`(保持 `1`) |
 | 摘要语言 | `.env.local` 的 `LANGUAGE`(`Chinese` 或 `English`) |
-| 运行时间 | `crontab -e` 改那行 `30 8 * * *` |
+| 运行时间 | 改 `deploy/systemd/arxiv-producer.timer` 后 `systemctl --user daemon-reload` |
 | 站点密码 | 重新生成 htpasswd(见下) |
 
 重置站点密码:
@@ -54,13 +54,11 @@ docker exec nginx-gateway nginx -s reload
 
 ```bash
 cd ~/GithubProject/daily-arXiv-ai-enhanced
-source .venv/bin/activate
-./run-local.sh                 # 完整跑一遍(读 .env.local)
-# 只测总结器(不爬取):
-CATEGORIES=cs.CR ... 自行准备 data/<日期>.jsonl 后:
-cd ai && python local_enhance.py --data ../data/<日期>.jsonl
+systemctl --user start arxiv-producer.service   # 抓取 + staging/jobs
+systemctl --user start arxiv-consumer.service   # Codex 分析队列
+./scripts/retention-wrapper.sh --dry-run        # 零写入清理采样
 ```
-日志:`logs/cron.log`。
+日志:`journalctl --user -u 'arxiv-*' -f`。
 
 ## 5. 运维
 
@@ -177,8 +175,9 @@ docker exec nginx-gateway  nginx -s reload
 
 ### 审稿怎么做的
 
-两层:Layer 1 用 haiku 读本机存的标题+摘要,从 27 个会议的**固定白名单**里选一个,只返回编号;
-Layer 2 按模式选模型(快速=haiku / 正常=sonnet / 深度=opus),以「你是 <会议> 审稿人」出意见。
+单次 Codex 调用:先让模型从 27 个会议/期刊的**固定白名单**里选一个编号,
+再按 `quick` / `normal` / `deep` 三档深度,以「你是 <会议> 审稿人」出结构化意见。
+所有模式都使用 `.env.local` 固定的 `CODEX_MODEL` 与 `CODEX_REASONING_EFFORT`,不再按模式切换模型。
 
 **安全边界**:请求体只认 `{id, date, mode}`,分别过正则和白名单;标题与摘要一律由后端从
 `data/*.jsonl` 按 id 查出,请求里带的任何文本都被丢弃 —— prompt 的内容不受调用方控制。
@@ -199,6 +198,6 @@ Layer 2 按模式选模型(快速=haiku / 正常=sonnet / 深度=opus),以「你
 
 ## 6. 成本
 
-- 深度总结被 `DEEP_TOP_K`(默认60)+ `RELEVANCE_THRESHOLD`(默认6)双重限流,
-  与类别多少无关,估算每天约 $6–12(Opus 深度 + Haiku 预筛)。
-- 想更省:`DEEP_MODEL=sonnet` 或调低 `DEEP_TOP_K`。
+- 总结与审稿都走本机已登录的 Codex CLI,消耗你自己的订阅额度,不按 token 单独计费。
+- `CODEX_MAX_CONCURRENT=1` 保证同一账号同一时刻只有一个 Codex 进程;
+  想控制每日量,调整抓取类别或 producer/consumer 的单次触发上限。

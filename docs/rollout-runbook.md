@@ -2,6 +2,15 @@
 
 This runbook documents the operator-executed steps to validate, install, enable, and observe the SQLite (`WAL`) + `systemd --user` runtime on the target host.
 
+Manual commands below assume the repository root and the same environment the units receive:
+
+```bash
+cd ~/daily-arXiv-self-hosted
+set -a
+. ./.env.local
+set +a
+```
+
 ## 1. Backup & Shadow Migration Drill
 
 Copy sanitized production state (`var/store.sqlite3`, `data/*.jsonl`, `assets/file-list.txt`) into an isolated staging directory before touching live data:
@@ -73,17 +82,23 @@ done
 
 ## 4. Sequenced Retention Cutover
 
-1. Retire legacy cron (`scripts/cron-wrapper.sh`) so no duplicate scheduler competes with `systemd --user`:
+Retire legacy cron (`scripts/cron-wrapper.sh`) so no duplicate scheduler competes
+with `systemd --user`:
+
+```bash
+crontab -l | grep -v 'cron-wrapper.sh' | crontab -
+```
+
+1. Sample expired candidates with a zero-write dry-run first (`CLEANUP_DRY_RUN`
+   defaults to `true`, so scheduled runs will not delete until `.env.local` sets
+   `CLEANUP_DRY_RUN=false`):
    ```bash
-   crontab -l | grep -v 'cron-wrapper.sh' | crontab -
+   ./scripts/retention-wrapper.sh --dry-run
    ```
-2. Sample expired candidates with zero-write dry-run first (`CLEANUP_DRY_RUN` defaults to `true`, so scheduled runs will not delete until `.env.local` sets `CLEANUP_DRY_RUN=false`):
+2. Execute one supervised live retention run and inspect the audit row and rebuilt
+   `data/` + `assets/file-list.txt`:
    ```bash
-   CLEANUP_DRY_RUN=true .venv/bin/python -m retention.retention
-   ```
-3. Execute one supervised live retention run and inspect the audit row and rebuilt `data/` + `assets/file-list.txt`:
-   ```bash
-   CLEANUP_DRY_RUN=false .venv/bin/python -m retention.retention
+   ./scripts/retention-wrapper.sh --live
    .venv/bin/python -c "
    import sqlite3, os
    db = os.path.join(os.environ.get('ARXIV_STORE_DIR', 'var'), 'store.sqlite3')
@@ -91,18 +106,19 @@ done
    print(c.execute('SELECT run_id, cutoff_date, deleted_papers, rebuilt_files, status FROM retention_runs ORDER BY started_at DESC LIMIT 5').fetchall())
    "
    ```
-4. Persist `CLEANUP_DRY_RUN=false` in `.env.local` (otherwise `arxiv-retention.timer` stays in dry-run mode) and re-run preflight:
+3. Persist `CLEANUP_DRY_RUN=false` in `.env.local` (otherwise `arxiv-retention.timer`
+   stays in dry-run mode) and re-run preflight:
    ```bash
    grep -q '^CLEANUP_DRY_RUN=' .env.local \
      && sed -i 's/^CLEANUP_DRY_RUN=.*/CLEANUP_DRY_RUN=false/' .env.local \
      || echo 'CLEANUP_DRY_RUN=false' >> .env.local
    ./scripts/check-env.sh
    ```
-5. Enable the daily retention timer and verify the first scheduled run:
+4. Enable the daily retention timer and verify the first scheduled run:
    ```bash
    systemctl --user enable --now arxiv-retention.timer
    systemctl --user list-timers 'arxiv-*'
-   # After the first scheduled trigger (03:40 UTC/local):
+   # After the first scheduled trigger (03:40 in the host timezone):
    journalctl --user -u arxiv-retention.service -n 50 --no-pager
    .venv/bin/python -c "
    import sqlite3, os
@@ -111,6 +127,8 @@ done
    print(c.execute('SELECT run_id, cutoff_date, deleted_papers, rebuilt_files, status FROM retention_runs ORDER BY started_at DESC LIMIT 5').fetchall())
    "
    ```
+   A healthy first run reports `status='ok'` (or `skipped` if a producer/publisher
+   lock was busy, in which case a one-shot `600s` resume timer is scheduled).
 
 ## 5. Soak Observation (24h & 7d)
 

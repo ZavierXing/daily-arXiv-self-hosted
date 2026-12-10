@@ -350,8 +350,9 @@ def test_dry_run_cold_wal_zero_writes(
     assert not wal_file.exists() or wal_file.stat().st_size == 0
     assert not shm_file.exists()
 
+    monkeypatch.delenv("CLEANUP_DRY_RUN", raising=False)
     before = _snapshot_tree(isolated_env["store_dir"])
-    rc, report = ret_mod.run_retention(dry_run=True)
+    rc, report = ret_mod.run_retention(dry_run=None)
     after = _snapshot_tree(isolated_env["store_dir"])
 
     assert rc == 0
@@ -472,7 +473,7 @@ def test_dry_run_concurrent_wal_writer_consistent_and_never_opens_live_db(
 # ---------------------------------------------------------------------------
 
 
-def test_marks_reviews_preservation_orphan_http_and_deleted_put_guard(
+def test_expired_starred_paper_and_mark_preserved(
     isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     profile = _setup_store(isolated_env, monkeypatch)
@@ -480,19 +481,36 @@ def test_marks_reviews_preservation_orphan_http_and_deleted_put_guard(
 
     c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
     try:
-        fk_list = c.execute("PRAGMA foreign_key_list(marks)").fetchall()
-        assert fk_list == []
-
-        # Paper A: expired + starred -> keep paper & mark
+        assert c.execute("PRAGMA foreign_key_list(marks)").fetchall() == []
         _seed_paper(c, "2601.00101", paper_date=old_date, seen_ms=old_ms, profile=profile)
         _seed_mark(c, "alice", "2601.00101", old_ms, old_date)
+    finally:
+        c.close()
 
-        # Paper B: expired + unstarred + review -> delete paper & review
+    rc, report = ret_mod.run_retention(dry_run=False)
+    assert rc == 0
+    assert report["status"] == "ok"
+    assert report["deleted_papers"] == 0
+
+    c2 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        assert c2.execute("SELECT 1 FROM papers WHERE arxiv_id='2601.00101'").fetchone() is not None
+        mark = c2.execute("SELECT title FROM marks WHERE user='alice' AND id='2601.00101'").fetchone()
+        assert mark is not None and mark["title"] == "Marked 2601.00101"
+    finally:
+        c2.close()
+
+
+def test_expired_unstarred_paper_and_review_deleted_with_deleted_put_guard(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    old_date, old_ms, _, _ = _dates()
+
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
         _seed_paper(c, "2601.00102", paper_date=old_date, seen_ms=old_ms, profile=profile)
         _seed_review(c, "alice", "2601.00102", old_ms)
-
-        # Mark C: orphan mark (no papers row) -> keep readable and deletable
-        _seed_mark(c, "alice", "2601.00103", old_ms, old_date)
     finally:
         c.close()
 
@@ -503,11 +521,8 @@ def test_marks_reviews_preservation_orphan_http_and_deleted_put_guard(
 
     c2 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
     try:
-        assert c2.execute("SELECT 1 FROM papers WHERE arxiv_id='2601.00101'").fetchone() is not None
-        assert c2.execute("SELECT 1 FROM marks WHERE id='2601.00101'").fetchone() is not None
         assert c2.execute("SELECT 1 FROM papers WHERE arxiv_id='2601.00102'").fetchone() is None
         assert c2.execute("SELECT 1 FROM reviews WHERE id='2601.00102'").fetchone() is None
-        assert c2.execute("SELECT 1 FROM marks WHERE id='2601.00103'").fetchone() is not None
     finally:
         c2.close()
 
@@ -516,26 +531,61 @@ def test_marks_reviews_preservation_orphan_http_and_deleted_put_guard(
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     try:
-        code, marks_body = _http_req(port, "GET", "/api/marks")
-        assert code == 200
-        mark_ids = {m["id"] for m in marks_body["marks"]}
-        assert mark_ids == {"2601.00101", "2601.00103"}
-
-        # PUT /api/marks/<deleted_id> returns 409 (or 410)
         code_put, put_err = _http_req(
             port, "PUT", "/api/marks/2601.00102", {"title": "Deleted Paper"}
         )
         assert code_put in (409, 410)
         assert put_err.get("error") == "paper_not_found"
 
-        # DELETE /api/marks/C succeeds cleanly on orphan mark
+        c3 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+        try:
+            assert (
+                c3.execute(
+                    "SELECT 1 FROM marks WHERE user='alice' AND id='2601.00102'"
+                ).fetchone()
+                is None
+            )
+        finally:
+            c3.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=5)
+
+
+def test_orphan_mark_survives_and_is_http_readable_and_deletable(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(isolated_env, monkeypatch)
+    old_date, old_ms, _, _ = _dates()
+
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_mark(c, "alice", "2601.00103", old_ms, old_date)
+    finally:
+        c.close()
+
+    rc, report = ret_mod.run_retention(dry_run=False)
+    assert rc == 0
+    assert report["status"] == "ok"
+    assert report["deleted_papers"] == 0
+
+    srv = api_server.create_http_server("127.0.0.1", 0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        code, marks_body = _http_req(port, "GET", "/api/marks")
+        assert code == 200
+        assert [m["id"] for m in marks_body["marks"]] == ["2601.00103"]
+
         code_del, del_body = _http_req(port, "DELETE", "/api/marks/2601.00103")
         assert code_del == 200
         assert del_body["marked"] is False
 
         code2, marks_body2 = _http_req(port, "GET", "/api/marks")
         assert code2 == 200
-        assert [m["id"] for m in marks_body2["marks"]] == ["2601.00101"]
+        assert marks_body2["marks"] == []
     finally:
         srv.shutdown()
         srv.server_close()
@@ -582,6 +632,16 @@ def test_protection_rules_and_mixed_date_jsonl_rebuild(
         )
         # Active staging_papers within STAGING_TTL_HOURS protects paper in DB + JSONL
         _seed_paper(c, "2601.00205", paper_date=old_date, seen_ms=old_ms, profile=profile)
+        # Active current-profile PROCESSING lease with an existing result stays in DB + JSONL
+        _seed_paper(
+            c,
+            "2601.00206",
+            paper_date=old_date,
+            seen_ms=old_ms,
+            profile=profile,
+            job_status="PROCESSING",
+            lease_until=now_ms + 300_000,
+        )
         with write_tx(c):
             c.execute(
                 """INSERT INTO review_inflight (
@@ -625,7 +685,13 @@ def test_protection_rules_and_mixed_date_jsonl_rebuild(
 
     jsonl_path = isolated_env["data_dir"] / f"{old_date}_AI_enhanced_English.jsonl"
     pre_ids = {json.loads(line)["id"] for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()}
-    assert pre_ids == {"2601.00201", "2601.00202", "2601.00203", "2601.00205"}
+    assert pre_ids == {
+        "2601.00201",
+        "2601.00202",
+        "2601.00203",
+        "2601.00205",
+        "2601.00206",
+    }
 
     rc, report = ret_mod.run_retention(dry_run=False, staging_ttl_hours=24)
     assert rc == 0
@@ -634,12 +700,23 @@ def test_protection_rules_and_mixed_date_jsonl_rebuild(
     c2 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
     try:
         remaining = {r["arxiv_id"] for r in c2.execute("SELECT arxiv_id FROM papers").fetchall()}
-        assert remaining == {"2601.00202", "2601.00203", "2601.00204", "2601.00205"}
+        assert remaining == {
+            "2601.00202",
+            "2601.00203",
+            "2601.00204",
+            "2601.00205",
+            "2601.00206",
+        }
     finally:
         c2.close()
 
     post_ids = {json.loads(line)["id"] for line in jsonl_path.read_text(encoding="utf-8").splitlines() if line.strip()}
-    assert post_ids == {"2601.00202", "2601.00203", "2601.00205"}
+    assert post_ids == {
+        "2601.00202",
+        "2601.00203",
+        "2601.00205",
+        "2601.00206",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -695,18 +772,19 @@ def test_concurrent_http_marks_and_review_during_retention(
         assert entered_rebuild.wait(timeout=10)
 
         # While Retention holds publish.lock inside rebuild, concurrent PUT /api/marks
-        # and POST /api/review must never deadlock: they either get clean 409/503/500 or 200 after release.
-        put_holder: list[tuple[int, dict[str, Any]]] = []
-        rev_holder: list[tuple[int, dict[str, Any]]] = []
+        # and POST /api/review must not deadlock or resurrect the expired candidate.
+        put_expired: list[tuple[int, dict[str, Any]]] = []
+        rev_fresh: list[tuple[int, dict[str, Any]]] = []
+        rev_expired: list[tuple[int, dict[str, Any]]] = []
 
         t_put = threading.Thread(
-            target=lambda: put_holder.append(
-                _http_req(port, "PUT", "/api/marks/2601.00302", {"title": "Fresh Mark"})
+            target=lambda: put_expired.append(
+                _http_req(port, "PUT", "/api/marks/2601.00301", {"title": "Expired Mark"})
             ),
             daemon=True,
         )
-        t_rev = threading.Thread(
-            target=lambda: rev_holder.append(
+        t_rev_fresh = threading.Thread(
+            target=lambda: rev_fresh.append(
                 _http_req(
                     port,
                     "POST",
@@ -717,24 +795,68 @@ def test_concurrent_http_marks_and_review_during_retention(
             ),
             daemon=True,
         )
+        t_rev_expired = threading.Thread(
+            target=lambda: rev_expired.append(
+                _http_req(
+                    port,
+                    "POST",
+                    "/api/review",
+                    {"id": "2601.00301", "mode": "deep", "lang": "en"},
+                    timeout=30.0,
+                )
+            ),
+            daemon=True,
+        )
         t_put.start()
-        t_rev.start()
+        t_rev_fresh.start()
+        t_rev_expired.start()
         # Let Stage-1/Stage-2 hit the held publish.lock, then release Retention
         time.sleep(0.15)
         allow_rebuild.set()
         ret_th.join(timeout=10)
         t_put.join(timeout=15)
-        t_rev.join(timeout=30)
+        t_rev_fresh.join(timeout=30)
+        t_rev_expired.join(timeout=30)
 
         assert ret_result and ret_result[0][0] == 0
-        assert put_holder and put_holder[0][0] in (200, 409)
-        assert rev_holder and rev_holder[0][0] == 200
-        assert rev_holder[0][1]["id"] == "2601.00303"
+        assert put_expired and put_expired[0][0] == 409
+        assert put_expired[0][1].get("error") in ("paper_not_found", "store_busy")
+        assert rev_fresh and rev_fresh[0][0] == 200
+        assert rev_fresh[0][1]["id"] == "2601.00303"
+        assert rev_expired and rev_expired[0][0] == 404
+        assert rev_expired[0][1].get("error") == "paper_not_found"
 
-        # If PUT was within wait budget it succeeded; if timed out on lock verify retry works now.
-        if put_holder[0][0] == 409:
-            code2, _ = _http_req(port, "PUT", "/api/marks/2601.00302", {"title": "Fresh Mark"})
-            assert code2 == 200
+        # A retry after Retention finishes confirms the expired paper stays unmarked.
+        code2, put_err2 = _http_req(
+            port, "PUT", "/api/marks/2601.00301", {"title": "Expired Mark"}
+        )
+        assert code2 == 409
+        assert put_err2.get("error") == "paper_not_found"
+
+        c_chk = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+        try:
+            assert (
+                c_chk.execute("SELECT 1 FROM papers WHERE arxiv_id='2601.00301'").fetchone()
+                is None
+            )
+            assert (
+                c_chk.execute(
+                    "SELECT 1 FROM marks WHERE user='alice' AND id='2601.00301'"
+                ).fetchone()
+                is None
+            )
+            assert (
+                c_chk.execute("SELECT 1 FROM reviews WHERE id='2601.00301'").fetchone()
+                is None
+            )
+            assert (
+                c_chk.execute(
+                    "SELECT 1 FROM reviews WHERE user='alice' AND id='2601.00303'"
+                ).fetchone()
+                is not None
+            )
+        finally:
+            c_chk.close()
     finally:
         allow_rebuild.set()
         srv.shutdown()
