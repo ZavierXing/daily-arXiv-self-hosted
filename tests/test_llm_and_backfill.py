@@ -5185,3 +5185,28 @@ print(json.dumps({{"type": "turn.completed"}}))
     assert elapsed < 6.0
     assert rep.jobs_succeeded == 0
     assert rep.jobs_failed + rep.jobs_retried >= 1
+
+
+
+def test_persist_raw_llm_response_bounded_by_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai.llm import persist_raw_llm_response
+    import storage.locks as locks
+
+    real_fsync = locks.os.fsync
+
+    def _slow_fsync(fd: int) -> None:
+        time.sleep(5)
+        real_fsync(fd)
+
+    monkeypatch.setattr(locks.os, "fsync", _slow_fsync)
+    started = time.monotonic()
+    with pytest.raises(locks.BoundedIOTimeoutError):
+        persist_raw_llm_response(
+            tmp_path,
+            key_prefix="archive",
+            raw_text="payload",
+            deadline_mono=time.monotonic() + 0.2,
+        )
+    assert time.monotonic() - started < 2.0

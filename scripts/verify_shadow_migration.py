@@ -22,7 +22,6 @@ from publisher.publisher import (  # noqa: E402
     format_jsonl_record,
 )
 from storage.config import (  # noqa: E402
-    LEGACY_IMPORT_PROFILE,
     get_analysis_profile,
     get_publish_legacy_profiles,
 )
@@ -400,6 +399,30 @@ def _parse_json_value(raw: Any, label: str) -> Any:
         raise ShadowVerificationError(f"invalid {label} JSON: {exc}") from exc
 
 
+def _backup_public_record(record: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return format_jsonl_record(
+            {
+                "arxiv_id": record["base_id"],
+                "version": record["version"],
+                "title": record["title"],
+                "summary": record["summary"],
+                "authors_json": record["authors_json"],
+                "categories_json": record["cats_json"],
+                "primary_category": record["primary_cat"],
+                "abs": record["abs_url"],
+                "pdf": record["pdf_url"],
+                "payload_json": record["payload_json"],
+                "decision": record["decision"],
+                "relevance": record["relevance"],
+            }
+        )
+    except PublisherError as exc:
+        raise ShadowVerificationError(
+            f"cannot build backup English record for {record['base_id']}: {exc}"
+        ) from exc
+
+
 def _verify_backup_english_content(
     target: sqlite3.Connection,
     backup_by_id: dict[str, dict[str, Any]],
@@ -439,56 +462,98 @@ def _verify_backup_english_content(
     verified = 0
     for (paper_id, version), record in backup_versions.items():
         version = int(version)
-        pv = target.execute(
-            """SELECT title, summary, authors_json
-               FROM paper_versions WHERE arxiv_id = ? AND version = ?""",
+        pv_exists = target.execute(
+            "SELECT 1 FROM paper_versions WHERE arxiv_id = ? AND version = ?",
             (paper_id, version),
         ).fetchone()
-        if pv is None:
+        if pv_exists is None:
             raise ShadowVerificationError(
                 f"backup English paper version missing from migrated DB: {paper_id} v{version}"
             )
-        if str(pv["title"]) != str(record["title"]):
+        expected_public = _backup_public_record(record)
+        try:
+            candidates = target.execute(
+                """SELECT pv.arxiv_id, pv.version, pv.title, pv.summary, pv.authors_json,
+                          p.categories_json, p.primary_category,
+                          p.abs_url AS abs, p.pdf_url AS pdf,
+                          ar.decision, ar.relevance, ar.payload_json,
+                          ar.analysis_profile
+                   FROM analysis_results ar
+                   JOIN paper_versions pv
+                     ON pv.arxiv_id = ar.arxiv_id AND pv.version = ar.version
+                   JOIN papers p ON p.arxiv_id = ar.arxiv_id
+                   WHERE ar.arxiv_id = ? AND ar.version = ?""",
+                (paper_id, version),
+            ).fetchall()
+        except sqlite3.Error as exc:
             raise ShadowVerificationError(
-                f"backup English title changed in migrated DB: {paper_id} v{version}"
-            )
-        if str(pv["summary"]) != str(record["summary"]):
+                f"cannot query migrated analysis rows for {paper_id} v{version}: {exc}"
+            ) from exc
+        matched = False
+        version_fields = (
+            "title",
+            "summary",
+            "authors",
+            "AI",
+            "relevance_score",
+            "relevance_reason",
+            "topic",
+            "deep",
+            "trend_tags",
+        )
+        expected_version = {key: expected_public[key] for key in version_fields}
+        for candidate in candidates:
+            if str(candidate["decision"] or "") != str(record["decision"] or ""):
+                continue
+            try:
+                candidate_public = format_jsonl_record(candidate)
+            except PublisherError as exc:
+                raise ShadowVerificationError(
+                    f"cannot build migrated analysis record for {paper_id} v{version}: {exc}"
+                ) from exc
+            if {key: candidate_public[key] for key in version_fields} == expected_version:
+                matched = True
+                break
+        if not matched:
             raise ShadowVerificationError(
-                f"backup English summary changed in migrated DB: {paper_id} v{version}"
-            )
-        if _parse_json_value(pv["authors_json"], "paper authors") != _parse_json_value(
-            record["authors_json"], "backup authors"
-        ):
-            raise ShadowVerificationError(
-                f"backup English authors changed in migrated DB: {paper_id} v{version}"
-            )
-
-        analysis = target.execute(
-            """SELECT decision, relevance, payload_json
-               FROM analysis_results
-               WHERE arxiv_id = ? AND version = ? AND analysis_profile = ?""",
-            (paper_id, version, LEGACY_IMPORT_PROFILE),
-        ).fetchone()
-        if analysis is None:
-            raise ShadowVerificationError(
-                f"backup English legacy analysis missing from migrated DB: {paper_id} v{version}"
-            )
-        if str(analysis["decision"] or "") != str(record["decision"] or ""):
-            raise ShadowVerificationError(
-                f"backup English decision changed in migrated DB: {paper_id} v{version}"
-            )
-        if analysis["relevance"] != record["relevance"]:
-            raise ShadowVerificationError(
-                f"backup English relevance changed in migrated DB: {paper_id} v{version}"
-            )
-        if _parse_json_value(
-            analysis["payload_json"], "analysis payload"
-        ) != _parse_json_value(record["payload_json"], "backup payload"):
-            raise ShadowVerificationError(
-                f"backup English analysis payload changed in migrated DB: {paper_id} v{version}"
+                f"backup English published analysis content missing at migrated version: "
+                f"{paper_id} v{version}"
             )
         verified += 1
     return verified
+
+
+def _verify_sqlite_inventory(
+    source: sqlite3.Connection, target: sqlite3.Connection
+) -> int:
+    """Require every source paper/version/job key to exist in the migrated database."""
+    checks = (
+        ("papers", "SELECT arxiv_id FROM papers"),
+        ("paper_versions", "SELECT arxiv_id, version FROM paper_versions"),
+        (
+            "analysis_jobs",
+            "SELECT arxiv_id, version, analysis_profile FROM analysis_jobs",
+        ),
+    )
+    checked = 0
+    for label, sql in checks:
+        try:
+            source_keys = set(source.execute(sql).fetchall())
+        except sqlite3.Error:
+            continue
+        try:
+            target_keys = set(target.execute(sql).fetchall())
+        except sqlite3.Error as exc:
+            raise ShadowVerificationError(
+                f"cannot query migrated {label} inventory: {exc}"
+            ) from exc
+        missing = sorted(source_keys - target_keys)
+        if missing:
+            raise ShadowVerificationError(
+                f"migrated {label} missing source key(s): {missing[:20]}"
+            )
+        checked += 1
+    return checked
 
 
 def _verify_latest_version_pointers(target: sqlite3.Connection) -> int:
@@ -673,6 +738,7 @@ def verify_shadow_migration(
     target = _open_ro(target_path)
     try:
         legacy = _verify_legacy_rows(source, target)
+        inventory_checks = _verify_sqlite_inventory(source, target)
         backup_english = None
         backup_versions = None
         if source_data_path is not None:
@@ -701,6 +767,7 @@ def verify_shadow_migration(
         **public,
         "backup_english_versions": backup_verified,
         "latest_version_papers": latest_version_papers,
+        "source_inventory_checks": inventory_checks,
     }
 
 

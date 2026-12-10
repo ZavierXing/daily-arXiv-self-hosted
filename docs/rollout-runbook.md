@@ -122,19 +122,43 @@ chmod 600 "$STAGE/var/store.sqlite3"
      exit 1
    fi
    DEPLOY_ROOT_RE="$(printf '%s' "$DEPLOY_ROOT" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
-   CRON_MATCH_RE="(^|[^[:alnum:]_./-])${DEPLOY_ROOT_RE}([/\"'[:space:];&]).*(cron-wrapper\\.sh|run-local\\.sh)"
-   CRON_TMP="$(mktemp)"
-   if crontab -l > "$CRON_TMP" 2>/dev/null; then
-     grep -Ev "$CRON_MATCH_RE" "$CRON_TMP" > "$CRON_TMP.new" || true
-   else
-     : > "$CRON_TMP.new"
+   DEPLOY_PATH_RE="(${DEPLOY_ROOT_RE}"
+   HOME_REL=""
+   case "$DEPLOY_ROOT" in
+     "${HOME:-}/"*) HOME_REL="${DEPLOY_ROOT#"${HOME:-}"/}" ;;
+   esac
+   if [ -n "$HOME_REL" ]; then
+     HOME_REL_RE="$(printf '%s' "$HOME_REL" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
+     DEPLOY_PATH_RE="${DEPLOY_PATH_RE}"'|\$HOME/'"${HOME_REL_RE}"'|\$\{HOME\}/'"${HOME_REL_RE}"'|~/'"${HOME_REL_RE}"
    fi
-   crontab "$CRON_TMP.new"
-   if crontab -l 2>/dev/null | grep -Eq "$CRON_MATCH_RE"; then
-     echo "ERROR: this deployment's cron entries are still armed" >&2
+   DEPLOY_PATH_RE="${DEPLOY_PATH_RE})"
+   CRON_MATCH_RE="(^|[^[:alnum:]_./-])${DEPLOY_PATH_RE}([/\"'[:space:];&]).*(cron-wrapper\\.sh|run-local\\.sh)"
+   CRON_TMP="$(mktemp)"
+   CRON_ERR="$(mktemp)"
+   if crontab -l > "$CRON_TMP" 2>"$CRON_ERR"; then
+     grep -Ev "$CRON_MATCH_RE" "$CRON_TMP" > "$CRON_TMP.new" || true
+   elif grep -qi 'no crontab for' "$CRON_ERR"; then
+     : > "$CRON_TMP.new"
+   else
+     echo "ERROR: cannot read the existing crontab; refusing to replace it:" >&2
+     cat "$CRON_ERR" >&2
+     rm -f "$CRON_TMP" "$CRON_TMP.new" "$CRON_ERR"
      exit 1
    fi
-   rm -f "$CRON_TMP" "$CRON_TMP.new"
+   crontab "$CRON_TMP.new"
+   CRON_VERIFY="$(mktemp)"
+   CRON_VERIFY_ERR="$(mktemp)"
+   if crontab -l > "$CRON_VERIFY" 2>"$CRON_VERIFY_ERR"; then
+     if grep -Eq "$CRON_MATCH_RE" "$CRON_VERIFY"; then
+       echo "ERROR: this deployment's cron entries are still armed" >&2
+       exit 1
+     fi
+   elif ! grep -qi 'no crontab for' "$CRON_VERIFY_ERR"; then
+     echo "ERROR: cannot verify the installed crontab:" >&2
+     cat "$CRON_VERIFY_ERR" >&2
+     exit 1
+   fi
+   rm -f "$CRON_TMP" "$CRON_TMP.new" "$CRON_ERR" "$CRON_VERIFY" "$CRON_VERIFY_ERR"
    timer_units=(
      arxiv-producer.timer
      arxiv-consumer.timer

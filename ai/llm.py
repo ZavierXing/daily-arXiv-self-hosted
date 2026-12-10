@@ -1167,6 +1167,8 @@ def persist_raw_llm_response(
     *,
     key_prefix: str,
     raw_text: str,
+    deadline_mono: float | None = None,
+    mono_fn: Callable[[], float] = time.monotonic,
 ) -> str:
     """Atomically save raw Codex response inside confined ARXIV_STORE_DIR/llm_responses/ and return relative path."""
     safe_stem = _SAFE_RESPONSE_NAME_RE.sub("_", str(key_prefix or "resp")).strip("._") or "resp"
@@ -1178,6 +1180,8 @@ def persist_raw_llm_response(
         raw_text.encode("utf-8"),
         dir_mode=0o700,
         file_mode=0o600,
+        deadline_mono=deadline_mono,
+        mono_fn=mono_fn,
     )
     return rel_name
 
@@ -1351,6 +1355,7 @@ class CodexAccountSession:
                 self._store_dir,
                 key_prefix=(key_prefix or f"att-{att_list[0]}"),
                 raw_text=raw_text,
+                deadline_mono=deadline_mono,
             )
             self.last_response_path = rel_path
             attach_attempt_response_path(

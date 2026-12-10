@@ -840,6 +840,8 @@ def test_runbook_cron_removal_is_scoped_to_deployment(tmp_path: Path) -> None:
                 "* * * * * /other/project/scripts/cron-wrapper.sh",
                 f"* * * * * {REPO_ROOT}/scripts/cron-wrapper.sh",
                 f'* * * * * cd "{REPO_ROOT}" && ./run-local.sh',
+                f'* * * * * cd "$HOME/{REPO_ROOT.name}" && ./run-local.sh',
+                f"* * * * * ${{HOME}}/{REPO_ROOT.name}/scripts/cron-wrapper.sh",
                 f"* * * * * /archive{REPO_ROOT}/scripts/cron-wrapper.sh",
                 "* * * * * /usr/bin/true",
             )
@@ -865,7 +867,7 @@ cp "$1" "$STATE_FILE"
     crontab.chmod(0o755)
     env = {
         "PATH": f"{shim_dir}:/usr/local/bin:/usr/bin:/bin",
-        "HOME": os.environ.get("HOME", "/tmp"),
+        "HOME": str(REPO_ROOT.parent),
         "STATE_FILE": str(state_file),
         "LANG": "C.UTF-8",
     }
@@ -889,6 +891,74 @@ cp "$1" "$STATE_FILE"
         for line in lines
     )
     assert not any(f'cd "{REPO_ROOT}"' in line for line in lines)
+    assert not any(
+        f'cd "$HOME/{REPO_ROOT.name}"' in line for line in lines
+    )
+    assert not any(
+        f"${{HOME}}/{REPO_ROOT.name}/scripts/cron-wrapper.sh" in line
+        for line in lines
+    )
+
+
+def test_runbook_cron_read_failure_preserves_existing_crontab(
+    tmp_path: Path,
+) -> None:
+    text = (REPO_ROOT / "docs" / "rollout-runbook.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```bash\n(.*?)```", text, re.S)
+    block = next(
+        candidate
+        for candidate in blocks
+        if "DEPLOY_ROOT=" in candidate and "timer_units=(" in candidate
+    )
+    cron_code = block[: block.index("timer_units=(")]
+
+    state_file = tmp_path / "crontab.txt"
+    original = "* * * * * /unrelated/job.sh\n"
+    state_file.write_text(original, encoding="utf-8")
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    crontab = shim_dir / "crontab"
+    crontab.write_text(
+        """#!/bin/sh
+STATE_FILE="${STATE_FILE:?}"
+CRON_MODE="${CRON_MODE:-ok}"
+if [ "$1" = "-l" ]; then
+  case "$CRON_MODE" in
+    fail) echo "crontab: cannot read spool" >&2; exit 1 ;;
+    empty) echo "no crontab for test" >&2; exit 1 ;;
+    *) cat "$STATE_FILE"; exit 0 ;;
+  esac
+fi
+cp "$1" "$STATE_FILE"
+""",
+        encoding="utf-8",
+    )
+    crontab.chmod(0o755)
+    base_env = {
+        "PATH": f"{shim_dir}:/usr/local/bin:/usr/bin:/bin",
+        "HOME": str(REPO_ROOT.parent),
+        "STATE_FILE": str(state_file),
+        "LANG": "C.UTF-8",
+    }
+    failed = subprocess.run(
+        ["bash", "-c", cron_code],
+        cwd=str(REPO_ROOT),
+        env={**base_env, "CRON_MODE": "fail"},
+        capture_output=True,
+        text=True,
+    )
+    assert failed.returncode != 0
+    assert state_file.read_text(encoding="utf-8") == original
+
+    empty = subprocess.run(
+        ["bash", "-c", cron_code],
+        cwd=str(REPO_ROOT),
+        env={**base_env, "CRON_MODE": "empty"},
+        capture_output=True,
+        text=True,
+    )
+    assert empty.returncode == 0, empty.stderr
+    assert state_file.read_text(encoding="utf-8") == ""
 
 
 def test_runbook_quiesce_rechecks_rearmed_resume_timers(tmp_path: Path) -> None:
@@ -1455,12 +1525,117 @@ def test_shadow_resolves_implicit_published_version_from_backup_db(
             ("2512.20001", 2, parsed["content_hash"]),
         )
         source.commit()
-        _, versions = module._backup_english_projection(source, data_dir)
+        by_id, versions = module._backup_english_projection(source, data_dir)
     finally:
         source.close()
 
     assert ("2512.20001", 2) in versions
     assert ("2512.20001", 0) not in versions
+
+    target = sqlite3.connect(":memory:")
+    target.row_factory = sqlite3.Row
+    try:
+        target.execute(
+            "CREATE TABLE papers (arxiv_id TEXT, categories_json TEXT, "
+            "primary_category TEXT, abs_url TEXT, pdf_url TEXT)"
+        )
+        target.execute(
+            "CREATE TABLE paper_versions (arxiv_id TEXT, version INTEGER, "
+            "title TEXT, summary TEXT, authors_json TEXT)"
+        )
+        target.execute(
+            "CREATE TABLE analysis_results (arxiv_id TEXT, version INTEGER, "
+            "analysis_profile TEXT, decision TEXT, relevance REAL, payload_json TEXT)"
+        )
+        target.execute(
+            "INSERT INTO papers VALUES (?,?,?,?,?)",
+            (
+                parsed["base_id"],
+                parsed["cats_json"],
+                parsed["primary_cat"],
+                parsed["abs_url"],
+                parsed["pdf_url"],
+            ),
+        )
+        target.execute(
+            "INSERT INTO paper_versions VALUES (?,?,?,?,?)",
+            (
+                parsed["base_id"],
+                2,
+                parsed["title"],
+                parsed["summary"],
+                parsed["authors_json"],
+            ),
+        )
+        target.execute(
+            "INSERT INTO analysis_results VALUES (?,?,?,?,?,?)",
+            (
+                parsed["base_id"],
+                2,
+                "current_profile",
+                parsed["decision"],
+                parsed["relevance"],
+                parsed["payload_json"],
+            ),
+        )
+        target.commit()
+        assert (
+            module._verify_backup_english_content(target, by_id, versions) == 1
+        )
+        target.execute(
+            "DELETE FROM analysis_results WHERE arxiv_id = ?",
+            (parsed["base_id"],),
+        )
+        target.commit()
+        with pytest.raises(
+            module.ShadowVerificationError,
+            match="published analysis content missing",
+        ):
+            module._verify_backup_english_content(target, by_id, versions)
+    finally:
+        target.close()
+
+
+def test_shadow_inventory_rejects_removed_unpublished_paper_and_job(
+    tmp_path: Path,
+) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "shadow_verify_inventory",
+        REPO_ROOT / "scripts" / "verify_shadow_migration.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    source = sqlite3.connect(":memory:")
+    target = sqlite3.connect(":memory:")
+    try:
+        for conn in (source, target):
+            conn.execute("CREATE TABLE papers (arxiv_id TEXT)")
+            conn.execute(
+                "CREATE TABLE paper_versions (arxiv_id TEXT, version INTEGER)"
+            )
+            conn.execute(
+                "CREATE TABLE analysis_jobs (arxiv_id TEXT, version INTEGER, "
+                "analysis_profile TEXT)"
+            )
+        source.execute("INSERT INTO papers VALUES ('2512.30001')")
+        source.execute(
+            "INSERT INTO paper_versions VALUES ('2512.30001', 1)"
+        )
+        source.execute(
+            "INSERT INTO analysis_jobs VALUES ('2512.30001', 1, 'profile')"
+        )
+        source.commit()
+        with pytest.raises(
+            module.ShadowVerificationError, match="missing source key"
+        ):
+            module._verify_sqlite_inventory(source, target)
+    finally:
+        source.close()
+        target.close()
 
 
 def test_runbook_legacy_shadow_migration_preserves_baseline_state(
@@ -2112,7 +2287,10 @@ c.close()
     )
     blanked = run_verifier(blanked_db, blanked_data)
     assert blanked.returncode != 0
-    assert "backup English title changed" in blanked.stderr
+    assert (
+        "backup English title changed" in blanked.stderr
+        or "published analysis content missing" in blanked.stderr
+    )
 
 
 # ---------------------------------------------------------------------------
