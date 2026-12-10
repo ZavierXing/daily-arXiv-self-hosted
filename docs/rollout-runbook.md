@@ -122,14 +122,15 @@ chmod 600 "$STAGE/var/store.sqlite3"
      exit 1
    fi
    DEPLOY_ROOT_RE="$(printf '%s' "$DEPLOY_ROOT" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"
+   CRON_MATCH_RE="(^|[^[:alnum:]_./-])${DEPLOY_ROOT_RE}([/\"'[:space:];&]).*(cron-wrapper\\.sh|run-local\\.sh)"
    CRON_TMP="$(mktemp)"
    if crontab -l > "$CRON_TMP" 2>/dev/null; then
-     grep -Ev "${DEPLOY_ROOT_RE}(/|[[:space:]]).*(cron-wrapper\\.sh|run-local\\.sh)" "$CRON_TMP" > "$CRON_TMP.new" || true
+     grep -Ev "$CRON_MATCH_RE" "$CRON_TMP" > "$CRON_TMP.new" || true
    else
      : > "$CRON_TMP.new"
    fi
    crontab "$CRON_TMP.new"
-   if crontab -l 2>/dev/null | grep -Eq "${DEPLOY_ROOT_RE}(/|[[:space:]]).*(cron-wrapper\\.sh|run-local\\.sh)"; then
+   if crontab -l 2>/dev/null | grep -Eq "$CRON_MATCH_RE"; then
      echo "ERROR: this deployment's cron entries are still armed" >&2
      exit 1
    fi

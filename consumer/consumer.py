@@ -367,6 +367,11 @@ def _make_default_codex_runner(
                 raise ConsumerRuntimeError(
                     "Default codex runner requires committed pre-launch attempt_ids"
                 )
+            post_call_deadline = (
+                float(ctx_state.get("runtime_mono_fn", time.monotonic)())
+                + float(codex_cfg.timeout_seconds)
+                + 1.0
+            )
             raw_text = active_session.run(
                 prompt,
                 config=codex_cfg,
@@ -378,6 +383,7 @@ def _make_default_codex_runner(
                 expected_source="consumer",
                 expected_jobs=jobs,
                 pre_spawn_deadline_mono=ctx_state.get("runtime_deadline_mono"),
+                post_call_deadline_fn=lambda: post_call_deadline,
                 runtime_deadline_exceeded_fn=ctx_state.get("runtime_budget_exceeded_fn"),
                 runtime_mono_fn=ctx_state.get("runtime_mono_fn", time.monotonic),
                 on_spawn=ctx_state.get("on_spawn"),

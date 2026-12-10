@@ -2901,3 +2901,67 @@ for rv in delta["review_upserts"]:
         ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
     ).strip()
     assert head_before == head_after
+
+
+def test_copy_recovery_inputs_skips_hidden_and_vanished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    intake = store / "account_intake_pending"
+    intake.mkdir(mode=0o700)
+    (intake / "ok.json").write_text("{}", encoding="utf-8")
+    (intake / "vanish.json").write_text("{}", encoding="utf-8")
+    (intake / ".partial.tmp").write_text("partial", encoding="utf-8")
+    dest = tmp_path / "snapshot"
+    dest.mkdir(mode=0o700)
+
+    real_copy = ret_mod.shutil.copy2
+
+    def _flaky_copy(src: Any, dst: Any, **kwargs: Any) -> Any:
+        if Path(src).name == "vanish.json":
+            raise FileNotFoundError(src)
+        return real_copy(src, dst, **kwargs)
+
+    monkeypatch.setattr(ret_mod.shutil, "copy2", _flaky_copy)
+    ret_mod._copy_recovery_inputs(store, dest)
+
+    copied = dest / "account_intake_pending"
+    assert (copied / "ok.json").exists()
+    assert not (copied / "vanish.json").exists()
+    assert not (copied / ".partial.tmp").exists()
+
+
+def test_queued_response_drain_scans_references_once(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(isolated_env, monkeypatch)
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        with write_tx(c):
+            for idx in range(20):
+                c.execute(
+                    "INSERT INTO response_gc_queue (response_path, enqueued_at) "
+                    "VALUES (?, ?)",
+                    (f"queued-{idx}.txt", idx),
+                )
+        queries: list[str] = []
+
+        def _trace(sql: str) -> None:
+            if "FROM llm_attempts" in sql:
+                queries.append(sql)
+
+        c.set_trace_callback(_trace)
+        try:
+            removed = ret_mod.drain_response_gc_queue(
+                c, isolated_env["store_dir"]
+            )
+        finally:
+            c.set_trace_callback(None)
+        assert removed == 0
+        assert len(queries) == 1
+        assert (
+            c.execute("SELECT COUNT(*) FROM response_gc_queue").fetchone()[0] == 0
+        )
+    finally:
+        c.close()

@@ -198,6 +198,16 @@ for key in "${!ENV_MAP[@]}"; do
         *) export "$key=${ENV_MAP[$key]}" ;;
     esac
 done
+if command -v timeout >/dev/null 2>&1; then
+    CLI_PROBE=(timeout 30 "$CLI_PATH" --version)
+else
+    CLI_PROBE=("$CLI_PATH" --version)
+fi
+if ! CLI_PROBE_OUT="$("${CLI_PROBE[@]}" 2>&1)"; then
+    echo "ERROR: CODEX_CLI_PATH failed to run --version in the configured service environment: $CLI_PATH" >&2
+    printf '%s\n' "$CLI_PROBE_OUT" >&2
+    exit 1
+fi
 if ! (cd "$ROOT" && "$PY_BIN" -c '
 import os
 from pathlib import Path

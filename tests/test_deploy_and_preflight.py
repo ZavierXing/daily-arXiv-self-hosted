@@ -182,6 +182,18 @@ def test_preflight_rejects_store_path_with_surrounding_whitespace(
     assert "leading or trailing whitespace" in result.stderr
 
 
+def test_preflight_rejects_launcher_that_cannot_run(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    cli, home = _make_codex_fixture(tmp_path)
+    cli.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
+    cli.chmod(0o755)
+    env_file = _write_env(tmp_path / "env", store, cli, home)
+    result = _run_check_env(env_file)
+    assert result.returncode != 0
+    assert "failed to run --version" in result.stderr
+
+
 def test_preflight_command_mode_uses_validated_file_environment(tmp_path: Path) -> None:
     store = tmp_path / "store"
     store.mkdir(mode=0o700)
@@ -827,7 +839,8 @@ def test_runbook_cron_removal_is_scoped_to_deployment(tmp_path: Path) -> None:
             (
                 "* * * * * /other/project/scripts/cron-wrapper.sh",
                 f"* * * * * {REPO_ROOT}/scripts/cron-wrapper.sh",
-                f"* * * * * cd {REPO_ROOT} && ./run-local.sh",
+                f'* * * * * cd "{REPO_ROOT}" && ./run-local.sh',
+                f"* * * * * /archive{REPO_ROOT}/scripts/cron-wrapper.sh",
                 "* * * * * /usr/bin/true",
             )
         )
@@ -865,10 +878,17 @@ cp "$1" "$STATE_FILE"
     )
     assert result.returncode == 0, result.stderr
     remaining = state_file.read_text(encoding="utf-8")
-    assert "/other/project/scripts/cron-wrapper.sh" in remaining
-    assert "/usr/bin/true" in remaining
-    assert f"{REPO_ROOT}/scripts/cron-wrapper.sh" not in remaining
-    assert "run-local.sh" not in remaining
+    lines = remaining.splitlines()
+    assert any("/other/project/scripts/cron-wrapper.sh" in line for line in lines)
+    assert any(
+        f"/archive{REPO_ROOT}/scripts/cron-wrapper.sh" in line for line in lines
+    )
+    assert any("/usr/bin/true" in line for line in lines)
+    assert not any(
+        f"* * * * * {REPO_ROOT}/scripts/cron-wrapper.sh" in line
+        for line in lines
+    )
+    assert not any(f'cd "{REPO_ROOT}"' in line for line in lines)
 
 
 def test_runbook_quiesce_rechecks_rearmed_resume_timers(tmp_path: Path) -> None:
@@ -1374,6 +1394,73 @@ vm.runInThisContext(fs.readFileSync(process.argv[4], 'utf8'));
     assert "rel-high" in html
     assert "review.rec.accept" in html
     assert "8/10" in html
+
+
+def test_shadow_resolves_implicit_published_version_from_backup_db(
+    tmp_path: Path,
+) -> None:
+    import importlib.util
+
+    from storage.jsonl import validate_and_parse_historical_line
+
+    spec = importlib.util.spec_from_file_location(
+        "shadow_verify_version_resolution",
+        REPO_ROOT / "scripts" / "verify_shadow_migration.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    record_obj = {
+        "id": "2512.20001",
+        "title": "Version Two",
+        "summary": "Version two abstract",
+        "authors": ["Author A"],
+        "categories": ["cs.LG"],
+        "primary_category": "cs.LG",
+        "abs": "https://arxiv.org/abs/2512.20001",
+        "pdf": "https://arxiv.org/pdf/2512.20001",
+        "date": "2025-12-01",
+        "AI": {
+            "tldr": "v2",
+            "motivation": "",
+            "method": "",
+            "result": "",
+            "conclusion": "",
+        },
+        "relevance_score": 8,
+        "topic": "ML",
+    }
+    jsonl_path = data_dir / "2025-12-01_AI_enhanced_English.jsonl"
+    line = json.dumps(record_obj, ensure_ascii=False)
+    jsonl_path.write_text(line + "\n", encoding="utf-8")
+    parsed, _ = validate_and_parse_historical_line(
+        line, jsonl_path, 1, file_date="2025-12-01"
+    )
+
+    source = sqlite3.connect(":memory:")
+    try:
+        source.execute("CREATE TABLE papers (arxiv_id TEXT, paper_date TEXT)")
+        source.execute(
+            "CREATE TABLE paper_versions (arxiv_id TEXT, version INTEGER, content_hash TEXT)"
+        )
+        source.execute(
+            "INSERT INTO paper_versions VALUES (?,?,?)",
+            ("2512.20001", 0, "old-version-hash"),
+        )
+        source.execute(
+            "INSERT INTO paper_versions VALUES (?,?,?)",
+            ("2512.20001", 2, parsed["content_hash"]),
+        )
+        source.commit()
+        _, versions = module._backup_english_projection(source, data_dir)
+    finally:
+        source.close()
+
+    assert ("2512.20001", 2) in versions
+    assert ("2512.20001", 0) not in versions
 
 
 def test_runbook_legacy_shadow_migration_preserves_baseline_state(

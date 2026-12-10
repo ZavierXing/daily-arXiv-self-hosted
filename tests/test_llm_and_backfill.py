@@ -5125,3 +5125,63 @@ sys.exit(1)
             "p", post_call_deadline_fn=lambda: time.monotonic() + 0.01
         )
     assert exc_info.value.error_class == "rate_limited"
+
+
+def test_consumer_default_runner_bounds_output_read_with_runtime_deadline(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    profile = get_analysis_profile(isolated_env["focus_file"])
+
+    codex_home = _setup_codex_home(tmp_path / "consumer_deadline_home")
+    markers = _make_item_block(1)
+    fake_cli = _write_fake_codex(
+        tmp_path / "consumer_deadline_codex",
+        f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+Path(out_path).write_text({markers!r}, encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.setenv("LLM_CALL_TIMEOUT", "1")
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        _seed_paper_row(c, "2612.94001", profile=profile)
+    finally:
+        c.close()
+
+    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+    cfg = type(cfg)(**{**cfg.__dict__, "max_runtime_seconds": 10})
+
+    real_read_text = Path.read_text
+
+    def _slow_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self.name.startswith("codex-out-"):
+            time.sleep(6)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _slow_read_text)
+    started = time.monotonic()
+    rep = run_consumer_once(
+        db_path=db_path,
+        store_dir=store_dir,
+        focus_path=isolated_env["focus_file"],
+        config=cfg,
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed < 6.0
+    assert rep.jobs_succeeded == 0
+    assert rep.jobs_failed + rep.jobs_retried >= 1

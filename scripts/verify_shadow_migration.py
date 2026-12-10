@@ -322,6 +322,27 @@ def _verify_preserved_against_backup(
     return len(source_preserved)
 
 
+def _resolve_backup_record_version(
+    source: sqlite3.Connection, paper_id: str, record: dict[str, Any]
+) -> int:
+    """Resolve an implicit base-ID published record to the version stored in the backup DB."""
+    explicit = int(record["version"])
+    if explicit > 0:
+        return explicit
+    try:
+        rows = source.execute(
+            """SELECT version FROM paper_versions
+               WHERE arxiv_id = ? AND content_hash = ?
+               ORDER BY version DESC""",
+            (paper_id, record["content_hash"]),
+        ).fetchall()
+    except sqlite3.Error:
+        return explicit
+    if rows:
+        return int(rows[0][0])
+    return explicit
+
+
 def _backup_english_projection(
     source: sqlite3.Connection, source_data_dir: Path
 ) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, int], dict[str, Any]]]:
@@ -345,9 +366,10 @@ def _backup_english_projection(
                 )
                 paper_id = str(record["base_id"])
                 first_record_by_id.setdefault(paper_id, (file_date, record))
-                records_by_version.setdefault(
-                    (paper_id, int(record["version"])), record
+                resolved_version = _resolve_backup_record_version(
+                    source, paper_id, record
                 )
+                records_by_version.setdefault((paper_id, resolved_version), record)
         except StrictJsonlError as exc:
             raise ShadowVerificationError(str(exc)) from exc
 

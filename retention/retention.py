@@ -103,17 +103,25 @@ WHERE e.effective_date < :cutoff_date
 
 
 def _copy_recovery_inputs(store_dir: Path, snapshot_dir: Path) -> None:
-    """Copy confined durable recovery inputs so the dry run replays the same files as live."""
+    """Copy eligible confined recovery records so the dry run replays what live would."""
     for name in (_ACCOUNT_INTAKE_DIR, _PRE_LAUNCH_ABORTS_DIR):
-        source = store_dir / name
-        if not source.is_dir():
+        try:
+            names = list_confined_files(store_dir, name, suffix=".json")
+        except (FileNotFoundError, NotADirectoryError, OSError, ValueError):
             continue
-        shutil.copytree(
-            source,
-            snapshot_dir / name,
-            dirs_exist_ok=True,
-            symlinks=True,
-        )
+        if not names:
+            continue
+        dest_root = snapshot_dir / name
+        dest_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for rel_name in names:
+            rel_path = Path(rel_name)
+            dest = dest_root / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                shutil.copy2(store_dir / name / rel_path, dest)
+            except FileNotFoundError:
+                # A writer may rename the file between listing and copying.
+                continue
 
 
 def _apply_pre_candidate_recovery(
@@ -263,44 +271,62 @@ def drain_response_gc_queue(
         "SELECT response_path FROM response_gc_queue ORDER BY enqueued_at ASC, response_path ASC"
     ).fetchall()
     removed = 0
-    for row in rows:
-        raw_path = str(row["response_path"] or "")
-        try:
-            rel_path = canonical_confined_relpath(raw_path)
-        except ValueError as exc:
-            logger.warning("Dropping unsafe response_gc_queue path %r: %s", raw_path, exc)
-            with write_tx(c):
-                c.execute(
-                    "DELETE FROM response_gc_queue WHERE response_path = ?",
-                    (raw_path,),
+    with write_tx(c):
+        references: set[str] = set()
+        for ref_row in c.execute(
+            "SELECT response_path FROM llm_attempts WHERE response_path IS NOT NULL"
+        ).fetchall():
+            raw_ref = str(ref_row["response_path"] or "")
+            references.add(raw_ref)
+            try:
+                references.add(canonical_confined_relpath(raw_ref))
+            except ValueError:
+                continue
+        for row in rows:
+            raw_path = str(row["response_path"] or "")
+            try:
+                rel_path = canonical_confined_relpath(raw_path)
+            except ValueError as exc:
+                logger.warning(
+                    "Dropping unsafe response_gc_queue path %r: %s", raw_path, exc
                 )
-            continue
-        with write_tx(c):
-            referenced = False
-            for ref_row in c.execute(
-                "SELECT response_path FROM llm_attempts WHERE response_path IS NOT NULL"
-            ).fetchall():
-                try:
-                    if canonical_confined_relpath(str(ref_row["response_path"])) == rel_path:
-                        referenced = True
-                        break
-                except ValueError:
-                    continue
-            if referenced:
-                logger.info("Dropping stale response_gc_queue row with live reference: %r", raw_path)
                 c.execute(
                     "DELETE FROM response_gc_queue WHERE response_path = ?",
                     (raw_path,),
                 )
                 continue
-            try:
-                unlinked = unlink_confined_file(store_dir, _LLM_RESPONSES_DIR, rel_path)
-            except (ValueError, NotADirectoryError) as exc:
-                logger.warning("Dropping unsafe response_gc_queue path %r: %s", raw_path, exc)
+            if raw_path in references or rel_path in references:
+                logger.info(
+                    "Dropping stale response_gc_queue row with live reference: %r",
+                    raw_path,
+                )
                 c.execute(
                     "DELETE FROM response_gc_queue WHERE response_path = ?",
                     (raw_path,),
                 )
+                if rel_path != raw_path:
+                    c.execute(
+                        "DELETE FROM response_gc_queue WHERE response_path = ?",
+                        (rel_path,),
+                    )
+                continue
+            try:
+                unlinked = unlink_confined_file(
+                    store_dir, _LLM_RESPONSES_DIR, rel_path
+                )
+            except (ValueError, NotADirectoryError) as exc:
+                logger.warning(
+                    "Dropping unsafe response_gc_queue path %r: %s", raw_path, exc
+                )
+                c.execute(
+                    "DELETE FROM response_gc_queue WHERE response_path = ?",
+                    (raw_path,),
+                )
+                if rel_path != raw_path:
+                    c.execute(
+                        "DELETE FROM response_gc_queue WHERE response_path = ?",
+                        (rel_path,),
+                    )
                 continue
             except OSError as exc:
                 logger.warning("Failed to unlink queued response %r: %s", raw_path, exc)
