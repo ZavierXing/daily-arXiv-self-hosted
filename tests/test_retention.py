@@ -23,9 +23,11 @@ from typing import Any
 import pytest
 
 from consumer.queue import (
+    ClaimedJob,
     attach_attempt_response_path,
     persist_pending_account_intake,
     read_batch_call_seq_readonly,
+    record_consumer_attempts,
     record_review_attempt,
 )
 from deploy.api import server as api_server, store
@@ -531,6 +533,63 @@ def test_dry_run_matches_live_after_null_lease_recovery(
     rc, dry = ret_mod.run_retention(dry_run=True, run_cmd=_fake_run_cmd())
     assert rc == 0
     assert dry["candidate_ids"] == ["2601.00901"]
+
+    rc_live, live = _run_live()
+    assert rc_live == 0
+    assert live["deleted_papers"] == 1
+
+
+def test_dry_run_replays_pending_account_outcome_before_candidates(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    old_date, old_ms, _, _ = _dates()
+    now_ms = int(time.time() * 1000)
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(
+            c,
+            "2601.00911",
+            paper_date=old_date,
+            seen_ms=old_ms,
+            profile=profile,
+            job_status="PROCESSING",
+            lease_until=None,
+        )
+        row = c.execute(
+            "SELECT * FROM analysis_jobs WHERE arxiv_id='2601.00911'"
+        ).fetchone()
+        assert row is not None
+        job = ClaimedJob(
+            job_id=int(row["job_id"]),
+            arxiv_id=str(row["arxiv_id"]),
+            version=int(row["version"]),
+            analysis_profile=str(row["analysis_profile"]),
+            attempt_count=int(row["attempt_count"]),
+            max_attempts=int(row["max_attempts"]),
+            lease_token=int(row["lease_token"]),
+            lease_until=int(row["lease_until"] or 0),
+            worker_id=str(row["worker_id"]),
+            run_id=str(row["run_id"]),
+            created_at=int(row["created_at"]),
+        )
+        attempt_id = record_consumer_attempts(
+            c, jobs=[job], batch_id="b_dry_account", now_ms=now_ms
+        )[job.job_id]
+        with write_tx(c):
+            c.execute(
+                """UPDATE llm_attempts
+                   SET outcome='rate_limited', error_class='rate_limited',
+                       retry_at=?, outcome_at=?
+                   WHERE attempt_id=?""",
+                (now_ms + 900_000, now_ms, attempt_id),
+            )
+    finally:
+        c.close()
+
+    rc, dry = ret_mod.run_retention(dry_run=True, run_cmd=_fake_run_cmd())
+    assert rc == 0
+    assert dry["candidate_ids"] == ["2601.00911"]
 
     rc_live, live = _run_live()
     assert rc_live == 0

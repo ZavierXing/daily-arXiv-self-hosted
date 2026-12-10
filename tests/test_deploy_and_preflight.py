@@ -634,6 +634,12 @@ def test_proxy_timeouts_and_deny_paths() -> None:
     assert read_timeouts and min(read_timeouts) >= 1860
     assert send_timeouts and min(send_timeouts) >= 1860
 
+    manifest_block = block("location = /assets/file-list.txt")
+    assert (
+        "alias /usr/share/nginx/html/published-assets/file-list.txt;"
+        in manifest_block
+    )
+
 
 def test_compose_port_substitution_uses_review_port() -> None:
     text = (REPO_ROOT / "deploy" / "docker-compose.yml").read_text(encoding="utf-8")
@@ -677,9 +683,10 @@ def test_compose_port_substitution_uses_review_port() -> None:
     volumes = web_block.group(1)
     assert "${DATA_DIR:-../data}:/usr/share/nginx/html/data:ro" in volumes
     assert (
-        "${ASSETS_DIR:-../assets}/file-list.txt:/usr/share/nginx/html/assets/file-list.txt:ro"
+        "${ASSETS_DIR:-../assets}:/usr/share/nginx/html/published-assets:ro"
         in volumes
     )
+    assert "${ASSETS_DIR:-../assets}/file-list.txt" not in volumes
     assert "${ASSETS_DIR:-../assets}:/usr/share/nginx/html/assets:ro" not in volumes
 
 
@@ -699,6 +706,9 @@ def test_runbook_cutover_fails_fast_and_uses_configured_paths(
     assert "systemctl --user list-jobs --no-legend" in text
     assert "systemctl --user list-timers --no-legend 'arxiv-*'" in text
     assert "export DATA_DIR ASSETS_DIR" in text
+    assert "RUN_ID=" in text
+    assert "assert row[0] == 'ok'" in text
+    assert "(expected ok)" in text
     assert (
         "docker compose --env-file .env.local -f deploy/docker-compose.yml up -d --force-recreate web"
         in text
@@ -907,6 +917,58 @@ sys.exit(2)
     ):
         state = state_dir / f"{timer}.state"
         assert not state.is_file() or state.read_text(encoding="utf-8").strip() != "active"
+
+
+def test_runbook_retention_check_requires_ok_status(tmp_path: Path) -> None:
+    text = (REPO_ROOT / "docs" / "rollout-runbook.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```bash\n(.*?)```", text, re.S)
+    block = next(block for block in blocks if "retention-wrapper.sh --live" in block)
+    match = re.search(r"<<'PY'\n(.*?)\nPY", block, re.S)
+    assert match, "retention audit check heredoc missing"
+    script = tmp_path / "check_retention_run.py"
+    script.write_text(match.group(1), encoding="utf-8")
+
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    db_path = store / "store.sqlite3"
+    initialize_database(db_path=db_path, store_dir=store)
+    c = db_conn(db_path=db_path, store_dir=store)
+    try:
+        with write_tx(c):
+            for run_id, status in (("ret-ok", "ok"), ("ret-skip", "skipped")):
+                c.execute(
+                    """INSERT INTO retention_runs (
+                           run_id, started_at, finished_at, cutoff_date,
+                           deleted_papers, rebuilt_files, status, error
+                       ) VALUES (?,?,?,?,?,?,?,?)""",
+                    (run_id, 1, 2, "2025-01-01", 0, 0, status, None),
+                )
+    finally:
+        c.close()
+
+    env = {
+        **os.environ,
+        "ARXIV_STORE_DIR": str(store),
+        "PYTHONPATH": str(REPO_ROOT),
+    }
+    ok = subprocess.run(
+        [sys.executable, str(script), "ret-ok"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert ok.returncode == 0, ok.stderr
+
+    skipped = subprocess.run(
+        [sys.executable, str(script), "ret-skip"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert skipped.returncode != 0
+    assert "expected ok" in skipped.stderr
 
 
 def test_removed_provider_tokens_across_templates_and_docs() -> None:
@@ -1482,6 +1544,153 @@ c.close()
         text=True,
     )
     assert relative.returncode == 0, relative.stderr
+
+    from storage.jsonl import validate_and_parse_historical_line
+
+    multi_backup_data = tmp_path / "multi_backup_data"
+    shutil.copytree(backup / "data", multi_backup_data)
+    v2_payload = {
+        "id": "2512.10001v2",
+        "title": "Legacy Keep v2",
+        "summary": "Abstract v2",
+        "authors": ["Author A"],
+        "categories": ["cs.LG"],
+        "primary_category": "cs.LG",
+        "abs": "https://arxiv.org/abs/2512.10001",
+        "pdf": "https://arxiv.org/pdf/2512.10001",
+        "date": "2025-12-01",
+        "AI": {
+            "tldr": "Legacy v2 tldr",
+            "motivation": "",
+            "method": "",
+            "result": "",
+            "conclusion": "",
+        },
+        "relevance_score": 9,
+        "topic": "ML v2",
+    }
+    v2_line = json.dumps(v2_payload, ensure_ascii=False)
+    with (multi_backup_data / jsonl.name).open("a", encoding="utf-8") as fh:
+        fh.write(v2_line + "\n")
+    v2_record, _ = validate_and_parse_historical_line(
+        v2_line,
+        multi_backup_data / jsonl.name,
+        2,
+        file_date="2025-12-01",
+    )
+
+    multi_db = tmp_path / "multi.sqlite3"
+    shutil.copy2(stage / "var" / "store.sqlite3", multi_db)
+    mc = sqlite3.connect(multi_db)
+    mc.execute(
+        """INSERT INTO paper_versions (
+               arxiv_id, version, title, summary, authors_json, content_hash,
+               content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+           )
+           SELECT arxiv_id, 2, ?, ?, ?, ?, content_source,
+                  arxiv_published_at, arxiv_updated_at, first_seen_at
+           FROM paper_versions WHERE arxiv_id = '2512.10001' AND version = 0""",
+        (
+            v2_record["title"],
+            v2_record["summary"],
+            v2_record["authors_json"],
+            "hash_v2",
+        ),
+    )
+    mc.execute(
+        """INSERT INTO analysis_results (
+               arxiv_id, version, analysis_profile, input_hash, prompt_version,
+               decision, relevance, payload_json, created_at, updated_at
+           )
+           SELECT arxiv_id, 2, analysis_profile, ?, prompt_version,
+                  ?, ?, ?, created_at, updated_at
+           FROM analysis_results
+           WHERE arxiv_id = '2512.10001' AND version = 0""",
+        (
+            "in_v2",
+            v2_record["decision"],
+            v2_record["relevance"],
+            v2_record["payload_json"],
+        ),
+    )
+    mc.commit()
+    mc.close()
+
+    multi_data = tmp_path / "multi_data"
+    shutil.copytree(stage / "data", multi_data)
+    multi_assets = tmp_path / "multi_assets"
+    shutil.copytree(stage / "assets", multi_assets)
+    multi_publish = subprocess.run(
+        [
+            *check_env,
+            sys.executable,
+            "-m",
+            "publisher.publisher",
+            "--rebuild-all",
+            "--db-path",
+            str(multi_db),
+            "--data-dir",
+            str(multi_data),
+            "--assets-dir",
+            str(multi_assets),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env_stage,
+        capture_output=True,
+        text=True,
+    )
+    assert multi_publish.returncode == 0, multi_publish.stderr
+    multi_verify = run_verifier(
+        multi_db,
+        multi_data,
+        multi_assets,
+        source_data_dir=multi_backup_data,
+    )
+    assert multi_verify.returncode == 0, multi_verify.stderr
+
+    missing_v2_db = tmp_path / "missing_v2.sqlite3"
+    shutil.copy2(multi_db, missing_v2_db)
+    mc2 = sqlite3.connect(missing_v2_db)
+    mc2.execute(
+        "DELETE FROM analysis_results WHERE arxiv_id = '2512.10001' AND version = 2"
+    )
+    mc2.execute(
+        "DELETE FROM paper_versions WHERE arxiv_id = '2512.10001' AND version = 2"
+    )
+    mc2.commit()
+    mc2.close()
+    missing_v2_data = tmp_path / "missing_v2_data"
+    shutil.copytree(multi_data, missing_v2_data)
+    missing_v2_assets = tmp_path / "missing_v2_assets"
+    shutil.copytree(multi_assets, missing_v2_assets)
+    missing_publish = subprocess.run(
+        [
+            *check_env,
+            sys.executable,
+            "-m",
+            "publisher.publisher",
+            "--rebuild-all",
+            "--db-path",
+            str(missing_v2_db),
+            "--data-dir",
+            str(missing_v2_data),
+            "--assets-dir",
+            str(missing_v2_assets),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env_stage,
+        capture_output=True,
+        text=True,
+    )
+    assert missing_publish.returncode == 0, missing_publish.stderr
+    missing_v2 = run_verifier(
+        missing_v2_db,
+        missing_v2_data,
+        missing_v2_assets,
+        source_data_dir=multi_backup_data,
+    )
+    assert missing_v2.returncode != 0
+    assert "backup English paper version missing" in missing_v2.stderr
 
     dropped_db = tmp_path / "dropped.sqlite3"
     shutil.copy2(stage / "var" / "store.sqlite3", dropped_db)

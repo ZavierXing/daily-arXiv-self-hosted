@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from consumer.queue import (
+    _ACCOUNT_INTAKE_DIR,
+    _PRE_LAUNCH_ABORTS_DIR,
     _unlink_confined_account_intake_entries,
     _unlink_confined_proof_entries,
     recover_expired_leases_in_tx,
@@ -97,6 +100,20 @@ WHERE e.effective_date < :cutoff_date
         AND (aj.lease_until IS NULL OR aj.lease_until >= :now_ms)
   )
 """.strip()
+
+
+def _copy_recovery_inputs(store_dir: Path, snapshot_dir: Path) -> None:
+    """Copy confined durable recovery inputs so the dry run replays the same files as live."""
+    for name in (_ACCOUNT_INTAKE_DIR, _PRE_LAUNCH_ABORTS_DIR):
+        source = store_dir / name
+        if not source.is_dir():
+            continue
+        shutil.copytree(
+            source,
+            snapshot_dir / name,
+            dirs_exist_ok=True,
+            symlinks=True,
+        )
 
 
 def _apply_pre_candidate_recovery(
@@ -194,7 +211,21 @@ def _run_dry_run(
             # Project the live pre-candidate recovery onto the in-memory copy so the
             # dry run reports the same candidate set the live transaction would delete.
             ro_conn.backup(mem_conn)
+            _copy_recovery_inputs(store_dir, Path(td))
             with mem_conn:
+                replayed_intake: list[str] = []
+                recover_pending_account_outcomes_in_tx(
+                    mem_conn,
+                    now_ms=now_ms,
+                    expired_only=True,
+                    store_dir=Path(td),
+                    replayed_files_out=replayed_intake,
+                )
+                for rel_name in replayed_intake:
+                    try:
+                        (Path(td) / _ACCOUNT_INTAKE_DIR / rel_name).unlink()
+                    except OSError:
+                        pass
                 _apply_pre_candidate_recovery(
                     mem_conn,
                     now_ms=now_ms,

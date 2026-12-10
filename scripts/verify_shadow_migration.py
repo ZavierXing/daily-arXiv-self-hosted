@@ -324,11 +324,11 @@ def _verify_preserved_against_backup(
 
 def _backup_english_projection(
     source: sqlite3.Connection, source_data_dir: Path
-) -> dict[str, dict[str, Any]]:
-    """Return base ID -> expected paper_date and normalized record from the immutable backup.
+) -> tuple[dict[str, dict[str, Any]], dict[tuple[str, int], dict[str, Any]]]:
+    """Return per-ID projection metadata and every distinct backup (arxiv_id, version) record.
 
     Files are processed in the importer's ascending filename order, so the first
-    dated file wins unless the source database already has a paper row for the ID.
+    dated file wins per ID/version unless the source database already has a paper row.
     """
     try:
         files = _discover_managed_files(source_data_dir)
@@ -336,13 +336,18 @@ def _backup_english_projection(
         raise ShadowVerificationError(f"invalid backup English JSONL set: {exc}") from exc
 
     first_record_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+    records_by_version: dict[tuple[str, int], dict[str, Any]] = {}
     for file_date, file_path in files:
         try:
             for line_no, raw_line in iter_jsonl_file_lines(file_path):
                 record, _ = validate_and_parse_historical_line(
                     raw_line, file_path, line_no, file_date=file_date
                 )
-                first_record_by_id.setdefault(str(record["base_id"]), (file_date, record))
+                paper_id = str(record["base_id"])
+                first_record_by_id.setdefault(paper_id, (file_date, record))
+                records_by_version.setdefault(
+                    (paper_id, int(record["version"])), record
+                )
         except StrictJsonlError as exc:
             raise ShadowVerificationError(str(exc)) from exc
 
@@ -356,13 +361,14 @@ def _backup_english_projection(
     except sqlite3.Error:
         pass
 
-    return {
+    by_id = {
         paper_id: {
             "paper_date": source_dates.get(paper_id) or file_date,
             "record": record,
         }
         for paper_id, (file_date, record) in first_record_by_id.items()
     }
+    return by_id, records_by_version
 
 
 def _parse_json_value(raw: Any, label: str) -> Any:
@@ -374,13 +380,12 @@ def _parse_json_value(raw: Any, label: str) -> Any:
 
 def _verify_backup_english_content(
     target: sqlite3.Connection,
-    backup_english: dict[str, dict[str, Any]],
+    backup_versions: dict[tuple[str, int], dict[str, Any]],
 ) -> int:
     """Require migrated paper/version/legacy-analysis rows to preserve backup English content."""
     verified = 0
-    for paper_id, entry in backup_english.items():
-        record = entry["record"]
-        version = int(record["version"])
+    for (paper_id, version), record in backup_versions.items():
+        version = int(version)
         pv = target.execute(
             """SELECT title, summary, authors_json
                FROM paper_versions WHERE arxiv_id = ? AND version = ?""",
@@ -619,11 +624,12 @@ def verify_shadow_migration(
     target = _open_ro(target_path)
     try:
         legacy = _verify_legacy_rows(source, target)
-        backup_english = (
-            _backup_english_projection(source, source_data_path)
-            if source_data_path is not None
-            else None
-        )
+        backup_english = None
+        backup_versions = None
+        if source_data_path is not None:
+            backup_english, backup_versions = _backup_english_projection(
+                source, source_data_path
+            )
         public = _verify_public_projection(
             target,
             data_dir=data_path,
@@ -633,14 +639,14 @@ def verify_shadow_migration(
             backup_english=backup_english,
         )
         backup_verified = (
-            _verify_backup_english_content(target, backup_english)
-            if backup_english is not None
+            _verify_backup_english_content(target, backup_versions)
+            if backup_versions is not None
             else 0
         )
     finally:
         source.close()
         target.close()
-    return {**legacy, **public, "backup_english_records": backup_verified}
+    return {**legacy, **public, "backup_english_versions": backup_verified}
 
 
 def main(argv: list[str] | None = None) -> int:

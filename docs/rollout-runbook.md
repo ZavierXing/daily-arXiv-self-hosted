@@ -296,19 +296,28 @@ done
    ./scripts/check-env.sh ./scripts/retention-wrapper.sh --dry-run
    ```
 2. Execute one supervised live retention run, inspect the audit row and rebuilt
-   `data/` + `assets/file-list.txt`, and require the pending flag to clear:
+   `data/` + `assets/file-list.txt`, and require that exact run to report `ok`
+   with the pending flag cleared (a lock-busy `skipped` run is not a pass):
    ```bash
    set -euo pipefail
-   ./scripts/check-env.sh ./scripts/retention-wrapper.sh --live
-   ./scripts/check-env.sh .venv/bin/python -c "
-   import sqlite3
-   from storage.config import get_db_path
-   c = sqlite3.connect(get_db_path())
-   print(c.execute('SELECT run_id, cutoff_date, deleted_papers, rebuilt_files, status FROM retention_runs ORDER BY started_at DESC LIMIT 5').fetchall())
-   pending = c.execute(\"SELECT value FROM schema_meta WHERE key='publisher_rebuild_pending'\").fetchone()
-   assert pending is None, pending
-   print('publisher_rebuild_pending cleared')
-   "
+   RUN_JSON="$(./scripts/check-env.sh ./scripts/retention-wrapper.sh --live)"
+   printf '%s\n' "$RUN_JSON"
+   RUN_ID="$(printf '%s' "$RUN_JSON" | .venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["run_id"])')"
+   ./scripts/check-env.sh .venv/bin/python - "$RUN_ID" <<'PY'
+import sqlite3
+import sys
+from storage.config import get_db_path
+
+run_id = sys.argv[1]
+c = sqlite3.connect(get_db_path())
+print(c.execute('SELECT run_id, cutoff_date, deleted_papers, rebuilt_files, status FROM retention_runs ORDER BY started_at DESC LIMIT 5').fetchall())
+row = c.execute('SELECT status FROM retention_runs WHERE run_id = ?', (run_id,)).fetchone()
+assert row is not None, f'retention run {run_id} was not recorded'
+assert row[0] == 'ok', f'retention run {run_id} status={row[0]} (expected ok)'
+pending = c.execute("SELECT value FROM schema_meta WHERE key='publisher_rebuild_pending'").fetchone()
+assert pending is None, pending
+print(f'retention run {run_id} ok; publisher_rebuild_pending cleared')
+PY
    ```
 3. Persist `CLEANUP_DRY_RUN=false` in `.env.local` (otherwise `arxiv-retention.timer`
    stays in dry-run mode) and re-run preflight:
