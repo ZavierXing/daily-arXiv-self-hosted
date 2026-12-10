@@ -18,6 +18,15 @@ if str(REPO_ROOT) not in sys.path:
 
 from publisher.publisher import build_appendix_c_sql  # noqa: E402
 from storage.config import get_analysis_profile, get_publish_legacy_profiles  # noqa: E402
+from storage.jsonl import (  # noqa: E402
+    StrictJsonlError,
+    iter_jsonl_file_lines,
+    validate_and_parse_historical_line,
+)
+from storage.legacy_import import (  # noqa: E402
+    LegacyImportError,
+    _discover_managed_files,
+)
 from storage.schema import (  # noqa: E402
     LEGACY_REC,
     normalize_arxiv_id,
@@ -305,6 +314,46 @@ def _verify_preserved_against_backup(
     return len(source_preserved)
 
 
+def _backup_english_projection(
+    source: sqlite3.Connection, source_data_dir: Path
+) -> dict[str, str]:
+    """Return base ID -> expected paper_date for English snapshots in the immutable backup.
+
+    Files are processed in the importer's ascending filename order, so the first
+    dated file wins unless the source database already has a paper row for the ID.
+    """
+    try:
+        files = _discover_managed_files(source_data_dir)
+    except (LegacyImportError, OSError) as exc:
+        raise ShadowVerificationError(f"invalid backup English JSONL set: {exc}") from exc
+
+    first_date_by_id: dict[str, str] = {}
+    for file_date, file_path in files:
+        try:
+            for line_no, raw_line in iter_jsonl_file_lines(file_path):
+                record, _ = validate_and_parse_historical_line(
+                    raw_line, file_path, line_no, file_date=file_date
+                )
+                first_date_by_id.setdefault(str(record["base_id"]), file_date)
+        except StrictJsonlError as exc:
+            raise ShadowVerificationError(str(exc)) from exc
+
+    source_dates: dict[str, str] = {}
+    try:
+        for row in source.execute("SELECT arxiv_id, paper_date FROM papers"):
+            paper_id = str(row["arxiv_id"])
+            paper_date = row["paper_date"]
+            if paper_date:
+                source_dates[paper_id] = str(paper_date)
+    except sqlite3.Error:
+        pass
+
+    return {
+        paper_id: source_dates.get(paper_id) or file_date
+        for paper_id, file_date in first_date_by_id.items()
+    }
+
+
 def _verify_public_projection(
     target: sqlite3.Connection,
     *,
@@ -312,6 +361,7 @@ def _verify_public_projection(
     assets_dir: Path,
     source_data_dir: Path | None = None,
     source_assets_dir: Path | None = None,
+    backup_english: dict[str, str] | None = None,
 ) -> dict[str, int]:
     current_profile = os.environ.get("PUBLISH_PROFILE", "").strip() or get_analysis_profile()
     legacy_profiles = get_publish_legacy_profiles()
@@ -325,6 +375,29 @@ def _verify_public_projection(
     expected: dict[str, set[str]] = defaultdict(set)
     for row in rows:
         expected[str(row["paper_date"])].add(str(row["arxiv_id"]))
+
+    if backup_english:
+        projected_pairs = {
+            (date, paper_id)
+            for date, paper_ids in expected.items()
+            for paper_id in paper_ids
+        }
+        projected_ids = {paper_id for _, paper_id in projected_pairs}
+        missing_backup_ids = sorted(set(backup_english) - projected_ids)
+        if missing_backup_ids:
+            raise ShadowVerificationError(
+                f"backup English paper IDs missing from migrated projection: {missing_backup_ids}"
+            )
+        missing_backup_dates = sorted(
+            (paper_id, expected_date)
+            for paper_id, expected_date in backup_english.items()
+            if paper_id in projected_ids
+            and (expected_date, paper_id) not in projected_pairs
+        )
+        if missing_backup_dates:
+            raise ShadowVerificationError(
+                f"backup English paper dates missing from migrated projection: {missing_backup_dates}"
+            )
 
     expected_files = {f"{date}_AI_enhanced_English.jsonl" for date in expected}
     managed_english = _managed_english_files(data_dir)
@@ -421,12 +494,18 @@ def verify_shadow_migration(
     target = _open_ro(target_path)
     try:
         legacy = _verify_legacy_rows(source, target)
+        backup_english = (
+            _backup_english_projection(source, source_data_path)
+            if source_data_path is not None
+            else None
+        )
         public = _verify_public_projection(
             target,
             data_dir=data_path,
             assets_dir=assets_path,
             source_data_dir=source_data_path,
             source_assets_dir=source_assets_path,
+            backup_english=backup_english,
         )
     finally:
         source.close()

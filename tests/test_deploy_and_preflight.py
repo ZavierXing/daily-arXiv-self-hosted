@@ -1263,6 +1263,26 @@ c.close()
     )
     assert relative.returncode == 0, relative.stderr
 
+    dropped_db = tmp_path / "dropped.sqlite3"
+    shutil.copy2(stage / "var" / "store.sqlite3", dropped_db)
+    dc = sqlite3.connect(dropped_db)
+    dc.execute("DELETE FROM analysis_results WHERE arxiv_id='2512.10001'")
+    dc.execute("DELETE FROM paper_versions WHERE arxiv_id='2512.10001'")
+    dc.execute("DELETE FROM papers WHERE arxiv_id='2512.10001'")
+    dc.commit()
+    dc.close()
+    dropped_data = tmp_path / "dropped_data"
+    shutil.copytree(stage / "data", dropped_data)
+    (dropped_data / jsonl.name).unlink()
+    dropped_assets = tmp_path / "dropped_assets"
+    shutil.copytree(stage / "assets", dropped_assets)
+    (dropped_assets / "file-list.txt").write_text(
+        chinese.name + "\n", encoding="utf-8"
+    )
+    dropped = run_verifier(dropped_db, dropped_data, dropped_assets)
+    assert dropped.returncode != 0
+    assert "backup English paper IDs missing" in dropped.stderr
+
     c = sqlite3.connect(stage / "var" / "store.sqlite3")
     marks = {(r[0], r[1]) for r in c.execute("SELECT user, id FROM marks")}
     reviews = {(r[0], r[1], r[2], r[3]) for r in c.execute("SELECT user, id, mode, lang FROM reviews")}

@@ -2149,10 +2149,10 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
     finally:
         c.close()
 
-    cmds: list[list[str]] = []
+    calls: list[tuple[list[str], dict[str, Any]]] = []
 
     def fake_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        cmds.append(list(cmd))
+        calls.append((list(cmd), dict(kwargs)))
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     # Hold publish.lock in a separate OS process so real cross-process flock triggers busy skip.
@@ -2173,6 +2173,9 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
     try:
         assert locker.stdout is not None and locker.stdout.readline().strip() == "LOCKED"
         rc, report = ret_mod.run_retention(dry_run=False, run_cmd=fake_run_cmd)
+        rc_second, report_second = ret_mod.run_retention(
+            dry_run=False, run_cmd=fake_run_cmd
+        )
     finally:
         if locker.stdin is not None:
             locker.stdin.close()
@@ -2180,24 +2183,44 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
 
     assert rc == 0
     assert report["status"] == "skipped"
-    assert len(cmds) == 1
-    assert cmds[0] == [
-        "systemd-run",
-        "--user",
-        "--on-active=600s",
-        "--unit=arxiv-retention-resume",
-        "--timer-property=AccuracySec=1s",
-        "systemctl",
-        "--user",
-        "start",
-        "arxiv-retention.service",
+    assert rc_second == 0
+    assert report_second["status"] == "skipped"
+
+    expected_sequence = [
+        ["systemctl", "--user", "stop", "arxiv-retention-resume.timer"],
+        ["systemctl", "--user", "stop", "arxiv-retention-resume.service"],
+        ["systemctl", "--user", "reset-failed", "arxiv-retention-resume.timer"],
+        ["systemctl", "--user", "reset-failed", "arxiv-retention-resume.service"],
+        [
+            "systemd-run",
+            "--user",
+            "--on-active=600s",
+            "--unit=arxiv-retention-resume",
+            "--timer-property=AccuracySec=1s",
+            "--collect",
+            "/usr/bin/systemctl",
+            "--user",
+            "start",
+            "--no-block",
+            "arxiv-retention.service",
+        ],
     ]
+    assert len(calls) == len(expected_sequence) * 2
+    for offset in (0, len(expected_sequence)):
+        batch = calls[offset : offset + len(expected_sequence)]
+        assert [cmd for cmd, _ in batch] == expected_sequence
+        for _, kwargs in batch:
+            assert kwargs.get("check") is False
+            assert kwargs.get("timeout") is not None
+            assert float(kwargs["timeout"]) > 0
 
     c2 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
     try:
         assert c2.execute("SELECT 1 FROM papers WHERE arxiv_id='2601.00701'").fetchone() is not None
-        row = c2.execute("SELECT status FROM retention_runs ORDER BY started_at DESC LIMIT 1").fetchone()
-        assert row is not None and row["status"] == "skipped"
+        rows = c2.execute(
+            "SELECT status FROM retention_runs ORDER BY started_at DESC LIMIT 2"
+        ).fetchall()
+        assert [row["status"] for row in rows] == ["skipped", "skipped"]
     finally:
         c2.close()
 

@@ -56,6 +56,9 @@ class RetentionSchemaError(RuntimeError):
 
 DEFAULT_RETENTION_DAYS = 60
 _LLM_RESPONSES_DIR = "llm_responses"
+_RETENTION_RESUME_UNIT = "arxiv-retention-resume"
+_RETENTION_SERVICE_UNIT = "arxiv-retention.service"
+_RESUME_COMMAND_TIMEOUT_SECONDS = 10.0
 # Cover short concurrent WAL commits with a bounded retry window; a writer that
 # never pauses still fails closed instead of reading a torn snapshot.
 _DRY_RUN_COPY_MAX_ATTEMPTS = 20
@@ -341,26 +344,57 @@ def _record_retention_run(
 
 
 def _schedule_retention_resume(run_cmd: Callable[..., Any]) -> None:
-    cmd = [
-        "systemd-run",
-        "--user",
-        "--on-active=600s",
-        "--unit=arxiv-retention-resume",
-        "--timer-property=AccuracySec=1s",
-        "systemctl",
-        "--user",
-        "start",
-        "arxiv-retention.service",
-    ]
-    try:
-        proc = run_cmd(cmd, capture_output=True, text=True, check=False)
-        if getattr(proc, "returncode", 0) != 0:
-            logger.warning(
-                "Failed scheduling arxiv-retention-resume.timer: %s",
-                (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip(),
+    timer_unit = f"{_RETENTION_RESUME_UNIT}.timer"
+    service_unit = f"{_RETENTION_RESUME_UNIT}.service"
+
+    def _run(cmd: list[str], label: str, *, warn_on_failure: bool) -> None:
+        try:
+            proc = run_cmd(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=_RESUME_COMMAND_TIMEOUT_SECONDS,
             )
-    except Exception as exc:
-        logger.warning("Exception scheduling arxiv-retention-resume.timer: %s", exc)
+        except Exception as exc:
+            logger.warning("Exception %s: %s", label, exc)
+            return
+        if warn_on_failure and getattr(proc, "returncode", 0) != 0:
+            detail = (
+                getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or ""
+            ).strip()
+            logger.warning("Failed %s: %s", label, detail)
+
+    # Re-arm cleanly after consecutive lock skips or a previous transient failure.
+    for action, unit in (
+        ("stop", timer_unit),
+        ("stop", service_unit),
+        ("reset-failed", timer_unit),
+        ("reset-failed", service_unit),
+    ):
+        _run(
+            ["systemctl", "--user", action, unit],
+            f"{action} {unit}",
+            warn_on_failure=False,
+        )
+
+    _run(
+        [
+            "systemd-run",
+            "--user",
+            "--on-active=600s",
+            f"--unit={_RETENTION_RESUME_UNIT}",
+            "--timer-property=AccuracySec=1s",
+            "--collect",
+            "/usr/bin/systemctl",
+            "--user",
+            "start",
+            "--no-block",
+            _RETENTION_SERVICE_UNIT,
+        ],
+        f"schedule {timer_unit}",
+        warn_on_failure=True,
+    )
 
 
 def run_retention(
