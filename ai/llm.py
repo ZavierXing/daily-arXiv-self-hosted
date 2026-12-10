@@ -1342,6 +1342,7 @@ class CodexAccountSession:
                 self._conn,
                 att_list,
                 response_path=rel_path,
+                store_dir=self._store_dir,
                 deadline_mono=deadline_mono,
                 busy_cap_ms=self._busy_timeout_ms,
             )

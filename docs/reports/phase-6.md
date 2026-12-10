@@ -4,8 +4,9 @@
 
 - **Runtime architecture:** `arxiv-producer.timer` → `producer` → SQLite staging/jobs; `arxiv-consumer.timer` → `consumer` → shared Codex session; `arxiv-publisher.timer` → `publisher --drain-dirty`; `arxiv-retention.timer` → retention cleanup + Publisher rebuild handoff. `arxiv-consumer-boot.timer` and `arxiv-consumer-scheduler.timer` reconcile schedules; `arxiv-api.service` serves marks/reviews on the host.
 - **Production entry points:** `scripts/check-env.sh`, `scripts/producer-wrapper.sh`, `scripts/consumer-wrapper.sh`, `scripts/publisher-wrapper.sh`, and `scripts/retention-wrapper.sh`; deployment steps live in `docs/rollout-runbook.md`.
-- **Verification:** `.venv/bin/pytest -q` → **169 passed in 359.93s** (0 failed, 0 skipped); `.venv/bin/python -m compileall .` → exit 0; `git diff --check` → exit 0; `python -W error -m storage.migrate --help` and `-m publisher.publisher --help` → exit 0.
-- **Deployment checks:** `tests/test_deploy_and_preflight.py` covers strict preflight, unit schedules/resources, both API units, nginx timeouts/denies, Compose port substitution, removed-provider tokens, real backfill/API concurrency, Node `marks.js`/`marked-page.js` rendering parity, legacy shadow migration, and the `papers#2026.sqlite3` URI regression.
+- **Verification:** `.venv/bin/pytest -q` → **176 passed in 356.02s** (0 failed, 0 skipped); `.venv/bin/python -m compileall .` → exit 0; `git diff --check` → exit 0; `python -W error -m storage.migrate --help` and `-m publisher.publisher --help` → exit 0.
+- **Deployment checks:** `tests/test_deploy_and_preflight.py` covers strict preflight with validated command mode, unit schedules/targets/resources, both API units, nginx `deny all` bodies and `/api/` timeouts, Compose service-level port substitution, removed-provider tokens, real backfill/API concurrency, Node `marks.js`/`marked-page.js` rendering parity, archived normalized-ID/legacy-recommendation shadow migration, and the `papers#2026.sqlite3` URI regression.
+- **Host isolation:** `tests/conftest.py` installs fail-closed `systemctl`/`systemd-run`/`loginctl` shims for the whole suite and inherited child processes; the plain suite performed no host user-bus calls.
 
 ## Architecture & Implementation
 - **Shared Account-Lock Session & Confined Subdir Anchors (`ai/llm.py`, `consumer/queue.py`, `consumer/consumer.py`, `storage/locks.py`)**:

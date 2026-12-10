@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from typing import Any
 import pytest
 
 from consumer.queue import (
+    attach_attempt_response_path,
     persist_pending_account_intake,
     read_batch_call_seq_readonly,
     record_review_attempt,
@@ -69,6 +71,27 @@ def _http_req(
         return resp.status, json.loads(resp.read().decode("utf-8"))
     finally:
         c.close()
+
+
+def _free_port_for_http() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = int(s.getsockname()[1])
+    s.close()
+    return port
+
+
+def _wait_http_port(port: int, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            code, _ = _http_req(port, "GET", "/api/health")
+            if code == 200:
+                return
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.05)
+    raise TimeoutError(f"API did not become ready on port {port}")
 
 
 def _fake_run_cmd(commands: list[list[str]] | None = None) -> Any:
@@ -542,6 +565,7 @@ c.close()
 
     real_copy2 = storage_db.shutil.copy2
     first_main_copy = [True]
+    parked_store_snapshot: dict[str, tuple[int, int, str]] = {}
 
     def coordinated_copy2(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
         result = real_copy2(src, dst, *args, **kwargs)
@@ -558,9 +582,19 @@ c.close()
                 if time.monotonic() > deadline:
                     raise TimeoutError("WAL writer did not park")
                 time.sleep(0.005)
+            parked_store_snapshot.update(_snapshot_tree(isolated_env["store_dir"]))
         return result
 
     monkeypatch.setattr(storage_db.shutil, "copy2", coordinated_copy2)
+
+    connect_targets: list[str] = []
+    real_connect = sqlite3.connect
+
+    def tracking_connect(target: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+        connect_targets.append(str(target))
+        return real_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(ret_mod.sqlite3, "connect", tracking_connect)
 
     recorded_temp_dirs: list[str | None] = []
     real_tempdir = tempfile.TemporaryDirectory
@@ -573,7 +607,6 @@ c.close()
     monkeypatch.setenv("TMPDIR", str(isolated_env["store_dir"]))
 
     try:
-        before = _snapshot_tree(isolated_env["store_dir"])
         rc, report = ret_mod.run_retention(dry_run=True, run_cmd=_fake_run_cmd())
         after = _snapshot_tree(isolated_env["store_dir"])
     finally:
@@ -585,13 +618,110 @@ c.close()
 
     assert rc == 0, report
     assert report["candidate_ids"] == ["2601.00030", "2601.00031"]
-    assert after["store.sqlite3"] == before["store.sqlite3"]
-    assert set(after) - set(before) <= {"store.sqlite3-wal", "store.sqlite3-shm"}
+    assert parked_store_snapshot
+    assert after == parked_store_snapshot
+    assert connect_targets, "Expected a dry-run snapshot connection"
+    live_db = str(isolated_env["db_path"].resolve())
+    for target in connect_targets:
+        assert live_db not in target
     assert recorded_temp_dirs, "Expected a retention temp directory"
     store_resolved = isolated_env["store_dir"].resolve()
     for raw_dir in recorded_temp_dirs:
         assert raw_dir is not None
         assert not Path(raw_dir).resolve().is_relative_to(store_resolved)
+
+
+def test_dry_run_survives_last_writer_checkpointing_wal_during_copy(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    old_date, old_ms, _, _ = _dates()
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(c, "2601.00040", paper_date=old_date, seen_ms=old_ms, profile=profile)
+    finally:
+        c.close()
+
+    ready = tmp_path / "writer_ready"
+    close_signal = tmp_path / "writer_close"
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            """
+import json, sqlite3, sys, time
+from pathlib import Path
+db, ready, close_signal, old_date, old_ms = sys.argv[1:6]
+c = sqlite3.connect(db, isolation_level=None)
+c.execute("PRAGMA wal_autocheckpoint=0")
+c.execute(
+    "INSERT INTO papers ("
+    "arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,"
+    "first_seen_at, latest_version_first_seen_at, latest_version,"
+    "categories_json, primary_category, abs_url, pdf_url, created_at, updated_at"
+    ") VALUES ('2601.00041', ?, ?, ?, ?, ?, 1, ?, 'cs.LG', 'a', 'p', ?, ?)",
+    (old_date, old_ms, old_ms, old_ms, old_ms, json.dumps(["cs.LG"]), old_ms, old_ms),
+)
+c.commit()
+Path(ready).write_text("1")
+while not Path(close_signal).exists():
+    time.sleep(0.005)
+c.close()
+""",
+            str(isolated_env["db_path"]),
+            str(ready),
+            str(close_signal),
+            old_date,
+            str(old_ms),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.monotonic() + 10
+    while not ready.exists():
+        if child.poll() is not None:
+            err = child.stderr.read() if child.stderr else ""
+            raise AssertionError(f"WAL writer exited early: {err}")
+        if time.monotonic() > deadline:
+            child.kill()
+            raise TimeoutError("WAL writer did not become ready")
+        time.sleep(0.005)
+    assert (isolated_env["store_dir"] / "store.sqlite3-wal").exists()
+
+    real_copy2 = storage_db.shutil.copy2
+    signaled = [False]
+
+    def coordinated_copy2(src: Any, dst: Any, *args: Any, **kwargs: Any) -> Any:
+        result = real_copy2(src, dst, *args, **kwargs)
+        src_s = str(src)
+        if (
+            not signaled[0]
+            and src_s.endswith("store.sqlite3")
+            and not src_s.endswith(("-wal", "-shm"))
+        ):
+            signaled[0] = True
+            close_signal.write_text("1")
+            child.wait(timeout=10)
+        return result
+
+    monkeypatch.setattr(storage_db.shutil, "copy2", coordinated_copy2)
+    try:
+        rc, report = ret_mod.run_retention(dry_run=True, run_cmd=_fake_run_cmd())
+    finally:
+        close_signal.write_text("1")
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=10)
+        if child.returncode is not None and child.returncode != 0:
+            err = child.stderr.read() if child.stderr else ""
+            raise AssertionError(f"WAL writer failed: {err}")
+
+    assert rc == 0, report
+    assert report["candidate_ids"] == ["2601.00040", "2601.00041"]
+    assert not (isolated_env["store_dir"] / "store.sqlite3-wal").exists()
+    assert not (isolated_env["store_dir"] / "store.sqlite3-shm").exists()
+    assert signaled[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1062,6 +1192,190 @@ def test_concurrent_http_marks_and_review_during_retention(
         srv_th.join(timeout=5)
 
 
+def test_http_race_uses_separate_processes_and_real_lock_boundaries(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    old_date, old_ms, fresh_date, fresh_ms = _dates()
+
+    cli_path, codex_home = _write_fake_review_cli(tmp_path, "proc_race")
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(c, "2601.00311", paper_date=old_date, seen_ms=old_ms, profile=profile)
+        _seed_paper(c, "2601.00313", paper_date=fresh_date, seen_ms=fresh_ms, profile=profile)
+    finally:
+        c.close()
+
+    entered_tx = tmp_path / "entered_tx"
+    release_tx = tmp_path / "release_tx"
+    boundary_dir = tmp_path / "boundaries"
+    boundary_dir.mkdir()
+    cli_log = tmp_path / "proc_race_calls.log"
+
+    env_base = os.environ.copy()
+    env_base.update(
+        {
+            "PYTHONPATH": str(REPO_ROOT),
+            "ARXIV_STORE_DIR": str(isolated_env["store_dir"]),
+            "DATA_DIR": str(isolated_env["data_dir"]),
+            "ASSETS_DIR": str(isolated_env["assets_dir"]),
+            "RESEARCH_FOCUS_PATH": str(isolated_env["focus_file"]),
+            "LLM_PROVIDER": "codex",
+            "CODEX_CLI_PATH": str(cli_path),
+            "CODEX_HOME": str(codex_home),
+            "CODEX_MODEL": "gpt-6-luna",
+            "CODEX_REASONING_EFFORT": "max",
+            "CLEANUP_DRY_RUN": "false",
+        }
+    )
+    retention_script = f"""
+import os, subprocess, sys, time
+from pathlib import Path
+sys.path.insert(0, {str(REPO_ROOT)!r})
+from retention import retention as r
+_real = r.recover_pending_account_outcomes_in_tx
+def _gated(*args, **kwargs):
+    Path({str(entered_tx)!r}).write_text('1')
+    while not Path({str(release_tx)!r}).exists():
+        time.sleep(0.01)
+    return _real(*args, **kwargs)
+r.recover_pending_account_outcomes_in_tx = _gated
+def fake(cmd, **kwargs):
+    return subprocess.CompletedProcess(cmd, 0, '', '')
+r.run_retention(dry_run=False, run_cmd=fake)
+"""
+    retention = subprocess.Popen(
+        [sys.executable, "-c", retention_script],
+        cwd=str(REPO_ROOT),
+        env=env_base,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 20
+        while not entered_tx.exists():
+            if retention.poll() is not None:
+                raise AssertionError(retention.stderr.read() if retention.stderr else "retention exited")
+            if time.monotonic() > deadline:
+                raise TimeoutError("retention did not enter deletion transaction")
+            time.sleep(0.02)
+
+        port = _free_port_for_http()
+        api_script = f"""
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(REPO_ROOT)!r})
+from deploy.api import server as s
+from deploy.api import store
+_put = store.mark_put_checked
+_reserve = store.reserve_review_inflight
+boundary = Path({str(boundary_dir)!r})
+def _put_track(*args, **kwargs):
+    (boundary / 'put_2601.00311').write_text('1')
+    return _put(*args, **kwargs)
+def _reserve_track(*args, **kwargs):
+    paper_id = args[1] if len(args) > 1 else kwargs.get('paper_id')
+    (boundary / f'review_{{paper_id}}').write_text('1')
+    return _reserve(*args, **kwargs)
+store.mark_put_checked = _put_track
+store.reserve_review_inflight = _reserve_track
+store.initialize_database = lambda: None
+s.main([])
+"""
+        api_env = env_base.copy()
+        api_env.update({"REVIEW_BIND": "127.0.0.1", "REVIEW_PORT": str(port)})
+        api = subprocess.Popen(
+            [sys.executable, "-c", api_script],
+            cwd=str(REPO_ROOT),
+            env=api_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            _wait_http_port(port)
+            holders: dict[str, list[tuple[int, dict[str, Any]]]] = {
+                "put": [],
+                "rev_expired": [],
+                "rev_fresh": [],
+            }
+            threads = [
+                threading.Thread(
+                    target=lambda: holders["put"].append(
+                        _http_req(port, "PUT", "/api/marks/2601.00311", {"title": "Expired"})
+                    ),
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=lambda: holders["rev_expired"].append(
+                        _http_req(
+                            port,
+                            "POST",
+                            "/api/review",
+                            {"id": "2601.00311", "mode": "deep", "lang": "en"},
+                            timeout=30.0,
+                        )
+                    ),
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=lambda: holders["rev_fresh"].append(
+                        _http_req(
+                            port,
+                            "POST",
+                            "/api/review",
+                            {"id": "2601.00313", "mode": "deep", "lang": "en"},
+                            timeout=30.0,
+                        )
+                    ),
+                    daemon=True,
+                ),
+            ]
+            for t in threads:
+                t.start()
+            deadline = time.monotonic() + 10
+            while not (
+                (boundary_dir / "put_2601.00311").exists()
+                and (boundary_dir / "review_2601.00311").exists()
+            ):
+                if time.monotonic() > deadline:
+                    raise TimeoutError("HTTP requests did not reach the lock boundary")
+                time.sleep(0.01)
+            release_tx.write_text("1")
+            for t in threads:
+                t.join(timeout=30)
+            retention.wait(timeout=20)
+            if retention.returncode != 0:
+                raise AssertionError(retention.stderr.read() if retention.stderr else "retention failed")
+
+            assert holders["put"] and holders["put"][0][0] == 409
+            assert holders["rev_expired"] and holders["rev_expired"][0][0] == 404
+            assert holders["rev_fresh"] and holders["rev_fresh"][0][0] == 200
+            assert holders["rev_fresh"][0][1]["id"] == "2601.00313"
+            assert cli_log.exists()
+            assert cli_log.read_text(encoding="utf-8").count("---CALL---") == 1
+
+            c_chk = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+            try:
+                assert c_chk.execute("SELECT 1 FROM papers WHERE arxiv_id='2601.00311'").fetchone() is None
+                assert c_chk.execute("SELECT 1 FROM marks WHERE id='2601.00311'").fetchone() is None
+                assert c_chk.execute("SELECT 1 FROM reviews WHERE id='2601.00311'").fetchone() is None
+                assert c_chk.execute("SELECT 1 FROM review_inflight WHERE arxiv_id='2601.00311'").fetchone() is None
+                assert c_chk.execute("SELECT 1 FROM reviews WHERE id='2601.00313'").fetchone() is not None
+            finally:
+                c_chk.close()
+        finally:
+            release_tx.write_text("1")
+            api.terminate()
+            api.wait(timeout=10)
+    finally:
+        release_tx.write_text("1")
+        if retention.poll() is None:
+            retention.terminate()
+            retention.wait(timeout=10)
+
+
 def test_post_commit_crash_before_rebuild_and_mid_jsonl_rewrite_recovery(
     isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1348,6 +1662,204 @@ def test_gc_revalidates_live_references_and_clears_stale_queue_rows(
         c2.close()
 
 
+def test_gc_keeps_equivalent_alias_reference(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    _, _, fresh_date, fresh_ms = _dates()
+    resp_dir = isolated_env["store_dir"] / "llm_responses"
+    nested = resp_dir / "nested"
+    nested.mkdir(parents=True, exist_ok=True)
+    alias_file = nested / "alias.txt"
+    alias_file.write_text("aliased", encoding="utf-8")
+
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(
+            c,
+            "2601.00515",
+            paper_date=fresh_date,
+            seen_ms=fresh_ms,
+            profile=profile,
+            response_rel_path="nested//alias.txt",
+        )
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO response_gc_queue (response_path, enqueued_at) VALUES (?,?)",
+                ("nested/alias.txt", fresh_ms),
+            )
+    finally:
+        c.close()
+
+    rc, report = _run_live()
+    assert rc == 0
+    assert report["gc_removed"] == 0
+    assert alias_file.exists()
+    c2 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        assert c2.execute("SELECT 1 FROM response_gc_queue").fetchone() is None
+    finally:
+        c2.close()
+
+
+def test_attach_rejects_missing_artifact_without_updating_attempt(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    _, _, fresh_date, fresh_ms = _dates()
+    resp_dir = isolated_env["store_dir"] / "llm_responses"
+    resp_dir.mkdir(parents=True, exist_ok=True)
+    (resp_dir / "present.txt").write_text("present", encoding="utf-8")
+
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(
+            c,
+            "2601.00516",
+            paper_date=fresh_date,
+            seen_ms=fresh_ms,
+            profile=profile,
+            response_rel_path="present.txt",
+        )
+        att_id = int(
+            c.execute(
+                "SELECT attempt_id FROM llm_attempts WHERE arxiv_id='2601.00516'"
+            ).fetchone()["attempt_id"]
+        )
+    finally:
+        c.close()
+
+    c2 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        with pytest.raises(FileNotFoundError):
+            attach_attempt_response_path(
+                c2,
+                [att_id],
+                response_path="missing.txt",
+                store_dir=isolated_env["store_dir"],
+            )
+        row = c2.execute(
+            "SELECT response_path FROM llm_attempts WHERE attempt_id=?", (att_id,)
+        ).fetchone()
+        assert row["response_path"] == "present.txt"
+    finally:
+        c2.close()
+
+
+def test_gc_wins_or_attachment_wins_without_leaving_a_live_reference(
+    isolated_env: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    _, _, fresh_date, fresh_ms = _dates()
+    resp_dir = isolated_env["store_dir"] / "llm_responses"
+    resp_dir.mkdir(parents=True, exist_ok=True)
+    contended = resp_dir / "contended.txt"
+    contended.write_text("contended", encoding="utf-8")
+    (resp_dir / "other.txt").write_text("other", encoding="utf-8")
+
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(
+            c,
+            "2601.00521",
+            paper_date=fresh_date,
+            seen_ms=fresh_ms,
+            profile=profile,
+            response_rel_path="other.txt",
+        )
+        att_id = int(
+            c.execute(
+                "SELECT attempt_id FROM llm_attempts WHERE arxiv_id='2601.00521'"
+            ).fetchone()["attempt_id"]
+        )
+        with write_tx(c):
+            c.execute(
+                "UPDATE llm_attempts SET response_path=NULL WHERE attempt_id=?", (att_id,)
+            )
+            c.execute(
+                "INSERT INTO response_gc_queue (response_path, enqueued_at) VALUES (?,?)",
+                ("contended.txt", fresh_ms),
+            )
+    finally:
+        c.close()
+
+    at_unlink = threading.Event()
+    release_unlink = threading.Event()
+    real_unlink = ret_mod.unlink_confined_file
+
+    def gated_unlink(*args: Any, **kwargs: Any) -> bool:
+        at_unlink.set()
+        assert release_unlink.wait(timeout=10)
+        return real_unlink(*args, **kwargs)
+
+    monkeypatch.setattr(ret_mod, "unlink_confined_file", gated_unlink)
+
+    result_file = tmp_path / "attach_result.json"
+    child_script = f"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, {str(REPO_ROOT)!r})
+from consumer.queue import attach_attempt_response_path
+from storage.db import conn as db_conn
+store_dir = Path(sys.argv[1])
+c = db_conn(store_dir=store_dir)
+try:
+    attach_attempt_response_path(
+        c, [int(sys.argv[2])], response_path='contended.txt', store_dir=store_dir
+    )
+    out = {{'status': 'attached'}}
+except Exception as exc:
+    out = {{'status': 'error', 'error': type(exc).__name__}}
+finally:
+    c.close()
+Path(sys.argv[3]).write_text(json.dumps(out))
+"""
+    ret_result: list[tuple[int, dict[str, Any]]] = []
+    ret_th = threading.Thread(
+        target=lambda: ret_result.append(_run_live()),
+        daemon=True,
+    )
+    ret_th.start()
+    try:
+        assert at_unlink.wait(timeout=10)
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                child_script,
+                str(isolated_env["store_dir"]),
+                str(att_id),
+                str(result_file),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.2)
+        release_unlink.set()
+        ret_th.join(timeout=15)
+        out, err = child.communicate(timeout=15)
+        assert child.returncode == 0, err
+    finally:
+        release_unlink.set()
+        ret_th.join(timeout=15)
+
+    assert ret_result and ret_result[0][0] == 0
+    assert not contended.exists()
+    result = json.loads(result_file.read_text(encoding="utf-8"))
+    assert result["status"] == "error"
+    assert result["error"] == "FileNotFoundError"
+    c2 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        row = c2.execute(
+            "SELECT response_path FROM llm_attempts WHERE attempt_id=?", (att_id,)
+        ).fetchone()
+        assert row["response_path"] is None
+        assert c2.execute("SELECT 1 FROM response_gc_queue").fetchone() is None
+    finally:
+        c2.close()
+
+
 @pytest.mark.parametrize("payload_kind", ["malformed", "invalid_fields", "non_regular"])
 def test_corrupt_managed_jsonl_aborts_before_any_deletion(
     isolated_env: dict[str, Path],
@@ -1391,6 +1903,80 @@ def test_corrupt_managed_jsonl_aborts_before_any_deletion(
         assert row is not None and row["status"] == "failed"
     finally:
         c2.close()
+
+
+def test_live_retention_refuses_marks_fk_drift_before_gc_or_deletion(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    old_date, old_ms, _, _ = _dates()
+    resp_dir = isolated_env["store_dir"] / "llm_responses"
+    resp_dir.mkdir(parents=True, exist_ok=True)
+    orphan = resp_dir / "orphan.txt"
+    orphan.write_text("orphan", encoding="utf-8")
+
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(c, "2601.00702", paper_date=old_date, seen_ms=old_ms, profile=profile)
+        _seed_review(c, "alice", "2601.00702", old_ms)
+        with write_tx(c):
+            c.execute(
+                "INSERT INTO response_gc_queue (response_path, enqueued_at) VALUES (?,?)",
+                ("orphan.txt", old_ms),
+            )
+    finally:
+        c.close()
+
+    raw = sqlite3.connect(str(isolated_env["db_path"]), isolation_level=None)
+    try:
+        raw.execute("PRAGMA foreign_keys=OFF")
+        raw.execute("BEGIN")
+        raw.execute("ALTER TABLE marks RENAME TO marks_old")
+        raw.execute(
+            """CREATE TABLE marks (
+                   user TEXT NOT NULL,
+                   id TEXT NOT NULL REFERENCES papers(arxiv_id) ON DELETE CASCADE,
+                   title TEXT,
+                   url TEXT,
+                   date TEXT,
+                   categories TEXT,
+                   relevance_score INTEGER,
+                   topic TEXT,
+                   marked_at INTEGER NOT NULL,
+                   PRIMARY KEY (user, id)
+               )"""
+        )
+        raw.execute("INSERT INTO marks SELECT * FROM marks_old")
+        raw.execute("DROP TABLE marks_old")
+        raw.execute("COMMIT")
+    finally:
+        raw.close()
+
+    rc = ret_mod.main(["--live"], run_cmd=_fake_run_cmd())
+    report = json.loads(capsys.readouterr().out)
+    assert rc != 0
+    assert report["status"] == "failed"
+
+    c2 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        assert c2.execute("PRAGMA foreign_key_list(marks)").fetchall()
+        assert c2.execute("SELECT 1 FROM papers WHERE arxiv_id='2601.00702'").fetchone() is not None
+        assert c2.execute("SELECT 1 FROM paper_versions WHERE arxiv_id='2601.00702'").fetchone() is not None
+        assert c2.execute("SELECT 1 FROM analysis_results WHERE arxiv_id='2601.00702'").fetchone() is not None
+        assert c2.execute("SELECT 1 FROM reviews WHERE id='2601.00702'").fetchone() is not None
+        assert c2.execute("SELECT 1 FROM response_gc_queue").fetchone() is not None
+        assert (
+            c2.execute(
+                "SELECT 1 FROM schema_meta WHERE key='publisher_rebuild_pending'"
+            ).fetchone()
+            is None
+        )
+        assert c2.execute("SELECT COUNT(*) n FROM retention_runs").fetchone()["n"] == 0
+    finally:
+        c2.close()
+    assert orphan.exists()
 
 
 def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(

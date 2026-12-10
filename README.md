@@ -119,22 +119,23 @@ applied before first paint, so dark-mode users never see a white flash.
 # 1. Install and log into Codex CLI
 npm i -g @openai/codex && codex login            # https://developers.openai.com/codex/cli
 
-# 2. Install
+# 2. Install from the lockfile, from the repository root
 git clone https://github.com/springkill/daily-arXiv-ai-enhanced.git
 cd daily-arXiv-ai-enhanced
-python3 -m venv .venv && source .venv/bin/activate && pip install -e .
+uv sync --locked --no-install-project
 
-# 3. Configure and preflight
+# 3. Configure the Codex provider and preflight
 cp .env.local.example .env.local && $EDITOR .env.local
 cp ai/research_focus.example.txt ai/research_focus.txt && $EDITOR ai/research_focus.txt
-./scripts/check-env.sh
+# CODEX_HOME/config.toml must define the zero-retry custom provider; run `codex login`.
+./scripts/check-env.sh --create-store
 
 # 4. Initialize the SQLite store and run the supported pipeline
-.venv/bin/python -m storage.migrate
-./scripts/producer-wrapper.sh
-./scripts/consumer-wrapper.sh
-./scripts/publisher-wrapper.sh --drain-dirty
-python3 -m http.server 8000                      # http://localhost:8000
+./scripts/check-env.sh .venv/bin/python -m storage.migrate
+./scripts/check-env.sh ./scripts/producer-wrapper.sh
+./scripts/check-env.sh ./scripts/consumer-wrapper.sh
+./scripts/check-env.sh ./scripts/publisher-wrapper.sh --drain-dirty
+python3 -m http.server 8000 --bind 127.0.0.1     # http://localhost:8000
 ```
 
 For scheduled operation, install the `systemd --user` units and follow the

@@ -151,12 +151,13 @@ sqlite3 var/store.sqlite3 ".backup /path/to/store-$(date +%F).sqlite3"
 
 `deploy/web.conf.template` 里的后端地址由 compose 变量 `API_UPSTREAM` 注入
 (nginx 官方镜像会用 envsubst 渲染 `/etc/nginx/templates/*.template`)。
-各人的 docker 网桥不同,所以放在 `deploy/.env`(已 gitignore):
+默认值跟随 `.env.local` 的 `REVIEW_PORT`;各人的 docker 网桥不同时,可在
+`.env.local` 里额外设置 `API_UPSTREAM`。从仓库根目录启动,确保端口与 API 对齐:
 
 ```bash
 docker network inspect <你的网络名> --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}'
-echo "API_UPSTREAM=172.17.0.1:8801" > deploy/.env      # 换成上面查到的地址
-cd deploy && docker compose up -d
+$EDITOR .env.local                               # 设置 REVIEW_PORT;必要时设置 API_UPSTREAM
+docker compose --env-file .env.local -f deploy/docker-compose.yml up -d
 ```
 
 同一个地址要设给 arxiv-api 的 `REVIEW_BIND`(在 `.env.local` 里)。

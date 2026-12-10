@@ -34,6 +34,7 @@ from storage.config import (
     get_store_dir,
 )
 from storage.db import (
+    DatabaseNotInitializedError,
     conn as db_conn,
     copy_sqlite_snapshot_verified,
     read_tx,
@@ -41,14 +42,17 @@ from storage.db import (
 )
 from storage.locks import (
     LockAcquisitionError,
+    canonical_confined_relpath,
     file_lock,
     list_confined_files,
     stat_confined_file,
     unlink_confined_file,
 )
-from storage.migrate import initialize_database
-
 logger = logging.getLogger(__name__)
+
+
+class RetentionSchemaError(RuntimeError):
+    """Raised when the live store schema is unsafe for destructive retention."""
 
 DEFAULT_RETENTION_DAYS = 60
 _LLM_RESPONSES_DIR = "llm_responses"
@@ -192,39 +196,58 @@ def drain_response_gc_queue(
     ).fetchall()
     removed = 0
     for row in rows:
-        rel_path = str(row["response_path"] or "")
-        with write_tx(c):
-            referenced = c.execute(
-                "SELECT 1 FROM llm_attempts WHERE response_path = ? LIMIT 1",
-                (rel_path,),
-            ).fetchone()
-            if referenced is not None:
-                logger.info("Dropping stale response_gc_queue row with live reference: %r", rel_path)
-                c.execute(
-                    "DELETE FROM response_gc_queue WHERE response_path = ?",
-                    (rel_path,),
-                )
-                continue
+        raw_path = str(row["response_path"] or "")
         try:
-            unlinked = unlink_confined_file(store_dir, _LLM_RESPONSES_DIR, rel_path)
-        except (ValueError, NotADirectoryError) as exc:
-            logger.warning("Dropping unsafe response_gc_queue path %r: %s", rel_path, exc)
+            rel_path = canonical_confined_relpath(raw_path)
+        except ValueError as exc:
+            logger.warning("Dropping unsafe response_gc_queue path %r: %s", raw_path, exc)
             with write_tx(c):
                 c.execute(
                     "DELETE FROM response_gc_queue WHERE response_path = ?",
-                    (rel_path,),
+                    (raw_path,),
                 )
             continue
-        except OSError as exc:
-            logger.warning("Failed to unlink queued response %r: %s", rel_path, exc)
-            continue
-        if unlinked:
-            removed += 1
         with write_tx(c):
+            referenced = False
+            for ref_row in c.execute(
+                "SELECT response_path FROM llm_attempts WHERE response_path IS NOT NULL"
+            ).fetchall():
+                try:
+                    if canonical_confined_relpath(str(ref_row["response_path"])) == rel_path:
+                        referenced = True
+                        break
+                except ValueError:
+                    continue
+            if referenced:
+                logger.info("Dropping stale response_gc_queue row with live reference: %r", raw_path)
+                c.execute(
+                    "DELETE FROM response_gc_queue WHERE response_path = ?",
+                    (raw_path,),
+                )
+                continue
+            try:
+                unlinked = unlink_confined_file(store_dir, _LLM_RESPONSES_DIR, rel_path)
+            except (ValueError, NotADirectoryError) as exc:
+                logger.warning("Dropping unsafe response_gc_queue path %r: %s", raw_path, exc)
+                c.execute(
+                    "DELETE FROM response_gc_queue WHERE response_path = ?",
+                    (raw_path,),
+                )
+                continue
+            except OSError as exc:
+                logger.warning("Failed to unlink queued response %r: %s", raw_path, exc)
+                continue
+            if unlinked:
+                removed += 1
             c.execute(
                 "DELETE FROM response_gc_queue WHERE response_path = ?",
-                (rel_path,),
+                (raw_path,),
             )
+            if rel_path != raw_path:
+                c.execute(
+                    "DELETE FROM response_gc_queue WHERE response_path = ?",
+                    (rel_path,),
+                )
     return removed
 
 
@@ -255,26 +278,32 @@ def _purge_orphan_responses(
     for rel_path in rel_files:
         if rel_path in queued:
             continue
-        try:
-            st = stat_confined_file(store_dir, _LLM_RESPONSES_DIR, rel_path)
-        except (ValueError, NotADirectoryError):
-            continue
-        if st is None or int(st.st_mtime_ns) >= cutoff_ns:
-            continue
-        with read_tx(c):
-            referenced = c.execute(
-                "SELECT 1 FROM llm_attempts WHERE response_path = ? LIMIT 1",
-                (rel_path,),
-            ).fetchone()
-        if referenced is not None:
-            continue
-        try:
-            if unlink_confined_file(store_dir, _LLM_RESPONSES_DIR, rel_path):
-                removed += 1
-        except (ValueError, NotADirectoryError):
-            continue
-        except OSError as exc:
-            logger.warning("Failed removing orphan response %r: %s", rel_path, exc)
+        with write_tx(c):
+            referenced = False
+            for ref_row in c.execute(
+                "SELECT response_path FROM llm_attempts WHERE response_path IS NOT NULL"
+            ).fetchall():
+                try:
+                    if canonical_confined_relpath(str(ref_row["response_path"])) == rel_path:
+                        referenced = True
+                        break
+                except ValueError:
+                    continue
+            if referenced:
+                continue
+            try:
+                st = stat_confined_file(store_dir, _LLM_RESPONSES_DIR, rel_path)
+            except (ValueError, NotADirectoryError):
+                continue
+            if st is None or int(st.st_mtime_ns) >= cutoff_ns:
+                continue
+            try:
+                if unlink_confined_file(store_dir, _LLM_RESPONSES_DIR, rel_path):
+                    removed += 1
+            except (ValueError, NotADirectoryError):
+                continue
+            except OSError as exc:
+                logger.warning("Failed removing orphan response %r: %s", rel_path, exc)
     return removed
 
 
@@ -390,8 +419,13 @@ def run_retention(
         if current_profile is not None
         else capture_profile_snapshot().analysis_profile
     )
-    initialize_database(db_path=resolved_db_path, store_dir=resolved_store_dir)
-    c = db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir)
+    try:
+        c = db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir)
+    except (DatabaseNotInitializedError, sqlite3.Error) as exc:
+        err_msg = f"Refusing live retention: store is not initialized at the target schema: {exc}"
+        logger.error(err_msg)
+        return 2, {"dry_run": False, "status": "failed", "error": err_msg}
+
     run_id = f"ret-{now_ms}-{uuid.uuid4().hex[:8]}"
     replayed_intake: list[str] = []
     proof_to_unlink: list[tuple[Path, str]] = []
@@ -436,6 +470,10 @@ def run_retention(
                     staging_cutoff_ms = int(now_ms) - int(eff_staging_ttl) * 3600 * 1000
                     needs_rebuild = False
                     with write_tx(c):
+                        if c.execute("PRAGMA foreign_key_list(marks)").fetchall():
+                            raise RetentionSchemaError(
+                                "Refusing live retention: marks table unexpectedly has foreign keys"
+                            )
                         recover_pending_account_outcomes_in_tx(
                             c,
                             now_ms=now_ms,
@@ -478,20 +516,38 @@ def run_retention(
                             ).fetchone()[0]
                         )
 
-                        c.execute(
-                            """INSERT OR IGNORE INTO response_gc_queue (response_path, enqueued_at)
-                               SELECT DISTINCT la.response_path, :now_ms
-                               FROM llm_attempts la
-                               WHERE la.response_path IS NOT NULL
-                                 AND TRIM(la.response_path) <> ''
-                                 AND la.arxiv_id IN (SELECT arxiv_id FROM temp.expired_candidates)
-                                 AND NOT EXISTS (
-                                     SELECT 1 FROM llm_attempts la2
-                                     WHERE la2.response_path = la.response_path
-                                       AND la2.arxiv_id NOT IN (SELECT arxiv_id FROM temp.expired_candidates)
-                                 )""",
-                            {"now_ms": now_ms},
-                        )
+                        candidate_paths: set[str] = set()
+                        for path_row in c.execute(
+                            """SELECT DISTINCT response_path FROM llm_attempts
+                               WHERE response_path IS NOT NULL
+                                 AND TRIM(response_path) <> ''
+                                 AND arxiv_id IN (SELECT arxiv_id FROM temp.expired_candidates)"""
+                        ).fetchall():
+                            try:
+                                candidate_paths.add(
+                                    canonical_confined_relpath(str(path_row["response_path"]))
+                                )
+                            except ValueError:
+                                continue
+                        outside_paths: set[str] = set()
+                        for path_row in c.execute(
+                            """SELECT DISTINCT response_path FROM llm_attempts
+                               WHERE response_path IS NOT NULL
+                                 AND TRIM(response_path) <> ''
+                                 AND arxiv_id NOT IN (SELECT arxiv_id FROM temp.expired_candidates)"""
+                        ).fetchall():
+                            try:
+                                outside_paths.add(
+                                    canonical_confined_relpath(str(path_row["response_path"]))
+                                )
+                            except ValueError:
+                                continue
+                        for rel_path in sorted(candidate_paths - outside_paths):
+                            c.execute(
+                                """INSERT OR IGNORE INTO response_gc_queue (response_path, enqueued_at)
+                                   VALUES (?, ?)""",
+                                (rel_path, now_ms),
+                            )
 
                         pend_row = c.execute(
                             "SELECT value FROM schema_meta WHERE key = 'publisher_rebuild_pending'"
@@ -625,6 +681,15 @@ def run_retention(
                 "run_id": run_id,
                 "cutoff_date": cutoff_date,
                 "status": "skipped",
+            }
+        except RetentionSchemaError as exc:
+            err_msg = str(exc)
+            logger.error(err_msg)
+            return 2, {
+                "dry_run": False,
+                "run_id": run_id,
+                "status": "failed",
+                "error": err_msg,
             }
     finally:
         c.close()

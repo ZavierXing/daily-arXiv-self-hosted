@@ -162,6 +162,74 @@ def test_preflight_accepts_valid_config(tmp_path: Path) -> None:
     assert "Preflight OK" in result.stdout
 
 
+def test_preflight_command_mode_uses_validated_file_environment(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    cli, home = _make_codex_fixture(tmp_path)
+    env_file = _write_env(tmp_path / "env", store, cli, home)
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "ENV_FILE": str(env_file),
+        "ARXIV_STORE_DIR": str(tmp_path / "stale-parent-store"),
+    }
+    result = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "check-env.sh"),
+            sys.executable,
+            "-c",
+            "import os; print(os.environ['ARXIV_STORE_DIR'])",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(store.resolve())
+
+    override_store = tmp_path / "override_store"
+    override_store.mkdir(mode=0o700)
+    result = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "check-env.sh"),
+            "--set",
+            f"ARXIV_STORE_DIR={override_store}",
+            sys.executable,
+            "-c",
+            "import os; print(os.environ['ARXIV_STORE_DIR'])",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(override_store.resolve())
+
+    sentinel = tmp_path / "command-ran"
+    bad_file = tmp_path / "bad_env"
+    bad_file.write_text('REVIEW_BIND="127.0.0.1\n', encoding="utf-8")
+    bad_env = dict(env, ENV_FILE=str(bad_file))
+    result = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "check-env.sh"),
+            sys.executable,
+            "-c",
+            f"open({str(sentinel)!r}, 'w').write('ran')",
+        ],
+        cwd=str(REPO_ROOT),
+        env=bad_env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert not sentinel.exists()
+
+
 @pytest.mark.parametrize(
     "line",
     [
@@ -299,12 +367,14 @@ def test_systemd_unit_invariants() -> None:
     producer_timer = _parse_unit(SYSTEMD_DIR / "arxiv-producer.timer")
     assert producer_timer["Timer"]["OnCalendar"] == "*-*-* 09:00:00"
     assert producer_timer["Timer"]["Persistent"] == "true"
+    assert producer_timer["Timer"]["Unit"] == "arxiv-producer.service"
 
     consumer_service = _parse_unit(SYSTEMD_DIR / "arxiv-consumer.service")
     assert consumer_service["Service"]["TimeoutStartSec"] == "infinity"
     assert consumer_service["Service"]["ExecStart"].endswith("scripts/consumer-wrapper.sh")
     consumer_timer = _parse_unit(SYSTEMD_DIR / "arxiv-consumer.timer")
     assert consumer_timer["Timer"]["OnUnitInactiveSec"] == "5h10min"
+    assert consumer_timer["Timer"]["Unit"] == "arxiv-consumer.service"
     assert "Persistent" not in consumer_timer["Timer"]
 
     boot_service = _parse_unit(SYSTEMD_DIR / "arxiv-consumer-boot.service")
@@ -313,10 +383,17 @@ def test_systemd_unit_invariants() -> None:
     )
     boot_timer = _parse_unit(SYSTEMD_DIR / "arxiv-consumer-boot.timer")
     assert boot_timer["Timer"]["OnStartupSec"] == "1min"
+    assert boot_timer["Timer"]["Unit"] == "arxiv-consumer-boot.service"
+    assert "Persistent" not in boot_timer["Timer"]
 
+    scheduler_service = _parse_unit(SYSTEMD_DIR / "arxiv-consumer-scheduler.service")
+    assert scheduler_service["Service"]["ExecStart"].endswith(
+        "-m consumer.scheduler reconcile"
+    )
     scheduler_timer = _parse_unit(SYSTEMD_DIR / "arxiv-consumer-scheduler.timer")
     assert scheduler_timer["Timer"]["OnActiveSec"] == "60s"
     assert scheduler_timer["Timer"]["OnUnitActiveSec"] == "60s"
+    assert scheduler_timer["Timer"]["Unit"] == "arxiv-consumer-scheduler.service"
     assert "Persistent" not in scheduler_timer["Timer"]
 
     publisher_service = _parse_unit(SYSTEMD_DIR / "arxiv-publisher.service")
@@ -327,6 +404,7 @@ def test_systemd_unit_invariants() -> None:
     publisher_timer = _parse_unit(SYSTEMD_DIR / "arxiv-publisher.timer")
     assert publisher_timer["Timer"]["OnCalendar"] == "*:0/5"
     assert publisher_timer["Timer"]["Persistent"] == "true"
+    assert publisher_timer["Timer"]["Unit"] == "arxiv-publisher.service"
 
     retention_service = _parse_unit(SYSTEMD_DIR / "arxiv-retention.service")
     assert retention_service["Service"]["TimeoutStartSec"] == "6h"
@@ -335,6 +413,15 @@ def test_systemd_unit_invariants() -> None:
     retention_timer = _parse_unit(SYSTEMD_DIR / "arxiv-retention.timer")
     assert retention_timer["Timer"]["OnCalendar"] == "*-*-* 03:40:00"
     assert retention_timer["Timer"]["Persistent"] == "true"
+    assert retention_timer["Timer"]["Unit"] == "arxiv-retention.service"
+
+    for api_path in (
+        REPO_ROOT / "deploy" / "api" / "arxiv-api.service",
+        SYSTEMD_DIR / "arxiv-api.service",
+    ):
+        api_unit = _parse_unit(api_path)
+        assert api_unit["Service"]["ExecStartPre"].endswith("scripts/check-env.sh")
+        assert api_unit["Service"]["ExecStart"].endswith("deploy/api/server.py")
 
     slice_unit = _parse_unit(SYSTEMD_DIR / "daily-arxiv.slice")
     assert slice_unit["Slice"]["MemoryAccounting"] == "yes"
@@ -354,31 +441,58 @@ def test_systemd_unit_invariants() -> None:
 
 
 def test_api_units_are_effectively_equivalent() -> None:
-    assert _effective_unit_lines(REPO_ROOT / "deploy" / "api" / "arxiv-api.service") == (
-        _effective_unit_lines(SYSTEMD_DIR / "arxiv-api.service")
-    )
+    api_a = _effective_unit_lines(REPO_ROOT / "deploy" / "api" / "arxiv-api.service")
+    api_b = _effective_unit_lines(SYSTEMD_DIR / "arxiv-api.service")
+    assert api_a == api_b
+    required = [
+        "Slice=daily-arxiv.slice",
+        "EnvironmentFile=-%h/daily-arXiv-self-hosted/.env.local",
+        "ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh",
+        "ExecStart=%h/daily-arXiv-self-hosted/.venv/bin/python %h/daily-arXiv-self-hosted/deploy/api/server.py",
+        "Restart=on-failure",
+        "RestartSec=5",
+    ]
+    for directive in required:
+        assert directive in api_a, directive
 
 
 def test_proxy_timeouts_and_deny_paths() -> None:
     text = (REPO_ROOT / "deploy" / "web.conf.template").read_text(encoding="utf-8")
+
+    def block(header: str) -> str:
+        match = re.search(re.escape(header) + r"\s*\{(.*?)\n\s*\}", text, re.S)
+        assert match, header
+        return match.group(1)
+
+    for header in (
+        "location ^~ /logs/",
+        "location ~* \\.log$",
+        "location ^~ /tests/",
+        "location ^~ /var/",
+        "location ^~ /deploy/",
+        "location ~* \\.(sqlite3|sqlite|db)$",
+    ):
+        assert "deny all;" in block(header), header
+
+    api_block = block("location /api/")
+    read = re.search(r"proxy_read_timeout\s+(\d+)s", api_block)
+    send = re.search(r"proxy_send_timeout\s+(\d+)s", api_block)
+    assert read and int(read.group(1)) >= 1860
+    assert send and int(send.group(1)) >= 1860
+
     read_timeouts = [int(v) for v in re.findall(r"proxy_read_timeout\s+(\d+)s", text)]
     send_timeouts = [int(v) for v in re.findall(r"proxy_send_timeout\s+(\d+)s", text)]
     assert read_timeouts and min(read_timeouts) >= 1860
     assert send_timeouts and min(send_timeouts) >= 1860
-    for pattern in (
-        r"location\s+\^~\s+/logs/",
-        r"\\\.log\$",
-        r"location\s+\^~\s+/tests/",
-        r"location\s+\^~\s+/var/",
-        r"location\s+\^~\s+/deploy/",
-        r"\\\.\(sqlite3\|sqlite\|db\)\$",
-    ):
-        assert re.search(pattern, text), pattern
 
 
 def test_compose_port_substitution_uses_review_port() -> None:
     text = (REPO_ROOT / "deploy" / "docker-compose.yml").read_text(encoding="utf-8")
-    assert "${API_UPSTREAM:-172.17.0.1:${REVIEW_PORT:-8801}}" in text
+    assert re.search(
+        r"services:\s*\n\s+web:.*?\n\s+environment:.*?API_UPSTREAM:\s*\"?\$\{API_UPSTREAM:-172\.17\.0\.1:\$\{REVIEW_PORT:-8801\}\}",
+        text,
+        re.S,
+    )
 
     def resolve(value: str, env: dict[str, str]) -> str:
         pattern = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^{}]*))?\}")
@@ -396,6 +510,11 @@ def test_compose_port_substitution_uses_review_port() -> None:
 
     resolved = resolve("${API_UPSTREAM:-172.17.0.1:${REVIEW_PORT:-8801}}", {"REVIEW_PORT": "9999"})
     assert resolved == "172.17.0.1:9999"
+    resolved_override = resolve(
+        "${API_UPSTREAM:-172.17.0.1:${REVIEW_PORT:-8801}}",
+        {"REVIEW_PORT": "9999", "API_UPSTREAM": "10.1.2.3:1234"},
+    )
+    assert resolved_override == "10.1.2.3:1234"
 
 
 def test_removed_provider_tokens_across_templates_and_docs() -> None:
@@ -764,13 +883,13 @@ import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from deploy.api import store
-store.mark_put("alice", "2512.10001", {
-    "title": "Legacy Keep", "url": "https://arxiv.org/abs/2512.10001",
+store.mark_put("alice", "2512.10001v2", {
+    "title": "Legacy Keep", "url": "https://arxiv.org/abs/2512.10001v2",
     "date": "2025-12-01", "categories": ["cs.LG"], "relevance_score": 8, "topic": "ML",
 })
-store.review_put("alice", "2512.10001", "quick", "en", {
+store.review_put("alice", "2512.10001v2", "quick", "en", {
     "venue": "ICML", "model": "codex", "title": "Legacy Keep", "elapsed": 3.0,
-    "sections": {"summary": "Legacy review", "rating": 7, "recommend": "minor", "confidence": 4},
+    "sections": {"summary": "Legacy review", "rating": 7, "recommend": "接收", "confidence": 4},
 })
 """
     env_seed = os.environ.copy()
@@ -798,10 +917,15 @@ store.review_put("alice", "2512.10001", "quick", "en", {
         + "\n",
         encoding="utf-8",
     )
-    (src_assets / "file-list.txt").write_text(jsonl.name + "\n", encoding="utf-8")
+    chinese = src_data / "2025-12-01_AI_enhanced_Chinese.jsonl"
+    chinese.write_text('{"id": "2512.10001", "title": "Legacy Keep"}\n', encoding="utf-8")
+    (src_assets / "file-list.txt").write_text(
+        jsonl.name + "\n" + chinese.name + "\n", encoding="utf-8"
+    )
 
     stage = tmp_path / "stage"
     (stage / "var").mkdir(parents=True)
+    (stage / "var").chmod(0o700)
     (stage / "data").mkdir()
     (stage / "assets").mkdir()
     subprocess.run(
@@ -819,19 +943,32 @@ store.review_put("alice", "2512.10001", "quick", "en", {
         ],
         check=True,
     )
+    (stage / "var" / "store.sqlite3").chmod(0o600)
     shutil.copy2(jsonl, stage / "data" / jsonl.name)
+    shutil.copy2(chinese, stage / "data" / chinese.name)
     shutil.copy2(src_assets / "file-list.txt", stage / "assets" / "file-list.txt")
 
-    env_stage = os.environ.copy()
-    env_stage.update(
-        {
-            "ARXIV_STORE_DIR": str(stage / "var"),
-            "DATA_DIR": str(stage / "data"),
-            "ASSETS_DIR": str(stage / "assets"),
-        }
+    cli, codex_home = _make_codex_fixture(tmp_path)
+    env_file = _write_env(
+        tmp_path / "shadow_env",
+        stage / "var",
+        cli,
+        codex_home,
+        extra={"DATA_DIR": str(stage / "data"), "ASSETS_DIR": str(stage / "assets")},
     )
+    env_stage = os.environ.copy()
+    env_stage["ENV_FILE"] = str(env_file)
+    check_env = ["bash", str(REPO_ROOT / "scripts" / "check-env.sh")]
+
     migrate = subprocess.run(
-        [sys.executable, "-m", "storage.migrate", "--store-dir", str(stage / "var")],
+        [
+            *check_env,
+            sys.executable,
+            "-m",
+            "storage.migrate",
+            "--store-dir",
+            str(stage / "var"),
+        ],
         cwd=str(REPO_ROOT),
         env=env_stage,
         capture_output=True,
@@ -839,7 +976,11 @@ store.review_put("alice", "2512.10001", "quick", "en", {
     )
     assert migrate.returncode == 0, migrate.stderr
     for dry in (True, False):
-        cmd = [sys.executable, str(REPO_ROOT / "scripts" / "migrate_jsonl_to_db.py")]
+        cmd = [
+            *check_env,
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "migrate_jsonl_to_db.py"),
+        ]
         if dry:
             cmd.append("--dry-run")
         result = subprocess.run(
@@ -851,7 +992,7 @@ store.review_put("alice", "2512.10001", "quick", "en", {
         )
         assert result.returncode == 0, result.stderr
     publish = subprocess.run(
-        [sys.executable, "-m", "publisher.publisher", "--rebuild-all"],
+        [*check_env, sys.executable, "-m", "publisher.publisher", "--rebuild-all"],
         cwd=str(REPO_ROOT),
         env=env_stage,
         capture_output=True,
@@ -859,15 +1000,39 @@ store.review_put("alice", "2512.10001", "quick", "en", {
     )
     assert publish.returncode == 0, publish.stderr
 
+    verify = subprocess.run(
+        [
+            *check_env,
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "verify_shadow_migration.py"),
+            "--source-db",
+            str(src_store / "store.sqlite3"),
+            "--target-db",
+            str(stage / "var" / "store.sqlite3"),
+            "--data-dir",
+            str(stage / "data"),
+            "--assets-dir",
+            str(stage / "assets"),
+        ],
+        cwd=str(REPO_ROOT),
+        env=env_stage,
+        capture_output=True,
+        text=True,
+    )
+    assert verify.returncode == 0, verify.stderr
+
     c = sqlite3.connect(stage / "var" / "store.sqlite3")
     marks = {(r[0], r[1]) for r in c.execute("SELECT user, id FROM marks")}
     reviews = {(r[0], r[1], r[2], r[3]) for r in c.execute("SELECT user, id, mode, lang FROM reviews")}
+    recommend = c.execute("SELECT recommend FROM reviews WHERE id='2512.10001'").fetchone()[0]
     c.close()
     assert ("alice", "2512.10001") in marks
     assert ("alice", "2512.10001", "quick", "en") in reviews
+    assert recommend == "accept"
     assert (stage / "data" / jsonl.name).is_file()
+    assert (stage / "data" / chinese.name).is_file()
     manifest = (stage / "assets" / "file-list.txt").read_text(encoding="utf-8").splitlines()
-    assert jsonl.name in manifest
+    assert jsonl.name in manifest and chinese.name in manifest
     assert "2512.10001" in (stage / "data" / jsonl.name).read_text(encoding="utf-8")
 
 

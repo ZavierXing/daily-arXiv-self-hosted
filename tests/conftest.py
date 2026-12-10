@@ -8,6 +8,22 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(scope="session", autouse=True)
+def isolate_systemd_commands(tmp_path_factory: pytest.TempPathFactory):
+    """Inherit a fail-closed systemd shim for the whole suite and its child processes."""
+    shim_dir = tmp_path_factory.mktemp("systemd-shim")
+    for name in ("systemctl", "systemd-run", "loginctl"):
+        path = shim_dir / name
+        path.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        path.chmod(0o755)
+    original_path = os.environ.get("PATH", "")
+    os.environ["PATH"] = f"{shim_dir}:{original_path}"
+    try:
+        yield
+    finally:
+        os.environ["PATH"] = original_path
+
+
 @pytest.fixture
 def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]:
     store_dir = tmp_path / "var"

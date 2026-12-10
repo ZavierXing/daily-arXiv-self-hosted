@@ -4,6 +4,35 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${ENV_FILE:-$ROOT/.env.local}"
 
+CREATE_STORE=0
+declare -a OVERRIDES=()
+declare -a COMMAND=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --create-store)
+            CREATE_STORE=1
+            shift
+            ;;
+        --set)
+            if [ "$#" -lt 2 ]; then
+                echo "ERROR: --set requires KEY=VALUE" >&2
+                exit 1
+            fi
+            OVERRIDES+=("$2")
+            shift 2
+            ;;
+        --)
+            shift
+            COMMAND=("$@")
+            break
+            ;;
+        *)
+            COMMAND=("$@")
+            break
+            ;;
+    esac
+done
+
 if [ ! -f "$ENV_FILE" ] || [ -L "$ENV_FILE" ]; then
     echo "ERROR: Missing or symlinked env file: $ENV_FILE" >&2
     exit 1
@@ -49,19 +78,30 @@ while IFS= read -r raw_line || [ -n "$raw_line" ]; do
     ENV_MAP["$key"]="$val"
 done < "$ENV_FILE"
 
+for override in "${OVERRIDES[@]}"; do
+    if [[ ! "$override" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+        echo "ERROR: Invalid --set override: $override" >&2
+        exit 1
+    fi
+    ENV_MAP["${BASH_REMATCH[1]}"]="${BASH_REMATCH[2]}"
+done
+
 resolve_var() {
     local k="$1"
     local default_val="${2:-}"
-    if [ "${!k+x}" = "x" ]; then
-        printf '%s' "${!k}"
-    elif [ "${ENV_MAP[$k]+x}" = "x" ]; then
+    if [ "${ENV_MAP[$k]+x}" = "x" ]; then
         printf '%s' "${ENV_MAP[$k]}"
+    elif [ "${!k+x}" = "x" ]; then
+        printf '%s' "${!k}"
     else
         printf '%s' "$default_val"
     fi
 }
 
 STORE_DIR="$(resolve_var ARXIV_STORE_DIR "$ROOT/var")"
+if [ "$CREATE_STORE" = "1" ]; then
+    mkdir -p -m 700 "$STORE_DIR"
+fi
 if [ -z "$STORE_DIR" ] || [ -L "$STORE_DIR" ] || [ ! -d "$STORE_DIR" ]; then
     echo "ERROR: ARXIV_STORE_DIR must be an existing non-symlink directory: $STORE_DIR" >&2
     exit 1
@@ -121,12 +161,13 @@ if [ -z "$CODEX_HOME_VAL" ] || [[ "$CODEX_HOME_VAL" != /* ]] || [ ! -d "$CODEX_H
     exit 1
 fi
 
-# Export parsed values only when the caller did not already provide them, then
-# validate the real Codex config/auth loader as the service user.
+# Export validated file values (file wins over a dirty parent environment, like
+# the service EnvironmentFile), then validate the real Codex config/auth loader.
 for key in "${!ENV_MAP[@]}"; do
-    if [ "${!key+x}" != "x" ]; then
-        export "$key=${ENV_MAP[$key]}"
-    fi
+    case "$key" in
+        PATH|HOME|PYTHONPATH|LD_PRELOAD|ENV_FILE) ;;
+        *) export "$key=${ENV_MAP[$key]}" ;;
+    esac
 done
 if ! (cd "$ROOT" && "$PY_BIN" -c '
 import os
@@ -145,4 +186,8 @@ if cfg.requires_openai_auth:
     exit 1
 fi
 
-echo "Preflight OK: store=$STORE_DIR ($STORE_FSTYPE, 700), bind=$REVIEW_BIND_VAL"
+if [ "${#COMMAND[@]}" -eq 0 ]; then
+    echo "Preflight OK: store=$STORE_DIR ($STORE_FSTYPE, 700), bind=$REVIEW_BIND_VAL"
+    exit 0
+fi
+exec "${COMMAND[@]}"

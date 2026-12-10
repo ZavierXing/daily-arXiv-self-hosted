@@ -2,16 +2,13 @@
 
 This runbook documents the operator-executed steps to validate, install, enable, and observe the SQLite (`WAL`) + `systemd --user` runtime on the target host.
 
-Manual commands below assume the repository root. Validate `.env.local` before
-loading it; the preflight uses the same strict `KEY=value` grammar and API bind
-validation as the running services:
+Manual commands below assume the repository root. Every command that needs the
+service environment runs through preflight's command mode, so the validated
+`.env.local` values are passed as data rather than sourced from a dirty shell:
 
 ```bash
 cd ~/daily-arXiv-self-hosted
-./scripts/check-env.sh
-set -a
-. ./.env.local
-set +a
+./scripts/check-env.sh --create-store
 ```
 
 ## 1. Backup & Shadow Migration Drill
@@ -23,18 +20,20 @@ environment the services use:
 
 ```bash
 STAGE="$(mktemp -d /tmp/arxiv-shadow-stage.XXXXXX)"
-mkdir -p "$STAGE/var" "$STAGE/data" "$STAGE/assets"
-chmod 700 "$STAGE/var"
+BACKUP="$(mktemp -d /tmp/arxiv-shadow-backup.XXXXXX)"
+mkdir -p "$STAGE/var" "$STAGE/data" "$STAGE/assets" "$BACKUP/data" "$BACKUP/assets"
+chmod 700 "$STAGE/var" "$BACKUP"
 
-SRC_STORE="${ARXIV_STORE_DIR:-$PWD/var}"
-SRC_DATA="${DATA_DIR:-$PWD/data}"
-SRC_ASSETS="${ASSETS_DIR:-$PWD/assets}"
+SRC_STORE="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_store_dir; print(get_store_dir())')"
+SRC_DATA="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')"
+SRC_ASSETS="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
 
 test -f "$SRC_STORE/store.sqlite3" || { echo "missing $SRC_STORE/store.sqlite3" >&2; exit 1; }
 test -d "$SRC_DATA" || { echo "missing data dir $SRC_DATA" >&2; exit 1; }
 test -f "$SRC_ASSETS/file-list.txt" || { echo "missing $SRC_ASSETS/file-list.txt" >&2; exit 1; }
 
-.venv/bin/python - "$SRC_STORE/store.sqlite3" "$STAGE/var/store.sqlite3" <<'PY'
+# Immutable SQLite-consistent backup (never migrated in place).
+./scripts/check-env.sh .venv/bin/python - "$SRC_STORE/store.sqlite3" "$BACKUP/store.sqlite3" <<'PY'
 import sqlite3, sys
 from pathlib import Path
 src = Path(sys.argv[1]).as_uri() + "?mode=ro"
@@ -45,7 +44,7 @@ with d:
     s.backup(d)
 s.close(); d.close()
 PY
-chmod 600 "$STAGE/var/store.sqlite3"
+chmod 600 "$BACKUP/store.sqlite3"
 
 shopt -s nullglob
 jsonls=("$SRC_DATA"/*.jsonl)
@@ -53,44 +52,50 @@ if [ "${#jsonls[@]}" -eq 0 ]; then
   echo "no JSONL files found in $SRC_DATA" >&2
   exit 1
 fi
-cp -a "${jsonls[@]}" "$STAGE/data/"
-cp -a "$SRC_ASSETS/file-list.txt" "$STAGE/assets/"
+cp -a "${jsonls[@]}" "$BACKUP/data/"
+cp -a "$SRC_ASSETS/file-list.txt" "$BACKUP/assets/"
 
-# Initialize/migrate the shadow schema before any legacy import.
-.venv/bin/python -m storage.migrate --store-dir "$STAGE/var"
+# Separate working clone; the immutable backup is never touched again.
+cp -a "$BACKUP/store.sqlite3" "$STAGE/var/store.sqlite3"
+cp -a "$BACKUP/data/." "$STAGE/data/"
+cp -a "$BACKUP/assets/." "$STAGE/assets/"
+chmod 600 "$STAGE/var/store.sqlite3"
+
+# Initialize/migrate the working clone before any legacy import.
+./scripts/check-env.sh \
+  --set ARXIV_STORE_DIR="$STAGE/var" \
+  --set DATA_DIR="$STAGE/data" \
+  --set ASSETS_DIR="$STAGE/assets" \
+  .venv/bin/python -m storage.migrate --store-dir "$STAGE/var"
 
 # Dry-run, live import, and full static rebuild verification.
-ARXIV_STORE_DIR="$STAGE/var" DATA_DIR="$STAGE/data" ASSETS_DIR="$STAGE/assets" \
+./scripts/check-env.sh \
+  --set ARXIV_STORE_DIR="$STAGE/var" \
+  --set DATA_DIR="$STAGE/data" \
+  --set ASSETS_DIR="$STAGE/assets" \
   .venv/bin/python scripts/migrate_jsonl_to_db.py --dry-run
-ARXIV_STORE_DIR="$STAGE/var" DATA_DIR="$STAGE/data" ASSETS_DIR="$STAGE/assets" \
+./scripts/check-env.sh \
+  --set ARXIV_STORE_DIR="$STAGE/var" \
+  --set DATA_DIR="$STAGE/data" \
+  --set ASSETS_DIR="$STAGE/assets" \
   .venv/bin/python scripts/migrate_jsonl_to_db.py
-ARXIV_STORE_DIR="$STAGE/var" DATA_DIR="$STAGE/data" ASSETS_DIR="$STAGE/assets" \
+./scripts/check-env.sh \
+  --set ARXIV_STORE_DIR="$STAGE/var" \
+  --set DATA_DIR="$STAGE/data" \
+  --set ASSETS_DIR="$STAGE/assets" \
   .venv/bin/python -m publisher.publisher --rebuild-all
 
-# Verify legacy marks/reviews survived and generated JSONL/manifest exist.
-.venv/bin/python - "$SRC_STORE/store.sqlite3" "$STAGE/var/store.sqlite3" "$STAGE/data" "$STAGE/assets" <<'PY'
-import json, sqlite3, sys
-from pathlib import Path
-src = sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)
-dst = sqlite3.connect(sys.argv[2])
-src_marks = {(r[0], r[1]) for r in src.execute("SELECT user, id FROM marks")}
-dst_marks = {(r[0], r[1]) for r in dst.execute("SELECT user, id FROM marks")}
-assert src_marks <= dst_marks, (src_marks - dst_marks)
-src_reviews = {(r[0], r[1], r[2], r[3]) for r in src.execute("SELECT user, id, mode, lang FROM reviews")}
-dst_reviews = {(r[0], r[1], r[2], r[3]) for r in dst.execute("SELECT user, id, mode, lang FROM reviews")}
-assert src_reviews <= dst_reviews, (src_reviews - dst_reviews)
-manifest = [line for line in (Path(sys.argv[4]) / "file-list.txt").read_text(encoding="utf-8").splitlines() if line]
-assert manifest, "empty manifest"
-for name in manifest:
-    if name.endswith("_AI_enhanced_English.jsonl"):
-        path = Path(sys.argv[3]) / name
-        assert path.is_file(), path
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                json.loads(line)
-print(f"shadow verified: marks={len(dst_marks)} reviews={len(dst_reviews)} manifest={len(manifest)}")
-src.close(); dst.close()
-PY
+# Verify normalized legacy marks/reviews, coalesced keys, complete JSONL row
+# sets, and the manifest (including preserved Chinese entries).
+./scripts/check-env.sh \
+  --set ARXIV_STORE_DIR="$STAGE/var" \
+  --set DATA_DIR="$STAGE/data" \
+  --set ASSETS_DIR="$STAGE/assets" \
+  .venv/bin/python scripts/verify_shadow_migration.py \
+    --source-db "$BACKUP/store.sqlite3" \
+    --target-db "$STAGE/var/store.sqlite3" \
+    --data-dir "$STAGE/data" \
+    --assets-dir "$STAGE/assets"
 ```
 
 ## 2. Host Enablement & `systemd --user` Installation
@@ -99,33 +104,76 @@ PY
    ```bash
    sudo loginctl enable-linger "$USER"
    ```
-2. Set permissions and run the real preflight **as the service user**. It validates
-   the strict env grammar, filesystem/permissions, API bind, and the actual Codex
-   config loader plus `auth.json` / `OPENAI_API_KEY`:
+2. Run the real preflight **as the service user**. It validates the strict env
+   grammar, filesystem/permissions, API bind, and the actual Codex config loader
+   plus `auth.json` / `OPENAI_API_KEY`, creating the configured store if needed:
    ```bash
-   chmod 700 "${ARXIV_STORE_DIR:-./var}"
-   [ -f "${ARXIV_STORE_DIR:-./var}/store.sqlite3" ] && chmod 600 "${ARXIV_STORE_DIR:-./var}/store.sqlite3"
-   ./scripts/check-env.sh
+   ./scripts/check-env.sh --create-store
    "$CODEX_CLI_PATH" --version
    ```
-3. Install `deploy/systemd/*` units (adjust paths if the repository is not at `$HOME/daily-arXiv-self-hosted`):
+3. Quiesce every legacy writer before touching the live store:
+   ```bash
+   crontab -l | grep -v 'cron-wrapper.sh' | crontab -
+   for unit in arxiv-api.service arxiv-producer.timer arxiv-consumer.timer \
+               arxiv-consumer-boot.timer arxiv-consumer-scheduler.timer \
+               arxiv-publisher.timer arxiv-retention.timer; do
+     systemctl --user stop "$unit" 2>/dev/null || true
+   done
+   ```
+4. Take the final SQLite-consistent backup of the configured live store and
+   public tree; fail visibly if any required input is missing:
+   ```bash
+   LIVE_STORE="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_store_dir; print(get_store_dir())')"
+   LIVE_DATA="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')"
+   LIVE_ASSETS="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
+   LIVE_BACKUP="$(mktemp -d /tmp/arxiv-live-backup.XXXXXX)"
+   mkdir -p "$LIVE_BACKUP/data" "$LIVE_BACKUP/assets"
+   test -f "$LIVE_STORE/store.sqlite3"
+   test -f "$LIVE_ASSETS/file-list.txt"
+   ./scripts/check-env.sh .venv/bin/python - "$LIVE_STORE/store.sqlite3" "$LIVE_BACKUP/store.sqlite3" <<'PY'
+import sqlite3, sys
+from pathlib import Path
+s = sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)
+d = sqlite3.connect(sys.argv[2])
+with d:
+    s.backup(d)
+s.close(); d.close()
+PY
+shopt -s nullglob
+jsonls=("$LIVE_DATA"/*.jsonl)
+test "${#jsonls[@]}" -gt 0
+cp -a "${jsonls[@]}" "$LIVE_BACKUP/data/"
+cp -a "$LIVE_ASSETS/file-list.txt" "$LIVE_BACKUP/assets/"
+chmod 600 "$LIVE_BACKUP/store.sqlite3"
+   ```
+5. Apply the migration/import/rebuild and the same backup-relative verification
+   on the configured live paths **before enabling any new writer**:
+   ```bash
+   ./scripts/check-env.sh .venv/bin/python -m storage.migrate
+   ./scripts/check-env.sh .venv/bin/python scripts/migrate_jsonl_to_db.py --dry-run
+   ./scripts/check-env.sh .venv/bin/python scripts/migrate_jsonl_to_db.py
+   ./scripts/check-env.sh .venv/bin/python -m publisher.publisher --rebuild-all
+   ./scripts/check-env.sh .venv/bin/python scripts/verify_shadow_migration.py \
+     --source-db "$LIVE_BACKUP/store.sqlite3" \
+     --target-db "$LIVE_STORE/store.sqlite3" \
+     --data-dir "$LIVE_DATA" \
+     --assets-dir "$LIVE_ASSETS"
+   ```
+   A failed command or verifier stops the rollout; do not enable timers.
+6. Install `deploy/systemd/*` units (adjust paths if the repository is not at `$HOME/daily-arXiv-self-hosted`):
    ```bash
    mkdir -p ~/.config/systemd/user
    cp -f deploy/systemd/daily-arxiv.slice ~/.config/systemd/user/
    cp -f deploy/systemd/*.service deploy/systemd/*.timer ~/.config/systemd/user/
    systemctl --user daemon-reload
    ```
-4. Retire legacy cron **before** starting the new writers, so only one scheduler owns ingestion:
-   ```bash
-   crontab -l | grep -v 'cron-wrapper.sh' | crontab -
-   ```
-5. Recreate the frontend Compose service from the repository root with the same
+7. Recreate the frontend Compose service from the repository root with the same
    env file, so `API_UPSTREAM` defaults to the configured `REVIEW_PORT`:
    ```bash
    docker compose --env-file .env.local -f deploy/docker-compose.yml up -d
    ```
    If the docker bridge host differs, set `API_UPSTREAM` in `.env.local` as well.
-6. Enable the API and timers:
+8. Enable the API and timers only after the live verifier passed:
    ```bash
    systemctl --user enable --now arxiv-api.service \
      arxiv-producer.timer \
@@ -153,17 +201,20 @@ done
    defaults to `true`, so scheduled runs will not delete until `.env.local` sets
    `CLEANUP_DRY_RUN=false`):
    ```bash
-   ./scripts/retention-wrapper.sh --dry-run
+   ./scripts/check-env.sh ./scripts/retention-wrapper.sh --dry-run
    ```
-2. Execute one supervised live retention run and inspect the audit row and rebuilt
-   `data/` + `assets/file-list.txt`:
+2. Execute one supervised live retention run, inspect the audit row and rebuilt
+   `data/` + `assets/file-list.txt`, and require the pending flag to clear:
    ```bash
-   ./scripts/retention-wrapper.sh --live
-   .venv/bin/python -c "
-   import sqlite3, os
-   db = os.path.join(os.environ.get('ARXIV_STORE_DIR', 'var'), 'store.sqlite3')
-   c = sqlite3.connect(db)
+   ./scripts/check-env.sh ./scripts/retention-wrapper.sh --live
+   ./scripts/check-env.sh .venv/bin/python -c "
+   import sqlite3
+   from storage.config import get_db_path
+   c = sqlite3.connect(get_db_path())
    print(c.execute('SELECT run_id, cutoff_date, deleted_papers, rebuilt_files, status FROM retention_runs ORDER BY started_at DESC LIMIT 5').fetchall())
+   pending = c.execute(\"SELECT value FROM schema_meta WHERE key='publisher_rebuild_pending'\").fetchone()
+   assert pending is None, pending
+   print('publisher_rebuild_pending cleared')
    "
    ```
 3. Persist `CLEANUP_DRY_RUN=false` in `.env.local` (otherwise `arxiv-retention.timer`
@@ -180,10 +231,10 @@ done
    systemctl --user list-timers 'arxiv-*'
    # After the first scheduled trigger (03:40 in the host timezone):
    journalctl --user -u arxiv-retention.service -n 50 --no-pager
-   .venv/bin/python -c "
-   import sqlite3, os
-   db = os.path.join(os.environ.get('ARXIV_STORE_DIR', 'var'), 'store.sqlite3')
-   c = sqlite3.connect(db)
+   ./scripts/check-env.sh .venv/bin/python -c "
+   import sqlite3
+   from storage.config import get_db_path
+   c = sqlite3.connect(get_db_path())
    print(c.execute('SELECT run_id, cutoff_date, deleted_papers, rebuilt_files, status FROM retention_runs ORDER BY started_at DESC LIMIT 5').fetchall())
    "
    ```

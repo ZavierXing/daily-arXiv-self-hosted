@@ -159,6 +159,11 @@ def _validate_relative_subpath(rel_path: str) -> tuple[str, ...]:
     return parts
 
 
+def canonical_confined_relpath(rel_path: str) -> str:
+    """Return the canonical slash form for a confined relative path (collapsing repeated separators)."""
+    return "/".join(_validate_relative_subpath(rel_path))
+
+
 @contextmanager
 def open_confined_private_subdir(
     store_dir: str | os.PathLike[str],

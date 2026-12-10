@@ -117,11 +117,10 @@ npm i -g @openai/codex && codex login
 ```bash
 git clone https://github.com/springkill/daily-arXiv-ai-enhanced.git
 cd daily-arXiv-ai-enhanced
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e .
+uv sync --locked --no-install-project
 ```
 
-### 3. 配置
+### 3. 配置 Codex provider 并预检
 
 ```bash
 cp .env.local.example .env.local
@@ -129,23 +128,18 @@ $EDITOR .env.local                              # 改 CATEGORIES 和 CODEX_CLI_P
 
 cp ai/research_focus.example.txt ai/research_focus.txt
 $EDITOR ai/research_focus.txt                   # 写你的研究方向
-```
-
-自检 LLM 是否可用：
-
-```bash
-python3 ai/llm.py "reply with exactly: OK"
+# CODEX_HOME/config.toml 必须配置零重试 custom provider，并先执行 `codex login`。
+./scripts/check-env.sh --create-store
 ```
 
 ### 4. 预检与本地流水线
 
 ```bash
-./scripts/check-env.sh
-.venv/bin/python -m storage.migrate
-./scripts/producer-wrapper.sh
-./scripts/consumer-wrapper.sh
-./scripts/publisher-wrapper.sh --drain-dirty
-python3 -m http.server 8000       # 打开 http://localhost:8000
+./scripts/check-env.sh .venv/bin/python -m storage.migrate
+./scripts/check-env.sh ./scripts/producer-wrapper.sh
+./scripts/check-env.sh ./scripts/consumer-wrapper.sh
+./scripts/check-env.sh ./scripts/publisher-wrapper.sh --drain-dirty
+python3 -m http.server 8000 --bind 127.0.0.1   # 打开 http://localhost:8000
 ```
 
 定时运行请安装 `deploy/systemd/*`，按 **[rollout runbook](./docs/rollout-runbook.md)**

@@ -26,11 +26,13 @@ from storage.locks import (
     LockAcquisitionError,
     LockOrderError,
     acquire_handoff_lock_fd,
+    canonical_confined_relpath,
     file_lock,
     is_lock_held,
     list_confined_files,
     read_confined_file_bytes,
     release_handoff_lock_fd,
+    stat_confined_file,
     unlink_confined_file,
     wait_handoff_lock_released,
     write_confined_file,
@@ -4046,18 +4048,24 @@ def attach_attempt_response_path(
     attempt_ids: Sequence[int],
     *,
     response_path: str,
+    store_dir: str | os.PathLike[str],
     deadline_mono: float | None = None,
     busy_cap_ms: int | None = None,
 ) -> int:
-    """Attach a confined relative llm_responses/ artifact path onto attempt rows."""
+    """Attach a canonical confined llm_responses/ path after verifying the artifact exists under the write boundary."""
     if not attempt_ids or not response_path:
         return 0
+    canonical = canonical_confined_relpath(response_path)
     updated = 0
     with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_cap_ms):
+        if stat_confined_file(store_dir, "llm_responses", canonical) is None:
+            raise FileNotFoundError(
+                f"Response artifact disappeared before attachment: {canonical!r}"
+            )
         for att_id in attempt_ids:
             cur = c.execute(
                 "UPDATE llm_attempts SET response_path = ? WHERE attempt_id = ?",
-                (response_path, int(att_id)),
+                (canonical, int(att_id)),
             )
             updated += int(cur.rowcount or 0)
     return updated
