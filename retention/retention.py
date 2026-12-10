@@ -629,11 +629,11 @@ def run_retention(
                             c,
                             run_id=run_id,
                             started_at=now_ms,
-                            finished_at=int(now_ms_fn()),
+                            finished_at=None if needs_rebuild else int(now_ms_fn()),
                             cutoff_date=cutoff_date,
                             deleted_papers=deleted_papers,
                             rebuilt_files=0,
-                            status="ok",
+                            status="pending_rebuild" if needs_rebuild else "ok",
                             error=None,
                         )
                         c.execute("DROP TABLE temp.expired_candidates")
@@ -644,18 +644,42 @@ def run_retention(
                         _unlink_confined_proof_entries(proof_to_unlink)
 
                     if needs_rebuild:
-                        rep = rebuild_all_from_db(
-                            c,
-                            db_path=resolved_db_path,
-                            store_dir=resolved_store_dir,
-                            data_dir=resolved_data_dir,
-                            assets_dir=resolved_assets_dir,
-                            assume_locked=True,
-                        )
+                        try:
+                            rep = rebuild_all_from_db(
+                                c,
+                                db_path=resolved_db_path,
+                                store_dir=resolved_store_dir,
+                                data_dir=resolved_data_dir,
+                                assets_dir=resolved_assets_dir,
+                                assume_locked=True,
+                            )
+                        except Exception as exc:
+                            err_msg = f"Publisher rebuild failed after retention commit: {exc}"
+                            logger.error(err_msg)
+                            with write_tx(c):
+                                c.execute(
+                                    """UPDATE retention_runs
+                                       SET status='failed', error=?, finished_at=?
+                                       WHERE run_id=?""",
+                                    (err_msg[:500], int(now_ms_fn()), run_id),
+                                )
+                            return 1, {
+                                "dry_run": False,
+                                "run_id": run_id,
+                                "cutoff_date": cutoff_date,
+                                "status": "failed",
+                                "error": err_msg,
+                                "deleted_papers": deleted_papers,
+                                "rebuilt_files": 0,
+                                "gc_removed": gc_removed,
+                                "orphans_removed": orphans_removed,
+                            }
                         rebuilt_files = len(rep.dates_written)
                         with write_tx(c):
                             c.execute(
-                                "UPDATE retention_runs SET rebuilt_files = ?, finished_at = ? WHERE run_id = ?",
+                                """UPDATE retention_runs
+                                   SET status='ok', rebuilt_files=?, finished_at=?
+                                   WHERE run_id=?""",
                                 (rebuilt_files, int(now_ms_fn()), run_id),
                             )
 

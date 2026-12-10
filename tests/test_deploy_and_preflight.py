@@ -1239,6 +1239,30 @@ c.close()
     assert report["marks_merged"] == 1
     assert report["reviews_merged"] == 1
 
+    relative = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "verify_shadow_migration.py"),
+            "--source-db",
+            "backup/store.sqlite3",
+            "--target-db",
+            "stage/var/store.sqlite3",
+            "--data-dir",
+            "stage/data",
+            "--assets-dir",
+            "stage/assets",
+            "--source-data-dir",
+            "backup/data",
+            "--source-assets-dir",
+            "backup/assets",
+        ],
+        cwd=str(tmp_path),
+        env=env_stage,
+        capture_output=True,
+        text=True,
+    )
+    assert relative.returncode == 0, relative.stderr
+
     c = sqlite3.connect(stage / "var" / "store.sqlite3")
     marks = {(r[0], r[1]) for r in c.execute("SELECT user, id FROM marks")}
     reviews = {(r[0], r[1], r[2], r[3]) for r in c.execute("SELECT user, id, mode, lang FROM reviews")}

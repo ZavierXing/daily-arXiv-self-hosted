@@ -1469,6 +1469,12 @@ r.run_retention(dry_run=False, run_cmd=fake)
         ).fetchone()
         assert pend is not None and pend["value"] == "1"
         assert c2.execute("SELECT 1 FROM response_gc_queue").fetchone() is not None
+        crashed_run = c2.execute(
+            "SELECT status, finished_at FROM retention_runs ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+        assert crashed_run is not None
+        assert crashed_run["status"] == "pending_rebuild"
+        assert crashed_run["finished_at"] is None
     finally:
         c2.close()
     assert old_jsonl.exists()
@@ -1538,6 +1544,78 @@ r.run_retention(dry_run=False, run_cmd=fake)
     rc2, report2 = _run_live()
     assert rc2 == 0 and report2["deleted_papers"] == 0
     assert _snapshot_tree(isolated_env["data_dir"]) == snapshot
+
+
+def test_rebuild_exception_records_failed_run_and_recovers(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = _setup_store(isolated_env, monkeypatch)
+    old_date, old_ms, fresh_date, fresh_ms = _dates()
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        _seed_paper(c, "2601.00411", paper_date=old_date, seen_ms=old_ms, profile=profile)
+        _seed_paper(c, "2601.00412", paper_date=fresh_date, seen_ms=fresh_ms, profile=profile)
+    finally:
+        c.close()
+
+    def _raise_rebuild(*args: Any, **kwargs: Any) -> Any:
+        raise pub_mod.PublisherError("simulated rebuild failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(ret_mod, "rebuild_all_from_db", _raise_rebuild)
+        rc, report = _run_live()
+
+    assert rc != 0
+    assert report["status"] == "failed"
+    assert report["deleted_papers"] == 1
+    assert report["rebuilt_files"] == 0
+    assert "simulated rebuild failure" in report["error"]
+
+    c2 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        assert c2.execute("SELECT 1 FROM papers WHERE arxiv_id='2601.00411'").fetchone() is None
+        assert c2.execute("SELECT 1 FROM papers WHERE arxiv_id='2601.00412'").fetchone() is not None
+        failed = c2.execute(
+            """SELECT status, finished_at, deleted_papers, rebuilt_files, error
+               FROM retention_runs ORDER BY started_at DESC LIMIT 1"""
+        ).fetchone()
+        assert failed is not None
+        assert failed["status"] == "failed"
+        assert failed["finished_at"] is not None
+        assert failed["deleted_papers"] == 1
+        assert failed["rebuilt_files"] == 0
+        assert "simulated rebuild failure" in failed["error"]
+        pending = c2.execute(
+            "SELECT value FROM schema_meta WHERE key='publisher_rebuild_pending'"
+        ).fetchone()
+        assert pending is not None and pending["value"] == "1"
+    finally:
+        c2.close()
+
+    rc2, report2 = _run_live()
+    assert rc2 == 0
+    assert report2["status"] == "ok"
+    assert report2["deleted_papers"] == 0
+    jsonl = isolated_env["data_dir"] / f"{fresh_date}_AI_enhanced_English.jsonl"
+    assert jsonl.is_file()
+    assert "2601.00412" in jsonl.read_text(encoding="utf-8")
+
+    c3 = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        pending2 = c3.execute(
+            "SELECT value FROM schema_meta WHERE key='publisher_rebuild_pending'"
+        ).fetchone()
+        assert pending2 is None
+        recovered = c3.execute(
+            """SELECT status, finished_at, rebuilt_files
+               FROM retention_runs ORDER BY started_at DESC LIMIT 1"""
+        ).fetchone()
+        assert recovered is not None
+        assert recovered["status"] == "ok"
+        assert recovered["finished_at"] is not None
+        assert recovered["rebuilt_files"] >= 1
+    finally:
+        c3.close()
 
 
 # ---------------------------------------------------------------------------
