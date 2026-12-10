@@ -492,6 +492,7 @@ def test_systemd_unit_invariants() -> None:
     assert consumer_service["Service"]["TimeoutStartSec"] == "infinity"
     assert consumer_service["Service"]["ExecStart"].endswith("scripts/consumer-wrapper.sh")
     consumer_timer = _parse_unit(SYSTEMD_DIR / "arxiv-consumer.timer")
+    assert consumer_timer["Timer"]["OnActiveSec"] == "1min"
     assert consumer_timer["Timer"]["OnUnitInactiveSec"] == "5h10min"
     assert consumer_timer["Timer"]["Unit"] == "arxiv-consumer.service"
     assert "Persistent" not in consumer_timer["Timer"]
@@ -653,6 +654,10 @@ def test_compose_port_substitution_uses_review_port() -> None:
     )
     assert resolved_override == "10.1.2.3:1234"
 
+    volumes = web_block.group(1)
+    assert "${DATA_DIR:-../data}:/usr/share/nginx/html/data:ro" in volumes
+    assert "${ASSETS_DIR:-../assets}:/usr/share/nginx/html/assets:ro" in volumes
+
 
 def test_runbook_cutover_fails_fast_and_uses_configured_paths(
     tmp_path: Path,
@@ -664,7 +669,15 @@ def test_runbook_cutover_fails_fast_and_uses_configured_paths(
     cron_pattern = r"(^|/)run-local\.sh|scripts/cron-wrapper\.sh"
     assert f"pgrep -f '{cron_pattern}'" in text
     assert ". ./.env.local" not in text
-    assert "docker compose --env-file .env.local -f deploy/docker-compose.yml" in text
+    assert "is-active --quiet" not in text
+    assert 'systemctl --user show "$unit" -p LoadState --value' in text
+    assert 'systemctl --user show "$unit" -p ActiveState --value' in text
+    assert "systemctl --user list-jobs --no-legend" in text
+    assert "export DATA_DIR ASSETS_DIR" in text
+    assert (
+        "docker compose --env-file .env.local -f deploy/docker-compose.yml up -d --force-recreate web"
+        in text
+    )
     assert "arxiv-consumer-*.timer" not in text
     assert not re.search(r'^\s*"\$CODEX_CLI_PATH"\s+--version\s*$', text, re.M)
     assert (
@@ -1416,6 +1429,42 @@ c.close()
     )
     assert extra_preserved.returncode != 0
     assert "gained unpreserved entries" in extra_preserved.stderr
+
+    stripped_data = tmp_path / "stripped_data"
+    shutil.copytree(stage / "data", stripped_data)
+    (stripped_data / jsonl.name).write_text(
+        json.dumps({"id": "2512.10001"}) + "\n", encoding="utf-8"
+    )
+    stripped = run_verifier(stage / "var" / "store.sqlite3", stripped_data)
+    assert stripped.returncode != 0
+    assert "JSONL record mismatch" in stripped.stderr
+
+    unicode_data = tmp_path / "unicode_data"
+    shutil.copytree(stage / "data", unicode_data)
+    unicode_db = tmp_path / "unicode.sqlite3"
+    shutil.copy2(stage / "var" / "store.sqlite3", unicode_db)
+    unicode_title = "Legacy\u2028Keep"
+    uc = sqlite3.connect(unicode_db)
+    uc.execute(
+        "UPDATE paper_versions SET title=? WHERE arxiv_id='2512.10001'",
+        (unicode_title,),
+    )
+    uc.commit()
+    uc.close()
+    unicode_records = [
+        json.loads(line)
+        for line in (unicode_data / jsonl.name).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    unicode_records[0]["title"] = unicode_title
+    (unicode_data / jsonl.name).write_text(
+        "".join(
+            json.dumps(record, ensure_ascii=False) + "\n" for record in unicode_records
+        ),
+        encoding="utf-8",
+    )
+    unicode_ok = run_verifier(unicode_db, unicode_data)
+    assert unicode_ok.returncode == 0, unicode_ok.stderr
 
 
 # ---------------------------------------------------------------------------

@@ -5008,3 +5008,61 @@ with Path({str(spawn_log)!r}).open("a", encoding="utf-8") as fh:
         assert not spawn_log.exists()
     finally:
         c.close()
+
+
+def test_b36_consumer_handoff_wait_bounded_by_lock_timeout(
+    isolated_env: dict[str, Path],
+) -> None:
+    """B36: a consumer-style session with only lock_timeout must not wait forever on a held handoff flock."""
+    from ai.llm import codex_session
+    from storage.locks import (
+        LockAcquisitionError,
+        acquire_handoff_lock_fd,
+        release_handoff_lock_fd,
+    )
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    handoff_fd = acquire_handoff_lock_fd("account-handoff", store_dir=store_dir)
+    try:
+        started = time.monotonic()
+        with pytest.raises(LockAcquisitionError):
+            with codex_session(c, store_dir=store_dir, lock_timeout=0.2):
+                pass
+        assert time.monotonic() - started < 5.0
+    finally:
+        release_handoff_lock_fd(handoff_fd)
+        c.close()
+
+
+def test_b36_thread_start_failure_releases_handoff_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B36: a failed worker start must not leave account-handoff.lock held."""
+    from storage import locks
+
+    store_dir = tmp_path / "store"
+    store_dir.mkdir(mode=0o700)
+    handoff_fd = locks.acquire_handoff_lock_fd("account-handoff", store_dir=store_dir)
+
+    def _fail_start(self: object) -> None:
+        raise RuntimeError("thread start failed")
+
+    monkeypatch.setattr(locks.threading.Thread, "start", _fail_start)
+    with pytest.raises(RuntimeError, match="thread start failed"):
+        locks.write_confined_file(
+            store_dir,
+            "llm_responses",
+            "response.txt",
+            b"payload",
+            deadline_mono=time.monotonic() + 5.0,
+            handoff_lock_fd=handoff_fd,
+        )
+    probe_fd = locks.acquire_handoff_lock_fd(
+        "account-handoff",
+        store_dir=store_dir,
+        deadline_mono=time.monotonic() + 1.0,
+    )
+    locks.release_handoff_lock_fd(probe_fd)

@@ -1644,6 +1644,14 @@ def test_shared_batch_gc_safety_and_path_confinement_and_orphan_cleanup(
     old_epoch_sec = time.time() - (70 * 86400)
     os.utime(old_orphan, (old_epoch_sec, old_epoch_sec))
 
+    # A whitespace-prefixed orphan must not alias and unlink the referenced file.
+    referenced_resp = resp_dir / "active.txt"
+    referenced_resp.write_text("still referenced", encoding="utf-8")
+    os.utime(referenced_resp, (old_epoch_sec, old_epoch_sec))
+    whitespace_orphan = resp_dir / " active.txt"
+    whitespace_orphan.write_text("orphan with leading space", encoding="utf-8")
+    os.utime(whitespace_orphan, (old_epoch_sec, old_epoch_sec))
+
     fresh_orphan = resp_dir / "orphan_fresh.txt"
     fresh_orphan.write_text("fresh orphan", encoding="utf-8")
 
@@ -1668,6 +1676,15 @@ def test_shared_batch_gc_safety_and_path_confinement_and_orphan_cleanup(
             batch_id="shared-1",
             response_rel_path="shared_batch.txt",
         )
+        _seed_paper(
+            c,
+            "2601.00503",
+            paper_date=fresh_date,
+            seen_ms=fresh_ms,
+            profile=profile,
+            batch_id="active-batch",
+            response_rel_path="active.txt",
+        )
         with write_tx(c):
             now_ms = int(time.time() * 1000)
             c.execute(
@@ -1685,8 +1702,10 @@ def test_shared_batch_gc_safety_and_path_confinement_and_orphan_cleanup(
     assert rc == 0
     assert report["deleted_papers"] == 1
     assert shared_resp.exists()
+    assert referenced_resp.exists()
     assert outside_target.exists()
     assert not old_orphan.exists()
+    assert not whitespace_orphan.exists()
     assert fresh_orphan.exists()
 
     # Traversal and symlink queue rows were rejected and dropped cleanly
@@ -1706,6 +1725,7 @@ def test_shared_batch_gc_safety_and_path_confinement_and_orphan_cleanup(
     assert rc2 == 0
     assert report2["deleted_papers"] == 1
     assert not shared_resp.exists()
+    assert referenced_resp.exists()
 
 
 def test_gc_revalidates_live_references_and_clears_stale_queue_rows(

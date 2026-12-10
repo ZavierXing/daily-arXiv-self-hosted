@@ -2411,6 +2411,103 @@ def test_b40_tampered_split_sibling_metadata_rejected_without_corrupting_attempt
         c.close()
 
 
+def test_b40_version_zero_sibling_intake_replays_and_applies_cooldown(
+    isolated_env: dict[str, Path],
+) -> None:
+    """B40: version-zero profile-backfill siblings are valid and still apply the account cooldown."""
+    import consumer.queue as qmod
+    from consumer.queue import (
+        ClaimedJob,
+        persist_pending_account_intake,
+        record_consumer_attempts,
+        recover_pending_account_outcomes,
+    )
+    from storage.locks import file_lock
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    now_ms = int(time.time() * 1000)
+    _seed_pending_papers(db_path, store_dir, "default", ["2612.64901", "2612.64902"], now_ms)
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            c.execute(
+                """UPDATE analysis_jobs
+                   SET status='PROCESSING', attempt_count=1, max_attempts=3,
+                       worker_id='w_v0', lease_token=1, lease_until=?, run_id='run_v0',
+                       version=0
+                   WHERE arxiv_id IN ('2612.64901', '2612.64902')""",
+                (now_ms + 60_000,),
+            )
+            rows = c.execute(
+                "SELECT * FROM analysis_jobs WHERE run_id='run_v0' ORDER BY arxiv_id"
+            ).fetchall()
+        jobs = [
+            ClaimedJob(
+                job_id=int(r["job_id"]),
+                arxiv_id=str(r["arxiv_id"]),
+                version=int(r["version"]),
+                analysis_profile=str(r["analysis_profile"]),
+                attempt_count=int(r["attempt_count"]),
+                max_attempts=int(r["max_attempts"]),
+                lease_token=int(r["lease_token"]),
+                lease_until=int(r["lease_until"]),
+                worker_id=str(r["worker_id"]),
+                run_id=str(r["run_id"]),
+                created_at=int(r["created_at"]),
+            )
+            for r in rows
+        ]
+        j1, j2 = jobs
+        assert j2.version == 0
+        att1 = record_consumer_attempts(
+            c, jobs=[j1], fenced_jobs=jobs, batch_id="b_v0_sib", now_ms=now_ms
+        )[j1.job_id]
+        seq = qmod.read_batch_call_seq_readonly(c, batch_id="b_v0_sib")
+        with file_lock("codex-account", store_dir=store_dir, timeout=5.0):
+            persist_pending_account_intake(
+                store_dir,
+                kind="account_error",
+                source="consumer",
+                batch_id="b_v0_sib",
+                call_seq=seq,
+                outcome_at=now_ms + 100,
+                attempt_ids=[att1],
+                error_class="rate_limited",
+                last_error="429",
+                retry_at=now_ms + 900_000,
+                connectivity_proved=True,
+                jobs=[j1],
+                uncalled_siblings=[j2],
+                register_inflight=False,
+            )
+            assert (
+                recover_pending_account_outcomes(
+                    c, now_ms=now_ms + 1_000, expired_only=False, store_dir=store_dir
+                )
+                == 1
+            )
+        sib_row = c.execute(
+            "SELECT arxiv_id, version, analysis_profile FROM llm_attempts "
+            "WHERE source='consumer_sibling_release'"
+        ).fetchone()
+        assert sib_row is not None
+        assert (
+            str(sib_row["arxiv_id"]),
+            int(sib_row["version"]),
+            str(sib_row["analysis_profile"]),
+        ) == (j2.arxiv_id, 0, j2.analysis_profile)
+        state = c.execute(
+            "SELECT rate_limit_until FROM consumer_state WHERE id = 1"
+        ).fetchone()
+        assert state is not None
+        assert int(state["rate_limit_until"]) == now_ms + 900_000
+    finally:
+        c.close()
+
+
 def test_b42_deferred_recovery_earlier_external_vs_newer_external_schedule_merge(
     isolated_env: dict[str, Path],
     tmp_path: Path,

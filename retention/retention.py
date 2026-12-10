@@ -274,14 +274,19 @@ def _purge_orphan_responses(
         queued: set[str] = set()
         for queue_row in c.execute("SELECT response_path FROM response_gc_queue").fetchall():
             raw_path = str(queue_row["response_path"] or "")
+            queued.add(raw_path)
             try:
                 queued.add(canonical_confined_relpath(raw_path))
             except ValueError:
-                queued.add(raw_path)
+                continue
 
     cutoff_ns = (int(now_ms) - int(retention_days) * 86400 * 1000) * 1_000_000
     removed = 0
     for rel_path in rel_files:
+        try:
+            canonical_confined_relpath(rel_path, strip=False)
+        except ValueError:
+            continue
         if rel_path in queued:
             continue
         with write_tx(c):
@@ -289,8 +294,12 @@ def _purge_orphan_responses(
             for ref_row in c.execute(
                 "SELECT response_path FROM llm_attempts WHERE response_path IS NOT NULL"
             ).fetchall():
+                raw_ref = str(ref_row["response_path"] or "")
+                if raw_ref == rel_path:
+                    referenced = True
+                    break
                 try:
-                    if canonical_confined_relpath(str(ref_row["response_path"])) == rel_path:
+                    if canonical_confined_relpath(raw_ref) == rel_path:
                         referenced = True
                         break
                 except ValueError:
@@ -298,13 +307,23 @@ def _purge_orphan_responses(
             if referenced:
                 continue
             try:
-                st = stat_confined_file(store_dir, _LLM_RESPONSES_DIR, rel_path)
+                st = stat_confined_file(
+                    store_dir,
+                    _LLM_RESPONSES_DIR,
+                    rel_path,
+                    preserve_whitespace=True,
+                )
             except (ValueError, NotADirectoryError):
                 continue
             if st is None or int(st.st_mtime_ns) >= cutoff_ns:
                 continue
             try:
-                if unlink_confined_file(store_dir, _LLM_RESPONSES_DIR, rel_path):
+                if unlink_confined_file(
+                    store_dir,
+                    _LLM_RESPONSES_DIR,
+                    rel_path,
+                    preserve_whitespace=True,
+                ):
                     removed += 1
             except (ValueError, NotADirectoryError):
                 continue

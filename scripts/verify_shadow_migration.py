@@ -16,7 +16,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from publisher.publisher import build_appendix_c_sql  # noqa: E402
+from publisher.publisher import (  # noqa: E402
+    PublisherError,
+    build_appendix_c_sql,
+    format_jsonl_record,
+)
 from storage.config import get_analysis_profile, get_publish_legacy_profiles  # noqa: E402
 from storage.jsonl import (  # noqa: E402
     StrictJsonlError,
@@ -372,15 +376,20 @@ def _verify_public_projection(
             "legacy_profiles_json": json.dumps(legacy_profiles),
         },
     ).fetchall()
-    expected: dict[str, set[str]] = defaultdict(set)
-    for row in rows:
-        expected[str(row["paper_date"])].add(str(row["arxiv_id"]))
+    expected: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    try:
+        for row in rows:
+            expected[str(row["paper_date"])][str(row["arxiv_id"])] = format_jsonl_record(row)
+    except PublisherError as exc:
+        raise ShadowVerificationError(
+            f"cannot build expected English record from target DB: {exc}"
+        ) from exc
 
     if backup_english:
         projected_pairs = {
             (date, paper_id)
-            for date, paper_ids in expected.items()
-            for paper_id in paper_ids
+            for date, paper_records in expected.items()
+            for paper_id in paper_records
         }
         projected_ids = {paper_id for _, paper_id in projected_pairs}
         missing_backup_ids = sorted(set(backup_english) - projected_ids)
@@ -405,25 +414,38 @@ def _verify_public_projection(
         raise ShadowVerificationError(
             f"managed English file set mismatch: expected={sorted(expected_files)} actual={sorted(managed_english)}"
         )
-    for date, expected_ids in expected.items():
+    for date, expected_records in expected.items():
         path = data_dir / f"{date}_AI_enhanced_English.jsonl"
-        actual_ids: Counter[str] = Counter()
-        for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-            if not raw.strip():
-                continue
-            try:
-                record = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                raise ShadowVerificationError(f"invalid JSON in {path}:{line_no}: {exc}") from exc
-            if not isinstance(record, dict) or record.get("id") is None:
-                raise ShadowVerificationError(f"missing record id in {path}:{line_no}")
-            actual_ids[str(record["id"])] += 1
-        duplicated = sorted(paper_id for paper_id, count in actual_ids.items() if count > 1)
-        if duplicated:
-            raise ShadowVerificationError(f"duplicate JSONL ids in {path}: {duplicated}")
-        if set(actual_ids) != expected_ids:
+        actual_records: dict[str, dict[str, Any]] = {}
+        try:
+            for line_no, raw in iter_jsonl_file_lines(path):
+                if not raw.strip():
+                    continue
+                try:
+                    record = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise ShadowVerificationError(
+                        f"invalid JSON in {path}:{line_no}: {exc}"
+                    ) from exc
+                if not isinstance(record, dict) or record.get("id") is None:
+                    raise ShadowVerificationError(f"missing record id in {path}:{line_no}")
+                paper_id = str(record["id"])
+                if paper_id in actual_records:
+                    raise ShadowVerificationError(f"duplicate JSONL id in {path}: {paper_id}")
+                actual_records[paper_id] = record
+        except StrictJsonlError as exc:
+            raise ShadowVerificationError(str(exc)) from exc
+        if actual_records != expected_records:
+            missing = sorted(set(expected_records) - set(actual_records))
+            unexpected = sorted(set(actual_records) - set(expected_records))
+            mismatched = sorted(
+                paper_id
+                for paper_id in set(actual_records) & set(expected_records)
+                if actual_records[paper_id] != expected_records[paper_id]
+            )
             raise ShadowVerificationError(
-                f"JSONL ids mismatch for {path}: expected={sorted(expected_ids)} actual={sorted(actual_ids)}"
+                f"JSONL record mismatch for {path}: "
+                f"missing={missing} unexpected={unexpected} mismatched={mismatched}"
             )
 
     manifest = _read_manifest(assets_dir / "file-list.txt")

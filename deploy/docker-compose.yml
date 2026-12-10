@@ -7,8 +7,11 @@ services:
     container_name: daily-arxiv-web
     restart: unless-stopped
     volumes:
-      # 整个仓库作为站点根(只读);data/ 与 assets/ 由宿主流水线写入,实时可见
+      # 整个仓库作为站点根(只读),页面/样式/脚本从这里提供
       - ../:/usr/share/nginx/html:ro
+      # 发布目录以实际配置为准;自定义路径应使用绝对路径,否则相对 compose 文件解析
+      - ${DATA_DIR:-../data}:/usr/share/nginx/html/data:ro
+      - ${ASSETS_DIR:-../assets}:/usr/share/nginx/html/assets:ro
       # 用模板而不是直接挂 conf:后端地址按各人的 docker 网桥不同,
       # 交给 nginx 镜像自带的 envsubst 渲染,不用改文件
       - ./web.conf.template:/etc/nginx/templates/default.conf.template:ro

@@ -2204,7 +2204,6 @@ def _validate_job_ref(obj: Any, *, require_full_sibling: bool = False) -> dict[s
     if require_full_sibling and (
         not _is_valid_intake_text(aid, require_nonempty=True)
         or ver is None
-        or int(ver) <= 0
         or not _is_valid_intake_text(prof, require_nonempty=True)
     ):
         return None
@@ -2647,10 +2646,14 @@ def _validate_and_parse_account_intake_record(
                 logger.warning("Refusing intake %r: request_id mismatch against batch roster", fname)
                 return None
         else:
-            def _roster_meta(entry: Any) -> tuple[str, str, int, str]:
+            def _roster_meta(entry: Any) -> tuple[str, str, int | None, str]:
                 r_run = str(entry[3] or "") if len(entry) > 3 else ""
                 r_aid = str(entry[4] or "") if len(entry) > 4 else ""
-                r_ver = int(entry[5] or 0) if len(entry) > 5 else 0
+                r_ver = (
+                    int(entry[5])
+                    if len(entry) > 5 and entry[5] is not None
+                    else None
+                )
                 r_prof = str(entry[6] or "") if len(entry) > 6 else ""
                 return (r_run, r_aid, r_ver, r_prof)
 
@@ -2674,7 +2677,7 @@ def _validate_and_parse_account_intake_record(
                     return None
                 if (
                     (exp_aid and j["arxiv_id"] and str(j["arxiv_id"]) != exp_aid)
-                    or (exp_ver > 0 and int(j["version"] or 0) > 0 and int(j["version"]) != exp_ver)
+                    or (exp_ver is not None and int(j["version"] or 0) != exp_ver)
                     or (exp_prof and j["analysis_profile"] and str(j["analysis_profile"]) != exp_prof)
                 ):
                     logger.warning("Refusing intake %r: job identity mismatch against batch roster", fname)
@@ -2689,7 +2692,7 @@ def _validate_and_parse_account_intake_record(
                     return None
                 if (
                     (exp_aid and str(s["arxiv_id"]) != exp_aid)
-                    or (exp_ver > 0 and int(s["version"]) != exp_ver)
+                    or (exp_ver is not None and int(s["version"]) != exp_ver)
                     or (exp_prof and str(s["analysis_profile"]) != exp_prof)
                 ):
                     logger.warning("Refusing intake %r: sibling identity mismatch against batch roster", fname)

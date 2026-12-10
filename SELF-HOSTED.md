@@ -65,7 +65,7 @@ systemctl --user start arxiv-consumer.service   # Codex 分析队列
 以下 Compose 命令都在仓库根目录执行,并复用 `.env.local` 的 `REVIEW_PORT`/`API_UPSTREAM`:
 
 - 重启前端容器:`docker compose --env-file .env.local -f deploy/docker-compose.yml restart`
-- 更新前端代码后:`docker compose --env-file .env.local -f deploy/docker-compose.yml up -d`
+- 更新前端代码后:`docker compose --env-file .env.local -f deploy/docker-compose.yml up -d --force-recreate web`
 - **改了 `deploy/web.conf` 后**:必须 `docker compose --env-file .env.local -f deploy/docker-compose.yml up -d --force-recreate`
   (单文件挂载有 inode 陷阱,改文件后容器还绑旧 inode,普通 reload 看不到改动)
 
@@ -159,7 +159,10 @@ sqlite3 var/store.sqlite3 ".backup /path/to/store-$(date +%F).sqlite3"
 ```bash
 docker network inspect <你的网络名> --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}'
 $EDITOR .env.local                               # 设置 REVIEW_PORT;必要时设置 API_UPSTREAM
-docker compose --env-file .env.local -f deploy/docker-compose.yml up -d
+DATA_DIR="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')"
+ASSETS_DIR="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
+export DATA_DIR ASSETS_DIR
+docker compose --env-file .env.local -f deploy/docker-compose.yml up -d --force-recreate web
 ```
 
 同一个地址要设给 arxiv-api 的 `REVIEW_BIND`(在 `.env.local` 里)。

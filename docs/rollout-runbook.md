@@ -145,15 +145,31 @@ chmod 600 "$STAGE/var/store.sqlite3"
      arxiv-retention.service
      arxiv-retention-resume.service
    )
+   if ! systemctl --user show --property=Version >/dev/null; then
+     echo "ERROR: cannot query the systemd user manager" >&2
+     exit 1
+   fi
    for unit in "${timer_units[@]}" "${service_units[@]}"; do
-     if systemctl --user is-active --quiet "$unit"; then
-       systemctl --user stop "$unit"
+     load_state="$(systemctl --user show "$unit" -p LoadState --value)"
+     if [ "$load_state" = "not-found" ]; then
+       continue
      fi
-     if systemctl --user is-active --quiet "$unit"; then
-       echo "ERROR: failed to stop $unit" >&2
-       exit 1
-     fi
+     systemctl --user stop "$unit"
+     active_state="$(systemctl --user show "$unit" -p ActiveState --value)"
+     case "$active_state" in
+       inactive|failed)
+         ;;
+       *)
+         echo "ERROR: $unit is still $active_state after stop" >&2
+         exit 1
+         ;;
+     esac
    done
+   if systemctl --user list-jobs --no-legend \
+     | grep -Eq 'arxiv-(api|producer|consumer|consumer-boot|consumer-scheduler|consumer-resume|publisher|retention|retention-resume)\.(service|timer)'; then
+     echo "ERROR: pending systemd jobs remain for writer units" >&2
+     exit 1
+   fi
    ```
 4. Take the final SQLite-consistent backup of the configured live store and
    public tree; fail visibly if any required input is missing or a writer still
@@ -222,9 +238,14 @@ chmod 600 "$LIVE_BACKUP/store.sqlite3"
    systemctl --user daemon-reload
    ```
 7. Recreate the frontend Compose service from the repository root with the same
-   env file, so `API_UPSTREAM` defaults to the configured `REVIEW_PORT`:
+   env file, exporting the resolved publication directories so the container
+   serves the files the publisher actually writes:
    ```bash
-   docker compose --env-file .env.local -f deploy/docker-compose.yml up -d
+   set -euo pipefail
+   DATA_DIR="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')"
+   ASSETS_DIR="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
+   export DATA_DIR ASSETS_DIR
+   docker compose --env-file .env.local -f deploy/docker-compose.yml up -d --force-recreate web
    ```
    If the docker bridge host differs, set `API_UPSTREAM` in `.env.local` as well.
 8. Enable the API and timers only after the live verifier passed:

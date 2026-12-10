@@ -1218,9 +1218,12 @@ class CodexAccountSession:
         )
         from storage.locks import BoundedIOTimeoutError
 
+        lock_stage_deadline = self._deadline_mono
         eff_lock_timeout = self._lock_timeout
-        if self._deadline_mono is not None:
-            rem_lock = self._deadline_mono - time.monotonic()
+        if lock_stage_deadline is None and eff_lock_timeout is not None:
+            lock_stage_deadline = time.monotonic() + float(eff_lock_timeout)
+        if lock_stage_deadline is not None:
+            rem_lock = lock_stage_deadline - time.monotonic()
             if rem_lock <= 0:
                 raise LockAcquisitionError("Codex account-lock stage budget exhausted before lock wait")
             eff_lock_timeout = (
@@ -1234,12 +1237,12 @@ class CodexAccountSession:
         self.session_token = uuid.uuid4().hex
         prev_busy: int | None = None
         try:
-            if self._deadline_mono is not None and (self._deadline_mono - time.monotonic()) <= 0:
+            if lock_stage_deadline is not None and (lock_stage_deadline - time.monotonic()) <= 0:
                 raise LockAcquisitionError("Codex account-lock stage budget exhausted after lock acquire")
             try:
                 await_inflight_account_handoffs(
                     self._store_dir,
-                    deadline_mono=self._deadline_mono,
+                    deadline_mono=lock_stage_deadline,
                 )
             except BoundedIOTimeoutError as exc:
                 raise LockAcquisitionError(

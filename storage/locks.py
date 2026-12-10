@@ -96,7 +96,12 @@ def run_io_bounded(
             handle.set_exception(exc)
 
     t = threading.Thread(target=_worker, name=f"bounded-io-{op_name}", daemon=True)
-    t.start()
+    try:
+        t.start()
+    except BaseException:
+        if on_not_started is not None:
+            on_not_started()
+        raise
     try:
         return handle.wait(deadline_mono=deadline_mono, mono_fn=mono_fn, op_name=op_name)
     except BoundedIOTimeoutError:
@@ -146,8 +151,10 @@ def _validate_single_segment(name: str, *, label: str) -> str:
     return raw
 
 
-def _validate_relative_subpath(rel_path: str) -> tuple[str, ...]:
-    raw = str(rel_path or "").strip()
+def _validate_relative_subpath(rel_path: str, *, strip: bool = True) -> tuple[str, ...]:
+    raw = str(rel_path or "")
+    if strip:
+        raw = raw.strip()
     if not raw or "\x00" in raw:
         raise ValueError(f"Empty or NUL path: {rel_path!r}")
     p_rel = Path(raw)
@@ -159,9 +166,9 @@ def _validate_relative_subpath(rel_path: str) -> tuple[str, ...]:
     return parts
 
 
-def canonical_confined_relpath(rel_path: str) -> str:
+def canonical_confined_relpath(rel_path: str, *, strip: bool = True) -> str:
     """Return the canonical slash form for a confined relative path (collapsing repeated separators)."""
-    return "/".join(_validate_relative_subpath(rel_path))
+    return "/".join(_validate_relative_subpath(rel_path, strip=strip))
 
 
 @contextmanager
@@ -536,11 +543,12 @@ def stat_confined_file(
     subdir_name: str,
     rel_path: str,
     *,
+    preserve_whitespace: bool = False,
     deadline_mono: float | None = None,
     mono_fn: Callable[[], float] = time.monotonic,
 ) -> os.stat_result | None:
     """Return lstat metadata for a confined regular file, or None when it is absent."""
-    parts = _validate_relative_subpath(rel_path)
+    parts = _validate_relative_subpath(rel_path, strip=not preserve_whitespace)
 
     def _do_stat() -> os.stat_result | None:
         try:
@@ -575,11 +583,12 @@ def unlink_confined_file(
     subdir_name: str,
     rel_path: str,
     *,
+    preserve_whitespace: bool = False,
     deadline_mono: float | None = None,
     mono_fn: Callable[[], float] = time.monotonic,
 ) -> bool:
     """Safely unlink a confined regular file (treating ENOENT as False and refusing symlinks)."""
-    parts = _validate_relative_subpath(rel_path)
+    parts = _validate_relative_subpath(rel_path, strip=not preserve_whitespace)
 
     def _do_unlink() -> bool:
         try:

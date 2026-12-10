@@ -2,7 +2,9 @@
 Description=Daily arXiv Consumer Periodic Trigger
 
 [Timer]
-# First armed when consumer.scheduler reconcile starts arxiv-consumer.service.
+# Run once after timer activation so a fresh store with next_run_at=NULL is
+# drained, then fall back to the periodic post-run interval.
+OnActiveSec=1min
 OnUnitInactiveSec=5h10min
 Unit=arxiv-consumer.service
 
