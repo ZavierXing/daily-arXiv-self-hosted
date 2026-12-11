@@ -54,15 +54,10 @@
     });
   }
 
-  /** 首次进入(从没选过语言)弹一次选择。选过就再也不弹。 */
+  /** 首次进入:按浏览器语言自动落盘,不再用全屏弹窗挡住论文列表。 */
   function maybeAskLanguage() {
     if (I18n.chosen()) return;
-    var m = $('langModal');
-    m.hidden = false;
-    $('langConfirm').addEventListener('click', function () {
-      I18n.set(I18n.get());          // 落盘,标记为"选过了"
-      m.hidden = true;
-    });
+    I18n.set(I18n.get());            // 自动选浏览器语言,用户可随时在设置里改
   }
 
   /* ------------------------------------------------------ 日期控件 --- */
