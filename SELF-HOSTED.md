@@ -39,6 +39,7 @@ docker(deploy/docker-compose.yml): daily-arxiv-web (nginx:alpine)
 | 研究关注点(打分依据) | `ai/research_focus.txt`,下次跑自动生效 |
 | 抓取的类别 | `.env.local` 的 `CATEGORIES`(逗号分隔) |
 | LLM harness / 模型 / 推理强度 | `.env.local` 的 `LLM_HARNESS` / `LLM_MODEL` / `LLM_EFFORT`(支持 `codex`、`opencode`) |
+| 只发布哪些论文 | `.env.local` 的 `PUBLISH_DECISIONS`(`INCLUDE` 只展示模型明确判为相关的论文;默认示例为 `INCLUDE`) |
 | 单次队列并发 | `.env.local` 的 `CODEX_MAX_CONCURRENT`(保持 `1`) |
 | 摘要语言 | `.env.local` 的 `LANGUAGE`(`Chinese` 或 `English`) |
 | 运行时间 | 改 `deploy/systemd/arxiv-producer.timer` 后 `systemctl --user daemon-reload` |

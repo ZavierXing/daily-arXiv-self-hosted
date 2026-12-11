@@ -45,13 +45,39 @@ _REQUIRED_CORE_AI_KEYS = ("tldr", "motivation", "method", "result", "conclusion"
 _TOP_LEVEL_META_KEYS = {"topic", "relevance_reason", "deep", "trend_tags", "legacy_relevance_exact"}
 
 
+_PUBLISH_DECISION_SET = frozenset({"INCLUDE", "UNCERTAIN", "EXCLUDE"})
+
+
+def _publish_decisions() -> tuple[str, ...]:
+    raw = os.environ.get("PUBLISH_DECISIONS", "INCLUDE,UNCERTAIN")
+    decisions = tuple(
+        dict.fromkeys(
+            part.strip().upper() for part in raw.split(",") if part.strip()
+        )
+    )
+    invalid = [decision for decision in decisions if decision not in _PUBLISH_DECISION_SET]
+    if not decisions or invalid:
+        raise ValueError(
+            "PUBLISH_DECISIONS must be a comma-separated subset of "
+            f"{sorted(_PUBLISH_DECISION_SET)}, got {raw!r}"
+        )
+    return decisions
+
+
 def build_appendix_c_sql(
-    *, pushdown_date: bool = False, decision_filter: bool = True
+    *,
+    pushdown_date: bool = False,
+    decision_filter: bool = True,
+    decisions: tuple[str, ...] | None = None,
 ) -> str:
     """Return Appendix C selection SQL with optional indexed p.paper_date pushdown in candidates."""
-    decision_clause = (
-        "\n  AND x.decision IN ('INCLUDE','UNCERTAIN')" if decision_filter else ""
-    )
+    if decision_filter:
+        chosen = decisions or _publish_decisions()
+        decision_clause = "\n  AND x.decision IN (" + ",".join(
+            f"'{decision}'" for decision in chosen
+        ) + ")"
+    else:
+        decision_clause = ""
     if pushdown_date:
         where_clause = (
             "WHERE p.paper_date = :paper_date\n"

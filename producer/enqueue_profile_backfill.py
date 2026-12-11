@@ -11,7 +11,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from storage.config import (
     ConfigError,
@@ -104,6 +104,7 @@ def _fetch_candidate_chunk(
     from_date: str | None,
     to_date: str | None,
     limit: int,
+    arxiv_ids: Sequence[str] | None = None,
 ) -> list[tuple[str, int]]:
     clauses = ["1=1"]
     params: list[Any] = []
@@ -116,6 +117,10 @@ def _fetch_candidate_chunk(
     if to_date is not None:
         clauses.append("p.paper_date <= ?")
         params.append(to_date)
+    if arxiv_ids:
+        placeholders = ",".join("?" for _ in arxiv_ids)
+        clauses.append(f"p.arxiv_id IN ({placeholders})")
+        params.extend(arxiv_ids)
     params.append(int(limit))
     sql = (
         f"SELECT p.arxiv_id, p.latest_version "
@@ -222,9 +227,13 @@ def enqueue_profile_backfill(
     to_date: str | None = None,
     batch_size: int | None = None,
     dry_run: bool = False,
+    arxiv_ids: Sequence[str] | None = None,
 ) -> BackfillReport:
     """Enqueue or reset latest-version analysis jobs for the validated current profile."""
     _validate_date_bounds(from_date, to_date)
+    targeted_ids = sorted(
+        {str(arxiv_id).strip() for arxiv_id in (arxiv_ids or ()) if str(arxiv_id).strip()}
+    )
     eff_batch_size = _resolve_batch_size(batch_size)
     try:
         current_profile = get_analysis_profile(focus_path)
@@ -259,6 +268,7 @@ def enqueue_profile_backfill(
                                 from_date=from_date,
                                 to_date=to_date,
                                 limit=eff_batch_size,
+                                arxiv_ids=targeted_ids or None,
                             )
                             if not chunk:
                                 break
@@ -290,6 +300,7 @@ def enqueue_profile_backfill(
                                 from_date=from_date,
                                 to_date=to_date,
                                 limit=eff_batch_size,
+                                arxiv_ids=targeted_ids or None,
                             )
                             if not chunk:
                                 break
@@ -388,11 +399,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--from-date", default=None, help="Inclusive start paper_date (YYYY-MM-DD)")
     ap.add_argument("--to-date", default=None, help="Inclusive end paper_date (YYYY-MM-DD)")
+    ap.add_argument(
+        "--arxiv-ids",
+        default=None,
+        help="Comma-separated arXiv IDs to target (default: all candidates)",
+    )
     ap.add_argument("--batch-size", type=int, default=None, help="Rows per transaction (default 200)")
     ap.add_argument("--db-path", default=None, help="Path to store.sqlite3")
     ap.add_argument("--store-dir", default=None, help="Path to ARXIV_STORE_DIR")
     ap.add_argument("--focus-path", default=None, help="Path to research_focus.txt")
     args = ap.parse_args(argv)
+
+    target_ids = None
+    if args.arxiv_ids:
+        target_ids = [part.strip() for part in args.arxiv_ids.split(",") if part.strip()]
 
     try:
         rep = enqueue_profile_backfill(
@@ -403,6 +423,7 @@ def main(argv: list[str] | None = None) -> int:
             to_date=args.to_date,
             batch_size=args.batch_size,
             dry_run=args.dry_run,
+            arxiv_ids=target_ids,
         )
     except BackfillPartialFailureError as exc:
         print(json.dumps(exc.report.__dict__, ensure_ascii=False, indent=2))

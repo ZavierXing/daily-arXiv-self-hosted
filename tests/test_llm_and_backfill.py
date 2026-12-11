@@ -749,6 +749,61 @@ def test_profile_backfill_dry_run_date_range_reset_and_lock_isolation(
     assert p_bad.returncode == 2
 
 
+def test_profile_backfill_targets_explicit_arxiv_ids(
+    isolated_env: dict[str, Path],
+) -> None:
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    prof = get_analysis_profile(isolated_env["focus_file"])
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        with write_tx(c):
+            for idx, aid in enumerate(("2612.20001", "2612.20002", "2612.20003")):
+                c.execute(
+                    """INSERT INTO papers (
+                        arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                        first_seen_at, latest_version_first_seen_at, latest_version,
+                        categories_json, primary_category, abs_url, pdf_url, created_at, updated_at
+                    ) VALUES (?, '2026-12-10', 1000, 1000, 1000, 1000, 1, '["cs.LG"]', 'cs.LG', 'a', 'p', 1000, 1000)""",
+                    (aid,),
+                )
+                c.execute(
+                    """INSERT INTO paper_versions (
+                        arxiv_id, version, title, summary, authors_json, content_hash,
+                        content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+                    ) VALUES (?, 1, 'Title', 'Summary', '["A"]', ?, 'arxiv_api', 1000, 1000, 1000)""",
+                    (aid, f"hash_{idx}"),
+                )
+    finally:
+        c.close()
+
+    rep = enqueue_profile_backfill(
+        db_path=db_path,
+        store_dir=store_dir,
+        focus_path=isolated_env["focus_file"],
+        arxiv_ids=["2612.20002", "2612.99999"],
+        dry_run=False,
+    )
+    assert rep.scanned == 1
+    assert rep.inserted == 1
+    assert rep.skipped == 0
+
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        jobs = [
+            (str(row["arxiv_id"]), str(row["status"]))
+            for row in c.execute(
+                "SELECT arxiv_id, status FROM analysis_jobs WHERE analysis_profile=? ORDER BY arxiv_id",
+                (prof,),
+            )
+        ]
+    finally:
+        c.close()
+    assert jobs == [("2612.20002", "PENDING")]
+
+
 def test_observe_arxiv_ids_writes_sidecars_and_detects_category_gain(
     tmp_path: Path,
 ) -> None:

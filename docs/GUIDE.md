@@ -206,6 +206,7 @@ Everything lives in `.env.local` (copy from `.env.local.example`).
 | `REVIEW_LLM_TIMEOUT` | `1800` | API review per-call hard timeout (seconds, `1..1800`) |
 | `CLEANUP_DRY_RUN` | `true` | set `false` after sampling before enabling `arxiv-retention.timer` |
 | `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `60` / `24` | retention window and staging protection TTL |
+| `PUBLISH_DECISIONS` | `INCLUDE,UNCERTAIN` | comma-separated decisions written to the site; `INCLUDE` shows only model-approved papers |
 | `MAX_PAPERS_PER_TRIGGER` | unset | optional cap on papers claimed per Consumer trigger |
 | `LLM_BATCH_SIZE` | `5` | papers per LLM request |
 | `MAX_JOB_ATTEMPTS` | `3` | attempts before a job is marked failed |

@@ -34,6 +34,28 @@ from storage.migrate import initialize_database
 from storage.schema import dumps_json_strict
 
 
+def test_publish_decisions_env_controls_decision_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_DECISIONS", "INCLUDE")
+    sql = build_appendix_c_sql(decision_filter=True)
+    assert "x.decision IN ('INCLUDE')" in sql
+    assert "UNCERTAIN" not in sql
+
+    monkeypatch.setenv("PUBLISH_DECISIONS", "INCLUDE,UNCERTAIN")
+    sql = build_appendix_c_sql(decision_filter=True)
+    assert "x.decision IN ('INCLUDE','UNCERTAIN')" in sql
+
+    monkeypatch.setenv("PUBLISH_DECISIONS", "BOGUS")
+    with pytest.raises(ValueError, match="PUBLISH_DECISIONS"):
+        build_appendix_c_sql(decision_filter=True)
+
+    monkeypatch.delenv("PUBLISH_DECISIONS", raising=False)
+    sql = build_appendix_c_sql(decision_filter=True)
+    assert "x.decision IN ('INCLUDE','UNCERTAIN')" in sql
+    assert "AND x.decision IN" not in build_appendix_c_sql(decision_filter=False)
+
+
 def _seed_versioned_paper(
     c,
     arxiv_id: str,
