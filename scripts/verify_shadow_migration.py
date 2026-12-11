@@ -469,12 +469,42 @@ def _backup_public_record(record: dict[str, Any]) -> dict[str, Any]:
         ) from exc
 
 
+def _selected_target_rows(
+    target: sqlite3.Connection,
+) -> dict[str, sqlite3.Row] | None:
+    """Return the publisher-selected row per paper, or None for reduced test schemas."""
+    current_profile = os.environ.get("PUBLISH_PROFILE", "").strip() or get_analysis_profile()
+    legacy_profiles = get_publish_legacy_profiles()
+    try:
+        rows = target.execute(
+            build_appendix_c_sql(pushdown_date=False),
+            {
+                "current_profile": current_profile,
+                "legacy_profiles_json": json.dumps(legacy_profiles),
+            },
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    return {str(row["arxiv_id"]): row for row in rows}
+
+
 def _verify_backup_english_content(
     target: sqlite3.Connection,
     backup_by_id: dict[str, dict[str, Any]],
     backup_versions: dict[tuple[str, int], dict[str, Any]],
 ) -> int:
     """Require migrated paper/version/legacy-analysis rows to preserve backup English content."""
+    version_fields = (
+        "title",
+        "summary",
+        "authors",
+        "AI",
+        "relevance_score",
+        "relevance_reason",
+        "topic",
+        "deep",
+        "trend_tags",
+    )
     for paper_id, entry in backup_by_id.items():
         record = entry["record"]
         paper = target.execute(
@@ -537,17 +567,6 @@ def _verify_backup_english_content(
             ) from exc
         matched = False
         explicit_decision = bool(record.get("decision_explicit", True))
-        version_fields = (
-            "title",
-            "summary",
-            "authors",
-            "AI",
-            "relevance_score",
-            "relevance_reason",
-            "topic",
-            "deep",
-            "trend_tags",
-        )
         expected_version = {key: expected_public[key] for key in version_fields}
         for candidate in candidates:
             candidate_decision = str(candidate["decision"] or "")
@@ -571,6 +590,47 @@ def _verify_backup_english_content(
                 f"{paper_id} v{version}"
             )
         verified += 1
+
+    selected_rows = _selected_target_rows(target)
+    if selected_rows is not None:
+        for paper_id in backup_by_id:
+            selected = selected_rows.get(paper_id)
+            if selected is None:
+                continue
+            selected_version = int(selected["version"])
+            record = backup_versions.get((paper_id, selected_version))
+            if record is None:
+                raise ShadowVerificationError(
+                    f"published target version has no backup English record: "
+                    f"{paper_id} v{selected_version}"
+                )
+            try:
+                selected_public = format_jsonl_record(selected)
+            except PublisherError as exc:
+                raise ShadowVerificationError(
+                    f"cannot build selected target record for {paper_id} "
+                    f"v{selected_version}: {exc}"
+                ) from exc
+            expected_public = _backup_public_record(record)
+            if {
+                key: selected_public[key] for key in version_fields
+            } != {key: expected_public[key] for key in version_fields}:
+                raise ShadowVerificationError(
+                    f"published target analysis changed from backup: "
+                    f"{paper_id} v{selected_version}"
+                )
+            selected_decision = str(selected["decision"] or "")
+            if bool(record.get("decision_explicit", True)):
+                if selected_decision != str(record["decision"] or ""):
+                    raise ShadowVerificationError(
+                        f"published target decision changed from backup: "
+                        f"{paper_id} v{selected_version}"
+                    )
+            elif selected_decision not in ("INCLUDE", "UNCERTAIN"):
+                raise ShadowVerificationError(
+                    f"published target decision is not publishable: "
+                    f"{paper_id} v{selected_version}"
+                )
     return verified
 
 

@@ -132,13 +132,11 @@ CRON_FILTER="$(mktemp)"
 cat > "$CRON_FILTER" <<'PY'
 import os
 import re
-import shlex
 import sys
 
 root, home, path = sys.argv[1], sys.argv[2], sys.argv[3]
 check = len(sys.argv) > 4 and sys.argv[4] == "--check"
 home = home.rstrip("/")
-operators = {";", "&&", "||", "|", "&"}
 assignment_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
@@ -151,14 +149,54 @@ def normalize(text: str) -> str:
     return text
 
 
-def tokenize(text: str) -> list[str]:
-    lexer = shlex.shlex(normalize(text), posix=True, punctuation_chars=";&|")
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    return list(lexer)
+def tokenize(text: str) -> list[tuple[str, bool]]:
+    tokens: list[tuple[str, bool]] = []
+    word: list[str] = []
+    quote = ""
+    i = 0
+
+    def flush() -> None:
+        nonlocal word
+        if word:
+            tokens.append(("".join(word), False))
+            word = []
+
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif ch == "\\" and quote == '"' and i + 1 < len(text):
+                i += 1
+                word.append(text[i])
+            else:
+                word.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch in " \t\r\n":
+            flush()
+        elif ch in ";&|()":
+            flush()
+            if ch in "&|" and i + 1 < len(text) and text[i + 1] == ch:
+                tokens.append((ch * 2, True))
+                i += 2
+                continue
+            tokens.append((ch, True))
+        elif ch == "\\" and i + 1 < len(text):
+            i += 1
+            word.append(text[i])
+        else:
+            word.append(ch)
+        i += 1
+    if quote:
+        raise ValueError("unterminated quote")
+    flush()
+    return tokens
 
 
-def command_tokens(line: str) -> list[str]:
+def command_tokens(line: str) -> list[tuple[str, bool]]:
     stripped = line.strip()
     if not stripped or stripped.startswith("#"):
         return []
@@ -170,7 +208,7 @@ def command_tokens(line: str) -> list[str]:
         if len(parts) < 6:
             return []
         rest = parts[5]
-    return tokenize(rest)
+    return tokenize(normalize(rest))
 
 
 def is_deploy_root(token: str) -> bool:
@@ -185,13 +223,17 @@ def is_legacy_absolute(token: str) -> bool:
     )
 
 
-def matches(tokens: list[str], depth: int = 0) -> bool:
-    in_deploy = False
+def matches(
+    tokens: list[tuple[str, bool]],
+    depth: int = 0,
+    inherited_in_deploy: bool = False,
+) -> bool:
+    in_deploy = inherited_in_deploy
     at_command_start = True
     i = 0
     while i < len(tokens):
-        token = tokens[i]
-        if token in operators:
+        token, is_operator = tokens[i]
+        if is_operator:
             at_command_start = True
             i += 1
             continue
@@ -209,18 +251,27 @@ def matches(tokens: list[str], depth: int = 0) -> bool:
             i += 1
             while (
                 i < len(tokens)
-                and tokens[i].startswith("-")
-                and tokens[i] not in operators
+                and not tokens[i][1]
+                and tokens[i][0].startswith("-")
             ):
-                option = tokens[i]
+                option = tokens[i][0]
                 i += 1
-                if "c" in option.lstrip("-") and i < len(tokens) and depth < 3:
-                    if matches(tokenize(tokens[i]), depth + 1):
+                if (
+                    not option.startswith("--")
+                    and "c" in option.lstrip("-")
+                    and i < len(tokens)
+                    and depth < 3
+                ):
+                    if matches(tokenize(tokens[i][0]), depth + 1, in_deploy):
                         return True
                     i += 1
             continue
         if token == "cd":
-            target = tokens[i + 1] if i + 1 < len(tokens) else ""
+            target = (
+                tokens[i + 1][0]
+                if i + 1 < len(tokens) and not tokens[i + 1][1]
+                else ""
+            )
             in_deploy = is_deploy_root(target)
             i += 2
             at_command_start = False
@@ -504,7 +555,8 @@ PY
    "
    ```
    A healthy first run reports `status='ok'` (or `skipped` if a producer/publisher
-   lock was busy, in which case a one-shot `600s` resume timer is scheduled).
+   lock was busy, in which case a one-shot `600s` resume timer re-runs the same
+   store, paths, retention window, and live/dry-run mode).
 
 ## 5. Soak Observation (24h & 7d)
 

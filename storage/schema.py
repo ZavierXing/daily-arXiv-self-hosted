@@ -197,6 +197,7 @@ CREATE TABLE staging_papers (
 )""".strip(),
         indexes_sql=(
             "CREATE INDEX idx_staging_run ON staging_papers(run_id)",
+            "CREATE INDEX idx_staging_arxiv_fetched ON staging_papers(arxiv_id, source_fetched_at)",
         ),
     ),
     TableSpec(

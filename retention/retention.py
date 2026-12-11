@@ -60,7 +60,6 @@ class RetentionSchemaError(RuntimeError):
 DEFAULT_RETENTION_DAYS = 60
 _LLM_RESPONSES_DIR = "llm_responses"
 _RETENTION_RESUME_UNIT = "arxiv-retention-resume"
-_RETENTION_SERVICE_UNIT = "arxiv-retention.service"
 _RESUME_COMMAND_TIMEOUT_SECONDS = 10.0
 # Cover short concurrent WAL commits with a bounded retry window; a writer that
 # never pauses still fails closed instead of reading a torn snapshot.
@@ -471,9 +470,43 @@ def _record_retention_run(
     )
 
 
-def _schedule_retention_resume(run_cmd: Callable[..., Any]) -> None:
+def _schedule_retention_resume(
+    run_cmd: Callable[..., Any],
+    *,
+    store_dir: Path,
+    db_path: Path,
+    data_dir: Path,
+    assets_dir: Path,
+    dry_run: bool,
+    retention_days: int,
+    staging_ttl_hours: int,
+) -> None:
     timer_unit = f"{_RETENTION_RESUME_UNIT}.timer"
     service_unit = f"{_RETENTION_RESUME_UNIT}.service"
+    repo_root = Path(__file__).resolve().parent.parent
+    retry_command = [
+        str(repo_root / "scripts" / "check-env.sh"),
+        "--set",
+        f"ARXIV_STORE_DIR={store_dir}",
+        "--set",
+        f"DATA_DIR={data_dir}",
+        "--set",
+        f"ASSETS_DIR={assets_dir}",
+        "--set",
+        f"RETENTION_DAYS={retention_days}",
+        "--set",
+        f"STAGING_TTL_HOURS={staging_ttl_hours}",
+        str(repo_root / "scripts" / "retention-wrapper.sh"),
+        "--store-dir",
+        str(store_dir),
+        "--db-path",
+        str(db_path),
+        "--data-dir",
+        str(data_dir),
+        "--assets-dir",
+        str(assets_dir),
+        "--dry-run" if dry_run else "--live",
+    ]
 
     def _run(cmd: list[str], label: str, *, warn_on_failure: bool) -> None:
         try:
@@ -513,12 +546,10 @@ def _schedule_retention_resume(run_cmd: Callable[..., Any]) -> None:
             "--on-active=600s",
             f"--unit={_RETENTION_RESUME_UNIT}",
             "--timer-property=AccuracySec=1s",
+            "--service-type=oneshot",
+            "--property=TimeoutStartSec=6h",
             "--collect",
-            "/usr/bin/systemctl",
-            "--user",
-            "start",
-            "--no-block",
-            _RETENTION_SERVICE_UNIT,
+            *retry_command,
         ],
         f"schedule {timer_unit}",
         warn_on_failure=True,
@@ -872,7 +903,16 @@ def run_retention(
                 logger.warning(
                     "Failed to record skipped retention audit: %s", audit_exc
                 )
-            _schedule_retention_resume(run_cmd)
+            _schedule_retention_resume(
+                run_cmd,
+                store_dir=resolved_store_dir,
+                db_path=resolved_db_path,
+                data_dir=resolved_data_dir,
+                assets_dir=resolved_assets_dir,
+                dry_run=eff_dry_run,
+                retention_days=eff_retention_days,
+                staging_ttl_hours=eff_staging_ttl,
+            )
             return 0, result
         except RetentionSchemaError as exc:
             err_msg = str(exc)

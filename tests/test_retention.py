@@ -373,6 +373,31 @@ def _dates() -> tuple[str, int, str, int]:
 # ---------------------------------------------------------------------------
 
 
+def test_staging_arxiv_fetched_index_present_and_used(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_store(isolated_env, monkeypatch)
+    c = db_conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
+    try:
+        indexes = {
+            str(row["name"])
+            for row in c.execute("PRAGMA index_list(staging_papers)").fetchall()
+        }
+        assert "idx_staging_arxiv_fetched" in indexes
+        plan = c.execute(
+            "EXPLAIN QUERY PLAN " + ret_mod._CANDIDATES_CTE_SQL,
+            {
+                "cutoff_date": "2000-01-01",
+                "staging_cutoff_ms": 0,
+                "now_ms": int(time.time() * 1000),
+            },
+        ).fetchall()
+        plan_text = " ".join(str(tuple(row)) for row in plan)
+        assert "idx_staging_arxiv_fetched" in plan_text, plan_text
+    finally:
+        c.close()
+
+
 def test_dry_run_cold_wal_zero_writes(
     isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2338,6 +2363,32 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
     assert rc_second == 0
     assert report_second["status"] == "skipped"
 
+    store_dir = isolated_env["store_dir"].resolve()
+    data_dir = isolated_env["data_dir"].resolve()
+    assets_dir = isolated_env["assets_dir"].resolve()
+    expected_retry_command = [
+        str(REPO_ROOT / "scripts" / "check-env.sh"),
+        "--set",
+        f"ARXIV_STORE_DIR={store_dir}",
+        "--set",
+        f"DATA_DIR={data_dir}",
+        "--set",
+        f"ASSETS_DIR={assets_dir}",
+        "--set",
+        "RETENTION_DAYS=60",
+        "--set",
+        "STAGING_TTL_HOURS=24",
+        str(REPO_ROOT / "scripts" / "retention-wrapper.sh"),
+        "--store-dir",
+        str(store_dir),
+        "--db-path",
+        str(isolated_env["db_path"].resolve()),
+        "--data-dir",
+        str(data_dir),
+        "--assets-dir",
+        str(assets_dir),
+        "--live",
+    ]
     expected_sequence = [
         ["systemctl", "--user", "stop", "arxiv-retention-resume.timer"],
         ["systemctl", "--user", "stop", "arxiv-retention-resume.service"],
@@ -2349,12 +2400,10 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
             "--on-active=600s",
             "--unit=arxiv-retention-resume",
             "--timer-property=AccuracySec=1s",
+            "--service-type=oneshot",
+            "--property=TimeoutStartSec=6h",
             "--collect",
-            "/usr/bin/systemctl",
-            "--user",
-            "start",
-            "--no-block",
-            "arxiv-retention.service",
+            *expected_retry_command,
         ],
     ]
     assert len(calls) == len(expected_sequence) * 2
@@ -2375,6 +2424,44 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
         assert [row["status"] for row in rows] == ["skipped", "skipped"]
     finally:
         c2.close()
+
+
+def test_resume_command_is_scoped_to_skipped_shadow_dry_run(
+    tmp_path: Path,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    store_dir = (tmp_path / "shadow" / "var").resolve()
+    data_dir = (tmp_path / "shadow" / "data").resolve()
+    assets_dir = (tmp_path / "shadow" / "assets").resolve()
+    db_path = (store_dir / "store.sqlite3").resolve()
+    ret_mod._schedule_retention_resume(
+        fake_run_cmd,
+        store_dir=store_dir,
+        db_path=db_path,
+        data_dir=data_dir,
+        assets_dir=assets_dir,
+        dry_run=True,
+        retention_days=7,
+        staging_ttl_hours=12,
+    )
+
+    scheduled = next(cmd for cmd in calls if cmd[0] == "systemd-run")
+    assert "--dry-run" in scheduled
+    assert "--live" not in scheduled
+    assert f"ARXIV_STORE_DIR={store_dir}" in scheduled
+    assert "RETENTION_DAYS=7" in scheduled
+    assert "STAGING_TTL_HOURS=12" in scheduled
+    assert "--store-dir" in scheduled
+    assert str(store_dir) in scheduled
+    assert str(db_path) in scheduled
+    assert str(data_dir) in scheduled
+    assert str(assets_dir) in scheduled
+    assert "arxiv-retention.service" not in scheduled
 
 
 def test_lock_busy_audit_failure_still_schedules_resume(
@@ -2424,11 +2511,11 @@ def test_lock_busy_audit_failure_still_schedules_resume(
     assert report["status"] == "skipped"
     assert "database is locked" in report["audit_error"]
     assert any(cmd[0] == "systemd-run" for cmd in calls)
-    assert any(
-        cmd[:2] == ["systemd-run", "--user"]
-        and "arxiv-retention.service" in cmd
-        for cmd in calls
-    )
+    scheduled = next(cmd for cmd in calls if cmd[0] == "systemd-run")
+    assert "--store-dir" in scheduled
+    assert str(isolated_env["store_dir"].resolve()) in scheduled
+    assert "--live" in scheduled
+    assert "arxiv-retention.service" not in scheduled
 
 
 def test_intake_recovery_respects_account_lock_and_expired_only(

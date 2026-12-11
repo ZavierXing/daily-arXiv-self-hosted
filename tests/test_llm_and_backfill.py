@@ -5117,6 +5117,12 @@ sys.exit(1)
     )
     assert text == "VALID_TEXT"
     out_path = Path(out_log.read_text(encoding="utf-8"))
+    assert out_path.exists()
+    out_path.unlink()
+
+    text = run_codex_exec("p")
+    assert text == "VALID_TEXT"
+    out_path = Path(out_log.read_text(encoding="utf-8"))
     assert not out_path.exists()
 
     mode_file.write_text("429", encoding="utf-8")
@@ -5125,6 +5131,66 @@ sys.exit(1)
             "p", post_call_deadline_fn=lambda: time.monotonic() + 0.01
         )
     assert exc_info.value.error_class == "rate_limited"
+
+
+def test_codex_cleanup_start_failure_respects_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex_home = _setup_codex_home(tmp_path / "cleanup_deadline_home")
+    out_log = tmp_path / "cleanup_deadline_out_path.txt"
+    fake_bin = _write_fake_codex(
+        tmp_path / "cleanup_deadline_codex",
+        f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+Path({str(out_log)!r}).write_text(out_path, encoding="utf-8")
+Path(out_path).write_text("VALID_TEXT", encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_bin))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    import threading
+
+    real_start = threading.Thread.start
+
+    def _fail_cleanup_start(self: threading.Thread) -> None:
+        if self.name == "codex-out-unlink" or self.name.startswith(
+            "bounded-io-unlink"
+        ):
+            raise RuntimeError("thread start failed")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_cleanup_start)
+
+    real_unlink = os.unlink
+
+    def _slow_unlink(path: object, *args: object, **kwargs: object) -> None:
+        if "codex-out-" in str(path):
+            time.sleep(1.5)
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", _slow_unlink)
+
+    started = time.monotonic()
+    text = run_codex_exec(
+        "p", post_call_deadline_fn=lambda: time.monotonic() + 0.4
+    )
+    elapsed = time.monotonic() - started
+    out_path = Path(out_log.read_text(encoding="utf-8"))
+    try:
+        assert text == "VALID_TEXT"
+        assert elapsed < 1.0
+        assert out_path.exists()
+    finally:
+        if out_path.exists():
+            real_unlink(out_path)
 
 
 def test_consumer_default_runner_bounds_output_read_with_runtime_deadline(

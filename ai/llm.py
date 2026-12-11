@@ -1106,7 +1106,10 @@ def run_codex_exec(
                             daemon=True,
                         ).start()
                     except Exception:
-                        _unlink_out()
+                        logger.warning(
+                            "Could not start Codex output cleanup; leaving %s for retention",
+                            out_path,
+                        )
                 else:
                     try:
                         run_io_bounded(
@@ -1117,8 +1120,13 @@ def run_codex_exec(
                         )
                     except BoundedIOTimeoutError:
                         pass
-                    except Exception:
-                        _unlink_out()
+                    except Exception as exc:
+                        logger.warning(
+                            "Could not start Codex output cleanup for %s; "
+                            "leaving it for retention: %s",
+                            out_path,
+                            exc,
+                        )
             else:
                 _unlink_out()
         except Exception:
