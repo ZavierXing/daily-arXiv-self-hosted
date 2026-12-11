@@ -248,6 +248,24 @@ def matches(
             i += 1
             continue
         base = os.path.basename(token)
+        if base == "timeout":
+            i += 1
+            while (
+                i < len(tokens)
+                and not tokens[i][1]
+                and tokens[i][0].startswith("-")
+            ):
+                option = tokens[i][0]
+                i += 1
+                if (
+                    option in ("-s", "--signal", "-k", "--kill-after")
+                    and i < len(tokens)
+                    and not tokens[i][1]
+                ):
+                    i += 1
+            if i < len(tokens) and not tokens[i][1]:
+                i += 1
+            continue
         if base in ("env", "exec", "command", "nohup"):
             i += 1
             continue
@@ -269,6 +287,8 @@ def matches(
                     if matches(tokenize(tokens[i][0]), depth + 1, in_deploy):
                         return True
                     i += 1
+                    while i < len(tokens) and not tokens[i][1]:
+                        i += 1
             continue
         if token == "cd":
             j = i + 1
@@ -392,11 +412,15 @@ stop_unit() {
   esac
 }
 # Nested retries use arxiv-retention-resume-<id>; stop any loaded variant.
-while IFS= read -r unit; do
+if ! RESUME_UNITS="$(systemctl --user list-units --all --plain --no-legend 'arxiv-retention-resume*')"; then
+  echo "ERROR: cannot enumerate retention resume units" >&2
+  exit 1
+fi
+while IFS= read -r unit _rest; do
   if [ -n "$unit" ]; then
     stop_unit "$unit"
   fi
-done < <(systemctl --user list-units --all --plain --no-legend 'arxiv-retention-resume*' | awk '{print $1}')
+done <<< "$RESUME_UNITS"
 for unit in "${timer_units[@]}"; do
   stop_unit "$unit"
 done
@@ -408,11 +432,19 @@ done
 for unit in "${timer_units[@]}"; do
   stop_unit "$unit"
 done
-if systemctl --user list-timers --no-legend 'arxiv-*' | grep -q 'arxiv-'; then
+if ! ARXIV_TIMERS="$(systemctl --user list-timers --no-legend 'arxiv-*')"; then
+  echo "ERROR: cannot enumerate arxiv timers after quiesce" >&2
+  exit 1
+fi
+if printf '%s\n' "$ARXIV_TIMERS" | grep -q 'arxiv-'; then
   echo "ERROR: an arxiv timer is still armed after quiesce" >&2
   exit 1
 fi
-if systemctl --user list-jobs --no-legend \
+if ! ARXIV_JOBS="$(systemctl --user list-jobs --no-legend)"; then
+  echo "ERROR: cannot enumerate pending systemd jobs after quiesce" >&2
+  exit 1
+fi
+if printf '%s\n' "$ARXIV_JOBS" \
   | grep -Eq 'arxiv-(api|producer|consumer|consumer-boot|consumer-scheduler|consumer-resume|publisher|retention|retention-resume)\.(service|timer)'; then
   echo "ERROR: pending systemd jobs remain for writer units" >&2
   exit 1

@@ -454,16 +454,26 @@ def _backup_english_projection(
     except sqlite3.Error:
         pass
 
-    by_id = {
-        paper_id: {
+    winner_by_id: dict[str, tuple[int, dict[str, Any]]] = {}
+    for (paper_id, version), record in records_by_version.items():
+        current = winner_by_id.get(paper_id)
+        if current is None or int(version) > current[0]:
+            winner_by_id[paper_id] = (int(version), record)
+
+    by_id = {}
+    for paper_id, (file_date, record) in first_record_by_id.items():
+        publication_decision = publication_decisions.get(paper_id)
+        if publication_decision is None:
+            winner = winner_by_id.get(paper_id)
+            fallback_record = winner[1] if winner is not None else record
+            publication_decision = str(
+                fallback_record.get("decision") or "INCLUDE"
+            )
+        by_id[paper_id] = {
             "paper_date": source_dates.get(paper_id) or file_date,
             "record": record,
-            "publication_decision": publication_decisions.get(
-                paper_id, str(record.get("decision") or "INCLUDE")
-            ),
+            "publication_decision": publication_decision,
         }
-        for paper_id, (file_date, record) in first_record_by_id.items()
-    }
     return by_id, records_by_version
 
 

@@ -836,12 +836,17 @@ def _classify_json_events(
     )
 
 
-def _codex_output_tempdir() -> Path:
+def _codex_output_tempdir(
+    store_dir: str | os.PathLike[str] | None = None,
+) -> Path:
     """Put abandoned Codex output where Retention's orphan scan can collect it."""
-    store_env = os.environ.get("ARXIV_STORE_DIR", "").strip()
-    if not store_env:
-        return Path(tempfile.gettempdir())
-    store_path = Path(store_env)
+    if store_dir is not None:
+        store_path = Path(store_dir).resolve()
+    else:
+        store_env = os.environ.get("ARXIV_STORE_DIR", "").strip()
+        if not store_env:
+            return Path(tempfile.gettempdir())
+        store_path = Path(store_env).resolve()
     if not store_path.is_dir():
         return Path(tempfile.gettempdir())
     try:
@@ -859,6 +864,7 @@ def run_codex_exec(
     config: CodexConfig | None = None,
     timeout: int | None = None,
     cwd: str | os.PathLike[str] | None = None,
+    store_dir: str | os.PathLike[str] | None = None,
     heartbeat: LeaseHeartbeat | None = None,
     item_count: int = 1,
     runtime_deadline_exceeded_fn: Callable[[], bool] | None = None,
@@ -891,7 +897,7 @@ def run_codex_exec(
     work_dir = str(cwd) if cwd is not None else str(Path(__file__).resolve().parent.parent)
 
     fd, out_path = tempfile.mkstemp(
-        prefix="codex-out-", suffix=".txt", dir=str(_codex_output_tempdir())
+        prefix="codex-out-", suffix=".txt", dir=str(_codex_output_tempdir(store_dir))
     )
     os.close(fd)
     proc: subprocess.Popen[Any] | None = None
@@ -1953,6 +1959,7 @@ class CodexAccountSession:
             config=config,
             timeout=timeout,
             cwd=cwd,
+            store_dir=self._store_dir,
             heartbeat=heartbeat,
             item_count=item_count,
             runtime_deadline_exceeded_fn=runtime_deadline_exceeded_fn,

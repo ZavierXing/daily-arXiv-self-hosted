@@ -5193,6 +5193,22 @@ print(json.dumps({{"type": "turn.completed"}}))
             real_unlink(out_path)
 
 
+def test_codex_output_tempdir_uses_explicit_store_over_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai.llm import _codex_output_tempdir
+
+    explicit = tmp_path / "explicit_store"
+    explicit.mkdir(mode=0o700)
+    env_store = tmp_path / "env_store"
+    env_store.mkdir(mode=0o700)
+    monkeypatch.setenv("ARXIV_STORE_DIR", str(env_store))
+    expected = (explicit / "llm_responses").resolve()
+    assert _codex_output_tempdir(explicit) == expected
+    monkeypatch.delenv("ARXIV_STORE_DIR", raising=False)
+    assert _codex_output_tempdir(explicit) == expected
+
+
 def test_abandoned_codex_output_is_in_store_and_collected_by_retention(
     isolated_env: dict[str, Path],
     tmp_path: Path,
@@ -5201,7 +5217,9 @@ def test_abandoned_codex_output_is_in_store_and_collected_by_retention(
     from retention import retention as ret_mod
 
     store_dir = isolated_env["store_dir"]
-    monkeypatch.setenv("ARXIV_STORE_DIR", str(store_dir))
+    env_store = tmp_path / "env_store"
+    env_store.mkdir(mode=0o700)
+    monkeypatch.setenv("ARXIV_STORE_DIR", str(env_store))
     initialize_database(
         db_path=isolated_env["db_path"], store_dir=store_dir
     )
@@ -5239,13 +5257,18 @@ print(json.dumps({{"type": "turn.completed"}}))
     monkeypatch.setattr(threading.Thread, "start", _fail_cleanup_start)
 
     text = run_codex_exec(
-        "p", post_call_deadline_fn=lambda: time.monotonic() + 0.4
+        "p",
+        store_dir=store_dir,
+        post_call_deadline_fn=lambda: time.monotonic() + 0.4,
     )
     out_path = Path(out_log.read_text(encoding="utf-8"))
     try:
         assert text == "VALID_TEXT"
         assert out_path.parent.resolve() == (
             store_dir / "llm_responses"
+        ).resolve()
+        assert out_path.parent.resolve() != (
+            env_store / "llm_responses"
         ).resolve()
         assert out_path.exists()
         old = time.time() - 61 * 86400

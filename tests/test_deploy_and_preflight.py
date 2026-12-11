@@ -946,6 +946,11 @@ def test_runbook_cron_removal_is_scoped_to_deployment(tmp_path: Path) -> None:
                 f"* * * * * /usr/bin/true # ; {REPO_ROOT}/scripts/cron-wrapper.sh",
                 f"* * * * * /usr/bin/echo {REPO_ROOT}/scripts/cron-wrapper.sh",
                 f"* * * * * /other/tool --target {REPO_ROOT}/run-local.sh",
+                f"* * * * * bash -c 'echo hi' {REPO_ROOT}/scripts/cron-wrapper.sh",
+                f"* * * * * timeout 300 {REPO_ROOT}/run-local.sh",
+                f"* * * * * timeout -s KILL 300 {REPO_ROOT}/scripts/cron-wrapper.sh",
+                f"* * * * * timeout 300 bash -c 'cd {REPO_ROOT} && ./run-local.sh'",
+                f"* * * * * timeout 300 /usr/bin/echo {REPO_ROOT}/run-local.sh",
                 f"* * * * * echo \"foo\" \"&&\" {REPO_ROOT}/scripts/cron-wrapper.sh",
                 f"* * * * * bash -c 'echo \"foo\" \"&&\" {REPO_ROOT}/scripts/cron-wrapper.sh'",
                 f"* * * * * cd {REPO_ROOT} && ./scripts/cron-wrapper.sh",
@@ -1008,6 +1013,16 @@ cp "$1" "$STATE_FILE"
         for line in lines
     )
     assert any(
+        f"* * * * * bash -c 'echo hi' {REPO_ROOT}/scripts/cron-wrapper.sh"
+        in line
+        for line in lines
+    )
+    assert any(
+        f"* * * * * timeout 300 /usr/bin/echo {REPO_ROOT}/run-local.sh"
+        in line
+        for line in lines
+    )
+    assert any(
         f"* * * * * /usr/bin/backup /data # nightly; {REPO_ROOT}/run-local.sh"
         in line
         for line in lines
@@ -1048,6 +1063,20 @@ cp "$1" "$STATE_FILE"
     )
     assert not any(
         f"* * * * * cd -- {REPO_ROOT} && ./scripts/cron-wrapper.sh" in line
+        for line in lines
+    )
+    assert not any(
+        f"* * * * * timeout 300 {REPO_ROOT}/run-local.sh" in line
+        for line in lines
+    )
+    assert not any(
+        f"* * * * * timeout -s KILL 300 {REPO_ROOT}/scripts/cron-wrapper.sh"
+        in line
+        for line in lines
+    )
+    assert not any(
+        f"* * * * * timeout 300 bash -c 'cd {REPO_ROOT} && ./run-local.sh'"
+        in line
         for line in lines
     )
     assert not any(
@@ -1198,6 +1227,10 @@ state_dir = Path(os.environ["STATE_DIR"])
 if not args:
     sys.exit(2)
 cmd = args[0]
+fail_enum = os.environ.get("FAIL_ENUM", "")
+if cmd in ("list-units", "list-timers", "list-jobs") and cmd == fail_enum:
+    print("enumeration failed", file=sys.stderr)
+    sys.exit(1)
 
 
 def state_path(unit: str) -> Path:
@@ -1282,6 +1315,16 @@ sys.exit(2)
     ):
         state = state_dir / f"{timer}.state"
         assert not state.is_file() or state.read_text(encoding="utf-8").strip() != "active"
+
+    for fail_cmd in ("list-units", "list-timers", "list-jobs"):
+        failed = subprocess.run(
+            ["bash", str(script)],
+            env={**env, "FAIL_ENUM": fail_cmd},
+            capture_output=True,
+            text=True,
+        )
+        assert failed.returncode != 0, fail_cmd
+        assert "ERROR:" in failed.stderr, fail_cmd
 
 
 def test_runbook_retention_check_requires_ok_status(tmp_path: Path) -> None:
@@ -2304,6 +2347,142 @@ def test_shadow_publication_eligibility_uses_winning_decision(
                 v2_record["relevance"],
                 v2_record["payload_json"],
                 2,
+            ),
+        )
+        source.commit()
+        by_id, _ = module._backup_english_projection(source, data_dir)
+    finally:
+        source.close()
+
+    assert by_id[v1_record["base_id"]]["publication_decision"] == "EXCLUDE"
+
+    target = sqlite3.connect(":memory:")
+    try:
+        target.execute(
+            "CREATE TABLE papers (arxiv_id TEXT, paper_date TEXT, "
+            "categories_json TEXT, primary_category TEXT, abs_url TEXT, pdf_url TEXT)"
+        )
+        target.execute(
+            "CREATE TABLE paper_versions (arxiv_id TEXT, version INTEGER, "
+            "title TEXT, summary TEXT, authors_json TEXT)"
+        )
+        target.execute(
+            "CREATE TABLE analysis_results (arxiv_id TEXT, version INTEGER, "
+            "analysis_profile TEXT, decision TEXT, relevance REAL, "
+            "payload_json TEXT, updated_at INTEGER)"
+        )
+        target.commit()
+        target_data = tmp_path / "target_data"
+        target_data.mkdir()
+        target_assets = tmp_path / "target_assets"
+        target_assets.mkdir()
+        (target_assets / "file-list.txt").write_text("", encoding="utf-8")
+        module._verify_public_projection(
+            target,
+            data_dir=target_data,
+            assets_dir=target_assets,
+            backup_english=by_id,
+        )
+    finally:
+        target.close()
+
+
+def test_shadow_publication_eligibility_falls_back_to_highest_version(
+    tmp_path: Path,
+) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "shadow_verify_legacy_winner",
+        REPO_ROOT / "scripts" / "verify_shadow_migration.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    from storage.jsonl import validate_and_parse_historical_line
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    def _payload(record_id: str, title: str, decision: str | None = None) -> dict:
+        payload = {
+            "id": record_id,
+            "title": title,
+            "summary": f"{title} summary",
+            "authors": ["Author A"],
+            "categories": ["cs.LG"],
+            "primary_category": "cs.LG",
+            "abs": "https://arxiv.org/abs/2512.20005",
+            "pdf": "https://arxiv.org/pdf/2512.20005",
+            "date": "2025-12-01",
+            "AI": {
+                "tldr": title,
+                "motivation": "",
+                "method": "",
+                "result": "",
+                "conclusion": "",
+            },
+            "relevance_score": 8,
+            "topic": "ML",
+        }
+        if decision is not None:
+            payload["decision"] = decision
+        return payload
+
+    v1_line = json.dumps(_payload("2512.20005", "v1", "INCLUDE"))
+    v2_line = json.dumps(_payload("2512.20005v2", "v2", "EXCLUDE"))
+    jsonl_path = data_dir / "2025-12-01_AI_enhanced_English.jsonl"
+    jsonl_path.write_text(v1_line + "\n" + v2_line + "\n", encoding="utf-8")
+    v1_record, _ = validate_and_parse_historical_line(
+        v1_line, jsonl_path, 1, file_date="2025-12-01"
+    )
+    v2_record, _ = validate_and_parse_historical_line(
+        v2_line, jsonl_path, 2, file_date="2025-12-01"
+    )
+
+    source = sqlite3.connect(":memory:")
+    source.row_factory = sqlite3.Row
+    try:
+        source.execute(
+            "CREATE TABLE papers (arxiv_id TEXT, paper_date TEXT, "
+            "categories_json TEXT, primary_category TEXT, abs_url TEXT, pdf_url TEXT)"
+        )
+        source.execute(
+            "CREATE TABLE paper_versions (arxiv_id TEXT, version INTEGER, "
+            "title TEXT, summary TEXT, authors_json TEXT, content_hash TEXT)"
+        )
+        source.execute(
+            "INSERT INTO papers VALUES (?,?,?,?,?,?)",
+            (
+                v1_record["base_id"],
+                "2025-12-01",
+                v1_record["cats_json"],
+                v1_record["primary_cat"],
+                v1_record["abs_url"],
+                v1_record["pdf_url"],
+            ),
+        )
+        source.execute(
+            "INSERT INTO paper_versions VALUES (?,?,?,?,?,?)",
+            (
+                v1_record["base_id"],
+                1,
+                v1_record["title"],
+                v1_record["summary"],
+                v1_record["authors_json"],
+                v1_record["content_hash"],
+            ),
+        )
+        source.execute(
+            "INSERT INTO paper_versions VALUES (?,?,?,?,?,?)",
+            (
+                v1_record["base_id"],
+                2,
+                v2_record["title"],
+                v2_record["summary"],
+                v2_record["authors_json"],
+                v2_record["content_hash"],
             ),
         )
         source.commit()

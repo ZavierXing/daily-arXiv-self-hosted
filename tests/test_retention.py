@@ -2408,6 +2408,15 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
         "--live",
     ]
     expected_sequence = [
+        [
+            "systemctl",
+            "--user",
+            "show",
+            "arxiv-retention-resume.service",
+            "-p",
+            "ActiveState",
+            "--value",
+        ],
         ["systemctl", "--user", "stop", "arxiv-retention-resume.timer"],
         ["systemctl", "--user", "stop", "arxiv-retention-resume.service"],
         ["systemctl", "--user", "reset-failed", "arxiv-retention-resume.timer"],
@@ -2525,6 +2534,50 @@ def test_nested_resume_does_not_stop_its_own_service(
     assert unit_arg.startswith("--unit=arxiv-retention-resume-")
     assert "--setenv=ARXIV_RETENTION_RESUME=1" in scheduled
     assert "--live" in scheduled
+
+
+def test_lock_busy_preserves_active_base_retry(
+    tmp_path: Path,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        if cmd[:4] == [
+            "systemctl",
+            "--user",
+            "show",
+            "arxiv-retention-resume.service",
+        ]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="active", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    store_dir = (tmp_path / "active" / "var").resolve()
+    ret_mod._schedule_retention_resume(
+        fake_run_cmd,
+        store_dir=store_dir,
+        db_path=(store_dir / "store.sqlite3").resolve(),
+        data_dir=(tmp_path / "active" / "data").resolve(),
+        assets_dir=(tmp_path / "active" / "assets").resolve(),
+        dry_run=False,
+        retention_days=60,
+        staging_ttl_hours=24,
+    )
+
+    unit_commands = [cmd for cmd in calls if cmd[:2] == ["systemctl", "--user"]]
+    assert not any(
+        cmd[2] == "stop" and cmd[3].endswith("arxiv-retention-resume.service")
+        for cmd in unit_commands
+    )
+    assert not any(
+        cmd[2] == "reset-failed"
+        and cmd[3].endswith("arxiv-retention-resume.service")
+        for cmd in unit_commands
+    )
+    scheduled = next(cmd for cmd in calls if cmd[0] == "systemd-run")
+    unit_arg = next(arg for arg in scheduled if arg.startswith("--unit="))
+    assert unit_arg.startswith("--unit=arxiv-retention-resume-")
+    assert "--setenv=ARXIV_RETENTION_RESUME=1" in scheduled
 
 
 def test_lock_busy_audit_failure_still_schedules_resume(

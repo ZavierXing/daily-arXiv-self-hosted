@@ -483,12 +483,6 @@ def _schedule_retention_resume(
     staging_ttl_hours: int,
 ) -> None:
     inside_resume = os.environ.get(_RETENTION_RESUME_ENV) == "1"
-    unit_base = (
-        f"{_RETENTION_RESUME_UNIT}-{uuid.uuid4().hex[:8]}"
-        if inside_resume
-        else _RETENTION_RESUME_UNIT
-    )
-    timer_unit = f"{unit_base}.timer"
     repo_root = Path(__file__).resolve().parent.parent
     retry_command = [
         str(repo_root / "scripts" / "check-env.sh"),
@@ -532,10 +526,47 @@ def _schedule_retention_resume(
             ).strip()
             logger.warning("Failed %s: %s", label, detail)
 
+    preserve_active_base = False
+    if not inside_resume:
+        try:
+            active_proc = run_cmd(
+                [
+                    "systemctl",
+                    "--user",
+                    "show",
+                    f"{_RETENTION_RESUME_UNIT}.service",
+                    "-p",
+                    "ActiveState",
+                    "--value",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=_RESUME_COMMAND_TIMEOUT_SECONDS,
+            )
+            active_state = str(getattr(active_proc, "stdout", "") or "").strip()
+            active_rc = int(getattr(active_proc, "returncode", 1))
+            preserve_active_base = active_rc != 0 or active_state not in (
+                "inactive",
+                "failed",
+                "",
+            )
+        except Exception as exc:
+            logger.warning("Could not check active retention retry: %s", exc)
+            preserve_active_base = True
+
+    use_suffix = inside_resume or preserve_active_base
+    unit_base = (
+        f"{_RETENTION_RESUME_UNIT}-{uuid.uuid4().hex[:8]}"
+        if use_suffix
+        else _RETENTION_RESUME_UNIT
+    )
+    timer_unit = f"{unit_base}.timer"
+
     # Re-arm cleanly after consecutive lock skips or a previous transient failure.
-    # Never stop our own active resume service: a nested retry uses a suffixed
-    # transient unit and only clears the base timer.
-    if inside_resume:
+    # Never stop an active resume service: it may be rebuilding after its deletion
+    # transaction, so a suffixed transient unit preserves it.
+    if use_suffix:
         cleanup_units = (
             ("stop", f"{_RETENTION_RESUME_UNIT}.timer"),
             ("reset-failed", f"{_RETENTION_RESUME_UNIT}.timer"),
