@@ -136,7 +136,8 @@ import sys
 
 root, home, path = sys.argv[1], sys.argv[2], sys.argv[3]
 check = len(sys.argv) > 4 and sys.argv[4] == "--check"
-home = home.rstrip("/")
+root = os.path.realpath(root)
+home = os.path.realpath(home.rstrip("/"))
 assignment_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
@@ -215,29 +216,44 @@ def command_tokens(line: str) -> list[tuple[str, bool]]:
     return tokenize(normalize(rest))
 
 
-def is_deploy_root(token: str) -> bool:
-    return token.rstrip("/") == root.rstrip("/")
+def normalize_path(path: str) -> str:
+    return os.path.normpath(path)
 
 
-def is_legacy_absolute(token: str) -> bool:
-    base = root.rstrip("/")
-    return token.rstrip("/") in (
-        base + "/scripts/cron-wrapper.sh",
-        base + "/run-local.sh",
-    )
+LEGACY_SCRIPTS = {
+    normalize_path(os.path.join(root, "run-local.sh")),
+    normalize_path(os.path.join(root, "scripts", "cron-wrapper.sh")),
+}
+
+
+def is_legacy_command(token: str, cwd: str | None) -> bool:
+    if not token:
+        return False
+    if os.path.isabs(token):
+        candidate = token
+    elif cwd is not None:
+        candidate = os.path.join(cwd, token)
+    else:
+        return False
+    return normalize_path(candidate) in LEGACY_SCRIPTS
 
 
 def matches(
     tokens: list[tuple[str, bool]],
     depth: int = 0,
-    inherited_in_deploy: bool = False,
+    inherited_cwd: str | None = None,
 ) -> bool:
-    in_deploy = inherited_in_deploy
+    cwd = inherited_cwd if inherited_cwd is not None else normalize_path(home)
+    saved_cwd: list[str | None] = []
     at_command_start = True
     i = 0
     while i < len(tokens):
         token, is_operator = tokens[i]
         if is_operator:
+            if token == "(":
+                saved_cwd.append(cwd)
+            elif token == ")" and saved_cwd:
+                cwd = saved_cwd.pop()
             at_command_start = True
             i += 1
             continue
@@ -284,7 +300,7 @@ def matches(
                     and i < len(tokens)
                     and depth < 3
                 ):
-                    if matches(tokenize(tokens[i][0]), depth + 1, in_deploy):
+                    if matches(tokenize(tokens[i][0]), depth + 1, cwd):
                         return True
                     i += 1
                     while i < len(tokens) and not tokens[i][1]:
@@ -296,6 +312,7 @@ def matches(
                 j < len(tokens)
                 and not tokens[j][1]
                 and tokens[j][0].startswith("-")
+                and tokens[j][0] != "-"
             ):
                 j += 1
             target = (
@@ -303,18 +320,20 @@ def matches(
                 if j < len(tokens) and not tokens[j][1]
                 else ""
             )
-            in_deploy = is_deploy_root(target)
+            if target in ("", "~"):
+                cwd = normalize_path(home)
+            elif target == "-":
+                cwd = None
+            elif os.path.isabs(target):
+                cwd = normalize_path(target)
+            elif cwd is not None:
+                cwd = normalize_path(os.path.join(cwd, target))
+            else:
+                cwd = None
             i = j + 1
             at_command_start = False
             continue
-        if is_legacy_absolute(token):
-            return True
-        if in_deploy and token in (
-            "./run-local.sh",
-            "run-local.sh",
-            "./scripts/cron-wrapper.sh",
-            "scripts/cron-wrapper.sh",
-        ):
+        if is_legacy_command(token, cwd):
             return True
         at_command_start = False
         i += 1
@@ -543,10 +562,14 @@ chmod 600 "$LIVE_BACKUP/store.sqlite3"
 Ensure the outer reverse proxy (`nginx` / Caddy / Traefik) matches `deploy/web.conf.template` timeouts (`proxy_read_timeout >= 1860s`, `proxy_send_timeout >= 1860s`) and denies sensitive paths. Replace `https://your-host.example` with the deployed endpoint:
 
 ```bash
+set -euo pipefail
 for p in /logs/ /app.log /tests/ /var/ /deploy/ /var/store.sqlite3; do
   code=$(curl -s -o /dev/null -w '%{http_code}' "https://your-host.example${p}")
   echo "$p -> HTTP $code"
-  test "$code" = "403" -o "$code" = "404"
+  if [ "$code" != "403" ] && [ "$code" != "404" ]; then
+    echo "ERROR: $p returned HTTP $code (expected 403 or 404)" >&2
+    exit 1
+  fi
 done
 ```
 

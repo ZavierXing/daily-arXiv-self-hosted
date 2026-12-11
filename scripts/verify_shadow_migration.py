@@ -780,6 +780,22 @@ def _verify_public_projection(
             raise ShadowVerificationError(
                 f"backup English paper IDs missing from migrated projection: {missing_backup_ids}"
             )
+        excluded_backup = {
+            paper_id
+            for paper_id, entry in backup_english.items()
+            if str(
+                entry.get(
+                    "publication_decision",
+                    entry["record"].get("decision") or "INCLUDE",
+                )
+            )
+            == "EXCLUDE"
+        }
+        published_excluded = sorted(excluded_backup & projected_ids)
+        if published_excluded:
+            raise ShadowVerificationError(
+                f"backup excluded papers present in migrated projection: {published_excluded}"
+            )
         missing_backup_dates = sorted(
             (paper_id, str(entry["paper_date"]))
             for paper_id, entry in eligible_backup.items()

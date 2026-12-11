@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -62,6 +63,11 @@ _LLM_RESPONSES_DIR = "llm_responses"
 _RETENTION_RESUME_UNIT = "arxiv-retention-resume"
 _RETENTION_RESUME_ENV = "ARXIV_RETENTION_RESUME"
 _RESUME_COMMAND_TIMEOUT_SECONDS = 10.0
+
+
+def _retention_retry_unit_base(store_dir: Path) -> str:
+    token = hashlib.sha256(str(store_dir.resolve()).encode("utf-8")).hexdigest()[:8]
+    return f"{_RETENTION_RESUME_UNIT}-{token}"
 # Cover short concurrent WAL commits with a bounded retry window; a writer that
 # never pauses still fails closed instead of reading a torn snapshot.
 _DRY_RUN_COPY_MAX_ATTEMPTS = 20
@@ -526,7 +532,18 @@ def _schedule_retention_resume(
             ).strip()
             logger.warning("Failed %s: %s", label, detail)
 
-    preserve_active_base = False
+    store_retry_unit = _retention_retry_unit_base(store_dir)
+
+    # Stop the store's existing timer first; a timer that already fired may have
+    # started the service, so sample the service only after the timer is gone.
+    for action in ("stop", "reset-failed"):
+        _run(
+            ["systemctl", "--user", action, f"{store_retry_unit}.timer"],
+            f"{action} {store_retry_unit}.timer",
+            warn_on_failure=False,
+        )
+
+    preserve_active_base = inside_resume
     if not inside_resume:
         try:
             active_proc = run_cmd(
@@ -534,7 +551,7 @@ def _schedule_retention_resume(
                     "systemctl",
                     "--user",
                     "show",
-                    f"{_RETENTION_RESUME_UNIT}.service",
+                    f"{store_retry_unit}.service",
                     "-p",
                     "ActiveState",
                     "--value",
@@ -555,35 +572,21 @@ def _schedule_retention_resume(
             logger.warning("Could not check active retention retry: %s", exc)
             preserve_active_base = True
 
+    if not preserve_active_base:
+        for action in ("stop", "reset-failed"):
+            _run(
+                ["systemctl", "--user", action, f"{store_retry_unit}.service"],
+                f"{action} {store_retry_unit}.service",
+                warn_on_failure=False,
+            )
+
     use_suffix = inside_resume or preserve_active_base
     unit_base = (
-        f"{_RETENTION_RESUME_UNIT}-{uuid.uuid4().hex[:8]}"
+        f"{store_retry_unit}-{uuid.uuid4().hex[:8]}"
         if use_suffix
-        else _RETENTION_RESUME_UNIT
+        else store_retry_unit
     )
     timer_unit = f"{unit_base}.timer"
-
-    # Re-arm cleanly after consecutive lock skips or a previous transient failure.
-    # Never stop an active resume service: it may be rebuilding after its deletion
-    # transaction, so a suffixed transient unit preserves it.
-    if use_suffix:
-        cleanup_units = (
-            ("stop", f"{_RETENTION_RESUME_UNIT}.timer"),
-            ("reset-failed", f"{_RETENTION_RESUME_UNIT}.timer"),
-        )
-    else:
-        cleanup_units = (
-            ("stop", f"{_RETENTION_RESUME_UNIT}.timer"),
-            ("stop", f"{_RETENTION_RESUME_UNIT}.service"),
-            ("reset-failed", f"{_RETENTION_RESUME_UNIT}.timer"),
-            ("reset-failed", f"{_RETENTION_RESUME_UNIT}.service"),
-        )
-    for action, unit in cleanup_units:
-        _run(
-            ["systemctl", "--user", action, unit],
-            f"{action} {unit}",
-            warn_on_failure=False,
-        )
 
     _run(
         [

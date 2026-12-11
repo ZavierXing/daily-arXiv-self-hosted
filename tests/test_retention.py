@@ -2384,6 +2384,7 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
     store_dir = isolated_env["store_dir"].resolve()
     data_dir = isolated_env["data_dir"].resolve()
     assets_dir = isolated_env["assets_dir"].resolve()
+    retry_unit = ret_mod._retention_retry_unit_base(store_dir)
     expected_retry_command = [
         str(REPO_ROOT / "scripts" / "check-env.sh"),
         "--set",
@@ -2408,24 +2409,24 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
         "--live",
     ]
     expected_sequence = [
+        ["systemctl", "--user", "stop", f"{retry_unit}.timer"],
+        ["systemctl", "--user", "reset-failed", f"{retry_unit}.timer"],
         [
             "systemctl",
             "--user",
             "show",
-            "arxiv-retention-resume.service",
+            f"{retry_unit}.service",
             "-p",
             "ActiveState",
             "--value",
         ],
-        ["systemctl", "--user", "stop", "arxiv-retention-resume.timer"],
-        ["systemctl", "--user", "stop", "arxiv-retention-resume.service"],
-        ["systemctl", "--user", "reset-failed", "arxiv-retention-resume.timer"],
-        ["systemctl", "--user", "reset-failed", "arxiv-retention-resume.service"],
+        ["systemctl", "--user", "stop", f"{retry_unit}.service"],
+        ["systemctl", "--user", "reset-failed", f"{retry_unit}.service"],
         [
             "systemd-run",
             "--user",
             "--on-active=600s",
-            "--unit=arxiv-retention-resume",
+            f"--unit={retry_unit}",
             "--timer-property=AccuracySec=1s",
             "--service-type=oneshot",
             "--property=TimeoutStartSec=6h",
@@ -2479,6 +2480,9 @@ def test_resume_command_is_scoped_to_skipped_shadow_dry_run(
     )
 
     scheduled = next(cmd for cmd in calls if cmd[0] == "systemd-run")
+    retry_unit = ret_mod._retention_retry_unit_base(store_dir)
+    assert f"--unit={retry_unit}" in scheduled
+    assert ["systemctl", "--user", "stop", f"{retry_unit}.timer"] in calls
     assert "--dry-run" in scheduled
     assert "--live" not in scheduled
     assert f"ARXIV_STORE_DIR={store_dir}" in scheduled
@@ -2516,24 +2520,69 @@ def test_nested_resume_does_not_stop_its_own_service(
     )
 
     unit_commands = [cmd for cmd in calls if cmd[:2] == ["systemctl", "--user"]]
+    retry_unit = ret_mod._retention_retry_unit_base(store_dir)
     assert not any(
-        cmd[2] == "stop" and cmd[3].endswith("arxiv-retention-resume.service")
+        cmd[2] == "stop" and cmd[3].endswith(".service")
         for cmd in unit_commands
     )
     assert not any(
-        cmd[2] == "reset-failed"
-        and cmd[3].endswith("arxiv-retention-resume.service")
+        cmd[2] == "reset-failed" and cmd[3].endswith(".service")
         for cmd in unit_commands
     )
     assert any(
-        cmd[2] == "stop" and cmd[3] == "arxiv-retention-resume.timer"
+        cmd[2] == "stop" and cmd[3] == f"{retry_unit}.timer"
         for cmd in unit_commands
     )
     scheduled = next(cmd for cmd in calls if cmd[0] == "systemd-run")
     unit_arg = next(arg for arg in scheduled if arg.startswith("--unit="))
-    assert unit_arg.startswith("--unit=arxiv-retention-resume-")
+    assert unit_arg.startswith(f"--unit={retry_unit}-")
     assert "--setenv=ARXIV_RETENTION_RESUME=1" in scheduled
     assert "--live" in scheduled
+
+
+def test_retry_unit_names_are_scoped_per_store(
+    tmp_path: Path,
+) -> None:
+    def schedule(store_dir: Path) -> list[list[str]]:
+        calls: list[list[str]] = []
+
+        def fake_run_cmd(
+            cmd: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        ret_mod._schedule_retention_resume(
+            fake_run_cmd,
+            store_dir=store_dir,
+            db_path=(store_dir / "store.sqlite3").resolve(),
+            data_dir=(store_dir.parent / "data").resolve(),
+            assets_dir=(store_dir.parent / "assets").resolve(),
+            dry_run=False,
+            retention_days=60,
+            staging_ttl_hours=24,
+        )
+        return calls
+
+    live_store = (tmp_path / "live" / "var").resolve()
+    shadow_store = (tmp_path / "shadow" / "var").resolve()
+    live_calls = schedule(live_store)
+    shadow_calls = schedule(shadow_store)
+    live_unit = ret_mod._retention_retry_unit_base(live_store)
+    shadow_unit = ret_mod._retention_retry_unit_base(shadow_store)
+    assert live_unit != shadow_unit
+    assert any(
+        cmd[:3] == ["systemctl", "--user", "stop"]
+        and cmd[3] == f"{live_unit}.timer"
+        for cmd in live_calls
+    )
+    assert not any(
+        live_unit in " ".join(cmd) for cmd in shadow_calls
+    )
+    live_scheduled = next(cmd for cmd in live_calls if cmd[0] == "systemd-run")
+    shadow_scheduled = next(cmd for cmd in shadow_calls if cmd[0] == "systemd-run")
+    assert f"--unit={live_unit}" in live_scheduled
+    assert f"--unit={shadow_unit}" in shadow_scheduled
 
 
 def test_lock_busy_preserves_active_base_retry(
@@ -2543,16 +2592,12 @@ def test_lock_busy_preserves_active_base_retry(
 
     def fake_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(list(cmd))
-        if cmd[:4] == [
-            "systemctl",
-            "--user",
-            "show",
-            "arxiv-retention-resume.service",
-        ]:
+        if cmd[:3] == ["systemctl", "--user", "show"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="active", stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     store_dir = (tmp_path / "active" / "var").resolve()
+    retry_unit = ret_mod._retention_retry_unit_base(store_dir)
     ret_mod._schedule_retention_resume(
         fake_run_cmd,
         store_dir=store_dir,
@@ -2565,18 +2610,25 @@ def test_lock_busy_preserves_active_base_retry(
     )
 
     unit_commands = [cmd for cmd in calls if cmd[:2] == ["systemctl", "--user"]]
+    assert ["systemctl", "--user", "stop", f"{retry_unit}.timer"] in unit_commands
+    show_index = next(
+        i
+        for i, cmd in enumerate(unit_commands)
+        if cmd[:3] == ["systemctl", "--user", "show"]
+    )
+    assert unit_commands.index(
+        ["systemctl", "--user", "stop", f"{retry_unit}.timer"]
+    ) < show_index
     assert not any(
-        cmd[2] == "stop" and cmd[3].endswith("arxiv-retention-resume.service")
-        for cmd in unit_commands
+        cmd[2] == "stop" and cmd[3].endswith(".service") for cmd in unit_commands
     )
     assert not any(
-        cmd[2] == "reset-failed"
-        and cmd[3].endswith("arxiv-retention-resume.service")
+        cmd[2] == "reset-failed" and cmd[3].endswith(".service")
         for cmd in unit_commands
     )
     scheduled = next(cmd for cmd in calls if cmd[0] == "systemd-run")
     unit_arg = next(arg for arg in scheduled if arg.startswith("--unit="))
-    assert unit_arg.startswith("--unit=arxiv-retention-resume-")
+    assert unit_arg.startswith(f"--unit={retry_unit}-")
     assert "--setenv=ARXIV_RETENTION_RESUME=1" in scheduled
 
 

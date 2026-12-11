@@ -935,6 +935,10 @@ def test_runbook_cron_removal_is_scoped_to_deployment(tmp_path: Path) -> None:
                 f'* * * * * cd "{REPO_ROOT}" && ./run-local.sh',
                 f'* * * * * cd "$HOME/{REPO_ROOT.name}" && ./run-local.sh',
                 f'* * * * * cd "$HOME"/{REPO_ROOT.name} && ./run-local.sh',
+                f'* * * * * cd "$HOME" && ./{REPO_ROOT.name}/run-local.sh',
+                f'* * * * * cd "$HOME" && {REPO_ROOT.name}/scripts/cron-wrapper.sh',
+                f"* * * * * (cd {REPO_ROOT}); ./run-local.sh",
+                f"* * * * * (cd {REPO_ROOT} && ./run-local.sh)",
                 f'* * * * * cd -- "$HOME/{REPO_ROOT.name}" && ./run-local.sh',
                 f"* * * * * cd -- {REPO_ROOT} && ./scripts/cron-wrapper.sh",
                 f"* * * * * ${{HOME}}/{REPO_ROOT.name}/scripts/cron-wrapper.sh",
@@ -1023,6 +1027,10 @@ cp "$1" "$STATE_FILE"
         for line in lines
     )
     assert any(
+        f"* * * * * (cd {REPO_ROOT}); ./run-local.sh" in line
+        for line in lines
+    )
+    assert any(
         f"* * * * * /usr/bin/backup /data # nightly; {REPO_ROOT}/run-local.sh"
         in line
         for line in lines
@@ -1056,6 +1064,19 @@ cp "$1" "$STATE_FILE"
     )
     assert not any(
         f'cd "$HOME"/{REPO_ROOT.name}' in line for line in lines
+    )
+    assert not any(
+        f'* * * * * cd "$HOME" && ./{REPO_ROOT.name}/run-local.sh' in line
+        for line in lines
+    )
+    assert not any(
+        f'* * * * * cd "$HOME" && {REPO_ROOT.name}/scripts/cron-wrapper.sh'
+        in line
+        for line in lines
+    )
+    assert not any(
+        f"* * * * * (cd {REPO_ROOT} && ./run-local.sh)" in line
+        for line in lines
     )
     assert not any(
         f'* * * * * cd -- "$HOME/{REPO_ROOT.name}" && ./run-local.sh' in line
@@ -1201,6 +1222,58 @@ cp "$1" "$STATE_FILE"
     )
     assert empty.returncode == 0, empty.stderr
     assert state_file.read_text(encoding="utf-8") == ""
+
+
+def test_runbook_proxy_deny_check_fails_on_unexpected_status(
+    tmp_path: Path,
+) -> None:
+    text = (REPO_ROOT / "docs" / "rollout-runbook.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```bash\n(.*?)```", text, re.S)
+    block = next(block for block in blocks if "for p in /logs/" in block)
+
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    curl = shim_dir / "curl"
+    curl.write_text(
+        """#!/bin/sh
+STATE_FILE="${STATE_FILE:?}"
+read -r first rest < "$STATE_FILE"
+printf '%s\\n' "$rest" > "$STATE_FILE"
+printf '%s\\n' "$first"
+""",
+        encoding="utf-8",
+    )
+    curl.chmod(0o755)
+    state_file = tmp_path / "codes.txt"
+    env = {
+        "PATH": f"{shim_dir}:/usr/local/bin:/usr/bin:/bin",
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "STATE_FILE": str(state_file),
+        "LANG": "C.UTF-8",
+    }
+
+    state_file.write_text(
+        "403 404 403 404 403 404\n", encoding="utf-8"
+    )
+    ok = subprocess.run(
+        ["bash", "-c", block],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert ok.returncode == 0, ok.stderr
+
+    state_file.write_text(
+        "200 404 404 404 404 404\n", encoding="utf-8"
+    )
+    failed = subprocess.run(
+        ["bash", "-c", block],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert failed.returncode != 0
+    assert "ERROR: /logs/ returned HTTP 200" in failed.stderr
 
 
 def test_runbook_quiesce_rechecks_rearmed_resume_timers(tmp_path: Path) -> None:
@@ -2383,6 +2456,69 @@ def test_shadow_publication_eligibility_uses_winning_decision(
             assets_dir=target_assets,
             backup_english=by_id,
         )
+
+        published = sqlite3.connect(":memory:")
+        published.row_factory = sqlite3.Row
+        try:
+            published.execute(
+                "CREATE TABLE papers (arxiv_id TEXT, paper_date TEXT, "
+                "categories_json TEXT, primary_category TEXT, abs_url TEXT, pdf_url TEXT)"
+            )
+            published.execute(
+                "CREATE TABLE paper_versions (arxiv_id TEXT, version INTEGER, "
+                "title TEXT, summary TEXT, authors_json TEXT)"
+            )
+            published.execute(
+                "CREATE TABLE analysis_results (arxiv_id TEXT, version INTEGER, "
+                "analysis_profile TEXT, decision TEXT, relevance REAL, "
+                "payload_json TEXT, updated_at INTEGER)"
+            )
+            published.execute(
+                "INSERT INTO papers VALUES (?,?,?,?,?,?)",
+                (
+                    v1_record["base_id"],
+                    "2025-12-01",
+                    v1_record["cats_json"],
+                    v1_record["primary_cat"],
+                    v1_record["abs_url"],
+                    v1_record["pdf_url"],
+                ),
+            )
+            published.execute(
+                "INSERT INTO paper_versions VALUES (?,?,?,?,?)",
+                (
+                    v1_record["base_id"],
+                    1,
+                    v1_record["title"],
+                    v1_record["summary"],
+                    v1_record["authors_json"],
+                ),
+            )
+            published.execute(
+                "INSERT INTO analysis_results VALUES (?,?,?,?,?,?,?)",
+                (
+                    v1_record["base_id"],
+                    1,
+                    "legacy_import_v1",
+                    "INCLUDE",
+                    v1_record["relevance"],
+                    v1_record["payload_json"],
+                    1,
+                ),
+            )
+            published.commit()
+            with pytest.raises(
+                module.ShadowVerificationError,
+                match="backup excluded papers present",
+            ):
+                module._verify_public_projection(
+                    published,
+                    data_dir=target_data,
+                    assets_dir=target_assets,
+                    backup_english=by_id,
+                )
+        finally:
+            published.close()
     finally:
         target.close()
 
