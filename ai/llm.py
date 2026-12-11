@@ -1179,6 +1179,19 @@ def run_codex_exec(
 
         try:
             cleanup_dl = _resolve_post_call_deadline()
+            if proc is None:
+                no_spawn_deadline = (
+                    pre_spawn_deadline_mono
+                    if pre_spawn_deadline_mono is not None
+                    else model_hard_deadline_mono
+                )
+                if no_spawn_deadline is not None:
+                    no_spawn_deadline = float(no_spawn_deadline)
+                    cleanup_dl = (
+                        no_spawn_deadline
+                        if cleanup_dl is None
+                        else min(float(cleanup_dl), no_spawn_deadline)
+                    )
             if cleanup_dl is not None:
                 rem_cleanup = float(cleanup_dl) - float(mono_fn())
                 if rem_cleanup <= 0.05:

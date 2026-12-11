@@ -62,6 +62,7 @@ DEFAULT_RETENTION_DAYS = 60
 _LLM_RESPONSES_DIR = "llm_responses"
 _RETENTION_RESUME_UNIT = "arxiv-retention-resume"
 _RETENTION_RESUME_ENV = "ARXIV_RETENTION_RESUME"
+_RETENTION_SKIP_CONSUMER_ENV = "ARXIV_RETENTION_SKIP_CONSUMER_RECONCILE"
 _RESUME_COMMAND_TIMEOUT_SECONDS = 10.0
 
 
@@ -483,7 +484,7 @@ def _record_retention_run(
     )
 
 
-def _schedule_retention_resume(
+def _schedule_retention_resume_locked(
     run_cmd: Callable[..., Any],
     *,
     store_dir: Path,
@@ -508,17 +509,23 @@ def _schedule_retention_resume(
         f"RETENTION_DAYS={retention_days}",
         "--set",
         f"STAGING_TTL_HOURS={staging_ttl_hours}",
-        str(repo_root / "scripts" / "retention-wrapper.sh"),
-        "--store-dir",
-        str(store_dir),
-        "--db-path",
-        str(db_path),
-        "--data-dir",
-        str(data_dir),
-        "--assets-dir",
-        str(assets_dir),
-        "--dry-run" if dry_run else "--live",
     ]
+    if not _is_canonical_retention_target(store_dir, db_path):
+        retry_command.extend(["--set", f"{_RETENTION_SKIP_CONSUMER_ENV}=1"])
+    retry_command.extend(
+        [
+            str(repo_root / "scripts" / "retention-wrapper.sh"),
+            "--store-dir",
+            str(store_dir),
+            "--db-path",
+            str(db_path),
+            "--data-dir",
+            str(data_dir),
+            "--assets-dir",
+            str(assets_dir),
+            "--dry-run" if dry_run else "--live",
+        ]
+    )
 
     def _run(cmd: list[str], label: str, *, warn_on_failure: bool) -> None:
         try:
@@ -641,6 +648,37 @@ def _schedule_retention_resume(
         f"schedule {timer_unit}",
         warn_on_failure=True,
     )
+
+
+def _schedule_retention_resume(
+    run_cmd: Callable[..., Any],
+    *,
+    store_dir: Path,
+    db_path: Path,
+    data_dir: Path,
+    assets_dir: Path,
+    dry_run: bool,
+    retention_days: int,
+    staging_ttl_hours: int,
+) -> None:
+    try:
+        with file_lock(
+            "retention-resume",
+            store_dir=store_dir,
+            timeout=_RESUME_COMMAND_TIMEOUT_SECONDS,
+        ):
+            _schedule_retention_resume_locked(
+                run_cmd,
+                store_dir=store_dir,
+                db_path=db_path,
+                data_dir=data_dir,
+                assets_dir=assets_dir,
+                dry_run=dry_run,
+                retention_days=retention_days,
+                staging_ttl_hours=staging_ttl_hours,
+            )
+    except LockAcquisitionError as exc:
+        logger.warning("Could not serialize retention retry scheduling: %s", exc)
 
 
 def run_retention(
@@ -1013,7 +1051,10 @@ def run_retention(
     finally:
         c.close()
 
-    if _is_canonical_retention_target(resolved_store_dir, resolved_db_path):
+    if (
+        os.environ.get(_RETENTION_SKIP_CONSUMER_ENV) != "1"
+        and _is_canonical_retention_target(resolved_store_dir, resolved_db_path)
+    ):
         try:
             reconcile_consumer_schedule(
                 db_path=resolved_db_path,
@@ -1027,7 +1068,7 @@ def run_retention(
             )
     else:
         logger.info(
-            "Skipping consumer schedule reconcile for non-canonical retention store %s",
+            "Skipping consumer schedule reconcile for this retention run (%s)",
             resolved_store_dir,
         )
     return 0, {

@@ -379,6 +379,33 @@ def _backup_selected_publications(
     return selected
 
 
+def _backup_paper_metadata(
+    source: sqlite3.Connection,
+) -> dict[str, dict[str, Any]]:
+    """Return authoritative paper-level metadata from the backup database."""
+    try:
+        rows = source.execute(
+            "SELECT arxiv_id, paper_date, categories_json, primary_category, "
+            "abs_url, pdf_url FROM papers"
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    metadata: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        try:
+            paper_id = str(row["arxiv_id"])
+            metadata[paper_id] = {
+                "paper_date": str(row["paper_date"] or ""),
+                "categories_json": row["categories_json"],
+                "primary_category": str(row["primary_category"] or ""),
+                "abs_url": str(row["abs_url"] or ""),
+                "pdf_url": str(row["pdf_url"] or ""),
+            }
+        except (IndexError, KeyError, TypeError):
+            continue
+    return metadata
+
+
 def _backup_publication_decisions(source: sqlite3.Connection) -> dict[str, str]:
     """Return the top-ranked backup analysis decision per paper (including EXCLUDE)."""
     current_profile = os.environ.get("PUBLISH_PROFILE", "").strip() or get_analysis_profile()
@@ -463,6 +490,7 @@ def _backup_english_projection(
     selected_versions = _backup_selected_versions(source)
     publication_decisions = _backup_publication_decisions(source)
     selected_publications = _backup_selected_publications(source)
+    paper_metadata = _backup_paper_metadata(source)
     for file_date, file_path in files:
         try:
             for line_no, raw_line in iter_jsonl_file_lines(file_path):
@@ -508,6 +536,7 @@ def _backup_english_projection(
             "record": record,
             "publication_decision": publication_decision,
             "selected_publication": selected_publications.get(paper_id),
+            "paper_metadata": paper_metadata.get(paper_id),
         }
     return by_id, records_by_version
 
@@ -581,6 +610,7 @@ def _verify_backup_english_content(
     )
     for paper_id, entry in backup_by_id.items():
         record = entry["record"]
+        meta = entry.get("paper_metadata")
         paper = target.execute(
             """SELECT categories_json, primary_category, abs_url, pdf_url
                FROM papers WHERE arxiv_id = ?""",
@@ -590,24 +620,49 @@ def _verify_backup_english_content(
             raise ShadowVerificationError(
                 f"backup English paper missing from migrated DB: {paper_id}"
             )
+        expected_categories = (
+            meta["categories_json"] if meta is not None else record["cats_json"]
+        )
+        expected_primary = (
+            meta["primary_category"] if meta is not None else record["primary_cat"]
+        )
+        expected_abs = meta["abs_url"] if meta is not None else record["abs_url"]
+        expected_pdf = meta["pdf_url"] if meta is not None else record["pdf_url"]
         if _parse_json_value(
             paper["categories_json"], "paper categories"
-        ) != _parse_json_value(record["cats_json"], "backup categories"):
+        ) != _parse_json_value(expected_categories, "backup categories"):
             raise ShadowVerificationError(
-                f"backup English categories changed in migrated DB: {paper_id}"
+                f"backup categories changed in migrated DB: {paper_id}"
             )
-        if str(paper["primary_category"] or "") != str(record["primary_cat"] or ""):
+        if str(paper["primary_category"] or "") != str(expected_primary or ""):
             raise ShadowVerificationError(
-                f"backup English primary category changed in migrated DB: {paper_id}"
+                f"backup primary category changed in migrated DB: {paper_id}"
             )
-        if str(paper["abs_url"] or "") != str(record["abs_url"] or ""):
+        if str(paper["abs_url"] or "") != str(expected_abs or ""):
             raise ShadowVerificationError(
-                f"backup English abs URL changed in migrated DB: {paper_id}"
+                f"backup abs URL changed in migrated DB: {paper_id}"
             )
-        if str(paper["pdf_url"] or "") != str(record["pdf_url"] or ""):
+        if str(paper["pdf_url"] or "") != str(expected_pdf or ""):
             raise ShadowVerificationError(
-                f"backup English pdf URL changed in migrated DB: {paper_id}"
+                f"backup pdf URL changed in migrated DB: {paper_id}"
             )
+        if meta is not None and meta["paper_date"]:
+            try:
+                date_row = target.execute(
+                    "SELECT paper_date FROM papers WHERE arxiv_id = ?",
+                    (paper_id,),
+                ).fetchone()
+            except sqlite3.Error:
+                date_row = None
+            if date_row is not None:
+                try:
+                    target_date = date_row["paper_date"]
+                except (IndexError, KeyError, TypeError):
+                    target_date = date_row[0]
+                if str(target_date or "") != meta["paper_date"]:
+                    raise ShadowVerificationError(
+                        f"backup paper date changed in migrated DB: {paper_id}"
+                    )
 
     verified = 0
     for (paper_id, version), record in backup_versions.items():
@@ -726,6 +781,94 @@ def _verify_backup_english_content(
                     f"{paper_id} v{selected_version}"
                 )
     return verified
+
+
+def _verify_backup_sqlite_content(
+    source: sqlite3.Connection, target: sqlite3.Connection
+) -> int:
+    """Compare every source paper/version row's metadata to the migrated target."""
+    checked = 0
+    try:
+        papers = source.execute(
+            "SELECT arxiv_id, paper_date, categories_json, primary_category, "
+            "abs_url, pdf_url FROM papers"
+        ).fetchall()
+    except sqlite3.Error:
+        papers = []
+    for row in papers:
+        paper_id = str(row["arxiv_id"])
+        target_row = target.execute(
+            "SELECT paper_date, categories_json, primary_category, abs_url, pdf_url "
+            "FROM papers WHERE arxiv_id = ?",
+            (paper_id,),
+        ).fetchone()
+        if target_row is None:
+            raise ShadowVerificationError(
+                f"backup paper missing from migrated DB: {paper_id}"
+            )
+        if _parse_json_value(
+            target_row["categories_json"], "target categories"
+        ) != _parse_json_value(row["categories_json"], "backup categories"):
+            raise ShadowVerificationError(
+                f"backup paper categories changed in migrated DB: {paper_id}"
+            )
+        if str(target_row["primary_category"] or "") != str(
+            row["primary_category"] or ""
+        ):
+            raise ShadowVerificationError(
+                f"backup paper primary category changed in migrated DB: {paper_id}"
+            )
+        if str(target_row["abs_url"] or "") != str(row["abs_url"] or ""):
+            raise ShadowVerificationError(
+                f"backup paper abs URL changed in migrated DB: {paper_id}"
+            )
+        if str(target_row["pdf_url"] or "") != str(row["pdf_url"] or ""):
+            raise ShadowVerificationError(
+                f"backup paper pdf URL changed in migrated DB: {paper_id}"
+            )
+        if str(row["paper_date"] or "") and str(
+            target_row["paper_date"] or ""
+        ) != str(row["paper_date"] or ""):
+            raise ShadowVerificationError(
+                f"backup paper date changed in migrated DB: {paper_id}"
+            )
+        checked += 1
+
+    try:
+        versions = source.execute(
+            "SELECT arxiv_id, version, title, summary, authors_json "
+            "FROM paper_versions"
+        ).fetchall()
+    except sqlite3.Error:
+        versions = []
+    for row in versions:
+        paper_id = str(row["arxiv_id"])
+        version = int(row["version"])
+        target_row = target.execute(
+            "SELECT title, summary, authors_json FROM paper_versions "
+            "WHERE arxiv_id = ? AND version = ?",
+            (paper_id, version),
+        ).fetchone()
+        if target_row is None:
+            raise ShadowVerificationError(
+                f"backup paper version missing from migrated DB: {paper_id} v{version}"
+            )
+        if str(target_row["title"] or "") != str(row["title"] or ""):
+            raise ShadowVerificationError(
+                f"backup paper title changed in migrated DB: {paper_id} v{version}"
+            )
+        if str(target_row["summary"] or "") != str(row["summary"] or ""):
+            raise ShadowVerificationError(
+                f"backup paper summary changed in migrated DB: {paper_id} v{version}"
+            )
+        if _parse_json_value(
+            target_row["authors_json"], "target authors"
+        ) != _parse_json_value(row["authors_json"], "backup authors"):
+            raise ShadowVerificationError(
+                f"backup paper authors changed in migrated DB: {paper_id} v{version}"
+            )
+        checked += 1
+    return checked
 
 
 def _verify_sqlite_inventory(
@@ -971,6 +1114,7 @@ def verify_shadow_migration(
     try:
         legacy = _verify_legacy_rows(source, target)
         inventory_checks = _verify_sqlite_inventory(source, target)
+        sqlite_content_checks = _verify_backup_sqlite_content(source, target)
         backup_english = None
         backup_versions = None
         if source_data_path is not None:
@@ -1000,6 +1144,7 @@ def verify_shadow_migration(
         "backup_english_versions": backup_verified,
         "latest_version_papers": latest_version_papers,
         "source_inventory_checks": inventory_checks,
+        "source_content_checks": sqlite_content_checks,
     }
 
 

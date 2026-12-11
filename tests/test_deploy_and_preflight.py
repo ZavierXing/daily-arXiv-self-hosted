@@ -942,6 +942,9 @@ def test_runbook_cron_removal_is_scoped_to_deployment(tmp_path: Path) -> None:
                 f"* * * * * if true; then cd {REPO_ROOT} && ./run-local.sh; fi",
                 f"* * * * * if cd {REPO_ROOT} && ./run-local.sh; then /usr/bin/true; fi",
                 f"* * * * * if true; then /usr/bin/echo {REPO_ROOT}/run-local.sh; fi",
+                f"* * * * * flock -n /tmp/arxiv.lock {REPO_ROOT}/scripts/cron-wrapper.sh",
+                f"* * * * * flock -w 5 /tmp/arxiv.lock {REPO_ROOT}/run-local.sh",
+                f"* * * * * flock -n /tmp/arxiv.lock /usr/bin/echo {REPO_ROOT}/run-local.sh",
                 f'* * * * * cd -- "$HOME/{REPO_ROOT.name}" && ./run-local.sh',
                 f"* * * * * cd -- {REPO_ROOT} && ./scripts/cron-wrapper.sh",
                 f"* * * * * ${{HOME}}/{REPO_ROOT.name}/scripts/cron-wrapper.sh",
@@ -1039,6 +1042,11 @@ cp "$1" "$STATE_FILE"
         for line in lines
     )
     assert any(
+        f"* * * * * flock -n /tmp/arxiv.lock /usr/bin/echo {REPO_ROOT}/run-local.sh"
+        in line
+        for line in lines
+    )
+    assert any(
         f"* * * * * /usr/bin/backup /data # nightly; {REPO_ROOT}/run-local.sh"
         in line
         for line in lines
@@ -1093,6 +1101,16 @@ cp "$1" "$STATE_FILE"
     )
     assert not any(
         f"* * * * * if cd {REPO_ROOT} && ./run-local.sh; then /usr/bin/true; fi"
+        in line
+        for line in lines
+    )
+    assert not any(
+        f"* * * * * flock -n /tmp/arxiv.lock {REPO_ROOT}/scripts/cron-wrapper.sh"
+        in line
+        for line in lines
+    )
+    assert not any(
+        f"* * * * * flock -w 5 /tmp/arxiv.lock {REPO_ROOT}/run-local.sh"
         in line
         for line in lines
     )
@@ -2748,8 +2766,8 @@ def test_shadow_uses_backup_selected_analysis_when_publication_behind_sqlite(
             (
                 old_record["base_id"],
                 "2025-12-01",
-                old_record["cats_json"],
-                old_record["primary_cat"],
+                '["cs.AI"]',
+                "cs.AI",
                 old_record["abs_url"],
                 old_record["pdf_url"],
             ),
@@ -2817,8 +2835,8 @@ def test_shadow_uses_backup_selected_analysis_when_publication_behind_sqlite(
             (
                 old_record["base_id"],
                 "2025-12-01",
-                old_record["cats_json"],
-                old_record["primary_cat"],
+                '["cs.AI"]',
+                "cs.AI",
                 old_record["abs_url"],
                 old_record["pdf_url"],
             ),
@@ -2860,6 +2878,68 @@ def test_shadow_uses_backup_selected_analysis_when_publication_behind_sqlite(
         target.commit()
         assert module._verify_backup_english_content(target, by_id, versions) == 1
     finally:
+        target.close()
+
+
+def test_shadow_sqlite_content_rejects_changed_unpublished_title() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "shadow_verify_sqlite_content",
+        REPO_ROOT / "scripts" / "verify_shadow_migration.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    schema = (
+        "CREATE TABLE papers (arxiv_id TEXT, paper_date TEXT, "
+        "categories_json TEXT, primary_category TEXT, abs_url TEXT, pdf_url TEXT)",
+        "CREATE TABLE paper_versions (arxiv_id TEXT, version INTEGER, "
+        "title TEXT, summary TEXT, authors_json TEXT)",
+    )
+    source = sqlite3.connect(":memory:")
+    source.row_factory = sqlite3.Row
+    target = sqlite3.connect(":memory:")
+    target.row_factory = sqlite3.Row
+    try:
+        for c in (source, target):
+            for statement in schema:
+                c.execute(statement)
+            c.execute(
+                "INSERT INTO papers VALUES (?,?,?,?,?,?)",
+                (
+                    "2512.20007",
+                    "2025-12-01",
+                    '["cs.LG"]',
+                    "cs.LG",
+                    "https://arxiv.org/abs/2512.20007",
+                    "https://arxiv.org/pdf/2512.20007",
+                ),
+            )
+            c.execute(
+                "INSERT INTO paper_versions VALUES (?,?,?,?,?)",
+                (
+                    "2512.20007",
+                    1,
+                    "Awaiting Publish",
+                    "First summary",
+                    '["Author A"]',
+                ),
+            )
+            c.commit()
+        assert module._verify_backup_sqlite_content(source, target) == 2
+        target.execute(
+            "UPDATE paper_versions SET title = 'Changed' WHERE arxiv_id = ?",
+            ("2512.20007",),
+        )
+        target.commit()
+        with pytest.raises(
+            module.ShadowVerificationError, match="backup paper title changed"
+        ):
+            module._verify_backup_sqlite_content(source, target)
+    finally:
+        source.close()
         target.close()
 
 

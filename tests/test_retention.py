@@ -2381,6 +2381,17 @@ def test_shadow_retention_skips_canonical_consumer_reconcile(
         isolated_env["store_dir"].resolve()
     )
 
+    monkeypatch.setenv(ret_mod._RETENTION_SKIP_CONSUMER_ENV, "1")
+    rc3, report3 = ret_mod.run_retention(
+        store_dir=isolated_env["store_dir"],
+        data_dir=isolated_env["data_dir"],
+        assets_dir=isolated_env["assets_dir"],
+        dry_run=False,
+        run_cmd=fake_run_cmd,
+    )
+    assert rc3 == 0, report3
+    assert len(reconcile_calls) == 1
+
 
 def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
     isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
@@ -2554,6 +2565,38 @@ def test_resume_command_is_scoped_to_skipped_shadow_dry_run(
     assert str(assets_dir) in scheduled
     assert "arxiv-retention.service" not in scheduled
     assert "--setenv=ARXIV_RETENTION_RESUME=1" in scheduled
+    assert f"{ret_mod._RETENTION_SKIP_CONSUMER_ENV}=1" in scheduled
+
+
+def test_retry_scheduling_uses_per_store_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    acquired: list[tuple[str, object]] = []
+
+    @contextmanager
+    def fake_lock(name: str, **kwargs: Any):
+        acquired.append((name, kwargs.get("store_dir")))
+        yield 0
+
+    monkeypatch.setattr(ret_mod, "file_lock", fake_lock)
+    store_dir = (tmp_path / "locked" / "var").resolve()
+
+    def fake_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    ret_mod._schedule_retention_resume(
+        fake_run_cmd,
+        store_dir=store_dir,
+        db_path=(store_dir / "store.sqlite3").resolve(),
+        data_dir=(tmp_path / "locked" / "data").resolve(),
+        assets_dir=(tmp_path / "locked" / "assets").resolve(),
+        dry_run=False,
+        retention_days=60,
+        staging_ttl_hours=24,
+    )
+    assert acquired == [("retention-resume", store_dir)]
 
 
 def test_nested_resume_does_not_stop_its_own_service(

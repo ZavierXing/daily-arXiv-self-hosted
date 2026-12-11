@@ -5245,6 +5245,59 @@ print(json.dumps({{"type": "turn.completed"}}))
     assert not marker.exists()
 
 
+def test_codex_pre_spawn_abort_cleanup_uses_pre_spawn_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai.llm import PreSpawnAbortError
+
+    codex_home = _setup_codex_home(tmp_path / "abort_cleanup_home")
+    marker = tmp_path / "abort_spawned.txt"
+    fake_bin = _write_fake_codex(
+        tmp_path / "abort_cleanup_codex",
+        f"""
+import json, sys
+from pathlib import Path
+Path({str(marker)!r}).write_text("spawned", encoding="utf-8")
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+Path(out_path).write_text("VALID_TEXT", encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_bin))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    store_dir = tmp_path / "abort_store"
+    store_dir.mkdir(mode=0o700)
+
+    real_unlink = os.unlink
+
+    def _slow_unlink(path: object, *args: object, **kwargs: object) -> None:
+        if "codex-out-" in str(path):
+            time.sleep(1.5)
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", _slow_unlink)
+
+    def _abort() -> None:
+        raise PreSpawnAbortError("pre-spawn expired", error_class="codex_busy")
+
+    started = time.monotonic()
+    with pytest.raises(PreSpawnAbortError):
+        run_codex_exec(
+            "p",
+            store_dir=store_dir,
+            pre_spawn_deadline_mono=time.monotonic() + 0.2,
+            post_call_deadline_fn=lambda: time.monotonic() + 10.0,
+            pre_spawn_commit_fn=_abort,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.8
+    assert not marker.exists()
+
+
 def test_codex_output_tempdir_uses_explicit_store_over_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

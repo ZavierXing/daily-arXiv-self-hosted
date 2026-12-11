@@ -298,6 +298,24 @@ def matches(
             if i < len(tokens) and not tokens[i][1]:
                 i += 1
             continue
+        if base == "flock":
+            i += 1
+            while (
+                i < len(tokens)
+                and not tokens[i][1]
+                and tokens[i][0].startswith("-")
+            ):
+                option = tokens[i][0]
+                i += 1
+                if (
+                    option in ("-w", "--timeout", "-E", "--conflict-exit-code")
+                    and i < len(tokens)
+                    and not tokens[i][1]
+                ):
+                    i += 1
+            if i < len(tokens) and not tokens[i][1]:
+                i += 1
+            continue
         if base in ("env", "exec", "command", "nohup"):
             i += 1
             continue
