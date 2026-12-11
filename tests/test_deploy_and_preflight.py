@@ -735,9 +735,12 @@ def test_systemd_unit_invariants() -> None:
 def test_host_native_caddy_config_matches_container_guards() -> None:
     text = (REPO_ROOT / "deploy" / "Caddyfile.host").read_text(encoding="utf-8")
     assert "basic_auth" in text
+    assert "bind 127.0.0.1" in text
     assert "reverse_proxy @api" in text
     assert "header_up X-Auth-User {http.auth.user.id}" in text
     assert "response_header_timeout 1860s" in text
+    public = (REPO_ROOT / "deploy" / "Caddyfile.public").read_text(encoding="utf-8")
+    assert "reverse_proxy 127.0.0.1:8088" in public
     for marker in (
         ".env.local",
         "/.git/*",

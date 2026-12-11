@@ -5,15 +5,16 @@
 #   ARXIV_BASIC_AUTH_HASH="$(caddy hash-password --plaintext '...')" \
 #   caddy run --config deploy/Caddyfile.host --adapter caddyfile
 #
-# This listens on plain HTTP. For an internet-facing deployment prefer a
-# domain with Caddy's automatic HTTPS, or put this behind an existing TLS
-# gateway. Basic auth over plain HTTP exposes credentials to the network.
+# This binds to localhost only. The system Caddy service terminates TLS on
+# ports 80/443 and reverse-proxies to http://127.0.0.1:8088, so basic-auth
+# credentials are never exposed on a public plain-HTTP port.
 
 {
 	admin off
 }
 
 :8088 {
+	bind 127.0.0.1
 	root * {$ARXIV_ROOT:/home/ubuntu/daily-arXiv-self-hosted}
 	encode gzip
 

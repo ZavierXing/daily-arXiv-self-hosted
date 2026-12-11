@@ -1,0 +1,18 @@
+# System-level Caddy entrypoint for the public IP (install under /etc/caddy/).
+#
+# The host-native arxiv Caddy listens on 127.0.0.1:8088 and owns static serving,
+# deny rules, basic auth, and the /api proxy. This public site only terminates
+# TLS on 80/443 and forwards to it.
+#
+# For a domain instead of an IP, replace the address below with the domain and
+# remove the explicit `tls` block; Caddy will obtain a normal certificate.
+
+15.204.10.252 {
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			profile shortlived
+		}
+	}
+	reverse_proxy 127.0.0.1:8088
+}

@@ -77,11 +77,14 @@ systemctl --user start arxiv-consumer.service   # Codex 分析队列
    systemctl --user daemon-reload
    systemctl --user enable --now arxiv-web.service
    ```
-3. 默认监听 `:8088`,即 `http://<公网IP>:8088`。Caddyfile 已拒绝
-   `.env.local`/`.git`/`var`/`deploy`/`tests`/`logs` 和源码文件,并把
-   `/api/*` 反代到 `127.0.0.1:8801`,同时注入 basic-auth 用户名。
-4. 公网访问建议换成域名 + Caddy 自动 HTTPS;明文 HTTP 会暴露 basic-auth 凭据。
-   改 `deploy/Caddyfile.host` 的站点地址为域名,并重启 `arxiv-web.service`。
+3. `arxiv-web.service` 只监听 `127.0.0.1:8088`。公网入口由系统级
+   `caddy.service` 在 80/443 终止 TLS 并反代过来;模板见
+   `deploy/Caddyfile.public`。访问入口是 `https://<公网IP>/`,HTTP 自动跳 HTTPS。
+   Caddyfile 已拒绝 `.env.local`/`.git`/`var`/`deploy`/`tests`/`logs` 和源码文件,
+   并把 `/api/*` 反代到 `127.0.0.1:8801`,同时注入 basic-auth 用户名。
+4. 本机系统 Caddy 的配置路径是 `/etc/caddy/codex-webui.Caddyfile`(名字是历史遗留),
+   把 `deploy/Caddyfile.public` 的内容合并进去,然后 `sudo systemctl restart caddy`。
+   如果要换成域名,把站点地址改成域名并去掉 IP 的 `tls` 块,Caddy 会自动申请证书。
 
 ## 5. 运维
 
