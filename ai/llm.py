@@ -48,6 +48,7 @@ if TYPE_CHECKING:
 DEFAULT_CODEX_MODEL = "gpt-6-luna"
 DEFAULT_CODEX_REASONING_EFFORT = "max"
 DEFAULT_OPENCODE_MODEL = "opencode-go/deepseek-v4.1-flash"
+DEFAULT_OPENCODE_REASONING_EFFORT = "high"
 DEFAULT_OPENCODE_AGENT = "arxiv-summary"
 DEFAULT_LLM_CALL_TIMEOUT = 1800
 MAX_LLM_CALL_TIMEOUT = 1800
@@ -354,7 +355,7 @@ def _read_opencode_model_effort() -> tuple[str, str, str]:
         raise CodexConfigError(
             f"LLM_EFFORT={explicit_effort!r} conflicts with model variant #{variant}"
         )
-    effort = explicit_effort or variant or DEFAULT_CODEX_REASONING_EFFORT
+    effort = explicit_effort or variant or DEFAULT_OPENCODE_REASONING_EFFORT
     if not effort:
         raise CodexConfigError("LLM_EFFORT must be non-empty for opencode")
     return base, effort, f"{base}#{effort}"

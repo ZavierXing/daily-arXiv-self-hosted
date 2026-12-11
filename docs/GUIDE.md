@@ -196,7 +196,7 @@ Everything lives in `.env.local` (copy from `.env.local.example`).
 | `CATEGORIES` | `cs.CR,cs.SE,cs.LG,cs.CL` | comma-separated, ordered by relevance |
 | `LANGUAGE` | `Chinese` | `Chinese` or `English` only |
 | `LLM_HARNESS` | `codex` | `codex` or `opencode`; legacy `LLM_PROVIDER` is still accepted |
-| `LLM_MODEL` / `LLM_EFFORT` | `gpt-6-luna` / `max` | queue/review model and reasoning effort (OpenCode uses `model#effort`) |
+| `LLM_MODEL` / `LLM_EFFORT` | `gpt-6-luna` / `max` | queue/review model and reasoning effort (OpenCode uses `model#effort`, default `high`) |
 | `CODEX_CLI_PATH` | required for codex | absolute path to the `codex` binary |
 | `CODEX_HOME` | required for codex | absolute path to `~/.codex` with zero-retry provider config |
 | `OPENCODE_CLI_PATH` | required for opencode (or on `PATH`) | absolute path to the `opencode` binary |

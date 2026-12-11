@@ -301,7 +301,7 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `LLM_HARNESS` | `codex` | `codex` 或 `opencode`；旧名 `LLM_PROVIDER` 仍兼容 |
-| `LLM_MODEL` / `LLM_EFFORT` | `gpt-6-luna` / `max` | 队列与审稿模型、推理强度（OpenCode 用 `model#effort`） |
+| `LLM_MODEL` / `LLM_EFFORT` | `gpt-6-luna` / `max` | 队列与审稿模型、推理强度（OpenCode 用 `model#effort`，默认 `high`） |
 | `CODEX_CLI_PATH` | codex 必填 | `codex` 可执行文件绝对路径 |
 | `CODEX_HOME` | codex 必填 | `~/.codex` 绝对路径（含零重试 custom provider 配置） |
 | `OPENCODE_CLI_PATH` | opencode 必填（或在 `PATH` 中） | `opencode` 可执行文件绝对路径 |

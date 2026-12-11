@@ -446,7 +446,7 @@ assert "--standalone" in args
 assert "--format" in args and args[args.index("--format") + 1] == "json"
 assert "--archived" in args
 model = args[args.index("--model") + 1]
-assert model == "opencode-go/deepseek-v4.1-flash#max", model
+assert model == "opencode-go/deepseek-v4.1-flash#high", model
 agent = args[args.index("--agent") + 1]
 assert agent == "arxiv-summary", agent
 prompt = sys.stdin.read()
@@ -474,7 +474,7 @@ elif mode == "timeout":
     monkeypatch.setenv("LLM_HARNESS", "opencode")
     monkeypatch.setenv("OPENCODE_CLI_PATH", str(fake_bin))
     monkeypatch.setenv("LLM_MODEL", "opencode-go/deepseek-v4.1-flash")
-    monkeypatch.setenv("LLM_EFFORT", "max")
+    monkeypatch.setenv("LLM_EFFORT", "high")
     monkeypatch.setenv("LLM_CALL_TIMEOUT", "1800")
 
     cfg = load_codex_config()
@@ -482,10 +482,17 @@ elif mode == "timeout":
     assert cfg.provider == "opencode"
     assert cfg.cli_path == str(fake_bin.resolve())
     assert cfg.model == "opencode-go/deepseek-v4.1-flash"
-    assert cfg.model_spec == "opencode-go/deepseek-v4.1-flash#max"
-    assert cfg.reasoning_effort == "max"
+    assert cfg.model_spec == "opencode-go/deepseek-v4.1-flash#high"
+    assert cfg.reasoning_effort == "high"
     assert cfg.agent == "arxiv-summary"
     assert cfg.requires_openai_auth is False
+
+    # Without an explicit effort, OpenCode defaults to high.
+    monkeypatch.delenv("LLM_EFFORT", raising=False)
+    cfg_default = load_codex_config()
+    assert cfg_default.reasoning_effort == "high"
+    assert cfg_default.model_spec == "opencode-go/deepseek-v4.1-flash#high"
+    monkeypatch.setenv("LLM_EFFORT", "high")
 
     mode_file.write_text("ok", encoding="utf-8")
     raw = run_codex_exec("summarize one paper")
