@@ -2,7 +2,7 @@
 
 # Daily arXiv AI Enhanced · 自托管版
 
-**每天自动追 arXiv，用你自己的 Codex CLI 做总结、打分、审稿。不需要任何 API key。**
+**每天自动追 arXiv，用你自己的 Codex 或 OpenCode CLI 做总结、打分、审稿。不需要任何 API key。**
 
 **简体中文** · [English](./README.md) · [详细文档](./docs/GUIDE.zh-CN.md)
 
@@ -27,7 +27,7 @@
 | | 上游 | 本分支 |
 |---|---|---|
 | 运行方式 | GitHub Actions | 本机 `systemd --user` 定时器 |
-| 模型 | DeepSeek / OpenAI API key | 你本机已登录的 Codex CLI |
+| 模型 | DeepSeek / OpenAI API key | 你本机已登录的 Codex 或 OpenCode CLI |
 | 花费 | 按 token 付费 | 用已有订阅额度，无需 API key |
 | 前端 | 多页面 | 单页应用，切换不重载 |
 | 排序 | 按类别 | 按你写的研究方向打 0–10 分排序 |
@@ -103,14 +103,17 @@ ICSE / NeurIPS …），再按 **快速 / 正常 / 深度** 选模型，以该�
 
 ## 快速开始
 
-### 1. 准备 Codex CLI
+### 1. 准备 LLM CLI（默认 Codex，也支持 OpenCode）
 
 ```bash
 # Codex CLI —— https://developers.openai.com/codex/cli
 npm i -g @openai/codex
+
+# 或者 OpenCode —— https://opencode.ai
+# 然后在 .env.local 设置 LLM_HARNESS=opencode
 ```
 
-登录信息放在 `CODEX_HOME`（默认 `~/.codex`），项目直接复用，**不需要第三方 API key**。
+Codex 的登录信息放在 `CODEX_HOME`（默认 `~/.codex`），项目直接复用，**不需要第三方 API key**。
 
 ### 2. 装依赖
 

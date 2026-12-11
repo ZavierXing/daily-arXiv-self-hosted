@@ -72,11 +72,13 @@ def _setup_codex_home(
     env_key: str | None = None,
     base_url: str | None = None,
     write_auth_json: bool = True,
+    model: str = "gpt-6-luna",
+    effort: str = "max",
 ) -> Path:
     codex_home.mkdir(parents=True, exist_ok=True)
     lines = [
-        'model = "gpt-6-luna"',
-        'model_reasoning_effort = "max"',
+        f'model = "{model}"',
+        f'model_reasoning_effort = "{effort}"',
         f'model_provider = "{provider_id}"',
         "",
         f"[model_providers.{provider_id}]",
@@ -150,15 +152,25 @@ def test_codex_config_validation_and_startup_profile(
         load_codex_config()
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
-    monkeypatch.setenv("CODEX_MODEL", "gpt-5-mini")
-    with pytest.raises(CodexConfigError, match="CODEX_MODEL"):
-        load_codex_config()
-    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    # Model and effort are configurable when CODEX_HOME/config.toml agrees.
+    custom_home = _setup_codex_home(
+        tmp_path / "codex_home_custom", model="gpt-5-mini", effort="medium"
+    )
+    monkeypatch.setenv("CODEX_HOME", str(custom_home))
+    monkeypatch.setenv("LLM_MODEL", "gpt-5-mini")
+    monkeypatch.setenv("LLM_EFFORT", "medium")
+    custom_cfg = load_codex_config()
+    assert custom_cfg.model == "gpt-5-mini"
+    assert custom_cfg.reasoning_effort == "medium"
 
-    monkeypatch.setenv("CODEX_REASONING_EFFORT", "medium")
-    with pytest.raises(CodexConfigError, match="CODEX_REASONING_EFFORT"):
+    # A CODEX_HOME profile that disagrees with the requested model is still rejected.
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.delenv("LLM_EFFORT", raising=False)
+    with pytest.raises(CodexConfigError, match="does not match"):
         load_codex_config()
-    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    monkeypatch.delenv("CODEX_MODEL", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
     for bad_to in ("0", "1801", "-5"):
         monkeypatch.setenv("LLM_CALL_TIMEOUT", bad_to)
@@ -408,6 +420,116 @@ elif mode == "timeout":
     assert exc_noauth.value.error_class == "auth"
     assert exc_noauth.value.pre_send is True
     assert len(calls_log.read_text(encoding="utf-8").splitlines()) == calls_before
+
+
+def test_opencode_harness_config_exec_and_error_taxonomy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls_log = tmp_path / "calls.txt"
+    mode_file = tmp_path / "mode.txt"
+    item_block = _make_item_block(0)
+
+    fake_bin = _write_fake_codex(
+        tmp_path / "opencode",
+        f"""
+import json, os, sys, time
+from pathlib import Path
+
+ITEM = {item_block!r}
+
+with open({str(calls_log)!r}, "a", encoding="utf-8") as f:
+    f.write("call\\n")
+
+args = sys.argv[1:]
+assert args[:1] == ["run"], args
+assert "--standalone" in args
+assert "--format" in args and args[args.index("--format") + 1] == "json"
+assert "--archived" in args
+model = args[args.index("--model") + 1]
+assert model == "opencode-go/deepseek-v4.1-flash#max", model
+agent = args[args.index("--agent") + 1]
+assert agent == "arxiv-summary", agent
+prompt = sys.stdin.read()
+mode = Path({str(mode_file)!r}).read_text(encoding="utf-8").strip()
+
+if mode == "ok":
+    print(json.dumps(dict(type="text", part=dict(type="text", text=ITEM))))
+    print(json.dumps(dict(type="step_finish", part=dict(reason="stop"))))
+    sys.exit(0)
+elif mode == "rate_429":
+    print(json.dumps(dict(type="error", error=dict(type="provider.rate-limit", message="429 Too Many Requests"))))
+    sys.exit(0)
+elif mode == "model_missing":
+    print(json.dumps(dict(type="error", error=dict(type="provider.no-route", message="Model unavailable: opencode-go/nope"))))
+    sys.exit(0)
+elif mode == "ctx":
+    print(json.dumps(dict(type="error", error=dict(type="provider.error", message="context length exceeded"))))
+    sys.exit(0)
+elif mode == "timeout":
+    time.sleep(10)
+""",
+    )
+
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.setenv("LLM_HARNESS", "opencode")
+    monkeypatch.setenv("OPENCODE_CLI_PATH", str(fake_bin))
+    monkeypatch.setenv("LLM_MODEL", "opencode-go/deepseek-v4.1-flash")
+    monkeypatch.setenv("LLM_EFFORT", "max")
+    monkeypatch.setenv("LLM_CALL_TIMEOUT", "1800")
+
+    cfg = load_codex_config()
+    assert cfg.harness == "opencode"
+    assert cfg.provider == "opencode"
+    assert cfg.cli_path == str(fake_bin.resolve())
+    assert cfg.model == "opencode-go/deepseek-v4.1-flash"
+    assert cfg.model_spec == "opencode-go/deepseek-v4.1-flash#max"
+    assert cfg.reasoning_effort == "max"
+    assert cfg.agent == "arxiv-summary"
+    assert cfg.requires_openai_auth is False
+
+    mode_file.write_text("ok", encoding="utf-8")
+    raw = run_codex_exec("summarize one paper")
+    assert parse_analysis_markers(raw, expected_count=1)[0].decision == "INCLUDE"
+    assert len(calls_log.read_text(encoding="utf-8").splitlines()) == 1
+
+    for mode_name, exp_cls, exp_acct in (
+        ("rate_429", "rate_limited", True),
+        ("model_missing", "auth", True),
+        ("ctx", "paper_context_limit", False),
+    ):
+        mode_file.write_text(mode_name, encoding="utf-8")
+        with pytest.raises(CodexError) as exc_info:
+            run_codex_exec("p", config=cfg)
+        assert exc_info.value.error_class == exp_cls
+        assert exc_info.value.account_level is exp_acct
+
+    mode_file.write_text("timeout", encoding="utf-8")
+    t0 = time.monotonic()
+    with pytest.raises(CodexError) as exc_to:
+        run_codex_exec("p", config=cfg, timeout=1)
+    assert exc_to.value.error_class == "timeout"
+    assert time.monotonic() - t0 < 4.0
+
+    # A model-local variant wins when no explicit effort is set.
+    monkeypatch.setenv("LLM_MODEL", "opencode-go/deepseek-v4.1-flash#high")
+    monkeypatch.delenv("LLM_EFFORT", raising=False)
+    cfg_variant = load_codex_config()
+    assert cfg_variant.reasoning_effort == "high"
+    assert cfg_variant.model_spec == "opencode-go/deepseek-v4.1-flash#high"
+
+    # Explicit effort and model variant must agree.
+    monkeypatch.setenv("LLM_EFFORT", "max")
+    with pytest.raises(CodexConfigError, match="conflicts"):
+        load_codex_config()
+
+    monkeypatch.setenv("LLM_HARNESS", "claude")
+    with pytest.raises(CodexConfigError, match="LLM_HARNESS"):
+        load_codex_config()
+    monkeypatch.setenv("LLM_HARNESS", "opencode")
+
+    monkeypatch.setenv("OPENCODE_CLI_PATH", "opencode")
+    with pytest.raises(CodexConfigError, match="absolute"):
+        load_codex_config()
 
 
 def test_profile_backfill_dry_run_date_range_reset_and_lock_isolation(
@@ -903,7 +1025,10 @@ def test_real_codex_cli_loopback_zero_retries_and_missing_credentials(
 
             with pytest.raises(CodexError) as exc_info:
                 run_codex_exec("Reply OK")
-            assert posts[0] == exp_posts, f"case={case} expected {exp_posts} POSTs, got {posts[0]}"
+            assert posts[0] == exp_posts, (
+                f"case={case} expected {exp_posts} POSTs, got {posts[0]}: "
+                f"{exc_info.value!r}"
+            )
             assert exc_info.value.error_class == exp_cls
             assert exc_info.value.account_level is exp_acct
             assert exc_info.value.pre_send is exp_presend

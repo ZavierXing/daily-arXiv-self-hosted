@@ -3,9 +3,9 @@
 > 这份文档描述的是一套**参考部署**。域名、IP、用户名都是占位符,
 > 按你自己的环境替换。只想本地跑起来的话看 [README](./README.zh-CN.md) 就够了。
 
-把本项目改造为:**每天定时抓取指定 arXiv 类别 → 用本机 Codex CLI 逐篇总结 →
+把本项目改造为:**每天定时抓取指定 arXiv 类别 → 用本机已登录的 Codex 或 OpenCode CLI 逐篇总结 →
 按"研究关注点"相关性打分排序 → 自建 nginx 网关 + 域名 + 密码** 对外提供服务。
-分支:`self-hosted`。总结与审稿执行引擎均为本机已认证的 Codex CLI(零重试配置)。
+分支:`self-hosted`。总结与审稿执行引擎由 `LLM_HARNESS` 选择(`codex` / `opencode`,零内部重试)。
 
 ---
 
@@ -38,7 +38,7 @@ docker(deploy/docker-compose.yml): daily-arxiv-web (nginx:alpine)
 |----------|--------|
 | 研究关注点(打分依据) | `ai/research_focus.txt`,下次跑自动生效 |
 | 抓取的类别 | `.env.local` 的 `CATEGORIES`(逗号分隔) |
-| 队列模型 / 推理强度 | `.env.local` 的 `CODEX_MODEL` / `CODEX_REASONING_EFFORT` |
+| LLM harness / 模型 / 推理强度 | `.env.local` 的 `LLM_HARNESS` / `LLM_MODEL` / `LLM_EFFORT`(支持 `codex`、`opencode`) |
 | 单次队列并发 | `.env.local` 的 `CODEX_MAX_CONCURRENT`(保持 `1`) |
 | 摘要语言 | `.env.local` 的 `LANGUAGE`(`Chinese` 或 `English`) |
 | 运行时间 | 改 `deploy/systemd/arxiv-producer.timer` 后 `systemctl --user daemon-reload` |
@@ -78,7 +78,7 @@ systemctl --user start arxiv-consumer.service   # Codex 分析队列
 
 ## 后端 API(`deploy/api/`)—— 已标记 + 一键审稿
 
-一个进程、一个 sqlite,跑在**宿主机**上(不是容器:审稿要用 `~/.codex` 的登录凭据调 Codex CLI)。
+一个进程、一个 sqlite,跑在**宿主机**上(不是容器:审稿要用已登录的 Codex 或 OpenCode CLI)。
 原来的 `daily-arxiv-marks` 容器已下线并入这里 —— 两份数据在同一个库里才能做「标记 × 审稿」的联查。
 
 ### 装 / 起
@@ -183,7 +183,7 @@ docker exec nginx-gateway  nginx -s reload
 
 单次 Codex 调用:先让模型从 27 个会议/期刊的**固定白名单**里选一个编号,
 再按 `quick` / `normal` / `deep` 三档深度,以「你是 <会议> 审稿人」出结构化意见。
-所有模式都使用 `.env.local` 固定的 `CODEX_MODEL` 与 `CODEX_REASONING_EFFORT`,不再按模式切换模型。
+所有模式都使用 `.env.local` 固定的 `LLM_HARNESS` / `LLM_MODEL` / `LLM_EFFORT`,不再按模式切换模型。
 
 **安全边界**:请求体只认 `{id, date, mode}`,分别过正则和白名单;标题与摘要一律由后端从
 `data/*.jsonl` 按 id 查出,请求里带的任何文本都被丢弃 —— prompt 的内容不受调用方控制。
@@ -200,10 +200,10 @@ docker exec nginx-gateway  nginx -s reload
 - 支持"添加到主屏"(PWA `manifest.webmanifest`):iOS Safari 分享→添加到主屏幕,Android Chrome 菜单→安装/添加到主屏,
   之后像 App 一样全屏打开。改图标:换 `assets/logo.png`。
 - 网关重载(仅改 conf):`docker exec nginx-gateway nginx -t && docker exec nginx-gateway nginx -s reload`
-- **Codex 认证过期或预检失败**:运行 `./scripts/check-env.sh` 检查 `CODEX_CLI_PATH`、`CODEX_HOME` 与目录权限,必要时用同一个 `CODEX_HOME` 重新执行 `CODEX_HOME=<配置值> codex login`。参见 [docs/rollout-runbook.md](docs/rollout-runbook.md)。
+- **LLM 认证过期或预检失败**:运行 `./scripts/check-env.sh` 检查所选 harness 的 CLI 路径与认证配置。Codex 用同一个 `CODEX_HOME` 重新执行 `CODEX_HOME=<配置值> codex login`;OpenCode 用 `opencode auth login`。参见 [docs/rollout-runbook.md](docs/rollout-runbook.md)。
 
 ## 6. 成本
 
-- 总结与审稿都走本机已登录的 Codex CLI,消耗你自己的订阅额度,不按 token 单独计费。
-- `CODEX_MAX_CONCURRENT=1` 保证同一账号同一时刻只有一个 Codex 进程;
+- 总结与审稿都走本机已登录的 Codex 或 OpenCode CLI,消耗你自己的订阅额度,不按 token 单独计费。
+- `CODEX_MAX_CONCURRENT=1`(保留的历史变量名)保证同一账号同一时刻只有一个 LLM 进程;
   想控制每日量,调整抓取类别或 producer/consumer 的单次触发上限。

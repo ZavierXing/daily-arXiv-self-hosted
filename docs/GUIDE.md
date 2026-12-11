@@ -27,8 +27,8 @@ remains available for one-off local runs); a single-page frontend reads the
 resulting `.jsonl`; a small backend on the **host** (not in a container) serves
 bookmarks and reviews from one sqlite file.
 
-The backend runs on the host because it shells out to the Codex CLI
-you are logged into — the credentials live in `~/.codex` and the
+The backend runs on the host because it shells out to the Codex or OpenCode CLI
+you are logged into — the credentials live in the CLI's home directory and the
 runtime is node. Putting that inside a Python container would mean installing node
 and mounting credentials for no benefit. nginx in the container reverse-proxies to
 the host instead.
@@ -79,7 +79,7 @@ quotes, backslashes and LaTeX break JSON parsing but not markers.
 <img src="../images/ui-review.png" width="90%" alt="One-click review">
 </div>
 
-A **single Codex call** reads the locally stored title and abstract and picks a
+A **single LLM harness call** reads the locally stored title and abstract and picks a
 venue from a **fixed whitelist of 27 venues**, returning **only an index**. The
 whitelist is the injection defence: arXiv abstracts are untrusted input, and
 constraining the output to an index means a prompt injection can at worst pick the
@@ -87,8 +87,8 @@ wrong venue — it cannot change the output shape or reach another prompt.
 
 The same call then writes the review as a reviewer *for that venue*. Quick /
 Normal / Deep select the requested depth (2–4 sentences, at least 4 detailed
-points, at least 8 detailed points); every mode uses the pinned `CODEX_MODEL` /
-`CODEX_REASONING_EFFORT` and the API's `REVIEW_LLM_TIMEOUT` budget (default
+points, at least 8 detailed points); every mode uses the pinned `LLM_MODEL` /
+`LLM_EFFORT` and the API's `REVIEW_LLM_TIMEOUT` budget (default
 1800s). Eight sections come back: summary, strengths, weaknesses, detailed
 comments, questions, rating (1–10), recommendation (accept / minor / major /
 reject) and confidence (1–5).
@@ -195,17 +195,19 @@ Everything lives in `.env.local` (copy from `.env.local.example`).
 |---|---|---|
 | `CATEGORIES` | `cs.CR,cs.SE,cs.LG,cs.CL` | comma-separated, ordered by relevance |
 | `LANGUAGE` | `Chinese` | `Chinese` or `English` only |
-| `LLM_PROVIDER` | `codex` | queue and review execution use `codex` |
-| `CODEX_CLI_PATH` | required | absolute path to the `codex` binary |
-| `CODEX_HOME` | required | absolute path to `~/.codex` with zero-retry provider config |
-| `CODEX_MODEL` / `CODEX_REASONING_EFFORT` | `gpt-6-luna` / `max` | pinned queue/review model and reasoning effort |
-| `CODEX_MAX_CONCURRENT` | `1` | serializes Codex invocations on the host |
+| `LLM_HARNESS` | `codex` | `codex` or `opencode`; legacy `LLM_PROVIDER` is still accepted |
+| `LLM_MODEL` / `LLM_EFFORT` | `gpt-6-luna` / `max` | queue/review model and reasoning effort (OpenCode uses `model#effort`) |
+| `CODEX_CLI_PATH` | required for codex | absolute path to the `codex` binary |
+| `CODEX_HOME` | required for codex | absolute path to `~/.codex` with zero-retry provider config |
+| `OPENCODE_CLI_PATH` | required for opencode (or on `PATH`) | absolute path to the `opencode` binary |
+| `OPENCODE_AGENT` | `arxiv-summary` | project agent with all tools denied; text-only output |
+| `CODEX_MAX_CONCURRENT` | `1` | serializes LLM invocations on the host |
 | `LLM_CALL_TIMEOUT` | `1800` | queue analysis per-call hard timeout (seconds, `1..1800`) |
 | `REVIEW_LLM_TIMEOUT` | `1800` | API review per-call hard timeout (seconds, `1..1800`) |
 | `CLEANUP_DRY_RUN` | `true` | set `false` after sampling before enabling `arxiv-retention.timer` |
 | `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `60` / `24` | retention window and staging protection TTL |
 | `MAX_PAPERS_PER_TRIGGER` | unset | optional cap on papers claimed per Consumer trigger |
-| `LLM_BATCH_SIZE` | `5` | papers per Codex request |
+| `LLM_BATCH_SIZE` | `5` | papers per LLM request |
 | `MAX_JOB_ATTEMPTS` | `3` | attempts before a job is marked failed |
 | `REVIEW_BIND` | `127.0.0.1` | bind the docker bridge address if nginx is containerised; **never `0.0.0.0`** |
 | `REVIEW_PORT` | `8801` | |

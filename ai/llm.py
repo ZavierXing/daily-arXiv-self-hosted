@@ -1,4 +1,4 @@
-"""Strict Codex CLI driver, marker-only prompt/parser, and canonical input hashing."""
+"""Strict LLM harness driver (Codex/OpenCode), marker-only prompt/parser, and canonical input hashing."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -46,11 +47,14 @@ if TYPE_CHECKING:
 
 DEFAULT_CODEX_MODEL = "gpt-6-luna"
 DEFAULT_CODEX_REASONING_EFFORT = "max"
+DEFAULT_OPENCODE_MODEL = "opencode-go/deepseek-v4.1-flash"
+DEFAULT_OPENCODE_AGENT = "arxiv-summary"
 DEFAULT_LLM_CALL_TIMEOUT = 1800
 MAX_LLM_CALL_TIMEOUT = 1800
 DEFAULT_CODEX_PROVIDER_ID = "openai_no_retry"
 FORBIDDEN_BUILTIN_PROVIDERS = frozenset({"openai", "oss", "azure"})
 _PROVIDER_ID_RE = re.compile(r"\A[A-Za-z0-9_-]+\Z")
+_SUPPORTED_HARNESSES = ("codex", "opencode")
 
 REQUIRED_PAYLOAD_MARKERS: tuple[str, ...] = (
     "TLDR",
@@ -109,7 +113,7 @@ class PreSpawnRuntimeDeadlineError(PreSpawnAbortError):
 
 
 class CodexConfigError(ConfigError):
-    """Raised when strict Codex CLI configuration or profile validation fails."""
+    """Raised when strict LLM harness configuration or profile validation fails."""
 
 
 class MarkerParseError(ValueError):
@@ -117,7 +121,7 @@ class MarkerParseError(ValueError):
 
 
 class CodexError(RuntimeError):
-    """Structured error raised on Codex CLI failure without falling back or retrying."""
+    """Structured error raised on LLM harness failure without falling back or retrying."""
 
     def __init__(
         self,
@@ -168,6 +172,13 @@ class CodexConfig:
     provider_id: str = DEFAULT_CODEX_PROVIDER_ID
     requires_openai_auth: bool = True
     env_key: str | None = None
+    model_spec: str = ""
+    agent: str = ""
+
+    @property
+    def harness(self) -> str:
+        """Return the configured harness name (`codex` or `opencode`)."""
+        return self.provider
 
 
 @dataclass(frozen=True)
@@ -274,12 +285,127 @@ def _validate_codex_home_provider(
     )
 
 
-def load_codex_config() -> CodexConfig:
-    """Validate strict Codex-only driver environment and custom zero-retry provider profile."""
-    prov = os.environ.get("LLM_PROVIDER", "codex").strip().lower()
-    if prov != "codex":
+def _read_llm_timeout() -> int:
+    raw_timeout = os.environ.get("LLM_CALL_TIMEOUT", "").strip()
+    if not raw_timeout:
+        return DEFAULT_LLM_CALL_TIMEOUT
+    try:
+        timeout_s = int(raw_timeout)
+    except ValueError as exc:
+        raise CodexConfigError(f"Invalid LLM_CALL_TIMEOUT={raw_timeout!r}") from exc
+    if timeout_s <= 0 or timeout_s > MAX_LLM_CALL_TIMEOUT:
         raise CodexConfigError(
-            f"Unsupported LLM_PROVIDER={prov!r}; strict driver requires 'codex'"
+            f"LLM_CALL_TIMEOUT must be in 1..{MAX_LLM_CALL_TIMEOUT}, got {timeout_s}"
+        )
+    return timeout_s
+
+
+def _read_harness() -> str:
+    harness = os.environ.get("LLM_HARNESS", "").strip().lower()
+    legacy = os.environ.get("LLM_PROVIDER", "").strip().lower()
+    if harness and legacy and harness != legacy:
+        raise CodexConfigError(
+            f"LLM_HARNESS={harness!r} conflicts with LLM_PROVIDER={legacy!r}"
+        )
+    chosen = harness or legacy or "codex"
+    if chosen not in _SUPPORTED_HARNESSES:
+        raise CodexConfigError(
+            "Unsupported LLM_HARNESS/LLM_PROVIDER="
+            f"{chosen!r}; expected one of {', '.join(_SUPPORTED_HARNESSES)}"
+        )
+    return chosen
+
+
+def _read_codex_model_effort() -> tuple[str, str]:
+    model = (
+        os.environ.get("LLM_MODEL")
+        or os.environ.get("CODEX_MODEL")
+        or DEFAULT_CODEX_MODEL
+    ).strip()
+    if not model:
+        raise CodexConfigError("CODEX_MODEL/LLM_MODEL must be non-empty")
+    effort = (
+        os.environ.get("LLM_EFFORT")
+        or os.environ.get("CODEX_REASONING_EFFORT")
+        or DEFAULT_CODEX_REASONING_EFFORT
+    ).strip().lower()
+    if not effort:
+        raise CodexConfigError("CODEX_REASONING_EFFORT/LLM_EFFORT must be non-empty")
+    return model, effort
+
+
+def _read_opencode_model_effort() -> tuple[str, str, str]:
+    raw_model = (
+        os.environ.get("LLM_MODEL")
+        or os.environ.get("OPENCODE_MODEL")
+        or DEFAULT_OPENCODE_MODEL
+    ).strip()
+    if not raw_model:
+        raise CodexConfigError("LLM_MODEL must be non-empty for opencode")
+    explicit_effort = (
+        os.environ.get("LLM_EFFORT") or os.environ.get("OPENCODE_EFFORT") or ""
+    ).strip().lower()
+    base, sep, variant = raw_model.partition("#")
+    base = base.strip()
+    variant = variant.strip()
+    if not base:
+        raise CodexConfigError("LLM_MODEL must include a model name for opencode")
+    if sep and explicit_effort and variant and explicit_effort != variant:
+        raise CodexConfigError(
+            f"LLM_EFFORT={explicit_effort!r} conflicts with model variant #{variant}"
+        )
+    effort = explicit_effort or variant or DEFAULT_CODEX_REASONING_EFFORT
+    if not effort:
+        raise CodexConfigError("LLM_EFFORT must be non-empty for opencode")
+    return base, effort, f"{base}#{effort}"
+
+
+def _resolve_opencode_cli() -> Path:
+    raw_cli = os.environ.get("OPENCODE_CLI_PATH", "").strip()
+    if not raw_cli:
+        raw_cli = shutil.which("opencode") or ""
+    if not raw_cli:
+        raise CodexConfigError(
+            "OPENCODE_CLI_PATH must point to an absolute executable file "
+            "(or opencode must be on PATH)"
+        )
+    cli_input = Path(raw_cli)
+    if not cli_input.is_absolute():
+        raise CodexConfigError(
+            f"OPENCODE_CLI_PATH must be an absolute path, got {raw_cli!r}"
+        )
+    cli_p = cli_input.resolve()
+    if not cli_p.is_file() or not os.access(cli_p, os.X_OK):
+        raise CodexConfigError(
+            f"OPENCODE_CLI_PATH does not point to an executable file: {raw_cli!r}"
+        )
+    return cli_p
+
+
+def load_llm_config() -> CodexConfig:
+    """Validate the configured LLM harness and its pinned CLI/profile."""
+    harness = _read_harness()
+    timeout_s = _read_llm_timeout()
+
+    if harness == "opencode":
+        cli_p = _resolve_opencode_cli()
+        model, effort, model_spec = _read_opencode_model_effort()
+        agent = (
+            os.environ.get("OPENCODE_AGENT", DEFAULT_OPENCODE_AGENT).strip()
+            or DEFAULT_OPENCODE_AGENT
+        )
+        return CodexConfig(
+            provider="opencode",
+            cli_path=str(cli_p),
+            codex_home="",
+            model=model,
+            reasoning_effort=effort,
+            timeout_seconds=timeout_s,
+            provider_id="",
+            requires_openai_auth=False,
+            env_key=None,
+            model_spec=model_spec,
+            agent=agent,
         )
 
     raw_cli = os.environ.get("CODEX_CLI_PATH", "").strip()
@@ -310,35 +436,7 @@ def load_codex_config() -> CodexConfig:
             f"CODEX_HOME does not point to an existing directory: {raw_home!r}"
         )
 
-    model = os.environ.get("CODEX_MODEL", DEFAULT_CODEX_MODEL).strip()
-    if model != DEFAULT_CODEX_MODEL:
-        raise CodexConfigError(
-            f"CODEX_MODEL must be {DEFAULT_CODEX_MODEL!r}, got {model!r}"
-        )
-
-    effort = os.environ.get(
-        "CODEX_REASONING_EFFORT", DEFAULT_CODEX_REASONING_EFFORT
-    ).strip().lower()
-    if effort != DEFAULT_CODEX_REASONING_EFFORT:
-        raise CodexConfigError(
-            f"CODEX_REASONING_EFFORT must be {DEFAULT_CODEX_REASONING_EFFORT!r}, got {effort!r}"
-        )
-
-    raw_timeout = os.environ.get("LLM_CALL_TIMEOUT", "").strip()
-    if not raw_timeout:
-        timeout_s = DEFAULT_LLM_CALL_TIMEOUT
-    else:
-        try:
-            timeout_s = int(raw_timeout)
-        except ValueError as exc:
-            raise CodexConfigError(
-                f"Invalid LLM_CALL_TIMEOUT={raw_timeout!r}"
-            ) from exc
-        if timeout_s <= 0 or timeout_s > MAX_LLM_CALL_TIMEOUT:
-            raise CodexConfigError(
-                f"LLM_CALL_TIMEOUT must be in 1..{MAX_LLM_CALL_TIMEOUT}, got {timeout_s}"
-            )
-
+    model, effort = _read_codex_model_effort()
     provider_id = os.environ.get("CODEX_MODEL_PROVIDER", DEFAULT_CODEX_PROVIDER_ID).strip()
     if not provider_id or not _PROVIDER_ID_RE.match(provider_id):
         raise CodexConfigError(f"Invalid CODEX_MODEL_PROVIDER={provider_id!r}")
@@ -365,7 +463,13 @@ def load_codex_config() -> CodexConfig:
         provider_id=provider_id,
         requires_openai_auth=requires_openai_auth,
         env_key=env_key,
+        model_spec="",
     )
+
+
+def load_codex_config() -> CodexConfig:
+    """Backward-compatible alias for :func:`load_llm_config`."""
+    return load_llm_config()
 
 
 def validate_startup_profile_and_focus(
@@ -606,6 +710,38 @@ def _build_explicit_codex_env(cfg: CodexConfig) -> dict[str, str]:
     return env
 
 
+def _build_explicit_opencode_env(cfg: CodexConfig) -> dict[str, str]:
+    """Build deterministic environment for OpenCode without leaking Codex settings."""
+    env: dict[str, str] = {}
+    for key in (
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TMPDIR",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NO_PROXY",
+        "no_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "OPENCODE_CONFIG",
+    ):
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    return env
+
+
 def _try_parse_nested_error_json(msg: str) -> dict[str, Any] | None:
     stripped = msg.strip()
     if not (stripped.startswith("{") and stripped.endswith("}")):
@@ -836,6 +972,128 @@ def _classify_json_events(
     )
 
 
+def _opencode_text_and_error(
+    stdout_text: str,
+) -> tuple[str, dict[str, Any] | None]:
+    """Extract assistant text and the first error from an OpenCode JSON event stream."""
+    texts: list[str] = []
+    error: dict[str, Any] | None = None
+    for raw_line in stdout_text.splitlines():
+        line = raw_line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        typ = obj.get("type")
+        part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+        if typ == "text":
+            text = part.get("text") if part else obj.get("text")
+            if isinstance(text, str) and text:
+                texts.append(text)
+        elif typ == "error":
+            err = obj.get("error")
+            if isinstance(err, dict):
+                error = dict(err)
+            else:
+                error = {"message": str(obj.get("message") or "OpenCode error")}
+        elif typ == "step_finish":
+            reason = str(part.get("reason") or "")
+            if reason in ("error", "aborted", "cancelled") and error is None:
+                error = {
+                    "type": f"step.{reason}",
+                    "message": f"OpenCode step ended with {reason}",
+                }
+    return "\n".join(text for text in texts if text).strip(), error
+
+
+def _classify_opencode_error(
+    error: dict[str, Any] | None,
+    *,
+    returncode: int,
+    item_count: int = 1,
+) -> CodexError:
+    """Map an OpenCode event-stream error onto the shared typed error taxonomy."""
+    err = error or {}
+    message = str(err.get("message") or "").strip()
+    error_type = str(err.get("type") or "").strip()
+    haystack = f"{error_type} {message}".lower()
+
+    status_code: int | None = None
+    for candidate in re.findall(r"\b(?:status|http)\s*[:=]?\s*(\d{3})\b", haystack):
+        status_code = int(candidate)
+        break
+    if status_code is None:
+        explicit = re.search(r"\b(429|401|403|500|502|503|504)\b", haystack)
+        if explicit:
+            status_code = int(explicit.group(1))
+
+    diag = message or f"OpenCode CLI exited with rc={returncode}"
+    error_code = error_type or None
+
+    def make(
+        error_class: str,
+        *,
+        account_level: bool,
+        pre_send: bool = False,
+        status: int | None = None,
+        retry_after_raw: str | None = None,
+    ) -> CodexError:
+        return CodexError(
+            diag,
+            error_class=error_class,
+            account_level=account_level,
+            pre_send=pre_send,
+            status_code=status,
+            error_code=error_code,
+            retry_after_raw=retry_after_raw,
+            returncode=returncode,
+            connectivity_proved=(
+                None
+                if pre_send
+                else (status is not None or error_class in ("rate_limited", "quota_exhausted", "suspected_quota"))
+            ),
+        )
+
+    if any(word in haystack for word in ("quota", "usage limit", "usage_limit", "insufficient_quota", "credit")):
+        return make("quota_exhausted", account_level=True, status=status_code or 429)
+    if any(word in haystack for word in ("rate limit", "rate_limit", "too many requests", " 429", "status 429")):
+        return make("rate_limited", account_level=True, status=status_code or 429)
+    if any(
+        word in haystack
+        for word in (
+            "unauthorized",
+            "forbidden",
+            "invalid api key",
+            "authentication",
+            "agent not found",
+            "model unavailable",
+            "model not found",
+            "no-route",
+            "no route",
+        )
+    ) or status_code in (401, 403):
+        return make("auth", account_level=True, pre_send=True, status=status_code)
+    if "context" in haystack and any(word in haystack for word in ("length", "window", "too many tokens", "input")):
+        err_cls = "batch_context_limit" if item_count > 1 else "paper_context_limit"
+        return make(err_cls, account_level=False, status=status_code)
+    if any(word in haystack for word in ("max output", "max_output", "max tokens", "max_tokens", "output token")):
+        err_cls = "batch_output_limit" if item_count > 1 else "paper_output_limit"
+        return make(err_cls, account_level=False, status=status_code)
+    if any(word in haystack for word in ("timeout", "timed out")):
+        return make("timeout", account_level=False)
+    if any(word in haystack for word in ("dns", "connection", "network", "econn", "fetch failed", "socket")):
+        return make("network_pre_send", account_level=True, pre_send=True)
+    if status_code in (500, 502, 503, 504) or any(
+        word in haystack for word in ("service unavailable", "overloaded", "internal server error")
+    ):
+        return make("service_unavailable", account_level=True, status=status_code)
+    return make("unknown", account_level=False, status=status_code)
+
+
 def _codex_output_tempdir(
     store_dir: str | os.PathLike[str] | None = None,
 ) -> Path:
@@ -888,12 +1146,32 @@ def run_codex_exec(
     owner_expired_fn: Callable[[], bool] | None = None,
     mono_fn: Callable[[], float] = time.monotonic,
 ) -> str:
-    """Invoke pinned Codex CLI exactly once in its own session with zero internal retries."""
-    cfg = config if config is not None else load_codex_config()
+    """Invoke the configured LLM harness exactly once with zero internal retries."""
+    cfg = config if config is not None else load_llm_config()
     eff_timeout = int(timeout) if timeout is not None else cfg.timeout_seconds
     if eff_timeout <= 0 or eff_timeout > MAX_LLM_CALL_TIMEOUT:
         raise CodexConfigError(
-            f"Codex driver timeout must be in 1..{MAX_LLM_CALL_TIMEOUT}s, got {eff_timeout}"
+            f"LLM harness timeout must be in 1..{MAX_LLM_CALL_TIMEOUT}s, got {eff_timeout}"
+        )
+    if cfg.harness == "opencode":
+        return _run_opencode_exec(
+            prompt,
+            config=cfg,
+            timeout=eff_timeout,
+            cwd=cwd,
+            store_dir=store_dir,
+            heartbeat=heartbeat,
+            item_count=item_count,
+            runtime_deadline_exceeded_fn=runtime_deadline_exceeded_fn,
+            pre_spawn_deadline_mono=pre_spawn_deadline_mono,
+            model_hard_deadline_mono=model_hard_deadline_mono,
+            post_call_deadline_fn=post_call_deadline_fn,
+            reap_deadline_fn=reap_deadline_fn,
+            on_spawn=on_spawn,
+            pre_spawn_commit_fn=pre_spawn_commit_fn,
+            pre_spawn_verify_fn=pre_spawn_verify_fn,
+            owner_expired_fn=owner_expired_fn,
+            mono_fn=mono_fn,
         )
     if cfg.requires_openai_auth:
         auth_file = Path(cfg.codex_home) / "auth.json"
@@ -1231,6 +1509,206 @@ def run_codex_exec(
                 out_path,
                 exc_info=True,
             )
+
+
+def _run_opencode_exec(
+    prompt: str,
+    *,
+    config: CodexConfig,
+    timeout: int,
+    cwd: str | os.PathLike[str] | None = None,
+    store_dir: str | os.PathLike[str] | None = None,
+    heartbeat: LeaseHeartbeat | None = None,
+    item_count: int = 1,
+    runtime_deadline_exceeded_fn: Callable[[], bool] | None = None,
+    pre_spawn_deadline_mono: float | None = None,
+    model_hard_deadline_mono: float | None = None,
+    post_call_deadline_fn: Callable[[], float | None] | None = None,
+    reap_deadline_fn: Callable[[float], float | None] | None = None,
+    on_spawn: Callable[[], None] | None = None,
+    pre_spawn_commit_fn: Callable[[], None] | None = None,
+    pre_spawn_verify_fn: Callable[[], None] | None = None,
+    owner_expired_fn: Callable[[], bool] | None = None,
+    mono_fn: Callable[[], float] = time.monotonic,
+) -> str:
+    """Invoke the pinned OpenCode CLI once and parse its JSON event stream."""
+    del store_dir  # OpenCode writes its own session data; no Codex output temp file.
+    work_dir = str(cwd) if cwd is not None else str(Path(__file__).resolve().parent.parent)
+
+    def _check_spawn_gates(phase: str) -> float:
+        if heartbeat is not None and (
+            heartbeat.heartbeat_lost or not heartbeat.check_safety_deadline()
+        ):
+            if hasattr(heartbeat, "record_pre_launch_abort"):
+                heartbeat.record_pre_launch_abort(
+                    heartbeat.lost_reason
+                    or f"Lease safety gate blocked OpenCode spawn ({phase})",
+                    error_class="heartbeat_lost",
+                )
+            raise CodexError(
+                f"Lease safety gate blocked OpenCode spawn: {heartbeat.lost_reason}",
+                error_class="heartbeat_lost",
+                account_level=False,
+                pre_send=True,
+            )
+        if runtime_deadline_exceeded_fn is not None and runtime_deadline_exceeded_fn():
+            raise PreSpawnRuntimeDeadlineError(
+                f"Runtime budget exceeded at OpenCode spawn boundary ({phase})"
+            )
+        now_m = float(mono_fn())
+        if pre_spawn_deadline_mono is not None and (
+            float(pre_spawn_deadline_mono) - now_m
+        ) <= 0:
+            raise PreSpawnAbortError(
+                f"Pre-spawn stage deadline expired before OpenCode spawn ({phase})",
+                error_class="codex_busy",
+            )
+        eff_comm = float(timeout)
+        if model_hard_deadline_mono is not None:
+            rem_model = float(model_hard_deadline_mono) - now_m
+            if rem_model <= 0:
+                raise PreSpawnAbortError(
+                    f"Model deadline expired before OpenCode spawn ({phase})",
+                    error_class="codex_busy",
+                )
+            eff_comm = min(eff_comm, rem_model)
+        if phase == "pre_spawn" and owner_expired_fn is not None and owner_expired_fn():
+            raise PreSpawnAbortError(
+                "Owner lease or reservation expired at OpenCode spawn boundary",
+                error_class="pre_launch_fence",
+            )
+        return eff_comm
+
+    _check_spawn_gates("pre_commit")
+    if pre_spawn_commit_fn is not None:
+        pre_spawn_commit_fn()
+    if pre_spawn_verify_fn is not None:
+        pre_spawn_verify_fn()
+    eff_comm_timeout = _check_spawn_gates("pre_spawn")
+
+    args = [
+        config.cli_path,
+        "run",
+        "--standalone",
+        "--format",
+        "json",
+        "--model",
+        config.model_spec or config.model,
+        "--archived",
+        "--title",
+        "arxiv-llm",
+    ]
+    if config.agent:
+        args.extend(["--agent", config.agent])
+    env = _build_explicit_opencode_env(config)
+
+    proc: subprocess.Popen[Any] | None = None
+    pgid: int | None = None
+    child_reaped = False
+
+    def _reap_child_once(*, kill_group: bool) -> None:
+        nonlocal child_reaped
+        if child_reaped or proc is None:
+            return
+        child_reaped = True
+        if heartbeat is not None:
+            heartbeat.unregister_process(proc)
+        if kill_group or proc.poll() is None:
+            reap_dl = (
+                reap_deadline_fn(time.monotonic())
+                if reap_deadline_fn is not None
+                else None
+            )
+            terminate_process_group(proc, pgid=pgid, deadline_mono=reap_dl)
+        else:
+            try:
+                proc.wait(timeout=0.05)
+            except Exception:
+                pass
+
+    try:
+        try:
+            proc, pgid = spawn_session_process(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+                cwd=work_dir,
+            )
+        except OSError as exc:
+            raise CodexError(
+                f"Failed to spawn OpenCode CLI {config.cli_path!r}: {exc}",
+                error_class="service_unavailable",
+                account_level=True,
+                pre_send=True,
+            ) from exc
+
+        if on_spawn is not None:
+            on_spawn()
+        if heartbeat is not None:
+            heartbeat.register_process(proc, pgid=pgid)
+
+        try:
+            stdout_text, _stderr_text = proc.communicate(
+                input=prompt, timeout=eff_comm_timeout
+            )
+        except subprocess.TimeoutExpired as exc:
+            _reap_child_once(kill_group=True)
+            if heartbeat is not None and heartbeat.heartbeat_lost:
+                raise CodexError(
+                    f"Lease lost during OpenCode execution: {heartbeat.lost_reason}",
+                    error_class="heartbeat_lost",
+                    account_level=False,
+                    pre_send=False,
+                ) from exc
+            raise CodexError(
+                f"OpenCode CLI timed out after {timeout}s",
+                error_class="timeout",
+                account_level=False,
+                pre_send=False,
+            ) from exc
+
+        if heartbeat is not None and heartbeat.heartbeat_lost:
+            raise CodexError(
+                f"Lease lost during OpenCode execution: {heartbeat.lost_reason}",
+                error_class="heartbeat_lost",
+                account_level=False,
+                pre_send=False,
+            )
+
+        output_text, event_error = _opencode_text_and_error(stdout_text or "")
+        if event_error is not None:
+            raise _classify_opencode_error(
+                event_error,
+                returncode=int(proc.returncode or 0),
+                item_count=item_count,
+            )
+        if proc.returncode != 0:
+            raise _classify_opencode_error(
+                None,
+                returncode=int(proc.returncode),
+                item_count=item_count,
+            )
+        if not output_text:
+            raise CodexError(
+                "OpenCode CLI returned exit 0 with empty output",
+                error_class="unknown",
+                account_level=False,
+            )
+        with _stats_lock:
+            _stats["calls"] += 1
+        return output_text
+    finally:
+        if proc is not None:
+            _reap_child_once(kill_group=False)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
 
 
 _LLM_RESPONSES_DIR = "llm_responses"
@@ -2093,5 +2571,6 @@ def stats() -> dict[str, int]:
 
 
 def describe() -> str:
-    cfg = load_codex_config()
-    return f"codex(model={cfg.model}, reasoning={cfg.reasoning_effort})"
+    cfg = load_llm_config()
+    model = cfg.model_spec or cfg.model
+    return f"{cfg.harness}(model={model}, reasoning={cfg.reasoning_effort})"

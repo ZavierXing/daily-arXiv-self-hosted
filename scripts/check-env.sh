@@ -178,16 +178,34 @@ if ! (cd "$ROOT" && "$PY_BIN" -c 'from storage.net import validate_review_bind; 
     exit 1
 fi
 
-CLI_PATH="$(resolve_var CODEX_CLI_PATH "")"
-if [ -z "$CLI_PATH" ] || [[ "$CLI_PATH" != /* ]] || [ ! -f "$CLI_PATH" ] || [ ! -x "$CLI_PATH" ]; then
-    echo "ERROR: CODEX_CLI_PATH must point to an absolute executable file: '$CLI_PATH'" >&2
-    exit 1
-fi
+HARNESS_VAL="$(resolve_var LLM_HARNESS "$(resolve_var LLM_PROVIDER codex)")"
+HARNESS_VAL="${HARNESS_VAL,,}"
+case "$HARNESS_VAL" in
+    codex|opencode) ;;
+    *)
+        echo "ERROR: LLM_HARNESS/LLM_PROVIDER must be 'codex' or 'opencode', got '$HARNESS_VAL'" >&2
+        exit 1
+        ;;
+esac
 
-CODEX_HOME_VAL="$(resolve_var CODEX_HOME "")"
-if [ -z "$CODEX_HOME_VAL" ] || [[ "$CODEX_HOME_VAL" != /* ]] || [ ! -d "$CODEX_HOME_VAL" ]; then
-    echo "ERROR: CODEX_HOME must point to an existing absolute directory: '$CODEX_HOME_VAL'" >&2
-    exit 1
+if [ "$HARNESS_VAL" = "codex" ]; then
+    CLI_PATH="$(resolve_var CODEX_CLI_PATH "")"
+    if [ -z "$CLI_PATH" ] || [[ "$CLI_PATH" != /* ]] || [ ! -f "$CLI_PATH" ] || [ ! -x "$CLI_PATH" ]; then
+        echo "ERROR: CODEX_CLI_PATH must point to an absolute executable file: '$CLI_PATH'" >&2
+        exit 1
+    fi
+
+    CODEX_HOME_VAL="$(resolve_var CODEX_HOME "")"
+    if [ -z "$CODEX_HOME_VAL" ] || [[ "$CODEX_HOME_VAL" != /* ]] || [ ! -d "$CODEX_HOME_VAL" ]; then
+        echo "ERROR: CODEX_HOME must point to an existing absolute directory: '$CODEX_HOME_VAL'" >&2
+        exit 1
+    fi
+else
+    CLI_PATH="$(resolve_var OPENCODE_CLI_PATH "$(command -v opencode || true)")"
+    if [ -z "$CLI_PATH" ] || [[ "$CLI_PATH" != /* ]] || [ ! -f "$CLI_PATH" ] || [ ! -x "$CLI_PATH" ]; then
+        echo "ERROR: OPENCODE_CLI_PATH must point to an absolute executable file: '$CLI_PATH'" >&2
+        exit 1
+    fi
 fi
 
 # Pass validated file values to child commands without mutating preflight's
@@ -206,24 +224,24 @@ else
     CLI_PROBE=("$CLI_PATH" --version)
 fi
 if ! CLI_PROBE_OUT="$(env "${CHILD_ENV[@]}" "${CLI_PROBE[@]}" 2>&1)"; then
-    echo "ERROR: CODEX_CLI_PATH failed to run --version in the configured service environment: $CLI_PATH" >&2
+    echo "ERROR: configured LLM CLI failed to run --version in the configured service environment: $CLI_PATH" >&2
     printf '%s\n' "$CLI_PROBE_OUT" >&2
     exit 1
 fi
 if ! (cd "$ROOT" && env "${CHILD_ENV[@]}" "$PY_BIN" -c '
 import os
 from pathlib import Path
-from ai.llm import load_codex_config
+from ai.llm import load_llm_config
 
-cfg = load_codex_config()
-if cfg.requires_openai_auth:
+cfg = load_llm_config()
+if cfg.provider == "codex" and cfg.requires_openai_auth:
     auth = Path(cfg.codex_home) / "auth.json"
     if not auth.is_file() and not os.environ.get("OPENAI_API_KEY", "").strip():
         raise SystemExit(
             f"Missing Codex credentials: {auth} or OPENAI_API_KEY is required"
         )
 '); then
-    echo "ERROR: Codex config/auth validation failed (run 'codex login' as the service user)" >&2
+    echo "ERROR: LLM harness config/auth validation failed (run 'codex login' or 'opencode auth login' as the service user)" >&2
     exit 1
 fi
 

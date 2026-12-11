@@ -162,6 +162,47 @@ def test_preflight_accepts_valid_config(tmp_path: Path) -> None:
     assert "Preflight OK" in result.stdout
 
 
+def test_preflight_accepts_opencode_harness_without_codex_home(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    cli = tmp_path / "opencode"
+    cli.write_text("#!/bin/sh\necho opencode 1.0.0\n", encoding="utf-8")
+    cli.chmod(0o755)
+    env_file = _write_env(
+        tmp_path / "env",
+        store,
+        cli,
+        tmp_path / "unused_codex_home",
+        extra={
+            "LLM_HARNESS": "opencode",
+            "LLM_MODEL": "opencode-go/deepseek-v4.1-flash",
+            "LLM_EFFORT": "max",
+            "OPENCODE_CLI_PATH": str(cli),
+        },
+    )
+    result = _run_check_env(env_file)
+    assert result.returncode == 0, result.stderr
+    assert "Preflight OK" in result.stdout
+
+
+def test_preflight_rejects_unknown_llm_harness(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    cli, home = _make_codex_fixture(tmp_path)
+    env_file = _write_env(
+        tmp_path / "env",
+        store,
+        cli,
+        home,
+        extra={"LLM_HARNESS": "claude"},
+    )
+    result = _run_check_env(env_file)
+    assert result.returncode != 0
+    assert "LLM_HARNESS" in result.stderr
+
+
 def test_preflight_rejects_store_path_with_surrounding_whitespace(
     tmp_path: Path,
 ) -> None:
@@ -819,10 +860,8 @@ def test_runbook_cutover_fails_fast_and_uses_configured_paths(
     )
     assert "arxiv-consumer-*.timer" not in text
     assert not re.search(r'^\s*"\$CODEX_CLI_PATH"\s+--version\s*$', text, re.M)
-    assert (
-        "./scripts/check-env.sh --create-store sh -c 'exec \"$CODEX_CLI_PATH\" --version'"
-        in text
-    )
+    assert "load_llm_config().cli_path" in text
+    assert "./scripts/check-env.sh --create-store .venv/bin/python -c" in text
     timer_start = text.index("timer_units=(")
     service_start = text.index("service_units=(")
     timer_loop = 'for unit in "${timer_units[@]}"; do'
@@ -901,9 +940,14 @@ def test_runbook_cutover_fails_fast_and_uses_configured_paths(
             "bash",
             str(REPO_ROOT / "scripts" / "check-env.sh"),
             "--create-store",
-            "sh",
+            str(REPO_ROOT / ".venv" / "bin" / "python"),
             "-c",
-            'exec "$CODEX_CLI_PATH" --version',
+            (
+                "import subprocess\n"
+                "from ai.llm import load_llm_config\n"
+                "print(subprocess.check_output("
+                "[load_llm_config().cli_path, '--version'], text=True).strip())\n"
+            ),
         ],
         cwd=str(REPO_ROOT),
         env=clean_env,

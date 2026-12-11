@@ -108,16 +108,17 @@ chmod 600 "$STAGE/var/store.sqlite3"
    sudo loginctl enable-linger "$USER"
    ```
 2. Run the real preflight **as the service user**. It validates the strict env
-   grammar, filesystem/permissions, API bind, and the actual Codex config loader
-   plus `auth.json` / `OPENAI_API_KEY`, creating the configured store if needed.
+   grammar, filesystem/permissions, API bind, and the selected LLM harness config
+   loader plus its CLI/credentials, creating the configured store if needed.
    Repeat it under the user manager's `PATH` so launcher dependencies match the
    installed units:
    ```bash
    set -euo pipefail
-   ./scripts/check-env.sh --create-store sh -c 'exec "$CODEX_CLI_PATH" --version'
+   LLM_VERSION_CHECK='import subprocess; from ai.llm import load_llm_config; print(subprocess.check_output([load_llm_config().cli_path, "--version"], text=True).strip())'
+   ./scripts/check-env.sh --create-store .venv/bin/python -c "$LLM_VERSION_CHECK"
    SERVICE_PATH="$(systemctl --user show-environment | sed -n 's/^PATH=//p')"
    test -n "$SERVICE_PATH"
-   PATH="$SERVICE_PATH" ./scripts/check-env.sh --create-store sh -c 'exec "$CODEX_CLI_PATH" --version'
+   PATH="$SERVICE_PATH" ./scripts/check-env.sh --create-store .venv/bin/python -c "$LLM_VERSION_CHECK"
    ```
 3. Quiesce every legacy writer before touching the live store:
 

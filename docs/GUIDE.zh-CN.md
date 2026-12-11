@@ -28,7 +28,7 @@
   arXiv /new  ──►  scrapy 爬虫  ──►  近 7 天去重  ──►  LLM 总结与打分
                                                           │
                                     ai/llm.py ────────────┘
-                                    （Codex CLI，你自己的账号）
+                                    （Codex / OpenCode CLI，你自己的账号）
                                                           │
                                                           ▼
                                     data/<日期>_AI_enhanced_<语言>.jsonl
@@ -52,8 +52,8 @@
 
 有两处刻意的设计：
 
-**后端跑在宿主机而不是容器里。** 它要调用宿主机已登录的 Codex CLI，
-凭据在 `~/.codex`，运行时是 node。塞进 python 容器既要装 node
+**后端跑在宿主机而不是容器里。** 它要调用宿主机已登录的 Codex 或 OpenCode CLI，
+凭据在各自的家目录，运行时是 node。塞进 python 容器既要装 node
 又要挂凭据，不划算。所以由容器里的 nginx 反代到宿主。
 
 **标记和审稿在同一个库里。** 分开存的话，「这篇收藏的论文审稿结论是什么」
@@ -131,7 +131,7 @@ fast 档的版本。统计页的「深度精读」卡片会直接告诉你今天
 | 正常 `normal` | 详细意见 ≥4 条，逐条给依据 |
 | 深度 `deep` | 详细意见 ≥8 条，逐项质询实验设计、基线选择、威胁有效性、可复现性、与相关工作的区分度 |
 
-所有模式都使用 `.env.local` 固定的 `CODEX_MODEL` / `CODEX_REASONING_EFFORT`，
+所有模式都使用 `.env.local` 固定的 `LLM_MODEL` / `LLM_EFFORT`，
 共享 API 的 `REVIEW_LLM_TIMEOUT` 预算（默认 1800 秒）。输出八个分节：总体评价、优点、不足、
 详细意见、给作者的问题、评分（1–10）、推荐（接收/小修/大修/拒稿）、置信度（1–5）。
 
@@ -300,10 +300,12 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `LLM_PROVIDER` | `codex` | 队列与审稿统一使用 `codex` |
-| `CODEX_CLI_PATH` | 必填 | `codex` 可执行文件绝对路径 |
-| `CODEX_HOME` | 必填 | `~/.codex` 绝对路径（含零重试 custom provider 配置） |
-| `CODEX_MODEL` / `CODEX_REASONING_EFFORT` | `gpt-6-luna` / `max` | 固定模型与推理强度 |
+| `LLM_HARNESS` | `codex` | `codex` 或 `opencode`；旧名 `LLM_PROVIDER` 仍兼容 |
+| `LLM_MODEL` / `LLM_EFFORT` | `gpt-6-luna` / `max` | 队列与审稿模型、推理强度（OpenCode 用 `model#effort`） |
+| `CODEX_CLI_PATH` | codex 必填 | `codex` 可执行文件绝对路径 |
+| `CODEX_HOME` | codex 必填 | `~/.codex` 绝对路径（含零重试 custom provider 配置） |
+| `OPENCODE_CLI_PATH` | opencode 必填（或在 `PATH` 中） | `opencode` 可执行文件绝对路径 |
+| `OPENCODE_AGENT` | `arxiv-summary` | 禁用全部工具的项目 agent，只返回文本 |
 | `CODEX_MAX_CONCURRENT` | `1` | 宿主机串行并发上限 |
 | `LLM_CALL_TIMEOUT` | `1800` | 队列分析单次调用硬超时（秒，`1..1800`） |
 | `REVIEW_LLM_TIMEOUT` | `1800` | API 审稿单次调用硬超时（秒，`1..1800`） |

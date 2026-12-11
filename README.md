@@ -3,7 +3,7 @@
 # Daily arXiv AI Enhanced · Self-hosted
 
 **Track arXiv daily. Summarize, rank and review papers with *your own*
-Codex CLI — no third-party API key required.**
+Codex or OpenCode CLI — no third-party API key required.**
 
 [简体中文](./README.zh-CN.md) · **English** · [Full Guide](./docs/GUIDE.md)
 
@@ -28,7 +28,7 @@ and every paper and review stays on your machine.
 | | Upstream | This fork |
 |---|---|---|
 | Runtime | GitHub Actions | local `systemd --user` timers |
-| Model | DeepSeek / OpenAI API key | your logged-in Codex CLI |
+| Model | DeepSeek / OpenAI API key | your logged-in Codex or OpenCode CLI |
 | Cost | pay per token | your existing subscription, no API key |
 | Frontend | multi-page | single-page app, no reload between views |
 | Ordering | by category | ranked 0–10 against *your* research focus |
@@ -116,7 +116,9 @@ applied before first paint, so dark-mode users never see a white flash.
 ## Quick start
 
 ```bash
-# 1. Install Codex CLI (https://developers.openai.com/codex/cli)
+# 1. Install an LLM CLI: Codex (default) or OpenCode
+#    Codex:    https://developers.openai.com/codex/cli
+#    OpenCode: https://opencode.ai  (set LLM_HARNESS=opencode in .env.local)
 npm i -g @openai/codex
 
 # 2. Install from the lockfile, from the repository root
