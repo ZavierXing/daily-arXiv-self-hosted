@@ -1,0 +1,53 @@
+# Host-native web frontend for the self-hosted deployment (no Docker).
+#
+# Run it from the repo root, or use deploy/systemd/arxiv-web.service.
+#   ARXIV_ROOT="$PWD" \
+#   ARXIV_BASIC_AUTH_HASH="$(caddy hash-password --plaintext '...')" \
+#   caddy run --config deploy/Caddyfile.host --adapter caddyfile
+#
+# This listens on plain HTTP. For an internet-facing deployment prefer a
+# domain with Caddy's automatic HTTPS, or put this behind an existing TLS
+# gateway. Basic auth over plain HTTP exposes credentials to the network.
+
+{
+	admin off
+}
+
+:8088 {
+	root * {$ARXIV_ROOT:/home/ubuntu/daily-arXiv-self-hosted}
+	encode gzip
+
+	# Never serve local config, runtime state, source, tests, or logs.
+	@hidden path /.git/* /.env.local /.hmz/* /.opencode/* /var/* /deploy/* /tests/* /logs/*
+	respond @hidden 404
+
+	@source path *.py *.sh *.toml *.lock *.cfg *.sqlite3 *.sqlite *.db *.log
+	respond @source 404
+
+	# Backend API (marks + one-click review) on the host.
+	@api path /api/*
+	reverse_proxy @api {$ARXIV_API_UPSTREAM:127.0.0.1:8801} {
+		header_up X-Auth-User {http.auth.user.id}
+		transport http {
+			response_header_timeout 1860s
+			read_timeout 1860s
+			write_timeout 1860s
+		}
+	}
+
+	@manifest path /manifest.webmanifest
+	header @manifest Content-Type application/manifest+json
+
+	@data path /data/*
+	header @data Cache-Control no-cache
+
+	@filelist path /assets/file-list.txt
+	header @filelist Cache-Control no-cache
+
+	# Set ARXIV_BASIC_AUTH_HASH via deploy/caddy.env or the service environment.
+	basic_auth {
+		zavier {$ARXIV_BASIC_AUTH_HASH}
+	}
+
+	file_server
+}

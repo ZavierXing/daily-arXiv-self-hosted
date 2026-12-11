@@ -732,6 +732,32 @@ def test_systemd_unit_invariants() -> None:
         )
 
 
+def test_host_native_caddy_config_matches_container_guards() -> None:
+    text = (REPO_ROOT / "deploy" / "Caddyfile.host").read_text(encoding="utf-8")
+    assert "basic_auth" in text
+    assert "reverse_proxy @api" in text
+    assert "header_up X-Auth-User {http.auth.user.id}" in text
+    assert "response_header_timeout 1860s" in text
+    for marker in (
+        ".env.local",
+        "/.git/*",
+        "/.hmz/*",
+        "/.opencode/*",
+        "/var/*",
+        "/deploy/*",
+        "/tests/*",
+        "/logs/*",
+    ):
+        assert marker in text, marker
+
+    unit = _parse_unit(SYSTEMD_DIR / "arxiv-web.service")
+    assert unit["Service"]["ExecStart"].endswith(
+        "Caddyfile.host --adapter caddyfile"
+    )
+    assert "deploy/caddy.env" in unit["Service"]["EnvironmentFile"]
+    assert unit["Service"]["ExecStartPre"].endswith("scripts/check-env.sh")
+
+
 def test_api_units_are_effectively_equivalent() -> None:
     api_a = _effective_unit_lines(REPO_ROOT / "deploy" / "api" / "arxiv-api.service")
     api_b = _effective_unit_lines(SYSTEMD_DIR / "arxiv-api.service")

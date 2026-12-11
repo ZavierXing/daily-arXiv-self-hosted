@@ -341,9 +341,10 @@ def parse_review_response(
 def _describe_llm_safe() -> str:
     try:
         cfg = load_codex_config()
-        return f"codex(model={cfg.model}, reasoning={cfg.reasoning_effort})"
+        model = cfg.model_spec or cfg.model
+        return f"{cfg.harness}(model={model}, reasoning={cfg.reasoning_effort})"
     except Exception as exc:
-        return f"codex(unconfigured: {exc})"
+        return f"llm(unconfigured: {exc})"
 
 
 # --------------------------------------------------------------------------- #

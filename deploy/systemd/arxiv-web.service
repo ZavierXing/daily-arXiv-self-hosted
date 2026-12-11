@@ -1,0 +1,17 @@
+[Unit]
+Description=Daily arXiv Host-Native Web (Caddy)
+
+[Service]
+Type=simple
+Slice=daily-arxiv.slice
+WorkingDirectory=%h/daily-arXiv-self-hosted
+Environment=ARXIV_ROOT=%h/daily-arXiv-self-hosted
+Environment=ARXIV_API_UPSTREAM=127.0.0.1:8801
+EnvironmentFile=-%h/daily-arXiv-self-hosted/deploy/caddy.env
+ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh
+ExecStart=/usr/local/bin/caddy run --config %h/daily-arXiv-self-hosted/deploy/Caddyfile.host --adapter caddyfile
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

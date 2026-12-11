@@ -60,6 +60,28 @@ systemctl --user start arxiv-consumer.service   # Codex 分析队列
 ```
 日志:`journalctl --user -u 'arxiv-*' -f`。
 
+### 无 Docker 前端(宿主机 Caddy)
+
+不想装 Docker 时,用宿主机 Caddy 提供静态站点,后端仍然是 `systemd --user`:
+
+1. 生成 basic-auth hash,写入 gitignored 的 `deploy/caddy.env`:
+   ```bash
+   HASH="$(printf '%s' '你的密码' | caddy hash-password)"
+   printf 'ARXIV_BASIC_AUTH_HASH=%s\n' "$HASH" > deploy/caddy.env
+   chmod 600 deploy/caddy.env
+   ```
+2. 安装并启动 `arxiv-web.service`:
+   ```bash
+   ln -sf "$PWD/deploy/systemd/arxiv-web.service" ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now arxiv-web.service
+   ```
+3. 默认监听 `:8088`,即 `http://<公网IP>:8088`。Caddyfile 已拒绝
+   `.env.local`/`.git`/`var`/`deploy`/`tests`/`logs` 和源码文件,并把
+   `/api/*` 反代到 `127.0.0.1:8801`,同时注入 basic-auth 用户名。
+4. 公网访问建议换成域名 + Caddy 自动 HTTPS;明文 HTTP 会暴露 basic-auth 凭据。
+   改 `deploy/Caddyfile.host` 的站点地址为域名,并重启 `arxiv-web.service`。
+
 ## 5. 运维
 
 以下 Compose 命令都在仓库根目录执行,并复用 `.env.local` 的 `REVIEW_PORT`/`API_UPSTREAM`:
