@@ -14,7 +14,7 @@
 
   var listeners = {};                 // event -> [fn]
   var textCache = Object.create(null); // "date|lang" -> jsonl 文本
-  var SS_PREFIX = 'arxiv_jsonl_';
+  var SS_PREFIX = 'arxiv_jsonl_v3_';
   var SS_BUDGET = 12;                 // sessionStorage 最多留几天,超了就淘汰最旧的
 
   var state = {
