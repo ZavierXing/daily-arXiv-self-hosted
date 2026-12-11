@@ -5193,6 +5193,58 @@ print(json.dumps({{"type": "turn.completed"}}))
             real_unlink(out_path)
 
 
+def test_codex_output_preparation_bounded_by_pre_spawn_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import contextmanager
+
+    import ai.llm as llm_mod
+    from ai.llm import PreSpawnAbortError
+
+    codex_home = _setup_codex_home(tmp_path / "prep_deadline_home")
+    marker = tmp_path / "prep_spawned.txt"
+    fake_bin = _write_fake_codex(
+        tmp_path / "prep_deadline_codex",
+        f"""
+import json, sys
+from pathlib import Path
+Path({str(marker)!r}).write_text("spawned", encoding="utf-8")
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+Path(out_path).write_text("VALID_TEXT", encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_bin))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    store_dir = tmp_path / "prep_store"
+    store_dir.mkdir(mode=0o700)
+
+    real_open = llm_mod.open_confined_private_subdir
+
+    @contextmanager
+    def _slow_open(*args: object, **kwargs: object):
+        time.sleep(0.5)
+        with real_open(*args, **kwargs) as value:
+            yield value
+
+    monkeypatch.setattr(llm_mod, "open_confined_private_subdir", _slow_open)
+    started = time.monotonic()
+    with pytest.raises(PreSpawnAbortError) as exc_info:
+        run_codex_exec(
+            "p",
+            store_dir=store_dir,
+            pre_spawn_deadline_mono=time.monotonic() + 0.05,
+        )
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.45
+    assert exc_info.value.error_class in ("codex_busy", "runtime_budget_exceeded")
+    assert not marker.exists()
+
+
 def test_codex_output_tempdir_uses_explicit_store_over_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -263,6 +263,22 @@ def matches(
         if assignment_re.match(token):
             i += 1
             continue
+        if token in ("then", "elif", "else", "do", "fi", "done"):
+            at_command_start = True
+            i += 1
+            continue
+        if token in ("if", "while", "until", "!", "time"):
+            i += 1
+            continue
+        if token in ("for", "select"):
+            i += 1
+            while i < len(tokens) and not tokens[i][1]:
+                word = tokens[i][0]
+                i += 1
+                if word == "do":
+                    break
+            at_command_start = True
+            continue
         base = os.path.basename(token)
         if base == "timeout":
             i += 1

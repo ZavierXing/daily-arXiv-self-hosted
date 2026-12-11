@@ -858,6 +858,16 @@ def _codex_output_tempdir(
         return Path(tempfile.gettempdir())
 
 
+def _create_codex_output_file(
+    store_dir: str | os.PathLike[str] | None = None,
+) -> str:
+    fd, out_path = tempfile.mkstemp(
+        prefix="codex-out-", suffix=".txt", dir=str(_codex_output_tempdir(store_dir))
+    )
+    os.close(fd)
+    return out_path
+
+
 def run_codex_exec(
     prompt: str,
     *,
@@ -896,10 +906,57 @@ def run_codex_exec(
             )
     work_dir = str(cwd) if cwd is not None else str(Path(__file__).resolve().parent.parent)
 
-    fd, out_path = tempfile.mkstemp(
-        prefix="codex-out-", suffix=".txt", dir=str(_codex_output_tempdir(store_dir))
-    )
-    os.close(fd)
+    prep_state: dict[str, Any] = {"path": None, "cancelled": False}
+
+    def _prepare_output() -> str:
+        path = _create_codex_output_file(store_dir)
+        if prep_state["cancelled"]:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise BoundedIOTimeoutError("Codex output preparation cancelled")
+        prep_state["path"] = path
+        return path
+
+    def _cancel_output_prep() -> None:
+        prep_state["cancelled"] = True
+        path = prep_state["path"]
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    prep_deadline = pre_spawn_deadline_mono
+    if model_hard_deadline_mono is not None:
+        prep_deadline = (
+            float(model_hard_deadline_mono)
+            if prep_deadline is None
+            else min(float(prep_deadline), float(model_hard_deadline_mono))
+        )
+    if prep_deadline is not None:
+        try:
+            out_path = run_io_bounded(
+                _prepare_output,
+                deadline_mono=prep_deadline,
+                mono_fn=mono_fn,
+                op_name="prepare_codex_output",
+                on_timeout=lambda _handle: _cancel_output_prep(),
+            )
+        except BoundedIOTimeoutError as exc:
+            runtime_exceeded = (
+                runtime_deadline_exceeded_fn is not None
+                and bool(runtime_deadline_exceeded_fn())
+            )
+            raise PreSpawnAbortError(
+                f"Codex output preparation exceeded the pre-spawn deadline: {exc}",
+                error_class=(
+                    "runtime_budget_exceeded" if runtime_exceeded else "codex_busy"
+                ),
+            ) from exc
+    else:
+        out_path = _prepare_output()
     proc: subprocess.Popen[Any] | None = None
     pgid: int | None = None
 

@@ -2332,6 +2332,56 @@ def test_explicit_store_does_not_read_env_proof_store(
     assert stores == [shadow.resolve()]
 
 
+def test_shadow_retention_skips_canonical_consumer_reconcile(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_store(isolated_env, monkeypatch)
+    shadow_store = tmp_path / "shadow" / "var"
+    shadow_data = tmp_path / "shadow" / "data"
+    shadow_assets = tmp_path / "shadow" / "assets"
+    for path in (shadow_store, shadow_data, shadow_assets):
+        path.mkdir(parents=True, mode=0o700)
+    initialize_database(
+        db_path=shadow_store / "store.sqlite3", store_dir=shadow_store
+    )
+
+    reconcile_calls: list[dict[str, Any]] = []
+
+    def fake_reconcile(**kwargs: Any) -> None:
+        reconcile_calls.append(kwargs)
+
+    monkeypatch.setattr(ret_mod, "reconcile_consumer_schedule", fake_reconcile)
+
+    def fake_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    rc, report = ret_mod.run_retention(
+        store_dir=shadow_store,
+        data_dir=shadow_data,
+        assets_dir=shadow_assets,
+        dry_run=False,
+        run_cmd=fake_run_cmd,
+    )
+    assert rc == 0, report
+    assert report["status"] == "ok"
+    assert reconcile_calls == []
+
+    rc2, report2 = ret_mod.run_retention(
+        store_dir=isolated_env["store_dir"],
+        data_dir=isolated_env["data_dir"],
+        assets_dir=isolated_env["assets_dir"],
+        dry_run=False,
+        run_cmd=fake_run_cmd,
+    )
+    assert rc2 == 0, report2
+    assert len(reconcile_calls) == 1
+    assert Path(reconcile_calls[0]["store_dir"]).resolve() == (
+        isolated_env["store_dir"].resolve()
+    )
+
+
 def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
     isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2409,6 +2459,15 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
         "--live",
     ]
     expected_sequence = [
+        [
+            "systemctl",
+            "--user",
+            "list-units",
+            "--all",
+            "--plain",
+            "--no-legend",
+            f"{retry_unit}*.timer",
+        ],
         ["systemctl", "--user", "stop", f"{retry_unit}.timer"],
         ["systemctl", "--user", "reset-failed", f"{retry_unit}.timer"],
         [
@@ -2583,6 +2642,60 @@ def test_retry_unit_names_are_scoped_per_store(
     shadow_scheduled = next(cmd for cmd in shadow_calls if cmd[0] == "systemd-run")
     assert f"--unit={live_unit}" in live_scheduled
     assert f"--unit={shadow_unit}" in shadow_scheduled
+
+
+def test_repeated_active_skips_coalesce_store_timers(
+    tmp_path: Path,
+) -> None:
+    all_calls: list[list[str]] = []
+    scheduled: list[str] = []
+    pending = {"timer": None}
+
+    def fake_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        all_calls.append(list(cmd))
+        if cmd[:3] == ["systemctl", "--user", "show"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="active", stderr="")
+        if cmd[:3] == ["systemctl", "--user", "list-units"]:
+            output = (
+                f"{pending['timer']} loaded active waiting\n"
+                if pending["timer"] is not None
+                else ""
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=output, stderr="")
+        if cmd[0] == "systemd-run":
+            unit = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--unit="))
+            scheduled.append(unit)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    store_dir = (tmp_path / "coalesce" / "var").resolve()
+    for _ in range(2):
+        ret_mod._schedule_retention_resume(
+            fake_run_cmd,
+            store_dir=store_dir,
+            db_path=(store_dir / "store.sqlite3").resolve(),
+            data_dir=(tmp_path / "coalesce" / "data").resolve(),
+            assets_dir=(tmp_path / "coalesce" / "assets").resolve(),
+            dry_run=False,
+            retention_days=60,
+            staging_ttl_hours=24,
+        )
+        if scheduled:
+            pending["timer"] = f"{scheduled[-1]}.timer"
+
+    assert len(scheduled) == 2
+    first_unit, second_unit = scheduled
+    assert first_unit != second_unit
+    first_run = next(
+        i for i, cmd in enumerate(all_calls) if cmd[0] == "systemd-run"
+    )
+    second_run = next(
+        i
+        for i, cmd in enumerate(all_calls)
+        if i > first_run and cmd[0] == "systemd-run"
+    )
+    between = all_calls[first_run:second_run]
+    assert ["systemctl", "--user", "stop", f"{first_unit}.timer"] in between
+    assert ["systemctl", "--user", "reset-failed", f"{first_unit}.timer"] in between
 
 
 def test_lock_busy_preserves_active_base_retry(

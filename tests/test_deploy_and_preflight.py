@@ -939,6 +939,9 @@ def test_runbook_cron_removal_is_scoped_to_deployment(tmp_path: Path) -> None:
                 f'* * * * * cd "$HOME" && {REPO_ROOT.name}/scripts/cron-wrapper.sh',
                 f"* * * * * (cd {REPO_ROOT}); ./run-local.sh",
                 f"* * * * * (cd {REPO_ROOT} && ./run-local.sh)",
+                f"* * * * * if true; then cd {REPO_ROOT} && ./run-local.sh; fi",
+                f"* * * * * if cd {REPO_ROOT} && ./run-local.sh; then /usr/bin/true; fi",
+                f"* * * * * if true; then /usr/bin/echo {REPO_ROOT}/run-local.sh; fi",
                 f'* * * * * cd -- "$HOME/{REPO_ROOT.name}" && ./run-local.sh',
                 f"* * * * * cd -- {REPO_ROOT} && ./scripts/cron-wrapper.sh",
                 f"* * * * * ${{HOME}}/{REPO_ROOT.name}/scripts/cron-wrapper.sh",
@@ -1031,6 +1034,11 @@ cp "$1" "$STATE_FILE"
         for line in lines
     )
     assert any(
+        f"* * * * * if true; then /usr/bin/echo {REPO_ROOT}/run-local.sh; fi"
+        in line
+        for line in lines
+    )
+    assert any(
         f"* * * * * /usr/bin/backup /data # nightly; {REPO_ROOT}/run-local.sh"
         in line
         for line in lines
@@ -1076,6 +1084,16 @@ cp "$1" "$STATE_FILE"
     )
     assert not any(
         f"* * * * * (cd {REPO_ROOT} && ./run-local.sh)" in line
+        for line in lines
+    )
+    assert not any(
+        f"* * * * * if true; then cd {REPO_ROOT} && ./run-local.sh; fi"
+        in line
+        for line in lines
+    )
+    assert not any(
+        f"* * * * * if cd {REPO_ROOT} && ./run-local.sh; then /usr/bin/true; fi"
+        in line
         for line in lines
     )
     assert not any(
@@ -2655,6 +2673,192 @@ def test_shadow_publication_eligibility_falls_back_to_highest_version(
             assets_dir=target_assets,
             backup_english=by_id,
         )
+    finally:
+        target.close()
+
+
+def test_shadow_uses_backup_selected_analysis_when_publication_behind_sqlite(
+    tmp_path: Path,
+) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "shadow_verify_backup_selected",
+        REPO_ROOT / "scripts" / "verify_shadow_migration.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    from storage.jsonl import validate_and_parse_historical_line
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    base_payload = {
+        "id": "2512.20006",
+        "title": "Behind SQLite",
+        "summary": "Backup summary",
+        "authors": ["Author A"],
+        "categories": ["cs.LG"],
+        "primary_category": "cs.LG",
+        "abs": "https://arxiv.org/abs/2512.20006",
+        "pdf": "https://arxiv.org/pdf/2512.20006",
+        "date": "2025-12-01",
+        "AI": {
+            "tldr": "old tldr",
+            "motivation": "",
+            "method": "",
+            "result": "",
+            "conclusion": "",
+        },
+        "relevance_score": 8,
+        "topic": "ML",
+    }
+    old_line = json.dumps(base_payload, ensure_ascii=False)
+    jsonl_path = data_dir / "2025-12-01_AI_enhanced_English.jsonl"
+    jsonl_path.write_text(old_line + "\n", encoding="utf-8")
+    old_record, _ = validate_and_parse_historical_line(
+        old_line, jsonl_path, 1, file_date="2025-12-01"
+    )
+    new_payload = json.loads(old_record["payload_json"])
+    new_payload["AI"]["tldr"] = "new tldr"
+    new_payload_json = json.dumps(new_payload, ensure_ascii=False)
+
+    def _source_schema(c: sqlite3.Connection) -> None:
+        c.execute(
+            "CREATE TABLE papers (arxiv_id TEXT, paper_date TEXT, "
+            "categories_json TEXT, primary_category TEXT, abs_url TEXT, pdf_url TEXT)"
+        )
+        c.execute(
+            "CREATE TABLE paper_versions (arxiv_id TEXT, version INTEGER, "
+            "title TEXT, summary TEXT, authors_json TEXT, content_hash TEXT)"
+        )
+        c.execute(
+            "CREATE TABLE analysis_results (arxiv_id TEXT, version INTEGER, "
+            "analysis_profile TEXT, decision TEXT, relevance REAL, "
+            "payload_json TEXT, updated_at INTEGER)"
+        )
+
+    source = sqlite3.connect(":memory:")
+    source.row_factory = sqlite3.Row
+    try:
+        _source_schema(source)
+        source.execute(
+            "INSERT INTO papers VALUES (?,?,?,?,?,?)",
+            (
+                old_record["base_id"],
+                "2025-12-01",
+                old_record["cats_json"],
+                old_record["primary_cat"],
+                old_record["abs_url"],
+                old_record["pdf_url"],
+            ),
+        )
+        source.execute(
+            "INSERT INTO paper_versions VALUES (?,?,?,?,?,?)",
+            (
+                old_record["base_id"],
+                1,
+                old_record["title"],
+                old_record["summary"],
+                old_record["authors_json"],
+                old_record["content_hash"],
+            ),
+        )
+        source.execute(
+            "INSERT INTO analysis_results VALUES (?,?,?,?,?,?,?)",
+            (
+                old_record["base_id"],
+                1,
+                "legacy_import_v1",
+                "INCLUDE",
+                old_record["relevance"],
+                old_record["payload_json"],
+                1,
+            ),
+        )
+        source.execute(
+            "INSERT INTO analysis_results VALUES (?,?,?,?,?,?,?)",
+            (
+                old_record["base_id"],
+                1,
+                module.get_analysis_profile(),
+                "INCLUDE",
+                old_record["relevance"],
+                new_payload_json,
+                2,
+            ),
+        )
+        source.commit()
+        by_id, versions = module._backup_english_projection(source, data_dir)
+    finally:
+        source.close()
+
+    assert by_id[old_record["base_id"]]["selected_publication"] is not None
+
+    target = sqlite3.connect(":memory:")
+    target.row_factory = sqlite3.Row
+    try:
+        target.execute(
+            "CREATE TABLE papers (arxiv_id TEXT, paper_date TEXT, "
+            "categories_json TEXT, primary_category TEXT, abs_url TEXT, pdf_url TEXT)"
+        )
+        target.execute(
+            "CREATE TABLE paper_versions (arxiv_id TEXT, version INTEGER, "
+            "title TEXT, summary TEXT, authors_json TEXT)"
+        )
+        target.execute(
+            "CREATE TABLE analysis_results (arxiv_id TEXT, version INTEGER, "
+            "analysis_profile TEXT, decision TEXT, relevance REAL, "
+            "payload_json TEXT, updated_at INTEGER)"
+        )
+        target.execute(
+            "INSERT INTO papers VALUES (?,?,?,?,?,?)",
+            (
+                old_record["base_id"],
+                "2025-12-01",
+                old_record["cats_json"],
+                old_record["primary_cat"],
+                old_record["abs_url"],
+                old_record["pdf_url"],
+            ),
+        )
+        target.execute(
+            "INSERT INTO paper_versions VALUES (?,?,?,?,?)",
+            (
+                old_record["base_id"],
+                1,
+                old_record["title"],
+                old_record["summary"],
+                old_record["authors_json"],
+            ),
+        )
+        target.execute(
+            "INSERT INTO analysis_results VALUES (?,?,?,?,?,?,?)",
+            (
+                old_record["base_id"],
+                1,
+                "legacy_import_v1",
+                "INCLUDE",
+                old_record["relevance"],
+                old_record["payload_json"],
+                1,
+            ),
+        )
+        target.execute(
+            "INSERT INTO analysis_results VALUES (?,?,?,?,?,?,?)",
+            (
+                old_record["base_id"],
+                1,
+                module.get_analysis_profile(),
+                "INCLUDE",
+                old_record["relevance"],
+                new_payload_json,
+                2,
+            ),
+        )
+        target.commit()
+        assert module._verify_backup_english_content(target, by_id, versions) == 1
     finally:
         target.close()
 

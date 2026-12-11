@@ -68,6 +68,12 @@ _RESUME_COMMAND_TIMEOUT_SECONDS = 10.0
 def _retention_retry_unit_base(store_dir: Path) -> str:
     token = hashlib.sha256(str(store_dir.resolve()).encode("utf-8")).hexdigest()[:8]
     return f"{_RETENTION_RESUME_UNIT}-{token}"
+
+
+def _is_canonical_retention_target(store_dir: Path, db_path: Path) -> bool:
+    canonical_store = get_store_dir(None)
+    canonical_db = get_db_path(db_path=None, store_dir=canonical_store)
+    return store_dir == canonical_store and db_path == canonical_db
 # Cover short concurrent WAL commits with a bounded retry window; a writer that
 # never pauses still fails closed instead of reading a torn snapshot.
 _DRY_RUN_COPY_MAX_ATTEMPTS = 20
@@ -534,14 +540,45 @@ def _schedule_retention_resume(
 
     store_retry_unit = _retention_retry_unit_base(store_dir)
 
-    # Stop the store's existing timer first; a timer that already fired may have
-    # started the service, so sample the service only after the timer is gone.
-    for action in ("stop", "reset-failed"):
-        _run(
-            ["systemctl", "--user", action, f"{store_retry_unit}.timer"],
-            f"{action} {store_retry_unit}.timer",
-            warn_on_failure=False,
+    # Clear every pending timer for this store before arming exactly one retry.
+    store_timer_units: list[str] = []
+    try:
+        list_proc = run_cmd(
+            [
+                "systemctl",
+                "--user",
+                "list-units",
+                "--all",
+                "--plain",
+                "--no-legend",
+                f"{store_retry_unit}*.timer",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=_RESUME_COMMAND_TIMEOUT_SECONDS,
         )
+        if getattr(list_proc, "returncode", 1) == 0:
+            for line in (getattr(list_proc, "stdout", "") or "").splitlines():
+                fields = line.split()
+                if (
+                    fields
+                    and fields[0].startswith(store_retry_unit)
+                    and fields[0].endswith(".timer")
+                ):
+                    store_timer_units.append(fields[0])
+    except Exception as exc:
+        logger.warning("Could not enumerate retention retry timers: %s", exc)
+    base_timer = f"{store_retry_unit}.timer"
+    if base_timer not in store_timer_units:
+        store_timer_units.append(base_timer)
+    for unit in store_timer_units:
+        for action in ("stop", "reset-failed"):
+            _run(
+                ["systemctl", "--user", action, unit],
+                f"{action} {unit}",
+                warn_on_failure=False,
+            )
 
     preserve_active_base = inside_resume
     if not inside_resume:
@@ -976,15 +1013,23 @@ def run_retention(
     finally:
         c.close()
 
-    try:
-        reconcile_consumer_schedule(
-            db_path=resolved_db_path,
-            store_dir=resolved_store_dir,
-            now_ms_fn=now_ms_fn,
-            run_cmd=run_cmd,
+    if _is_canonical_retention_target(resolved_store_dir, resolved_db_path):
+        try:
+            reconcile_consumer_schedule(
+                db_path=resolved_db_path,
+                store_dir=resolved_store_dir,
+                now_ms_fn=now_ms_fn,
+                run_cmd=run_cmd,
+            )
+        except LockAcquisitionError as exc:
+            logger.warning(
+                "Deferring consumer schedule reconcile after retention: %s", exc
+            )
+    else:
+        logger.info(
+            "Skipping consumer schedule reconcile for non-canonical retention store %s",
+            resolved_store_dir,
         )
-    except LockAcquisitionError as exc:
-        logger.warning("Deferring consumer schedule reconcile after retention: %s", exc)
     return 0, {
         "dry_run": False,
         "run_id": run_id,

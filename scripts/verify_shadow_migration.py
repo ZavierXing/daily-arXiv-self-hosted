@@ -346,6 +346,39 @@ def _backup_selected_versions(source: sqlite3.Connection) -> dict[str, int]:
     return selected
 
 
+def _backup_selected_publications(
+    source: sqlite3.Connection,
+) -> dict[str, dict[str, Any]]:
+    """Return the backup's publishable selected analysis per paper, if present."""
+    current_profile = os.environ.get("PUBLISH_PROFILE", "").strip() or get_analysis_profile()
+    legacy_profiles = get_publish_legacy_profiles()
+    try:
+        rows = source.execute(
+            build_appendix_c_sql(pushdown_date=False),
+            {
+                "current_profile": current_profile,
+                "legacy_profiles_json": json.dumps(legacy_profiles),
+            },
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    selected: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        try:
+            paper_id = str(row["arxiv_id"])
+            version = int(row["version"])
+            public = format_jsonl_record(row)
+            decision = str(row["decision"] or "")
+        except (PublisherError, IndexError, KeyError, TypeError, ValueError):
+            continue
+        selected[paper_id] = {
+            "version": version,
+            "public": public,
+            "decision": decision,
+        }
+    return selected
+
+
 def _backup_publication_decisions(source: sqlite3.Connection) -> dict[str, str]:
     """Return the top-ranked backup analysis decision per paper (including EXCLUDE)."""
     current_profile = os.environ.get("PUBLISH_PROFILE", "").strip() or get_analysis_profile()
@@ -429,6 +462,7 @@ def _backup_english_projection(
     records_by_version: dict[tuple[str, int], dict[str, Any]] = {}
     selected_versions = _backup_selected_versions(source)
     publication_decisions = _backup_publication_decisions(source)
+    selected_publications = _backup_selected_publications(source)
     for file_date, file_path in files:
         try:
             for line_no, raw_line in iter_jsonl_file_lines(file_path):
@@ -473,6 +507,7 @@ def _backup_english_projection(
             "paper_date": source_dates.get(paper_id) or file_date,
             "record": record,
             "publication_decision": publication_decision,
+            "selected_publication": selected_publications.get(paper_id),
         }
     return by_id, records_by_version
 
@@ -637,12 +672,27 @@ def _verify_backup_english_content(
             if selected is None:
                 continue
             selected_version = int(selected["version"])
-            record = backup_versions.get((paper_id, selected_version))
-            if record is None:
-                raise ShadowVerificationError(
-                    f"published target version has no backup English record: "
-                    f"{paper_id} v{selected_version}"
-                )
+            entry = backup_by_id[paper_id]
+            backup_selected = entry.get("selected_publication")
+            record = None
+            if backup_selected is not None:
+                expected_version = int(backup_selected["version"])
+                if selected_version != expected_version:
+                    raise ShadowVerificationError(
+                        f"published target version changed from backup SQLite: "
+                        f"{paper_id} v{selected_version} != v{expected_version}"
+                    )
+                expected_public = backup_selected["public"]
+                expected_decision = str(backup_selected["decision"])
+            else:
+                record = backup_versions.get((paper_id, selected_version))
+                if record is None:
+                    raise ShadowVerificationError(
+                        f"published target version has no backup English record: "
+                        f"{paper_id} v{selected_version}"
+                    )
+                expected_public = _backup_public_record(record)
+                expected_decision = str(record["decision"] or "")
             try:
                 selected_public = format_jsonl_record(selected)
             except PublisherError as exc:
@@ -650,7 +700,6 @@ def _verify_backup_english_content(
                     f"cannot build selected target record for {paper_id} "
                     f"v{selected_version}: {exc}"
                 ) from exc
-            expected_public = _backup_public_record(record)
             if {
                 key: selected_public[key] for key in version_fields
             } != {key: expected_public[key] for key in version_fields}:
@@ -659,8 +708,14 @@ def _verify_backup_english_content(
                     f"{paper_id} v{selected_version}"
                 )
             selected_decision = str(selected["decision"] or "")
-            if bool(record.get("decision_explicit", True)):
-                if selected_decision != str(record["decision"] or ""):
+            if backup_selected is not None:
+                if selected_decision != expected_decision:
+                    raise ShadowVerificationError(
+                        f"published target decision changed from backup SQLite: "
+                        f"{paper_id} v{selected_version}"
+                    )
+            elif bool(record.get("decision_explicit", True)):
+                if selected_decision != expected_decision:
                     raise ShadowVerificationError(
                         f"published target decision changed from backup: "
                         f"{paper_id} v{selected_version}"
