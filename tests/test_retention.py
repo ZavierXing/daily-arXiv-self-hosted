@@ -2314,6 +2314,24 @@ def test_live_retention_refuses_marks_fk_drift_before_gc_or_deletion(
     assert orphan.exists()
 
 
+def test_explicit_store_does_not_read_env_proof_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from consumer.queue import _resolve_abort_proof_stores
+
+    live = tmp_path / "live_store"
+    shadow = tmp_path / "shadow_store"
+    live.mkdir()
+    shadow.mkdir()
+    monkeypatch.setenv("ARXIV_STORE_DIR", str(live))
+    c = sqlite3.connect(shadow / "store.sqlite3")
+    try:
+        stores = _resolve_abort_proof_stores(c, store_dir=shadow)
+    finally:
+        c.close()
+    assert stores == [shadow.resolve()]
+
+
 def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
     isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2402,6 +2420,7 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
             "--timer-property=AccuracySec=1s",
             "--service-type=oneshot",
             "--property=TimeoutStartSec=6h",
+            "--setenv=ARXIV_RETENTION_RESUME=1",
             "--collect",
             *expected_retry_command,
         ],
@@ -2462,6 +2481,50 @@ def test_resume_command_is_scoped_to_skipped_shadow_dry_run(
     assert str(data_dir) in scheduled
     assert str(assets_dir) in scheduled
     assert "arxiv-retention.service" not in scheduled
+    assert "--setenv=ARXIV_RETENTION_RESUME=1" in scheduled
+
+
+def test_nested_resume_does_not_stop_its_own_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARXIV_RETENTION_RESUME", "1")
+    calls: list[list[str]] = []
+
+    def fake_run_cmd(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    store_dir = (tmp_path / "nested" / "var").resolve()
+    ret_mod._schedule_retention_resume(
+        fake_run_cmd,
+        store_dir=store_dir,
+        db_path=(store_dir / "store.sqlite3").resolve(),
+        data_dir=(tmp_path / "nested" / "data").resolve(),
+        assets_dir=(tmp_path / "nested" / "assets").resolve(),
+        dry_run=False,
+        retention_days=60,
+        staging_ttl_hours=24,
+    )
+
+    unit_commands = [cmd for cmd in calls if cmd[:2] == ["systemctl", "--user"]]
+    assert not any(
+        cmd[2] == "stop" and cmd[3].endswith("arxiv-retention-resume.service")
+        for cmd in unit_commands
+    )
+    assert not any(
+        cmd[2] == "reset-failed"
+        and cmd[3].endswith("arxiv-retention-resume.service")
+        for cmd in unit_commands
+    )
+    assert any(
+        cmd[2] == "stop" and cmd[3] == "arxiv-retention-resume.timer"
+        for cmd in unit_commands
+    )
+    scheduled = next(cmd for cmd in calls if cmd[0] == "systemd-run")
+    unit_arg = next(arg for arg in scheduled if arg.startswith("--unit="))
+    assert unit_arg.startswith("--unit=arxiv-retention-resume-")
+    assert "--setenv=ARXIV_RETENTION_RESUME=1" in scheduled
+    assert "--live" in scheduled
 
 
 def test_lock_busy_audit_failure_still_schedules_resume(

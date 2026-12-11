@@ -346,6 +346,31 @@ def _backup_selected_versions(source: sqlite3.Connection) -> dict[str, int]:
     return selected
 
 
+def _backup_publication_decisions(source: sqlite3.Connection) -> dict[str, str]:
+    """Return the top-ranked backup analysis decision per paper (including EXCLUDE)."""
+    current_profile = os.environ.get("PUBLISH_PROFILE", "").strip() or get_analysis_profile()
+    legacy_profiles = get_publish_legacy_profiles()
+    try:
+        rows = source.execute(
+            build_appendix_c_sql(pushdown_date=False, decision_filter=False),
+            {
+                "current_profile": current_profile,
+                "legacy_profiles_json": json.dumps(legacy_profiles),
+            },
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    decisions: dict[str, str] = {}
+    for row in rows:
+        try:
+            paper_id = str(row["arxiv_id"])
+            decision = str(row["decision"] or "INCLUDE")
+        except (IndexError, KeyError, TypeError):
+            continue
+        decisions[paper_id] = decision
+    return decisions
+
+
 def _resolve_backup_record_version(
     source: sqlite3.Connection,
     paper_id: str,
@@ -403,6 +428,7 @@ def _backup_english_projection(
     first_record_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
     records_by_version: dict[tuple[str, int], dict[str, Any]] = {}
     selected_versions = _backup_selected_versions(source)
+    publication_decisions = _backup_publication_decisions(source)
     for file_date, file_path in files:
         try:
             for line_no, raw_line in iter_jsonl_file_lines(file_path):
@@ -432,6 +458,9 @@ def _backup_english_projection(
         paper_id: {
             "paper_date": source_dates.get(paper_id) or file_date,
             "record": record,
+            "publication_decision": publication_decisions.get(
+                paper_id, str(record.get("decision") or "INCLUDE")
+            ),
         }
         for paper_id, (file_date, record) in first_record_by_id.items()
     }
@@ -728,7 +757,13 @@ def _verify_public_projection(
         eligible_backup = {
             paper_id: entry
             for paper_id, entry in backup_english.items()
-            if str(entry["record"].get("decision") or "INCLUDE") != "EXCLUDE"
+            if str(
+                entry.get(
+                    "publication_decision",
+                    entry["record"].get("decision") or "INCLUDE",
+                )
+            )
+            != "EXCLUDE"
         }
         missing_backup_ids = sorted(set(eligible_backup) - projected_ids)
         if missing_backup_ids:

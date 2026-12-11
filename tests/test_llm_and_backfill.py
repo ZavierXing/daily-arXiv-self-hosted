@@ -5193,6 +5193,80 @@ print(json.dumps({{"type": "turn.completed"}}))
             real_unlink(out_path)
 
 
+def test_abandoned_codex_output_is_in_store_and_collected_by_retention(
+    isolated_env: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from retention import retention as ret_mod
+
+    store_dir = isolated_env["store_dir"]
+    monkeypatch.setenv("ARXIV_STORE_DIR", str(store_dir))
+    initialize_database(
+        db_path=isolated_env["db_path"], store_dir=store_dir
+    )
+    codex_home = _setup_codex_home(tmp_path / "abandoned_home")
+    out_log = tmp_path / "abandoned_out_path.txt"
+    fake_bin = _write_fake_codex(
+        tmp_path / "abandoned_codex",
+        f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = args[args.index("-o") + 1]
+Path({str(out_log)!r}).write_text(out_path, encoding="utf-8")
+Path(out_path).write_text("VALID_TEXT", encoding="utf-8")
+print(json.dumps({{"type": "turn.completed"}}))
+""",
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "codex")
+    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_bin))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
+    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+
+    import threading
+
+    real_start = threading.Thread.start
+
+    def _fail_cleanup_start(self: threading.Thread) -> None:
+        if self.name == "codex-out-unlink" or self.name.startswith(
+            "bounded-io-unlink"
+        ):
+            raise RuntimeError("thread start failed")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_cleanup_start)
+
+    text = run_codex_exec(
+        "p", post_call_deadline_fn=lambda: time.monotonic() + 0.4
+    )
+    out_path = Path(out_log.read_text(encoding="utf-8"))
+    try:
+        assert text == "VALID_TEXT"
+        assert out_path.parent.resolve() == (
+            store_dir / "llm_responses"
+        ).resolve()
+        assert out_path.exists()
+        old = time.time() - 61 * 86400
+        os.utime(out_path, (old, old))
+        c = conn(db_path=isolated_env["db_path"], store_dir=store_dir)
+        try:
+            removed = ret_mod._purge_orphan_responses(
+                c,
+                store_dir.resolve(),
+                now_ms=int(time.time() * 1000),
+                retention_days=60,
+            )
+        finally:
+            c.close()
+        assert removed == 1
+        assert not out_path.exists()
+    finally:
+        if out_path.exists():
+            out_path.unlink()
+
+
 def test_consumer_default_runner_bounds_output_read_with_runtime_deadline(
     isolated_env: dict[str, Path],
     tmp_path: Path,

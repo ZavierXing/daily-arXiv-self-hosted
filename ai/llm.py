@@ -32,6 +32,7 @@ from storage.locks import (
     BoundedIOTimeoutError,
     LockAcquisitionError,
     file_lock,
+    open_confined_private_subdir,
     resolve_confined_store_subpath,
     run_io_bounded,
     write_confined_file,
@@ -835,6 +836,23 @@ def _classify_json_events(
     )
 
 
+def _codex_output_tempdir() -> Path:
+    """Put abandoned Codex output where Retention's orphan scan can collect it."""
+    store_env = os.environ.get("ARXIV_STORE_DIR", "").strip()
+    if not store_env:
+        return Path(tempfile.gettempdir())
+    store_path = Path(store_env)
+    if not store_path.is_dir():
+        return Path(tempfile.gettempdir())
+    try:
+        with open_confined_private_subdir(
+            store_path, "llm_responses", create=True
+        ) as (path, _fd):
+            return path
+    except Exception:
+        return Path(tempfile.gettempdir())
+
+
 def run_codex_exec(
     prompt: str,
     *,
@@ -872,7 +890,9 @@ def run_codex_exec(
             )
     work_dir = str(cwd) if cwd is not None else str(Path(__file__).resolve().parent.parent)
 
-    fd, out_path = tempfile.mkstemp(prefix="codex-out-", suffix=".txt")
+    fd, out_path = tempfile.mkstemp(
+        prefix="codex-out-", suffix=".txt", dir=str(_codex_output_tempdir())
+    )
     os.close(fd)
     proc: subprocess.Popen[Any] | None = None
     pgid: int | None = None

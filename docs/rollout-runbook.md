@@ -175,6 +175,10 @@ def tokenize(text: str) -> list[tuple[str, bool]]:
             continue
         if ch in ("'", '"'):
             quote = ch
+        elif ch == "#" and not word and (
+            i == 0 or text[i - 1] in " \t\r\n;&|()"
+        ):
+            break
         elif ch in " \t\r\n":
             flush()
         elif ch in ";&|()":
@@ -267,13 +271,20 @@ def matches(
                     i += 1
             continue
         if token == "cd":
+            j = i + 1
+            while (
+                j < len(tokens)
+                and not tokens[j][1]
+                and tokens[j][0].startswith("-")
+            ):
+                j += 1
             target = (
-                tokens[i + 1][0]
-                if i + 1 < len(tokens) and not tokens[i + 1][1]
+                tokens[j][0]
+                if j < len(tokens) and not tokens[j][1]
                 else ""
             )
             in_deploy = is_deploy_root(target)
-            i += 2
+            i = j + 1
             at_command_start = False
             continue
         if is_legacy_absolute(token):
@@ -380,6 +391,12 @@ stop_unit() {
       ;;
   esac
 }
+# Nested retries use arxiv-retention-resume-<id>; stop any loaded variant.
+while IFS= read -r unit; do
+  if [ -n "$unit" ]; then
+    stop_unit "$unit"
+  fi
+done < <(systemctl --user list-units --all --plain --no-legend 'arxiv-retention-resume*' | awk '{print $1}')
 for unit in "${timer_units[@]}"; do
   stop_unit "$unit"
 done

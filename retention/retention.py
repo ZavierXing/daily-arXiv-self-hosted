@@ -60,6 +60,7 @@ class RetentionSchemaError(RuntimeError):
 DEFAULT_RETENTION_DAYS = 60
 _LLM_RESPONSES_DIR = "llm_responses"
 _RETENTION_RESUME_UNIT = "arxiv-retention-resume"
+_RETENTION_RESUME_ENV = "ARXIV_RETENTION_RESUME"
 _RESUME_COMMAND_TIMEOUT_SECONDS = 10.0
 # Cover short concurrent WAL commits with a bounded retry window; a writer that
 # never pauses still fails closed instead of reading a torn snapshot.
@@ -481,8 +482,13 @@ def _schedule_retention_resume(
     retention_days: int,
     staging_ttl_hours: int,
 ) -> None:
-    timer_unit = f"{_RETENTION_RESUME_UNIT}.timer"
-    service_unit = f"{_RETENTION_RESUME_UNIT}.service"
+    inside_resume = os.environ.get(_RETENTION_RESUME_ENV) == "1"
+    unit_base = (
+        f"{_RETENTION_RESUME_UNIT}-{uuid.uuid4().hex[:8]}"
+        if inside_resume
+        else _RETENTION_RESUME_UNIT
+    )
+    timer_unit = f"{unit_base}.timer"
     repo_root = Path(__file__).resolve().parent.parent
     retry_command = [
         str(repo_root / "scripts" / "check-env.sh"),
@@ -527,12 +533,21 @@ def _schedule_retention_resume(
             logger.warning("Failed %s: %s", label, detail)
 
     # Re-arm cleanly after consecutive lock skips or a previous transient failure.
-    for action, unit in (
-        ("stop", timer_unit),
-        ("stop", service_unit),
-        ("reset-failed", timer_unit),
-        ("reset-failed", service_unit),
-    ):
+    # Never stop our own active resume service: a nested retry uses a suffixed
+    # transient unit and only clears the base timer.
+    if inside_resume:
+        cleanup_units = (
+            ("stop", f"{_RETENTION_RESUME_UNIT}.timer"),
+            ("reset-failed", f"{_RETENTION_RESUME_UNIT}.timer"),
+        )
+    else:
+        cleanup_units = (
+            ("stop", f"{_RETENTION_RESUME_UNIT}.timer"),
+            ("stop", f"{_RETENTION_RESUME_UNIT}.service"),
+            ("reset-failed", f"{_RETENTION_RESUME_UNIT}.timer"),
+            ("reset-failed", f"{_RETENTION_RESUME_UNIT}.service"),
+        )
+    for action, unit in cleanup_units:
         _run(
             ["systemctl", "--user", action, unit],
             f"{action} {unit}",
@@ -544,10 +559,11 @@ def _schedule_retention_resume(
             "systemd-run",
             "--user",
             "--on-active=600s",
-            f"--unit={_RETENTION_RESUME_UNIT}",
+            f"--unit={unit_base}",
             "--timer-property=AccuracySec=1s",
             "--service-type=oneshot",
             "--property=TimeoutStartSec=6h",
+            f"--setenv={_RETENTION_RESUME_ENV}=1",
             "--collect",
             *retry_command,
         ],

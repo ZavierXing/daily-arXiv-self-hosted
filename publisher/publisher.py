@@ -45,8 +45,13 @@ _REQUIRED_CORE_AI_KEYS = ("tldr", "motivation", "method", "result", "conclusion"
 _TOP_LEVEL_META_KEYS = {"topic", "relevance_reason", "deep", "trend_tags", "legacy_relevance_exact"}
 
 
-def build_appendix_c_sql(*, pushdown_date: bool = False) -> str:
+def build_appendix_c_sql(
+    *, pushdown_date: bool = False, decision_filter: bool = True
+) -> str:
     """Return Appendix C selection SQL with optional indexed p.paper_date pushdown in candidates."""
+    decision_clause = (
+        "\n  AND x.decision IN ('INCLUDE','UNCERTAIN')" if decision_filter else ""
+    )
     if pushdown_date:
         where_clause = (
             "WHERE p.paper_date = :paper_date\n"
@@ -125,8 +130,7 @@ FROM ranked x
 JOIN paper_versions pv
   ON pv.arxiv_id = x.arxiv_id
  AND pv.version = x.version
-WHERE x.rn = 1
-  AND x.decision IN ('INCLUDE','UNCERTAIN')
+WHERE x.rn = 1{decision_clause}
 ORDER BY x.paper_date, x.relevance DESC, x.arxiv_id
 """
 

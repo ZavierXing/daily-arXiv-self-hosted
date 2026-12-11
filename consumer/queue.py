@@ -1739,17 +1739,18 @@ def _resolve_abort_proof_stores(
     candidates: list[Path] = []
     if store_dir is not None:
         candidates.append(Path(store_dir))
-    try:
-        for row in c.execute("PRAGMA database_list").fetchall():
-            name = row["name"] if isinstance(row, sqlite3.Row) else row[1]
-            db_file = row["file"] if isinstance(row, sqlite3.Row) else row[2]
-            if name == "main" and db_file:
-                candidates.append(Path(str(db_file)).parent)
-    except sqlite3.Error:
-        pass
-    env_dir = os.environ.get("ARXIV_STORE_DIR", "").strip()
-    if env_dir:
-        candidates.append(Path(env_dir))
+    else:
+        try:
+            for row in c.execute("PRAGMA database_list").fetchall():
+                name = row["name"] if isinstance(row, sqlite3.Row) else row[1]
+                db_file = row["file"] if isinstance(row, sqlite3.Row) else row[2]
+                if name == "main" and db_file:
+                    candidates.append(Path(str(db_file)).parent)
+        except sqlite3.Error:
+            pass
+        env_dir = os.environ.get("ARXIV_STORE_DIR", "").strip()
+        if env_dir:
+            candidates.append(Path(env_dir))
 
     seen: set[Path] = set()
     stores: list[Path] = []
