@@ -45,6 +45,10 @@
 	@filelist path /assets/file-list.txt
 	header @filelist Cache-Control no-cache
 
+	# Revalidate the shell and app scripts so a deploy is visible on reload.
+	@shell path / /index.html *.html /js/* /css/*
+	header @shell Cache-Control no-cache
+
 	# Set ARXIV_BASIC_AUTH_HASH via deploy/caddy.env or the service environment.
 	basic_auth {
 		zavier {$ARXIV_BASIC_AUTH_HASH}
