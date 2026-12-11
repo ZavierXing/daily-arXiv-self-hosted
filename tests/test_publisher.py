@@ -56,6 +56,22 @@ def test_publish_decisions_env_controls_decision_filter(
     assert "AND x.decision IN" not in build_appendix_c_sql(decision_filter=False)
 
 
+def test_publish_excluded_categories_env_filters_primary_category(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_EXCLUDED_CATEGORIES", "cs.CR,cs.NE")
+    sql = build_appendix_c_sql(decision_filter=True)
+    assert "p.primary_category NOT IN ('cs.CR','cs.NE')" in sql
+
+    monkeypatch.setenv("PUBLISH_EXCLUDED_CATEGORIES", "not-a-category")
+    with pytest.raises(ValueError, match="PUBLISH_EXCLUDED_CATEGORIES"):
+        build_appendix_c_sql(decision_filter=True)
+
+    monkeypatch.delenv("PUBLISH_EXCLUDED_CATEGORIES", raising=False)
+    sql = build_appendix_c_sql(decision_filter=True)
+    assert "p.primary_category NOT IN" not in sql
+
+
 def _seed_versioned_paper(
     c,
     arxiv_id: str,

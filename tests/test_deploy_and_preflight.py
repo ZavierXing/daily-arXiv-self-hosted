@@ -761,6 +761,16 @@ def test_host_native_caddy_config_matches_container_guards() -> None:
     assert unit["Service"]["ExecStartPre"].endswith("scripts/check-env.sh")
 
 
+def test_frontend_hides_unwanted_category_chips() -> None:
+    config = (REPO_ROOT / "js" / "data-config.js").read_text(encoding="utf-8")
+    assert "hiddenCategoryKeys" in config
+    for category in ("cs.CL", "cs.CR", "cs.NE"):
+        assert category in config
+    app = (REPO_ROOT / "js" / "app.js").read_text(encoding="utf-8")
+    assert "isHiddenCategory" in app
+    assert "p.category.filter" in app
+
+
 def test_api_units_are_effectively_equivalent() -> None:
     api_a = _effective_unit_lines(REPO_ROOT / "deploy" / "api" / "arxiv-api.service")
     api_b = _effective_unit_lines(SYSTEMD_DIR / "arxiv-api.service")

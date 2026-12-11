@@ -311,6 +311,7 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 | `REVIEW_LLM_TIMEOUT` | `1800` | API 审稿单次调用硬超时（秒，`1..1800`） |
 | `CLEANUP_DRY_RUN` | `true` | 采样确认后设为 `false` 再启用 `arxiv-retention.timer` |
 | `PUBLISH_DECISIONS` | `INCLUDE,UNCERTAIN` | 发布到站点的决策，逗号分隔；设为 `INCLUDE` 只展示模型明确判为相关的论文 |
+| `PUBLISH_EXCLUDED_CATEGORIES` | 空 | 永不发布的 primary arXiv 类别，逗号分隔，如 `cs.CR,cs.NE` |
 | `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `60` / `24` | 保留天数与暂存保护时长 |
 
 ### 队列

@@ -46,6 +46,21 @@ _TOP_LEVEL_META_KEYS = {"topic", "relevance_reason", "deep", "trend_tags", "lega
 
 
 _PUBLISH_DECISION_SET = frozenset({"INCLUDE", "UNCERTAIN", "EXCLUDE"})
+_CATEGORY_RE = re.compile(r"\A[A-Za-z0-9-]+\.[A-Za-z0-9-]+\Z")
+
+
+def _publish_excluded_categories() -> tuple[str, ...]:
+    raw = os.environ.get("PUBLISH_EXCLUDED_CATEGORIES", "")
+    categories = tuple(
+        dict.fromkeys(part.strip() for part in raw.split(",") if part.strip())
+    )
+    invalid = [category for category in categories if not _CATEGORY_RE.match(category)]
+    if invalid:
+        raise ValueError(
+            "PUBLISH_EXCLUDED_CATEGORIES must be comma-separated arXiv categories, "
+            f"got {raw!r}"
+        )
+    return categories
 
 
 def _publish_decisions() -> tuple[str, ...]:
@@ -69,6 +84,7 @@ def build_appendix_c_sql(
     pushdown_date: bool = False,
     decision_filter: bool = True,
     decisions: tuple[str, ...] | None = None,
+    excluded_categories: tuple[str, ...] | None = None,
 ) -> str:
     """Return Appendix C selection SQL with optional indexed p.paper_date pushdown in candidates."""
     if decision_filter:
@@ -90,11 +106,22 @@ def build_appendix_c_sql(
         )
     else:
         where_clause = (
-            "WHERE r.analysis_profile = :current_profile\n"
-            "       OR r.analysis_profile IN (\n"
-            "            SELECT value FROM json_each(:legacy_profiles_json)\n"
-            "       )"
+            "WHERE (\n"
+            "          r.analysis_profile = :current_profile\n"
+            "          OR r.analysis_profile IN (\n"
+            "               SELECT value FROM json_each(:legacy_profiles_json)\n"
+            "          )\n"
+            "      )"
         )
+    excluded = (
+        excluded_categories
+        if excluded_categories is not None
+        else _publish_excluded_categories()
+    )
+    if excluded:
+        where_clause += "\n      AND p.primary_category NOT IN (" + ",".join(
+            f"'{category}'" for category in excluded
+        ) + ")"
     return f"""
 WITH candidates AS (
     SELECT
