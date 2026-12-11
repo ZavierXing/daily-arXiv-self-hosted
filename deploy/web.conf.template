@@ -66,9 +66,9 @@ server {
     location /data/ {
         add_header Cache-Control "no-cache";
     }
-    # 清单由独立目录挂载提供,alias 在每次请求时解析新文件,inode 替换即时可见
+    # 清单由 web 根之外的独立目录挂载提供,alias 在每次请求时解析新文件,inode 替换即时可见
     location = /assets/file-list.txt {
-        alias /usr/share/nginx/html/published-assets/file-list.txt;
+        alias /srv/published-assets/file-list.txt;
         add_header Cache-Control "no-cache";
     }
 

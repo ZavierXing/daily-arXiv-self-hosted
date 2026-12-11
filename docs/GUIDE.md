@@ -88,9 +88,10 @@ wrong venue — it cannot change the output shape or reach another prompt.
 The same call then writes the review as a reviewer *for that venue*. Quick /
 Normal / Deep select the requested depth (2–4 sentences, at least 4 detailed
 points, at least 8 detailed points); every mode uses the pinned `CODEX_MODEL` /
-`CODEX_REASONING_EFFORT` and the shared `LLM_CALL_TIMEOUT` budget. Eight sections
-come back: summary, strengths, weaknesses, detailed comments, questions, rating
-(1–10), recommendation (accept / minor / major / reject) and confidence (1–5).
+`CODEX_REASONING_EFFORT` and the API's `REVIEW_LLM_TIMEOUT` budget (default
+1800s). Eight sections come back: summary, strengths, weaknesses, detailed
+comments, questions, rating (1–10), recommendation (accept / minor / major /
+reject) and confidence (1–5).
 
 ### Security boundary
 
@@ -199,7 +200,8 @@ Everything lives in `.env.local` (copy from `.env.local.example`).
 | `CODEX_HOME` | required | absolute path to `~/.codex` with zero-retry provider config |
 | `CODEX_MODEL` / `CODEX_REASONING_EFFORT` | `gpt-6-luna` / `max` | pinned queue/review model and reasoning effort |
 | `CODEX_MAX_CONCURRENT` | `1` | serializes Codex invocations on the host |
-| `LLM_CALL_TIMEOUT` | `1800` | per-call hard timeout (seconds, `1..1800`) |
+| `LLM_CALL_TIMEOUT` | `1800` | queue analysis per-call hard timeout (seconds, `1..1800`) |
+| `REVIEW_LLM_TIMEOUT` | `1800` | API review per-call hard timeout (seconds, `1..1800`) |
 | `CLEANUP_DRY_RUN` | `true` | set `false` after sampling before enabling `arxiv-retention.timer` |
 | `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `60` / `24` | retention window and staging protection TTL |
 | `MAX_PAPERS_PER_TRIGGER` | unset | optional cap on papers claimed per Consumer trigger |

@@ -5210,3 +5210,64 @@ def test_persist_raw_llm_response_bounded_by_deadline(
             deadline_mono=time.monotonic() + 0.2,
         )
     assert time.monotonic() - started < 2.0
+
+
+def test_consumer_post_call_budget_starts_at_spawn() -> None:
+    from types import SimpleNamespace
+
+    from consumer.consumer import _make_default_codex_runner
+    from consumer.queue import ClaimedJob
+
+    clock = {"now": 0.0}
+    observed: dict[str, float] = {}
+
+    class FakeSession:
+        is_active = True
+
+        def run(self, prompt: str, **kwargs: object) -> str:
+            clock["now"] = 1.6
+            on_spawn = kwargs["on_spawn"]
+            deadline_fn = kwargs["post_call_deadline_fn"]
+            assert callable(on_spawn)
+            assert callable(deadline_fn)
+            on_spawn()
+            observed["deadline"] = deadline_fn()
+            return _make_item_block(0)
+
+    job = ClaimedJob(
+        job_id=1,
+        arxiv_id="2612.12345",
+        version=1,
+        analysis_profile="profile",
+        attempt_count=1,
+        max_attempts=3,
+        lease_token=1,
+        lease_until=10_000_000,
+        worker_id="worker",
+        run_id="run",
+        created_at=1,
+    )
+    conn = sqlite3.connect(":memory:")
+    try:
+        runner = _make_default_codex_runner(
+            conn,
+            codex_cfg=SimpleNamespace(timeout_seconds=1),
+            focus_text="Focus",
+            focus_hash="focus-hash",
+            prompt_version="prompt-v",
+            prepared_by_job_id={job.job_id: ("Title", "Summary", "input-hash")},
+            runtime_mono_fn=lambda: clock["now"],
+        )
+        runner.bind_attempt_context(
+            session=FakeSession(),
+            batch_id="batch",
+            attempt_ids=[1],
+            mono_fn=lambda: clock["now"],
+        )
+        outputs = runner([job], None)
+    finally:
+        conn.close()
+
+    assert len(outputs) == 1
+    assert observed["deadline"] == pytest.approx(3.6)
+    assert observed["deadline"] - 2.32 > 0.9

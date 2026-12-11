@@ -367,11 +367,22 @@ def _make_default_codex_runner(
                 raise ConsumerRuntimeError(
                     "Default codex runner requires committed pre-launch attempt_ids"
                 )
-            post_call_deadline = (
-                float(ctx_state.get("runtime_mono_fn", time.monotonic)())
-                + float(codex_cfg.timeout_seconds)
-                + 1.0
-            )
+            mono_fn = ctx_state.get("runtime_mono_fn", time.monotonic)
+            call_timeout = float(codex_cfg.timeout_seconds)
+            spawn_deadline_mono: float | None = None
+
+            def _record_spawn() -> None:
+                nonlocal spawn_deadline_mono
+                spawn_deadline_mono = float(mono_fn()) + call_timeout + 1.0
+                on_spawn = ctx_state.get("on_spawn")
+                if on_spawn is not None:
+                    on_spawn()
+
+            def _post_call_deadline() -> float:
+                if spawn_deadline_mono is not None:
+                    return spawn_deadline_mono
+                return float(mono_fn()) + call_timeout + 1.0
+
             raw_text = active_session.run(
                 prompt,
                 config=codex_cfg,
@@ -383,10 +394,10 @@ def _make_default_codex_runner(
                 expected_source="consumer",
                 expected_jobs=jobs,
                 pre_spawn_deadline_mono=ctx_state.get("runtime_deadline_mono"),
-                post_call_deadline_fn=lambda: post_call_deadline,
+                post_call_deadline_fn=_post_call_deadline,
                 runtime_deadline_exceeded_fn=ctx_state.get("runtime_budget_exceeded_fn"),
-                runtime_mono_fn=ctx_state.get("runtime_mono_fn", time.monotonic),
-                on_spawn=ctx_state.get("on_spawn"),
+                runtime_mono_fn=mono_fn,
+                on_spawn=_record_spawn,
             )
             parsed = parse_analysis_markers(raw_text, expected_count=len(jobs))
         except CodexError as exc:

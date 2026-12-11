@@ -132,7 +132,7 @@ fast 档的版本。统计页的「深度精读」卡片会直接告诉你今天
 | 深度 `deep` | 详细意见 ≥8 条，逐项质询实验设计、基线选择、威胁有效性、可复现性、与相关工作的区分度 |
 
 所有模式都使用 `.env.local` 固定的 `CODEX_MODEL` / `CODEX_REASONING_EFFORT`，
-共享同一个 `LLM_CALL_TIMEOUT` 预算。输出八个分节：总体评价、优点、不足、
+共享 API 的 `REVIEW_LLM_TIMEOUT` 预算（默认 1800 秒）。输出八个分节：总体评价、优点、不足、
 详细意见、给作者的问题、评分（1–10）、推荐（接收/小修/大修/拒稿）、置信度（1–5）。
 
 ### 安全边界
@@ -305,7 +305,8 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 | `CODEX_HOME` | 必填 | `~/.codex` 绝对路径（含零重试 custom provider 配置） |
 | `CODEX_MODEL` / `CODEX_REASONING_EFFORT` | `gpt-6-luna` / `max` | 固定模型与推理强度 |
 | `CODEX_MAX_CONCURRENT` | `1` | 宿主机串行并发上限 |
-| `LLM_CALL_TIMEOUT` | `1800` | 单次调用硬超时（秒，`1..1800`） |
+| `LLM_CALL_TIMEOUT` | `1800` | 队列分析单次调用硬超时（秒，`1..1800`） |
+| `REVIEW_LLM_TIMEOUT` | `1800` | API 审稿单次调用硬超时（秒，`1..1800`） |
 | `CLEANUP_DRY_RUN` | `true` | 采样确认后设为 `false` 再启用 `arxiv-retention.timer` |
 | `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `60` / `24` | 保留天数与暂存保护时长 |
 

@@ -190,12 +190,14 @@ if [ -z "$CODEX_HOME_VAL" ] || [[ "$CODEX_HOME_VAL" != /* ]] || [ ! -d "$CODEX_H
     exit 1
 fi
 
-# Export validated file values (file wins over a dirty parent environment, like
-# the service EnvironmentFile), then validate the real Codex config/auth loader.
+# Pass validated file values to child commands without mutating preflight's
+# invocation state (file wins over a dirty parent environment, like the
+# service EnvironmentFile).
+declare -a CHILD_ENV=()
 for key in "${!ENV_MAP[@]}"; do
     case "$key" in
         PATH|HOME|PYTHONPATH|LD_PRELOAD|ENV_FILE) ;;
-        *) export "$key=${ENV_MAP[$key]}" ;;
+        *) CHILD_ENV+=("$key=${ENV_MAP[$key]}") ;;
     esac
 done
 if command -v timeout >/dev/null 2>&1; then
@@ -203,12 +205,12 @@ if command -v timeout >/dev/null 2>&1; then
 else
     CLI_PROBE=("$CLI_PATH" --version)
 fi
-if ! CLI_PROBE_OUT="$("${CLI_PROBE[@]}" 2>&1)"; then
+if ! CLI_PROBE_OUT="$(env "${CHILD_ENV[@]}" "${CLI_PROBE[@]}" 2>&1)"; then
     echo "ERROR: CODEX_CLI_PATH failed to run --version in the configured service environment: $CLI_PATH" >&2
     printf '%s\n' "$CLI_PROBE_OUT" >&2
     exit 1
 fi
-if ! (cd "$ROOT" && "$PY_BIN" -c '
+if ! (cd "$ROOT" && env "${CHILD_ENV[@]}" "$PY_BIN" -c '
 import os
 from pathlib import Path
 from ai.llm import load_codex_config
@@ -229,4 +231,4 @@ if [ "${#COMMAND[@]}" -eq 0 ]; then
     echo "Preflight OK: store=$STORE_DIR ($STORE_FSTYPE, 700), bind=$REVIEW_BIND_VAL"
     exit 0
 fi
-exec "${COMMAND[@]}"
+exec env "${CHILD_ENV[@]}" "${COMMAND[@]}"

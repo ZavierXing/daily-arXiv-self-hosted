@@ -321,13 +321,58 @@ def _verify_preserved_against_backup(
     return len(source_preserved)
 
 
+def _backup_selected_versions(source: sqlite3.Connection) -> dict[str, int]:
+    """Return the publisher's selected version per paper from the backup database."""
+    current_profile = os.environ.get("PUBLISH_PROFILE", "").strip() or get_analysis_profile()
+    legacy_profiles = get_publish_legacy_profiles()
+    try:
+        rows = source.execute(
+            build_appendix_c_sql(pushdown_date=False),
+            {
+                "current_profile": current_profile,
+                "legacy_profiles_json": json.dumps(legacy_profiles),
+            },
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    selected: dict[str, int] = {}
+    for row in rows:
+        try:
+            paper_id = str(row["arxiv_id"])
+            version = int(row["version"])
+        except (IndexError, KeyError, TypeError, ValueError):
+            continue
+        selected[paper_id] = version
+    return selected
+
+
 def _resolve_backup_record_version(
-    source: sqlite3.Connection, paper_id: str, record: dict[str, Any]
+    source: sqlite3.Connection,
+    paper_id: str,
+    record: dict[str, Any],
+    selected_versions: dict[str, int] | None = None,
 ) -> int:
     """Resolve an implicit base-ID published record to the version stored in the backup DB."""
     explicit = int(record["version"])
     if explicit > 0:
         return explicit
+    published_version = (selected_versions or {}).get(paper_id)
+    if published_version is not None:
+        try:
+            row = source.execute(
+                """SELECT content_hash FROM paper_versions
+                   WHERE arxiv_id = ? AND version = ?""",
+                (paper_id, int(published_version)),
+            ).fetchone()
+        except sqlite3.Error:
+            row = None
+        if row is not None:
+            try:
+                row_hash = row["content_hash"]
+            except (IndexError, KeyError, TypeError):
+                row_hash = row[0]
+            if str(row_hash) == str(record["content_hash"]):
+                return int(published_version)
     try:
         rows = source.execute(
             """SELECT version FROM paper_versions
@@ -357,6 +402,7 @@ def _backup_english_projection(
 
     first_record_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
     records_by_version: dict[tuple[str, int], dict[str, Any]] = {}
+    selected_versions = _backup_selected_versions(source)
     for file_date, file_path in files:
         try:
             for line_no, raw_line in iter_jsonl_file_lines(file_path):
@@ -366,7 +412,7 @@ def _backup_english_projection(
                 paper_id = str(record["base_id"])
                 first_record_by_id.setdefault(paper_id, (file_date, record))
                 resolved_version = _resolve_backup_record_version(
-                    source, paper_id, record
+                    source, paper_id, record, selected_versions
                 )
                 records_by_version.setdefault((paper_id, resolved_version), record)
         except StrictJsonlError as exc:

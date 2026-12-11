@@ -120,48 +120,130 @@ chmod 600 "$STAGE/var/store.sqlite3"
    PATH="$SERVICE_PATH" ./scripts/check-env.sh --create-store sh -c 'exec "$CODEX_CLI_PATH" --version'
    ```
 3. Quiesce every legacy writer before touching the live store:
-   ```bash
-   set -euo pipefail
-   DEPLOY_ROOT="$(pwd -P)"
-   if [ ! -x "$DEPLOY_ROOT/scripts/cron-wrapper.sh" ] || [ ! -x "$DEPLOY_ROOT/run-local.sh" ]; then
-     echo "ERROR: run this block from the deployment repository root" >&2
-     exit 1
-   fi
-   CRON_FILTER="$(mktemp)"
-   cat > "$CRON_FILTER" <<'PY'
+
+```bash
+set -euo pipefail
+DEPLOY_ROOT="$(pwd -P)"
+if [ ! -x "$DEPLOY_ROOT/scripts/cron-wrapper.sh" ] || [ ! -x "$DEPLOY_ROOT/run-local.sh" ]; then
+  echo "ERROR: run this block from the deployment repository root" >&2
+  exit 1
+fi
+CRON_FILTER="$(mktemp)"
+cat > "$CRON_FILTER" <<'PY'
+import os
 import re
+import shlex
 import sys
 
 root, home, path = sys.argv[1], sys.argv[2], sys.argv[3]
 check = len(sys.argv) > 4 and sys.argv[4] == "--check"
 home = home.rstrip("/")
+operators = {";", "&&", "||", "|", "&"}
+assignment_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
-def normalize(line: str) -> str:
-    text = line.replace('"', "").replace("'", "")
-    text = re.sub(r"\$\{HOME\}", home, text)
-    text = re.sub(r"\$HOME(?![A-Za-z0-9_])", home, text)
+def normalize(text: str) -> str:
+    text = re.sub(r"\$\{HOME\}", lambda _: home, text)
+    text = re.sub(r"\$HOME(?![A-Za-z0-9_])", lambda _: home, text)
     text = re.sub(
-        r"(^|[\s;&|])~(?=/|\s|$)", lambda match: match.group(1) + home, text
+        r"(^|[\s;&|(\"'])~(?=/|\s|$)", lambda match: match.group(1) + home, text
     )
     return text
 
 
-wrapper_re = re.compile(
-    r"(^|[^A-Za-z0-9_./-])"
-    + re.escape(root)
-    + r"/scripts/cron-wrapper\.sh(?=\s|$|[;&|])"
-)
-run_local_re = re.compile(
-    r"(^|[\s;&|])cd\s+"
-    + re.escape(root)
-    + r"(?=\s|;|&|$).*?(?:^|&&?|\|\||;)\s*(?:\./)?run-local\.sh(?=\s|$|[;&|])"
-)
+def tokenize(text: str) -> list[str]:
+    lexer = shlex.shlex(normalize(text), posix=True, punctuation_chars=";&|")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    return list(lexer)
+
+
+def command_tokens(line: str) -> list[str]:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return []
+    if stripped.startswith("@"):
+        parts = stripped.split(None, 1)
+        rest = parts[1] if len(parts) > 1 else ""
+    else:
+        parts = stripped.split(None, 5)
+        if len(parts) < 6:
+            return []
+        rest = parts[5]
+    return tokenize(rest)
+
+
+def is_deploy_root(token: str) -> bool:
+    return token.rstrip("/") == root.rstrip("/")
+
+
+def is_legacy_absolute(token: str) -> bool:
+    base = root.rstrip("/")
+    return token.rstrip("/") in (
+        base + "/scripts/cron-wrapper.sh",
+        base + "/run-local.sh",
+    )
+
+
+def matches(tokens: list[str], depth: int = 0) -> bool:
+    in_deploy = False
+    at_command_start = True
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token in operators:
+            at_command_start = True
+            i += 1
+            continue
+        if not at_command_start:
+            i += 1
+            continue
+        if assignment_re.match(token):
+            i += 1
+            continue
+        base = os.path.basename(token)
+        if base in ("env", "exec", "command", "nohup"):
+            i += 1
+            continue
+        if base in ("sh", "bash"):
+            i += 1
+            while (
+                i < len(tokens)
+                and tokens[i].startswith("-")
+                and tokens[i] not in operators
+            ):
+                option = tokens[i]
+                i += 1
+                if "c" in option.lstrip("-") and i < len(tokens) and depth < 3:
+                    if matches(tokenize(tokens[i]), depth + 1):
+                        return True
+                    i += 1
+            continue
+        if token == "cd":
+            target = tokens[i + 1] if i + 1 < len(tokens) else ""
+            in_deploy = is_deploy_root(target)
+            i += 2
+            at_command_start = False
+            continue
+        if is_legacy_absolute(token):
+            return True
+        if in_deploy and token in (
+            "./run-local.sh",
+            "run-local.sh",
+            "./scripts/cron-wrapper.sh",
+            "scripts/cron-wrapper.sh",
+        ):
+            return True
+        at_command_start = False
+        i += 1
+    return False
 
 
 def should_remove(line: str) -> bool:
-    normalized = normalize(line)
-    return bool(wrapper_re.search(normalized) or run_local_re.search(normalized))
+    try:
+        return matches(command_tokens(line))
+    except ValueError:
+        return False
 
 
 removed = False
@@ -178,129 +260,130 @@ with open(path, encoding="utf-8") as fh:
 if check and removed:
     sys.exit(1)
 PY
-   CRON_TMP="$(mktemp)"
-   CRON_ERR="$(mktemp)"
-   if crontab -l > "$CRON_TMP" 2>"$CRON_ERR"; then
-     .venv/bin/python "$CRON_FILTER" "$DEPLOY_ROOT" "$HOME" "$CRON_TMP" > "$CRON_TMP.new"
-   elif grep -qi 'no crontab for' "$CRON_ERR"; then
-     : > "$CRON_TMP.new"
-   else
-     echo "ERROR: cannot read the existing crontab; refusing to replace it:" >&2
-     cat "$CRON_ERR" >&2
-     rm -f "$CRON_TMP" "$CRON_TMP.new" "$CRON_ERR" "$CRON_FILTER"
-     exit 1
-   fi
-   crontab "$CRON_TMP.new"
-   CRON_VERIFY="$(mktemp)"
-   CRON_VERIFY_ERR="$(mktemp)"
-   if crontab -l > "$CRON_VERIFY" 2>"$CRON_VERIFY_ERR"; then
-     if ! .venv/bin/python "$CRON_FILTER" "$DEPLOY_ROOT" "$HOME" "$CRON_VERIFY" --check; then
-       echo "ERROR: this deployment's cron entries are still armed" >&2
-       exit 1
-     fi
-   elif ! grep -qi 'no crontab for' "$CRON_VERIFY_ERR"; then
-     echo "ERROR: cannot verify the installed crontab:" >&2
-     cat "$CRON_VERIFY_ERR" >&2
-     exit 1
-   fi
-   rm -f "$CRON_TMP" "$CRON_TMP.new" "$CRON_ERR" "$CRON_VERIFY" "$CRON_VERIFY_ERR" "$CRON_FILTER"
-   timer_units=(
-     arxiv-producer.timer
-     arxiv-consumer.timer
-     arxiv-consumer-boot.timer
-     arxiv-consumer-scheduler.timer
-     arxiv-consumer-resume.timer
-     arxiv-publisher.timer
-     arxiv-retention.timer
-     arxiv-retention-resume.timer
-   )
-   service_units=(
-     arxiv-api.service
-     arxiv-producer.service
-     arxiv-consumer.service
-     arxiv-consumer-boot.service
-     arxiv-consumer-scheduler.service
-     arxiv-consumer-resume.service
-     arxiv-publisher.service
-     arxiv-retention.service
-     arxiv-retention-resume.service
-   )
-   if ! systemctl --user show --property=Version >/dev/null; then
-     echo "ERROR: cannot query the systemd user manager" >&2
-     exit 1
-   fi
-   stop_unit() {
-     local unit="$1"
-     local load_state active_state
-     load_state="$(systemctl --user show "$unit" -p LoadState --value)"
-     if [ "$load_state" = "not-found" ]; then
-       return 0
-     fi
-     systemctl --user stop "$unit"
-     active_state="$(systemctl --user show "$unit" -p ActiveState --value)"
-     case "$active_state" in
-       inactive|failed)
-         ;;
-       *)
-         echo "ERROR: $unit is still $active_state after stop" >&2
-         exit 1
-         ;;
-     esac
-   }
-   for unit in "${timer_units[@]}"; do
-     stop_unit "$unit"
-   done
-   for unit in "${service_units[@]}"; do
-     stop_unit "$unit"
-   done
-   # In-flight scheduler/retention services can re-arm transient resume timers
-   # after the first timer pass, and an armed timer is not a list-jobs entry.
-   for unit in "${timer_units[@]}"; do
-     stop_unit "$unit"
-   done
-   if systemctl --user list-timers --no-legend 'arxiv-*' | grep -q 'arxiv-'; then
-     echo "ERROR: an arxiv timer is still armed after quiesce" >&2
-     exit 1
-   fi
-   if systemctl --user list-jobs --no-legend \
-     | grep -Eq 'arxiv-(api|producer|consumer|consumer-boot|consumer-scheduler|consumer-resume|publisher|retention|retention-resume)\.(service|timer)'; then
-     echo "ERROR: pending systemd jobs remain for writer units" >&2
-     exit 1
-   fi
-   ```
+CRON_TMP="$(mktemp)"
+CRON_ERR="$(mktemp)"
+if crontab -l > "$CRON_TMP" 2>"$CRON_ERR"; then
+  .venv/bin/python "$CRON_FILTER" "$DEPLOY_ROOT" "$HOME" "$CRON_TMP" > "$CRON_TMP.new"
+elif grep -qi 'no crontab for' "$CRON_ERR"; then
+  : > "$CRON_TMP.new"
+else
+  echo "ERROR: cannot read the existing crontab; refusing to replace it:" >&2
+  cat "$CRON_ERR" >&2
+  rm -f "$CRON_TMP" "$CRON_TMP.new" "$CRON_ERR" "$CRON_FILTER"
+  exit 1
+fi
+crontab "$CRON_TMP.new"
+CRON_VERIFY="$(mktemp)"
+CRON_VERIFY_ERR="$(mktemp)"
+if crontab -l > "$CRON_VERIFY" 2>"$CRON_VERIFY_ERR"; then
+  if ! .venv/bin/python "$CRON_FILTER" "$DEPLOY_ROOT" "$HOME" "$CRON_VERIFY" --check; then
+    echo "ERROR: this deployment's cron entries are still armed" >&2
+    exit 1
+  fi
+elif ! grep -qi 'no crontab for' "$CRON_VERIFY_ERR"; then
+  echo "ERROR: cannot verify the installed crontab:" >&2
+  cat "$CRON_VERIFY_ERR" >&2
+  exit 1
+fi
+rm -f "$CRON_TMP" "$CRON_TMP.new" "$CRON_ERR" "$CRON_VERIFY" "$CRON_VERIFY_ERR" "$CRON_FILTER"
+timer_units=(
+  arxiv-producer.timer
+  arxiv-consumer.timer
+  arxiv-consumer-boot.timer
+  arxiv-consumer-scheduler.timer
+  arxiv-consumer-resume.timer
+  arxiv-publisher.timer
+  arxiv-retention.timer
+  arxiv-retention-resume.timer
+)
+service_units=(
+  arxiv-api.service
+  arxiv-producer.service
+  arxiv-consumer.service
+  arxiv-consumer-boot.service
+  arxiv-consumer-scheduler.service
+  arxiv-consumer-resume.service
+  arxiv-publisher.service
+  arxiv-retention.service
+  arxiv-retention-resume.service
+)
+if ! systemctl --user show --property=Version >/dev/null; then
+  echo "ERROR: cannot query the systemd user manager" >&2
+  exit 1
+fi
+stop_unit() {
+  local unit="$1"
+  local load_state active_state
+  load_state="$(systemctl --user show "$unit" -p LoadState --value)"
+  if [ "$load_state" = "not-found" ]; then
+    return 0
+  fi
+  systemctl --user stop "$unit"
+  active_state="$(systemctl --user show "$unit" -p ActiveState --value)"
+  case "$active_state" in
+    inactive|failed)
+      ;;
+    *)
+      echo "ERROR: $unit is still $active_state after stop" >&2
+      exit 1
+      ;;
+  esac
+}
+for unit in "${timer_units[@]}"; do
+  stop_unit "$unit"
+done
+for unit in "${service_units[@]}"; do
+  stop_unit "$unit"
+done
+# In-flight scheduler/retention services can re-arm transient resume timers
+# after the first timer pass, and an armed timer is not a list-jobs entry.
+for unit in "${timer_units[@]}"; do
+  stop_unit "$unit"
+done
+if systemctl --user list-timers --no-legend 'arxiv-*' | grep -q 'arxiv-'; then
+  echo "ERROR: an arxiv timer is still armed after quiesce" >&2
+  exit 1
+fi
+if systemctl --user list-jobs --no-legend \
+  | grep -Eq 'arxiv-(api|producer|consumer|consumer-boot|consumer-scheduler|consumer-resume|publisher|retention|retention-resume)\.(service|timer)'; then
+  echo "ERROR: pending systemd jobs remain for writer units" >&2
+  exit 1
+fi
+```
+
 4. Take the final SQLite-consistent backup of the configured live store and
    public tree; fail visibly if any required input is missing or a writer still
    holds a business lock:
-   ```bash
-   set -euo pipefail
-   LIVE_STORE="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_store_dir; print(get_store_dir())')"
-   LIVE_DATA="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')"
-   LIVE_ASSETS="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
-   for lock in producer publish; do
-     if ! flock -n "$LIVE_STORE/$lock.lock" true; then
-       echo "ERROR: writer still holds $lock.lock; stop it before cutover" >&2
-       exit 1
-     fi
-   done
-   if pgrep -f '(^|/)run-local\.sh|scripts/cron-wrapper\.sh' >/dev/null; then
-     echo "ERROR: legacy cron pipeline still running; wait for it to finish" >&2
-     exit 1
-   fi
-   if pgrep -f 'deploy/api/server\.py|-m (producer\.producer|consumer\.consumer|publisher\.publisher|retention\.retention)' >/dev/null; then
-     echo "ERROR: an API/writer process is still running; stop it before cutover" >&2
-     exit 1
-   fi
-   LIVE_BACKUP="$(mktemp -d /tmp/arxiv-live-backup.XXXXXX)"
-   mkdir -p "$LIVE_BACKUP/data" "$LIVE_BACKUP/assets"
-   test -f "$LIVE_STORE/store.sqlite3"
-   test -f "$LIVE_ASSETS/file-list.txt"
-   ./scripts/check-env.sh .venv/bin/python - "$LIVE_STORE/store.sqlite3" "$LIVE_BACKUP/store.sqlite3" <<'PY'
+```bash
+set -euo pipefail
+LIVE_STORE="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_store_dir; print(get_store_dir())')"
+LIVE_DATA="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')"
+LIVE_ASSETS="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
+for lock in producer publish; do
+  if ! flock -n "$LIVE_STORE/$lock.lock" true; then
+    echo "ERROR: writer still holds $lock.lock; stop it before cutover" >&2
+    exit 1
+  fi
+done
+if pgrep -f '(^|/)run-local\.sh|scripts/cron-wrapper\.sh' >/dev/null; then
+  echo "ERROR: legacy cron pipeline still running; wait for it to finish" >&2
+  exit 1
+fi
+if pgrep -f 'deploy/api/server\.py|-m (producer\.producer|consumer\.consumer|publisher\.publisher|retention\.retention)' >/dev/null; then
+  echo "ERROR: an API/writer process is still running; stop it before cutover" >&2
+  exit 1
+fi
+LIVE_BACKUP="$(mktemp -d /tmp/arxiv-live-backup.XXXXXX)"
+mkdir -p "$LIVE_BACKUP/data" "$LIVE_BACKUP/assets"
+test -f "$LIVE_STORE/store.sqlite3"
+test -f "$LIVE_ASSETS/file-list.txt"
+./scripts/check-env.sh .venv/bin/python - "$LIVE_STORE/store.sqlite3" "$LIVE_BACKUP/store.sqlite3" <<'PY'
 import sqlite3, sys
 from pathlib import Path
 s = sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)
 d = sqlite3.connect(sys.argv[2])
 with d:
-    s.backup(d)
+ s.backup(d)
 s.close(); d.close()
 PY
 shopt -s nullglob
@@ -309,7 +392,7 @@ test "${#jsonls[@]}" -gt 0
 cp -a "${jsonls[@]}" "$LIVE_BACKUP/data/"
 cp -a "$LIVE_ASSETS/file-list.txt" "$LIVE_BACKUP/assets/"
 chmod 600 "$LIVE_BACKUP/store.sqlite3"
-   ```
+```
 5. Apply the migration/import/rebuild and the same backup-relative verification
    on the configured live paths **before enabling any new writer**:
    ```bash
@@ -378,12 +461,12 @@ done
 2. Execute one supervised live retention run, inspect the audit row and rebuilt
    `data/` + `assets/file-list.txt`, and require that exact run to report `ok`
    with the pending flag cleared (a lock-busy `skipped` run is not a pass):
-   ```bash
-   set -euo pipefail
-   RUN_JSON="$(./scripts/check-env.sh ./scripts/retention-wrapper.sh --live)"
-   printf '%s\n' "$RUN_JSON"
-   RUN_ID="$(printf '%s' "$RUN_JSON" | .venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["run_id"])')"
-   ./scripts/check-env.sh .venv/bin/python - "$RUN_ID" <<'PY'
+```bash
+set -euo pipefail
+RUN_JSON="$(./scripts/check-env.sh ./scripts/retention-wrapper.sh --live)"
+printf '%s\n' "$RUN_JSON"
+RUN_ID="$(printf '%s' "$RUN_JSON" | .venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["run_id"])')"
+./scripts/check-env.sh .venv/bin/python - "$RUN_ID" <<'PY'
 import sqlite3
 import sys
 from storage.config import get_db_path
@@ -398,7 +481,7 @@ pending = c.execute("SELECT value FROM schema_meta WHERE key='publisher_rebuild_
 assert pending is None, pending
 print(f'retention run {run_id} ok; publisher_rebuild_pending cleared')
 PY
-   ```
+```
 3. Persist `CLEANUP_DRY_RUN=false` in `.env.local` (otherwise `arxiv-retention.timer`
    stays in dry-run mode) and re-run preflight:
    ```bash

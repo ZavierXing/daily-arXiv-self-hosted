@@ -244,6 +244,46 @@ exit 1
     assert "failed to run --version" in result.stderr
 
 
+def test_preflight_command_assignment_does_not_replace_executable(
+    tmp_path: Path,
+) -> None:
+    store = tmp_path / "store"
+    store.mkdir(mode=0o700)
+    cli, home = _make_codex_fixture(tmp_path)
+    env_file = _write_env(
+        tmp_path / "env",
+        store,
+        cli,
+        home,
+        extra={
+            "COMMAND": "/bin/false",
+            "CLI_PATH": "/bin/false",
+            "PY_BIN": "/bin/false",
+        },
+    )
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "ENV_FILE": str(env_file),
+        "LANG": "C.UTF-8",
+    }
+    result = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "check-env.sh"),
+            sys.executable,
+            "-c",
+            "print('supplied-command-ran')",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "supplied-command-ran"
+
+
 def test_preflight_command_mode_uses_validated_file_environment(tmp_path: Path) -> None:
     store = tmp_path / "store"
     store.mkdir(mode=0o700)
@@ -697,10 +737,8 @@ def test_proxy_timeouts_and_deny_paths() -> None:
     assert send_timeouts and min(send_timeouts) >= 1860
 
     manifest_block = block("location = /assets/file-list.txt")
-    assert (
-        "alias /usr/share/nginx/html/published-assets/file-list.txt;"
-        in manifest_block
-    )
+    assert "alias /srv/published-assets/file-list.txt;" in manifest_block
+    assert "/usr/share/nginx/html/published-assets" not in manifest_block
 
 
 def test_compose_port_substitution_uses_review_port() -> None:
@@ -744,10 +782,8 @@ def test_compose_port_substitution_uses_review_port() -> None:
 
     volumes = web_block.group(1)
     assert "${DATA_DIR:-../data}:/usr/share/nginx/html/data:ro" in volumes
-    assert (
-        "${ASSETS_DIR:-../assets}:/usr/share/nginx/html/published-assets:ro"
-        in volumes
-    )
+    assert "${ASSETS_DIR:-../assets}:/srv/published-assets:ro" in volumes
+    assert "/usr/share/nginx/html/published-assets" not in volumes
     assert "${ASSETS_DIR:-../assets}/file-list.txt" not in volumes
     assert "${ASSETS_DIR:-../assets}:/usr/share/nginx/html/assets:ro" not in volumes
 
@@ -891,12 +927,19 @@ def test_runbook_cron_removal_is_scoped_to_deployment(tmp_path: Path) -> None:
             (
                 "* * * * * /other/project/scripts/cron-wrapper.sh",
                 f"* * * * * {REPO_ROOT}/scripts/cron-wrapper.sh",
+                f"* * * * * {REPO_ROOT}/run-local.sh",
                 f'* * * * * cd "{REPO_ROOT}" && ./run-local.sh',
                 f'* * * * * cd "$HOME/{REPO_ROOT.name}" && ./run-local.sh',
                 f'* * * * * cd "$HOME"/{REPO_ROOT.name} && ./run-local.sh',
                 f"* * * * * ${{HOME}}/{REPO_ROOT.name}/scripts/cron-wrapper.sh",
+                f"* * * * * $HOME/{REPO_ROOT.name}/run-local.sh",
+                f"* * * * * ~/{REPO_ROOT.name}/run-local.sh",
                 f"* * * * * /archive{REPO_ROOT}/scripts/cron-wrapper.sh",
                 f"* * * * * cd {REPO_ROOT} && /other/project/scripts/cron-wrapper.sh",
+                f"* * * * * /usr/bin/echo {REPO_ROOT}/scripts/cron-wrapper.sh",
+                f"* * * * * /other/tool --target {REPO_ROOT}/run-local.sh",
+                f"* * * * * cd {REPO_ROOT} && ./scripts/cron-wrapper.sh",
+                f"* * * * * sh -c 'cd {REPO_ROOT} && ./run-local.sh'",
                 "* * * * * /usr/bin/true",
             )
         )
@@ -944,10 +987,21 @@ cp "$1" "$STATE_FILE"
         in line
         for line in lines
     )
+    assert any(
+        f"* * * * * /usr/bin/echo {REPO_ROOT}/scripts/cron-wrapper.sh" in line
+        for line in lines
+    )
+    assert any(
+        f"* * * * * /other/tool --target {REPO_ROOT}/run-local.sh" in line
+        for line in lines
+    )
     assert any("/usr/bin/true" in line for line in lines)
     assert not any(
         f"* * * * * {REPO_ROOT}/scripts/cron-wrapper.sh" in line
         for line in lines
+    )
+    assert not any(
+        f"* * * * * {REPO_ROOT}/run-local.sh" in line for line in lines
     )
     assert not any(f'cd "{REPO_ROOT}"' in line for line in lines)
     assert not any(
@@ -960,6 +1014,55 @@ cp "$1" "$STATE_FILE"
         f"${{HOME}}/{REPO_ROOT.name}/scripts/cron-wrapper.sh" in line
         for line in lines
     )
+    assert not any(
+        f"* * * * * $HOME/{REPO_ROOT.name}/run-local.sh" in line
+        for line in lines
+    )
+    assert not any(
+        f"* * * * * ~/{REPO_ROOT.name}/run-local.sh" in line for line in lines
+    )
+    assert not any(
+        f"* * * * * cd {REPO_ROOT} && ./scripts/cron-wrapper.sh" in line
+        for line in lines
+    )
+    assert not any(
+        f"* * * * * sh -c 'cd {REPO_ROOT} && ./run-local.sh'" in line
+        for line in lines
+    )
+
+
+def test_runbook_fenced_blocks_keep_content_indentation() -> None:
+    lines = (
+        REPO_ROOT / "docs" / "rollout-runbook.md"
+    ).read_text(encoding="utf-8").splitlines()
+    in_fence = False
+    fence_indent = 0
+    fence_start = 0
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if stripped.startswith("```"):
+            if in_fence:
+                in_fence = False
+            else:
+                in_fence = True
+                fence_indent = indent
+                fence_start = lineno
+            continue
+        if in_fence and line.strip():
+            assert indent >= fence_indent, (
+                f"runbook line {lineno} leaves the fence opened at line "
+                f"{fence_start}: {line!r}"
+            )
+    assert not in_fence, "runbook has an unterminated fenced block"
+
+
+def test_guides_document_separate_review_timeout() -> None:
+    for name in ("GUIDE.md", "GUIDE.zh-CN.md"):
+        text = (REPO_ROOT / "docs" / name).read_text(encoding="utf-8")
+        assert "REVIEW_LLM_TIMEOUT" in text, name
+        assert "LLM_CALL_TIMEOUT" in text, name
+        assert "REVIEW_LLM_TIMEOUT` | `1800" in text, name
 
 
 def test_runbook_cron_read_failure_preserves_existing_crontab(
@@ -1666,6 +1769,179 @@ def test_shadow_resolves_implicit_published_version_from_backup_db(
             module._verify_backup_english_content(target, by_id, versions)
     finally:
         target.close()
+
+
+def test_shadow_resolves_published_version_when_duplicate_hashes(
+    tmp_path: Path,
+) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "shadow_verify_published_version",
+        REPO_ROOT / "scripts" / "verify_shadow_migration.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    from storage.jsonl import validate_and_parse_historical_line
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    payload = {
+        "id": "2512.20002",
+        "title": "Duplicate Hash",
+        "summary": "Same metadata on both versions",
+        "authors": ["Author A"],
+        "categories": ["cs.LG"],
+        "primary_category": "cs.LG",
+        "abs": "https://arxiv.org/abs/2512.20002",
+        "pdf": "https://arxiv.org/pdf/2512.20002",
+        "date": "2025-12-01",
+        "AI": {
+            "tldr": "v1",
+            "motivation": "",
+            "method": "",
+            "result": "",
+            "conclusion": "",
+        },
+        "relevance_score": 8,
+        "topic": "ML",
+    }
+    line = json.dumps(payload, ensure_ascii=False)
+    jsonl_path = data_dir / "2025-12-01_AI_enhanced_English.jsonl"
+    jsonl_path.write_text(line + "\n", encoding="utf-8")
+    parsed, _ = validate_and_parse_historical_line(
+        line, jsonl_path, 1, file_date="2025-12-01"
+    )
+
+    source = sqlite3.connect(":memory:")
+    source.row_factory = sqlite3.Row
+    try:
+        source.execute(
+            "CREATE TABLE papers (arxiv_id TEXT, paper_date TEXT, "
+            "categories_json TEXT, primary_category TEXT, abs_url TEXT, pdf_url TEXT)"
+        )
+        source.execute(
+            "CREATE TABLE paper_versions (arxiv_id TEXT, version INTEGER, "
+            "title TEXT, summary TEXT, authors_json TEXT, content_hash TEXT)"
+        )
+        source.execute(
+            "CREATE TABLE analysis_results (arxiv_id TEXT, version INTEGER, "
+            "analysis_profile TEXT, decision TEXT, relevance REAL, "
+            "payload_json TEXT, updated_at INTEGER)"
+        )
+        source.execute(
+            "INSERT INTO papers VALUES (?,?,?,?,?,?)",
+            (
+                parsed["base_id"],
+                "2025-12-01",
+                parsed["cats_json"],
+                parsed["primary_cat"],
+                parsed["abs_url"],
+                parsed["pdf_url"],
+            ),
+        )
+        for version in (1, 2):
+            source.execute(
+                "INSERT INTO paper_versions VALUES (?,?,?,?,?,?)",
+                (
+                    parsed["base_id"],
+                    version,
+                    parsed["title"],
+                    parsed["summary"],
+                    parsed["authors_json"],
+                    parsed["content_hash"],
+                ),
+            )
+        source.execute(
+            "INSERT INTO analysis_results VALUES (?,?,?,?,?,?,?)",
+            (
+                parsed["base_id"],
+                1,
+                "legacy_import_v1",
+                parsed["decision"],
+                parsed["relevance"],
+                parsed["payload_json"],
+                1,
+            ),
+        )
+        source.commit()
+
+        by_id, versions = module._backup_english_projection(source, data_dir)
+        assert (parsed["base_id"], 1) in versions
+        assert (parsed["base_id"], 2) not in versions
+
+        target = sqlite3.connect(":memory:")
+        target.row_factory = sqlite3.Row
+        try:
+            target.execute(
+                "CREATE TABLE papers (arxiv_id TEXT, categories_json TEXT, "
+                "primary_category TEXT, abs_url TEXT, pdf_url TEXT)"
+            )
+            target.execute(
+                "CREATE TABLE paper_versions (arxiv_id TEXT, version INTEGER, "
+                "title TEXT, summary TEXT, authors_json TEXT)"
+            )
+            target.execute(
+                "CREATE TABLE analysis_results (arxiv_id TEXT, version INTEGER, "
+                "analysis_profile TEXT, decision TEXT, relevance REAL, "
+                "payload_json TEXT)"
+            )
+            target.execute(
+                "INSERT INTO papers VALUES (?,?,?,?,?)",
+                (
+                    parsed["base_id"],
+                    parsed["cats_json"],
+                    parsed["primary_cat"],
+                    parsed["abs_url"],
+                    parsed["pdf_url"],
+                ),
+            )
+            target.execute(
+                "INSERT INTO paper_versions VALUES (?,?,?,?,?)",
+                (
+                    parsed["base_id"],
+                    1,
+                    parsed["title"],
+                    parsed["summary"],
+                    parsed["authors_json"],
+                ),
+            )
+            target.execute(
+                "INSERT INTO analysis_results VALUES (?,?,?,?,?,?)",
+                (
+                    parsed["base_id"],
+                    1,
+                    "legacy_import_v1",
+                    parsed["decision"],
+                    parsed["relevance"],
+                    parsed["payload_json"],
+                ),
+            )
+            target.commit()
+            assert module._verify_backup_english_content(target, by_id, versions) == 1
+        finally:
+            target.close()
+
+        source.execute(
+            "INSERT INTO analysis_results VALUES (?,?,?,?,?,?,?)",
+            (
+                parsed["base_id"],
+                2,
+                module.get_analysis_profile(),
+                "INCLUDE",
+                parsed["relevance"],
+                parsed["payload_json"],
+                2,
+            ),
+        )
+        source.commit()
+        _, versions_current = module._backup_english_projection(source, data_dir)
+        assert (parsed["base_id"], 2) in versions_current
+        assert (parsed["base_id"], 1) not in versions_current
+    finally:
+        source.close()
 
 
 def test_shadow_inventory_rejects_removed_unpublished_paper_and_job(
