@@ -386,6 +386,24 @@
     }
   };
 
+  // 内容标签：由模型按论文实际内容输出，不是 arXiv 投稿类别。
+  var CONTENT = {
+    'en': {
+      'TRAINING': 'Training Systems',
+      'INFERENCE': 'Inference Systems',
+      'RL': 'RL Systems',
+      'KERNEL': 'Kernels & Compilers',
+      'AGENT': 'Agent Optimization'
+    },
+    'zh-CN': {
+      'TRAINING': '训练系统',
+      'INFERENCE': '推理系统',
+      'RL': 'RL 系统',
+      'KERNEL': 'Kernel / 算子 / 编译器',
+      'AGENT': 'Agent 自动优化'
+    }
+  };
+
   var LANGS = [
     { code: 'en',    label: 'English',  native: 'English' },
     { code: 'zh-CN', label: 'Chinese',  native: '简体中文' }
@@ -438,6 +456,11 @@
     return m[code] || code;
   }
 
+  function contentTag(code) {
+    var m = CONTENT[get()] || CONTENT[FALLBACK];
+    return m[code] || code;
+  }
+
   /** 后端与文件名用的语言名(Chinese / English)。 */
   function backendName(code) {
     return (code || get()) === 'zh-CN' ? 'Chinese' : 'English';
@@ -472,6 +495,7 @@
   // 各模块自己在 IIFE 顶部写 var t = I18n.t; 即可。
   global.I18n = {
     t: t, get: get, set: set, chosen: chosen, langs: LANGS,
-    category: category, backendName: backendName, applyStatic: applyStatic
+    category: category, contentTag: contentTag,
+    backendName: backendName, applyStatic: applyStatic
   };
 })(window);

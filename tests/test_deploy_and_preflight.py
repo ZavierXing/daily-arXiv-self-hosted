@@ -761,14 +761,14 @@ def test_host_native_caddy_config_matches_container_guards() -> None:
     assert unit["Service"]["ExecStartPre"].endswith("scripts/check-env.sh")
 
 
-def test_frontend_hides_unwanted_category_chips() -> None:
-    config = (REPO_ROOT / "js" / "data-config.js").read_text(encoding="utf-8")
-    assert "hiddenCategoryKeys" in config
-    for category in ("cs.CL", "cs.CR", "cs.NE"):
-        assert category in config
+def test_frontend_uses_model_content_tags() -> None:
     app = (REPO_ROOT / "js" / "app.js").read_text(encoding="utf-8")
-    assert "isHiddenCategory" in app
-    assert "p.category.filter" in app
+    assert "content_tags" in app
+    assert "I18n.contentTag" in app
+    i18n = (REPO_ROOT / "js" / "i18n.js").read_text(encoding="utf-8")
+    assert "contentTag" in i18n
+    for tag in ("TRAINING", "INFERENCE", "RL", "KERNEL", "AGENT"):
+        assert tag in i18n
 
 
 def test_api_units_are_effectively_equivalent() -> None:

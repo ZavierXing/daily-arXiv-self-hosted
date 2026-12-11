@@ -363,6 +363,8 @@ def format_jsonl_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     deep = bool(payload.get("deep", False))
     raw_trend = payload.get("trend_tags")
     trend_tags = list(raw_trend) if isinstance(raw_trend, list) else []
+    raw_content = payload.get("content_tags")
+    content_tags = [str(tag) for tag in raw_content] if isinstance(raw_content, list) else []
 
     record: dict[str, Any] = {
         "id": row["arxiv_id"],
@@ -377,6 +379,7 @@ def format_jsonl_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "relevance_score": relevance_score,
         "relevance_reason": relevance_reason,
         "topic": topic,
+        "content_tags": content_tags,
         "deep": deep,
         "trend_tags": trend_tags,
     }
@@ -398,6 +401,7 @@ def validate_jsonl_record(record: dict[str, Any]) -> dict[str, Any]:
         "relevance_score",
         "relevance_reason",
         "topic",
+        "content_tags",
         "deep",
         "trend_tags",
     )
@@ -419,6 +423,10 @@ def validate_jsonl_record(record: dict[str, Any]) -> dict[str, Any]:
             raise PublisherError(f"AI missing required key: {k}")
     if not isinstance(record["deep"], bool):
         raise PublisherError("deep must be a boolean")
+    if not isinstance(record["content_tags"], list):
+        raise PublisherError("content_tags must be a list")
+    if not all(isinstance(tag, str) and tag for tag in record["content_tags"]):
+        raise PublisherError("content_tags must contain non-empty strings")
     if not isinstance(record["trend_tags"], list):
         raise PublisherError("trend_tags must be a list")
     rel = record["relevance_score"]

@@ -178,6 +178,7 @@ def test_publisher_dirty_drain_pushdown_profile_precedence_and_v0_v1_pairing(
                 "relevance_score": 8,
                 "relevance_reason": "r",
                 "topic": "sys",
+                "content_tags": ["INFERENCE"],
                 "deep": False,
                 "trend_tags": ["dist"],
             }
@@ -510,6 +511,7 @@ def test_publisher_frontend_three_parsers_and_100_paper_drain(
             block = (
                 "@@ITEM 0@@\n"
                 "@@DECISION@@ INCLUDE\n"
+                "@@CONTENT@@ INFERENCE\n"
                 "@@TLDR@@ Concise summary.\n"
                 "@@MOTIVATION@@ Clear motivation.\n"
                 "@@METHOD@@ Clean method.\n"
@@ -586,6 +588,7 @@ def test_publisher_frontend_three_parsers_and_100_paper_drain(
             assert isinstance(rec["deep"], bool)
             # statistic.js contract
             assert (rec.get("primary_category") or rec["categories"][0]) == "cs.LG"
+            assert isinstance(rec["content_tags"], list)
             assert isinstance(rec["trend_tags"], list)
             # marked-page.js card contract (reads id, title, categories, abs, AI.tldr, relevance_score, deep, topic)
             assert rec["AI"]["tldr"] == "Concise summary."
@@ -650,7 +653,7 @@ def test_publisher_empty_queue_fast_path_and_consumer_split_quota_exit_drain(
                 status_code=429,
             )
         block = (
-            "@@ITEM 0@@\n@@DECISION@@ INCLUDE\n@@TLDR@@ Ok.\n@@MOTIVATION@@ M.\n"
+            "@@ITEM 0@@\n@@DECISION@@ INCLUDE\n@@CONTENT@@ INFERENCE\n@@TLDR@@ Ok.\n@@MOTIVATION@@ M.\n"
             "@@METHOD@@ M.\n@@RESULT@@ R.\n@@CONCLUSION@@ C.\n@@RELEVANCE@@ 8\n"
             "@@TOPICS@@ Sys\n@@CORE_PROBLEM@@ P.\n@@APPROACH@@ A.\n"
             "@@PERFORMANCE@@ N/A\n@@ENGINEERING_VALUE@@ V.\n@@RELEVANCE_REASON@@ R."

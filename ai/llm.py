@@ -71,8 +71,10 @@ REQUIRED_PAYLOAD_MARKERS: tuple[str, ...] = (
     "ENGINEERING_VALUE",
     "RELEVANCE_REASON",
 )
-REQUIRED_ALL_MARKERS: tuple[str, ...] = ("DECISION",) + REQUIRED_PAYLOAD_MARKERS
+REQUIRED_ALL_MARKERS: tuple[str, ...] = ("DECISION", "CONTENT") + REQUIRED_PAYLOAD_MARKERS
 VALID_DECISIONS = frozenset({"INCLUDE", "EXCLUDE", "UNCERTAIN"})
+CONTENT_TAGS: tuple[str, ...] = ("TRAINING", "INFERENCE", "RL", "KERNEL", "AGENT")
+VALID_CONTENT_TAGS = frozenset(CONTENT_TAGS)
 
 _MARKER_LINE_RE = re.compile(r"(?m)^[ \t]*@@([A-Za-z0-9_ -]+)@@[ \t]*(.*)$")
 _ITEM_TAG_RE = re.compile(r"\AITEM\s+(-?\d+)\Z")
@@ -188,6 +190,7 @@ class ParsedPaperAnalysis:
     decision: str
     relevance: int
     topics: list[str]
+    content_tags: list[str]
     tldr: str
     motivation: str
     method: str
@@ -208,6 +211,7 @@ class ParsedPaperAnalysis:
             "conclusion": self.conclusion,
             "relevance": self.relevance,
             "topics": list(self.topics),
+            "content_tags": list(self.content_tags),
             "topic": "; ".join(self.topics),
             "trend_tags": list(self.topics),
             "deep": False,
@@ -533,7 +537,9 @@ def build_analysis_prompt(
         f"{n_items - 1}, with no markdown code fences or extra commentary.\n"
         "Every marker line is mandatory for every item; never omit @@TOPICS@@ or any other "
         "marker. @@TOPICS@@ must contain at least one non-empty semicolon-separated English "
-        "tag. Every marker must be non-empty; if the Abstract gives no numeric performance "
+        "tag. @@CONTENT@@ must contain one or more semicolon-separated values from "
+        "TRAINING, INFERENCE, RL, KERNEL, AGENT (use NONE alone only when none apply). "
+        "Every marker must be non-empty; if the Abstract gives no numeric performance "
         "data, write `N/A` for @@PERFORMANCE@@.\n\n"
         "<RESEARCH_FOCUS>\n"
         f"{focus_text.strip()}\n"
@@ -546,6 +552,7 @@ def build_analysis_prompt(
         "@@ITEM <i>@@\n"
         "@@RELEVANCE@@ <integer 0-10>\n"
         "@@DECISION@@ <INCLUDE|EXCLUDE|UNCERTAIN>\n"
+        "@@CONTENT@@ <semicolon-separated: TRAINING|INFERENCE|RL|KERNEL|AGENT|NONE>\n"
         "@@TOPICS@@ <semicolon-separated English topic tags>\n"
         "@@TLDR@@ <one-sentence summary>\n"
         "@@MOTIVATION@@ <research motivation>\n"
@@ -658,12 +665,37 @@ def parse_analysis_markers(
         if not topics:
             raise MarkerParseError(f"Item {i} @@TOPICS@@ yielded no non-empty tags")
 
+        content_tags = [
+            tag.strip().upper()
+            for tag in re.split(r"[;,]", fields["CONTENT"])
+            if tag.strip()
+        ]
+        if content_tags == ["NONE"]:
+            content_tags = []
+        elif "NONE" in content_tags:
+            raise MarkerParseError(
+                f"Item {i} @@CONTENT@@ must use NONE alone, got {fields['CONTENT']!r}"
+            )
+        invalid_content = [
+            tag for tag in content_tags if tag not in VALID_CONTENT_TAGS
+        ]
+        if invalid_content:
+            raise MarkerParseError(
+                f"Item {i} unknown @@CONTENT@@ tag(s): {', '.join(invalid_content)}"
+            )
+        if dec in ("INCLUDE", "UNCERTAIN") and not content_tags:
+            raise MarkerParseError(
+                f"Item {i} @@CONTENT@@ requires at least one of "
+                f"{', '.join(CONTENT_TAGS)} for an included paper"
+            )
+
         results.append(
             ParsedPaperAnalysis(
                 item_index=i,
                 decision=dec,
                 relevance=rel_val,
                 topics=topics,
+                content_tags=content_tags,
                 tldr=fields["TLDR"],
                 motivation=fields["MOTIVATION"],
                 method=fields["METHOD"],

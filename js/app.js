@@ -93,6 +93,7 @@
           relevance_score: typeof p.relevance_score === 'number' ? p.relevance_score : undefined,
           relevance_reason: p.relevance_reason || '',
           topic: p.topic || '',
+          content_tags: Array.isArray(p.content_tags) ? p.content_tags : [],
           deep: p.deep === true,
           date: date
         });
@@ -155,22 +156,20 @@
     if (i >= 0) arr.splice(i, 1); else arr.push(v);
   }
 
-  function isHiddenCategory(key) {
-    return (DATA_CONFIG.hiddenCategoryKeys || []).indexOf(key) >= 0;
-  }
-
   function renderCategoryChips() {
     var counts = {};
     state.allPapers.forEach(function (p) {
-      counts[p.primary] = (counts[p.primary] || 0) + 1;
+      (p.content_tags || []).forEach(function (tag) {
+        counts[tag] = (counts[tag] || 0) + 1;
+      });
     });
-    var cats = Object.keys(counts)
-      .filter(function (c) { return !isHiddenCategory(c); })
-      .sort(function (a, b) { return counts[b] - counts[a]; });
+    var tags = Object.keys(counts).sort(function (a, b) { return counts[b] - counts[a]; });
 
     el.categoryFilter.innerHTML = '';
     el.categoryFilter.appendChild(mkCat('all', t('papers.all'), state.allPapers.length));
-    cats.forEach(function (c) { el.categoryFilter.appendChild(mkCat(c, I18n.category(c), counts[c])); });
+    tags.forEach(function (tag) {
+      el.categoryFilter.appendChild(mkCat(tag, I18n.contentTag(tag), counts[tag]));
+    });
   }
 
   function mkCat(key, label, count) {
@@ -196,7 +195,9 @@
   function render() {
     var papers = state.category === 'all'
       ? state.allPapers.slice()
-      : state.allPapers.filter(function (p) { return p.primary === state.category; });
+      : state.allPapers.filter(function (p) {
+          return (p.content_tags || []).indexOf(state.category) >= 0;
+        });
 
     papers.forEach(function (p) { p.isMatched = false; });
 
@@ -298,8 +299,9 @@
         '<h3 class="paper-card-title">' + highlight(p.title, kwTerms) + '</h3>' +
         '<p class="paper-card-authors" title="' + esc(p.authors) + '">' + highlight(p.authors, auTerms) + '</p>' +
         '<div class="paper-card-categories">' + badge +
-          p.category.filter(function (c) { return !isHiddenCategory(c); }).slice(0, 4)
-            .map(function (c) { return '<span class="category-tag">' + esc(c) + '</span>'; }).join('') +
+          (p.content_tags || []).map(function (tag) {
+            return '<span class="category-tag">' + esc(I18n.contentTag(tag)) + '</span>';
+          }).join('') +
         '</div>' +
       '</div>' +
       '<div class="paper-card-body">' +
@@ -616,7 +618,9 @@
     state.allPapers = all;
     state.papersByCategory = {};
     all.forEach(function (p) {
-      (state.papersByCategory[p.primary] || (state.papersByCategory[p.primary] = [])).push(p);
+      (p.content_tags || []).forEach(function (tag) {
+        (state.papersByCategory[tag] || (state.papersByCategory[tag] = [])).push(p);
+      });
     });
     if (state.category !== 'all' && !state.papersByCategory[state.category]) state.category = 'all';
 

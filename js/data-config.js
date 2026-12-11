@@ -12,11 +12,5 @@ const DATA_CONFIG = {
      */
     getDataUrl: function (filePath) {
         return filePath;
-    },
-
-    /**
-     * 不在筛选条里展示的 arXiv 类别。
-     * 这些类别下仍可能有推理/训练系统论文,所以只隐藏类别标签,不隐藏论文。
-     */
-    hiddenCategoryKeys: ['cs.CL', 'cs.CR', 'cs.NE']
+    }
 };
