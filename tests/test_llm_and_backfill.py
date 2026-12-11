@@ -30,7 +30,7 @@ from consumer.config import load_consumer_config
 from consumer.consumer import JobSuccessOutput, main as consumer_main, run_consumer_once
 from producer.enqueue_profile_backfill import BackfillError, enqueue_profile_backfill
 from publisher.publisher import format_jsonl_record
-from storage.config import ConfigError, get_analysis_profile
+from storage.config import ConfigError, DEFAULT_PROMPT_VERSION, get_analysis_profile
 from storage.db import conn, write_tx
 from storage.locks import file_lock
 from storage.migrate import initialize_database
@@ -41,7 +41,7 @@ def _make_item_block(idx: int, *, performance: str = "1.8x throughput over basel
         f"@@ITEM {idx}@@\n"
         "@@RELEVANCE@@ 8\n"
         "@@DECISION@@ INCLUDE\n"
-        "@@CONTENT@@ TRAINING;INFERENCE\n"
+        "@@CONTENT@@ TRAINING\n"
         "@@TOPICS@@ distributed training; fault tolerance\n"
         f"@@TLDR@@ Paper {idx} improves checkpoint recovery.\n"
         f"@@MOTIVATION@@ Reduce GPU idle time during failures for item {idx}.\n"
@@ -275,6 +275,12 @@ def test_prompt_canonical_hash_and_strict_marker_parser(
 
     with pytest.raises(MarkerParseError, match="DECISION"):
         parse_analysis_markers(valid_one.replace("@@DECISION@@ INCLUDE", "@@DECISION@@ MAYBE"), expected_count=1)
+
+    with pytest.raises(MarkerParseError, match="exactly one"):
+        parse_analysis_markers(
+            valid_one.replace("@@CONTENT@@ TRAINING", "@@CONTENT@@ TRAINING;INFERENCE"),
+            expected_count=1,
+        )
 
     with pytest.raises(MarkerParseError, match="Unknown marker"):
         parse_analysis_markers(valid_one + "@@EXTRA@@ junk\n", expected_count=1)
@@ -1511,7 +1517,7 @@ print(json.dumps({{"type": "turn.completed"}}))
                 title=f"Title {idx}",
                 summary=f"Summary {idx}",
                 research_focus_hash=old_focus_hash,
-                prompt_version="structured-en-v2",
+                prompt_version=DEFAULT_PROMPT_VERSION,
             )
             assert r["input_hash"] == expected_ih
     finally:

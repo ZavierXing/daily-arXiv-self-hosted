@@ -19,7 +19,7 @@ class ConfigError(RuntimeError):
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 DEFAULT_BASE_ANALYSIS_PROFILE = "engineering_en_v2_markers"
-DEFAULT_PROMPT_VERSION = "structured-en-v2"
+DEFAULT_PROMPT_VERSION = "structured-en-v3"
 LEGACY_IMPORT_PROFILE = "legacy_import_v1"
 
 DEFAULT_JOB_LEASE_SECONDS = 2400

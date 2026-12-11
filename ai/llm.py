@@ -537,10 +537,15 @@ def build_analysis_prompt(
         f"{n_items - 1}, with no markdown code fences or extra commentary.\n"
         "Every marker line is mandatory for every item; never omit @@TOPICS@@ or any other "
         "marker. @@TOPICS@@ must contain at least one non-empty semicolon-separated English "
-        "tag. @@CONTENT@@ must contain one or more semicolon-separated values from "
-        "TRAINING, INFERENCE, RL, KERNEL, AGENT (use NONE alone only when none apply). "
-        "Every marker must be non-empty; if the Abstract gives no numeric performance "
-        "data, write `N/A` for @@PERFORMANCE@@.\n\n"
+        "tag. @@CONTENT@@ must contain exactly one primary content tag: TRAINING, INFERENCE, "
+        "RL, KERNEL, or AGENT. Choose the paper's primary contribution: use RL for RL "
+        "post-training/rollout systems even when they also involve inference or kernels; "
+        "use INFERENCE for serving/inference optimizations; use KERNEL only when kernel, "
+        "compiler, or operator optimization is the primary contribution; use AGENT when "
+        "agent-driven optimization is primary; use TRAINING for training systems. Use NONE "
+        "alone only for an excluded paper that matches none of them. Every marker must be "
+        "non-empty; if the Abstract gives no numeric performance data, write `N/A` for "
+        "@@PERFORMANCE@@.\n\n"
         "<RESEARCH_FOCUS>\n"
         f"{focus_text.strip()}\n"
         "</RESEARCH_FOCUS>\n\n"
@@ -552,7 +557,7 @@ def build_analysis_prompt(
         "@@ITEM <i>@@\n"
         "@@RELEVANCE@@ <integer 0-10>\n"
         "@@DECISION@@ <INCLUDE|EXCLUDE|UNCERTAIN>\n"
-        "@@CONTENT@@ <semicolon-separated: TRAINING|INFERENCE|RL|KERNEL|AGENT|NONE>\n"
+        "@@CONTENT@@ <exactly one: TRAINING|INFERENCE|RL|KERNEL|AGENT|NONE>\n"
         "@@TOPICS@@ <semicolon-separated English topic tags>\n"
         "@@TLDR@@ <one-sentence summary>\n"
         "@@MOTIVATION@@ <research motivation>\n"
@@ -683,9 +688,14 @@ def parse_analysis_markers(
             raise MarkerParseError(
                 f"Item {i} unknown @@CONTENT@@ tag(s): {', '.join(invalid_content)}"
             )
+        if len(content_tags) != 1:
+            raise MarkerParseError(
+                f"Item {i} @@CONTENT@@ must contain exactly one primary tag, got "
+                f"{fields['CONTENT']!r}"
+            )
         if dec in ("INCLUDE", "UNCERTAIN") and not content_tags:
             raise MarkerParseError(
-                f"Item {i} @@CONTENT@@ requires at least one of "
+                f"Item {i} @@CONTENT@@ requires one of "
                 f"{', '.join(CONTENT_TAGS)} for an included paper"
             )
 
