@@ -33,6 +33,7 @@ from quality.storage import (
     get_citation_attempt,
     get_provider_state,
     get_repository_attempt,
+    provider_wait_until,
     list_arxiv_metadata_observations,
     list_citation_observations,
     list_repository_observations,
@@ -46,13 +47,13 @@ from quality.storage import (
     record_repository_observation,
 )
 from retention.retention import run_retention
-from storage.db import conn, write_tx
+from storage.db import DatabaseNotInitializedError, conn, write_tx
 from storage.migrate import (
     _build_reference_db,
     _validate_target_schema,
     initialize_database,
 )
-from storage.schema import TARGET_TABLES, dumps_json_strict
+from storage.schema import TARGET_SCHEMA_VERSION, TARGET_TABLES, dumps_json_strict
 
 NOW = 1_765_000_000_000
 
@@ -126,6 +127,8 @@ def _ss_ok(arxiv_id: str, count: Any) -> ProviderResponse:
 def _gh_ok(full_name: str, **overrides: Any) -> ProviderResponse:
     payload: dict[str, Any] = {
         "full_name": full_name,
+        "private": False,
+        "visibility": "public",
         "stargazers_count": 120,
         "forks_count": 15,
         "archived": False,
@@ -184,6 +187,9 @@ def test_schema_migration_upgrade_idempotency_and_foreign_keys(
             "quality_state",
         ):
             raw.execute(f"DROP TABLE {name}")
+        raw.execute(
+            "UPDATE schema_meta SET value='1' WHERE key='target_schema_version'"
+        )
         raw.commit()
     finally:
         raw.close()
@@ -206,7 +212,14 @@ def test_schema_migration_upgrade_idempotency_and_foreign_keys(
     ref = _build_reference_db()
     try:
         assert _validate_target_schema(c, ref) == []
+        assert (
+            c.execute(
+                "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+            ).fetchone()[0]
+            == TARGET_SCHEMA_VERSION
+        )
         _seed_paper(c, "2612.90001")
+        _seed_paper(c, "2612.90002")
         now = NOW
         with write_tx(c):
             c.execute(
@@ -271,6 +284,28 @@ def test_schema_migration_upgrade_idempotency_and_foreign_keys(
         ).fetchone()[0] == 1
         pruned = prune_unreferenced_repository_evidence(c)
         assert pruned["observations_deleted"] == 1
+
+        # Declaration ownership must match its parent observation's paper/version.
+        _seed_paper(c, "2612.90004")
+        _seed_paper(c, "2612.90005")
+        with write_tx(c):
+            cur = c.execute(
+                """INSERT INTO quality_arxiv_metadata_observations (
+                       arxiv_id, version, comments, journal_ref, doi, observed_at,
+                       source, source_version, fetch_token, revision
+                   ) VALUES ('2612.90004', 1, 'x', NULL, NULL, ?, 'arxiv', 'v1', 2, 2)""",
+                (now + 1,),
+            )
+            obs_id = int(cur.lastrowid)
+        with pytest.raises(sqlite3.IntegrityError):
+            with write_tx(c):
+                c.execute(
+                    """INSERT INTO quality_repository_declarations (
+                           observation_id, arxiv_id, version, repo_key,
+                           declared_url, declared_at
+                       ) VALUES (?, '2612.90005', 1, 'a/b', 'https://github.com/a/b', ?)""",
+                    (obs_id, now + 2),
+                )
     finally:
         c.close()
 
@@ -283,8 +318,14 @@ def test_semantic_scholar_request_and_response_fixtures() -> None:
         semantic_scholar_lookup_path("2612.12345v3")
         == "/graph/v1/paper/arXiv:2612.12345?fields=externalIds,citationCount"
     )
+    assert (
+        semantic_scholar_lookup_path("hep-th/9901001")
+        == "/graph/v1/paper/arXiv:hep-th/9901001?fields=externalIds,citationCount"
+    )
     with pytest.raises(ValueError):
         semantic_scholar_lookup_path("not-an-id")
+    with pytest.raises(ValueError):
+        semantic_scholar_lookup_path("https://evil.example/2612.12345")
 
     zero = classify_semantic_scholar_response(_ss_ok("2612.12345", 0), "2612.12345")
     assert zero.outcome == CITATION_ACCEPTED
@@ -293,6 +334,25 @@ def test_semantic_scholar_request_and_response_fixtures() -> None:
 
     positive = classify_semantic_scholar_response(_ss_ok("2612.12345v2", 42), "2612.12345")
     assert positive.outcome == CITATION_ACCEPTED and positive.value == 42
+
+    legacy = classify_semantic_scholar_response(
+        _ss_ok("hep-th/9901001v2", 3), "hep-th/9901001"
+    )
+    assert legacy.outcome == CITATION_ACCEPTED and legacy.value == 3
+    assert legacy.returned_arxiv_id == "hep-th/9901001"
+
+    # A non-arXiv URL ending in the expected numeric identifier is not a match.
+    for bad_returned in (
+        "https://evil.example/2612.12345",
+        "arxiv.org/abs/2612.12345",
+        "http://example.com/hep-th/9901001",
+        " 2612.12345 with words",
+    ):
+        rejected = classify_semantic_scholar_response(
+            _ss_ok(bad_returned, 0), "2612.12345"
+        )
+        assert rejected.outcome == "missing_returned_id"
+        assert rejected.accepted is False and rejected.value is None
 
     no_count = classify_semantic_scholar_response(
         ProviderResponse(status=200, body={"externalIds": {"ArXiv": "2612.12345"}}),
@@ -370,6 +430,22 @@ def test_semantic_scholar_request_and_response_fixtures() -> None:
     assert server.outcome == "server_error" and server.retry_after_ms == 12_000
     assert server.accepted is False
 
+    for malformed_wait in ("Infinity", "-Infinity", "NaN", "-5", "1e99999"):
+        malformed_rate = classify_semantic_scholar_response(
+            ProviderResponse(status=429, headers={"Retry-After": malformed_wait}),
+            "2612.12345",
+        )
+        assert malformed_rate.outcome == "rate_limited"
+        assert malformed_rate.retry_after_ms is None
+    bad_reset = classify_semantic_scholar_response(
+        ProviderResponse(
+            status=429, headers={"X-RateLimit-Reset": "9999999999999999999999"}
+        ),
+        "2612.12345",
+        now_ms=NOW,
+    )
+    assert bad_reset.outcome == "rate_limited" and bad_reset.retry_after_ms is None
+
     timeout = classify_semantic_scholar_response(
         ProviderResponse(status=None, error_class="timeout"), "2612.12345"
     )
@@ -392,11 +468,24 @@ def test_github_declaration_and_response_fixtures() -> None:
     assert parse_github_declarations_from_fields(
         "Journal https://github.com/A/B", "DOI 10.1/x"
     )[0].key == "a/b"
+    # Non-GitHub URLs containing a GitHub-looking path and truncated repo segments are rejected.
+    assert parse_github_declarations(
+        "https://evil.example/github.com/Foo/Bar "
+        "https://github.com/Foo/Bar$baz "
+        "ftp://github.com/Foo/Bar "
+        "https://github.com:badport/Foo/Bar "
+        "https://user@github.com/Foo/Bar"
+    ) == ()
+    assert [d.key for d in parse_github_declarations("see github.com/Bare/Repo.")] == [
+        "bare/repo"
+    ]
 
     requested = canonical_repository_from_identity("Foo/Bar")
     assert requested is not None and requested.key == "foo/bar"
     assert canonical_repository_from_identity("https://github.com/Foo/Bar") is not None
     assert canonical_repository_from_identity("https://evil.example/Foo/Bar") is None
+    assert canonical_repository_from_identity("https://github.com/Foo/Bar$baz") is None
+    assert canonical_repository_from_identity("Foo/Bar$baz") is None
 
     public = classify_github_repository_response(_gh_ok("Foo/Bar"), requested)
     assert public.outcome == "accessible" and public.accepted is True
@@ -411,6 +500,54 @@ def test_github_declaration_and_response_fixtures() -> None:
 
     mismatch = classify_github_repository_response(_gh_ok("Other/Repo"), requested)
     assert mismatch.outcome == "identity_mismatch" and mismatch.accepted is False
+
+    # Matching identity alone is not enough: explicit public visibility and typed archive data are required.
+    missing_visibility = classify_github_repository_response(
+        ProviderResponse(
+            status=200,
+            body={"full_name": "Foo/Bar", "archived": False},
+        ),
+        requested,
+    )
+    assert missing_visibility.outcome == "malformed"
+    assert missing_visibility.accepted is False
+
+    missing_archived = classify_github_repository_response(
+        ProviderResponse(
+            status=200,
+            body={"full_name": "Foo/Bar", "private": False},
+        ),
+        requested,
+    )
+    assert missing_archived.outcome == "malformed"
+    assert missing_archived.reason == "missing_archived"
+
+    invalid_public = classify_github_repository_response(
+        ProviderResponse(
+            status=200,
+            body={
+                "full_name": "Foo/Bar",
+                "visibility": "secret",
+                "archived": False,
+            },
+        ),
+        requested,
+    )
+    assert invalid_public.outcome == "malformed"
+    assert invalid_public.reason == "invalid_visibility"
+    assert invalid_public.accepted is False
+
+    for overrides in (
+        {"private": True},
+        {"visibility": "private"},
+        {"visibility": "internal"},
+    ):
+        nonpublic = classify_github_repository_response(
+            _gh_ok("Foo/Bar", **overrides), requested
+        )
+        assert nonpublic.outcome == "inaccessible"
+        assert nonpublic.definitive_inaccessible is True
+        assert nonpublic.accepted is False
 
     not_found = classify_github_repository_response(
         ProviderResponse(status=404, body={"message": "Not Found"}), requested
@@ -428,7 +565,9 @@ def test_github_declaration_and_response_fixtures() -> None:
     forbidden = classify_github_repository_response(
         ProviderResponse(status=403, body={"message": "Forbidden"}), requested
     )
-    assert forbidden.outcome == "inaccessible" and forbidden.reason == "forbidden"
+    assert forbidden.outcome == "authorization_failure"
+    assert forbidden.paused is True and forbidden.authorization_failure is True
+    assert forbidden.definitive_inaccessible is False
 
     rate_403 = classify_github_repository_response(
         ProviderResponse(
@@ -469,6 +608,8 @@ def test_github_declaration_and_response_fixtures() -> None:
         "https://evil.example/repos/Foo/Bar",
         "http://api.github.com/repos/Foo/Bar",
         "/repos/Foo/Bar",
+        "https://api.github.com:notaport/repos/Foo/Bar",
+        "https://[bad-ipv6/repos/Foo/Bar",
     ):
         rejected = classify_github_repository_response(
             ProviderResponse(status=302, headers={"Location": location}), requested
@@ -498,6 +639,11 @@ def test_observation_attempt_storage_idempotency_subject_guard_and_monotonic_tok
             c,
             "2612.91003",
             summary="Abstract ending with Code: https://github.com/Summary/Link",
+        )
+        _seed_paper(
+            c,
+            "2612.91004",
+            summary="Legacy abstract with Code: https://github.com/Legacy/Stored",
         )
         before = project_paper_evidence(
             c, arxiv_id="2612.91001", version=1, now_ms=NOW
@@ -560,18 +706,102 @@ def test_observation_attempt_storage_idempotency_subject_guard_and_monotonic_tok
         assert evidence["repositories"][0]["state"] == "unavailable"
         assert evidence["repositories"][0]["unavailable_reason"] == "never_checked"
 
-        # A repository link in the version summary is also an explicit version declaration.
+        # A repository link in the fetched version summary is an explicit version declaration,
+        # but the stored summary alone must never renew declarations on a later observation.
         record_arxiv_metadata_observation(
             c,
             arxiv_id="2612.91003",
             version=1,
             now_ms=NOW + 4,
+            summary="Abstract ending with Code: https://github.com/Summary/Link",
             comments=None,
+            returned_id="2612.91003v1",
         )
         summary_ev = project_paper_evidence(
             c, arxiv_id="2612.91003", version=1, now_ms=NOW + 5
         )
         assert [r["repo_key"] for r in summary_ev["repositories"]] == ["summary/link"]
+        refreshed = record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.91003",
+            version=1,
+            now_ms=NOW + 6,
+            summary="Refreshed abstract with no link",
+            comments=None,
+            returned_id="2612.91003",
+            returned_version=1,
+        )
+        assert refreshed.accepted is True
+        after_refresh = project_paper_evidence(
+            c, arxiv_id="2612.91003", version=1, now_ms=NOW + 7
+        )
+        assert after_refresh["repositories"] == []
+        assert after_refresh["repository_status"]["unavailable_reason"] == "declaration_removed"
+
+        # A legacy-inferred retained summary with a link is not used when the fetched entry lacks it.
+        with write_tx(c):
+            c.execute(
+                """UPDATE paper_versions SET content_source='legacy_inferred'
+                   WHERE arxiv_id='2612.91004' AND version=1"""
+            )
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.91004",
+            version=1,
+            now_ms=NOW + 8,
+            summary="Fetched entry abstract without repository URL",
+            comments=None,
+        )
+        legacy_ev = project_paper_evidence(
+            c, arxiv_id="2612.91004", version=1, now_ms=NOW + 9
+        )
+        assert legacy_ev["repositories"] == []
+        assert legacy_ev["repository_status"]["unavailable_reason"] == "no_declared_repository"
+
+        # Supplied returned identity/version must match the target exactly.
+        mismatch_id = record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.91001",
+            version=1,
+            now_ms=NOW + 9,
+            comments="should not write",
+            returned_id="2612.99999v1",
+        )
+        assert mismatch_id.accepted is False and mismatch_id.outcome == "identity_mismatch"
+        mismatch_version = record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.91001",
+            version=1,
+            now_ms=NOW + 9,
+            comments="should not write",
+            returned_id="2612.91001v2",
+        )
+        assert mismatch_version.accepted is False and mismatch_version.outcome == "identity_mismatch"
+        with pytest.raises(ValueError):
+            record_arxiv_metadata_observation(
+                c,
+                arxiv_id="2612.91001",
+                version=1,
+                now_ms=NOW + 9,
+                source="not_arxiv",
+            )
+        with pytest.raises(ValueError):
+            record_citation_observation(
+                c,
+                arxiv_id="2612.91001",
+                citation_count=1,
+                returned_arxiv_id="https://evil.example/2612.91001",
+                now_ms=NOW + 9,
+            )
+        with pytest.raises(ValueError):
+            record_citation_observation(
+                c,
+                arxiv_id="2612.91001",
+                citation_count=1,
+                returned_arxiv_id="2612.91001",
+                now_ms=NOW + 9,
+                provider="other_provider",
+            )
 
         # Missing subjects never create rows.
         missing_paper = record_arxiv_metadata_observation(
@@ -948,6 +1178,19 @@ def test_repository_eligibility_archived_inaccessible_removed_declaration_and_re
         assert len(history_decls) == 2
         assert all(entry["active"] is False for entry in history_decls)
         assert {entry["repo_key"] for entry in history_decls} == {"org/public", "org/archived"}
+        # Dated GitHub facts remain visible as history after the declaration is removed.
+        public_hist = next(
+            entry for entry in history_decls if entry["repo_key"] == "org/public"
+        )
+        assert public_hist["declared_url"] == "https://github.com/Org/Public"
+        assert public_hist["observations"]
+        assert public_hist["observations"][0]["stars"] == 25
+        assert public_hist["observations"][0]["pushed_at"] == "2026-12-01T12:00:00Z"
+        assert public_hist["observations"][0]["observed_at"] == NOW + 51
+        archived_hist = next(
+            entry for entry in history_decls if entry["repo_key"] == "org/archived"
+        )
+        assert archived_hist["observations"][0]["archived"] is True
 
         # Re-adding the declaration restores eligibility from the still-fresh observation.
         readd_token = allocate_fetch_token(c, NOW + 80)
@@ -1221,6 +1464,826 @@ def test_projection_emits_only_allowed_claims_without_scores_or_quality_labels(
         assert empty["repository_status"]["unavailable_reason"] == "metadata_not_observed"
     finally:
         c.close()
+
+
+def test_out_of_order_watermarks_for_observations_attempts_and_definitive_state(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        _seed_paper(c, "2612.98001")
+        _seed_paper(c, "2612.98002")
+        _seed_paper(c, "2612.98003")
+        _seed_paper(c, "2612.98004")
+        policy = FreshnessPolicy(
+            arxiv_metadata_freshness_ms=10_000_000,
+            citation_freshness_ms=10_000_000,
+            repository_freshness_ms=10_000_000,
+        )
+        meta_token = allocate_fetch_token(c, NOW + 1)
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98001",
+            version=1,
+            now_ms=NOW + 2,
+            comments=(
+                "Accepted at Conf. https://github.com/Water/One "
+                "https://github.com/Water/Two"
+            ),
+            fetch_token=meta_token,
+        )
+        repo_a = canonical_repository_from_identity("Water/One")
+        repo_b = canonical_repository_from_identity("Water/Two")
+
+        # Timeout completes before an earlier definitive 451: definitive state still blocks.
+        definitive_token = allocate_fetch_token(c, NOW + 10)
+        timeout_token = allocate_fetch_token(c, NOW + 11)
+        assert definitive_token < timeout_token
+        timeout_res = commit_repository_outcome(
+            c,
+            repo_key="Water/One",
+            outcome=classify_github_repository_response(
+                ProviderResponse(status=None, error_class="timeout"), repo_a
+            ),
+            now_ms=NOW + 12,
+            fetch_token=timeout_token,
+        )
+        assert timeout_res.accepted is True
+        definitive_res = commit_repository_outcome(
+            c,
+            repo_key="Water/One",
+            outcome=classify_github_repository_response(
+                ProviderResponse(status=451, body={"message": "legal"}), repo_a
+            ),
+            now_ms=NOW + 13,
+            fetch_token=definitive_token,
+        )
+        assert definitive_res.accepted is True
+        assert definitive_res.publication_token == timeout_res.publication_token + 1
+        assert definitive_res.details["definitive_updated"] is True
+        assert definitive_res.details["latest_attempt_updated"] is False
+        attempt = get_repository_attempt(c, "water/one")
+        assert attempt is not None
+        assert attempt.last_outcome == "timeout"
+        assert attempt.last_fetch_token == timeout_token
+        assert attempt.definitive_outcome == "inaccessible"
+        assert attempt.definitive_reason == "legal_block"
+        assert attempt.definitive_attempted_at == NOW + 13
+        assert attempt.definitive_fetch_token == definitive_token
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.98001", version=1, now_ms=NOW + 14, policy=policy
+        )
+        by_key = {r["repo_key"]: r for r in ev["repositories"]}
+        assert by_key["water/one"]["state"] == "inaccessible"
+        assert by_key["water/one"]["current"] is False
+        assert by_key["water/one"]["latest_attempt"]["outcome"] == "timeout"
+        assert by_key["water/one"]["definitive"]["outcome"] == "inaccessible"
+        assert by_key["water/one"]["definitive"]["reason"] == "legal_block"
+        assert by_key["water/one"]["definitive"]["attempted_at"] == NOW + 13
+
+        # Definitive completes first, then a higher-token timeout: definitive state survives.
+        def2_token = allocate_fetch_token(c, NOW + 20)
+        timeout2_token = allocate_fetch_token(c, NOW + 21)
+        first_def = commit_repository_outcome(
+            c,
+            repo_key="Water/Two",
+            outcome=classify_github_repository_response(
+                ProviderResponse(status=404, body={"message": "missing"}), repo_b
+            ),
+            now_ms=NOW + 22,
+            fetch_token=def2_token,
+        )
+        assert first_def.accepted is True
+        later_timeout = commit_repository_outcome(
+            c,
+            repo_key="Water/Two",
+            outcome=classify_github_repository_response(
+                ProviderResponse(status=None, error_class="timeout"), repo_b
+            ),
+            now_ms=NOW + 23,
+            fetch_token=timeout2_token,
+        )
+        assert later_timeout.accepted is True
+        attempt2 = get_repository_attempt(c, "water/two")
+        assert attempt2.last_outcome == "timeout"
+        assert attempt2.last_fetch_token == timeout2_token
+        assert attempt2.definitive_outcome == "inaccessible"
+        assert attempt2.definitive_reason == "private_or_missing"
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.98001", version=1, now_ms=NOW + 24, policy=policy
+        )
+        by_key = {r["repo_key"]: r for r in ev["repositories"]}
+        assert by_key["water/two"]["state"] == "inaccessible"
+
+        # An older definitive result cannot replace a newer accepted definitive state.
+        old_def_token = allocate_fetch_token(c, NOW + 24)
+        newer_def_token = allocate_fetch_token(c, NOW + 25)
+        newer_def = commit_repository_outcome(
+            c,
+            repo_key="Water/Two",
+            outcome=classify_github_repository_response(
+                ProviderResponse(status=451, body={"message": "newer legal"}), repo_b
+            ),
+            now_ms=NOW + 26,
+            fetch_token=newer_def_token,
+        )
+        assert newer_def.accepted is True
+        fenced = commit_repository_outcome(
+            c,
+            repo_key="Water/Two",
+            outcome=classify_github_repository_response(
+                ProviderResponse(status=404, body={"message": "older missing"}), repo_b
+            ),
+            now_ms=NOW + 27,
+            fetch_token=old_def_token,
+        )
+        assert fenced.stale is True and fenced.accepted is False
+        attempt2_fenced = get_repository_attempt(c, "water/two")
+        assert attempt2_fenced.definitive_reason == "legal_block"
+        assert attempt2_fenced.definitive_fetch_token == newer_def_token
+
+        # A higher-token success clears the definitive state and restores eligibility.
+        restore_token = allocate_fetch_token(c, NOW + 30)
+        restore = commit_repository_outcome(
+            c,
+            repo_key="Water/One",
+            outcome=classify_github_repository_response(
+                _gh_ok("Water/One", stargazers_count=9), repo_a
+            ),
+            now_ms=NOW + 31,
+            fetch_token=restore_token,
+        )
+        assert restore.accepted is True
+        attempt = get_repository_attempt(c, "water/one")
+        assert attempt.definitive_outcome is None
+        assert attempt.definitive_fetch_token is None
+        assert attempt.last_outcome == "accessible"
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.98001", version=1, now_ms=NOW + 32, policy=policy
+        )
+        by_key = {r["repo_key"]: r for r in ev["repositories"]}
+        assert by_key["water/one"]["current"] is True
+        assert by_key["water/one"]["stars"] == 9
+        assert by_key["water/two"]["state"] == "inaccessible"
+
+        # arXiv observation watermark is independent from a higher-token transient attempt.
+        meta2_token = allocate_fetch_token(c, NOW + 40)
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98002",
+            version=1,
+            now_ms=NOW + 41,
+            comments="Accepted at Conf. https://github.com/Meta/Repo",
+            fetch_token=meta2_token,
+        )
+        remove_token = allocate_fetch_token(c, NOW + 42)
+        meta_timeout_token = allocate_fetch_token(c, NOW + 43)
+        timeout_commit = record_arxiv_metadata_attempt(
+            c,
+            arxiv_id="2612.98002",
+            version=1,
+            outcome="timeout",
+            now_ms=NOW + 44,
+            fetch_token=meta_timeout_token,
+        )
+        assert timeout_commit.accepted is True
+        removing = record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98002",
+            version=1,
+            now_ms=NOW + 45,
+            summary="Refreshed abstract without link",
+            comments="No publication link now",
+            fetch_token=remove_token,
+        )
+        assert removing.accepted is True
+        assert removing.outcome == "observed"
+        assert removing.publication_token > timeout_commit.publication_token
+        latest = list_arxiv_metadata_observations(c, "2612.98002", 1)[0]
+        assert latest.comments == "No publication link now"
+        attempt_meta = get_arxiv_metadata_attempt(c, "2612.98002", 1)
+        assert attempt_meta.last_outcome == "timeout"
+        assert attempt_meta.last_fetch_token == meta_timeout_token
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.98002", version=1, now_ms=NOW + 46, policy=policy
+        )
+        assert ev["repositories"] == []
+        assert ev["repository_status"]["unavailable_reason"] == "declaration_removed"
+        assert ev["recorded_publication"]["latest_attempt"]["outcome"] == "timeout"
+
+        # Higher-token arXiv success updates the latest attempt and restores declaration.
+        recover_meta_token = allocate_fetch_token(c, NOW + 50)
+        recovered_meta = record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98002",
+            version=1,
+            now_ms=NOW + 51,
+            comments="Accepted at Conf. https://github.com/Meta/Repo",
+            fetch_token=recover_meta_token,
+        )
+        assert recovered_meta.accepted is True
+        assert get_arxiv_metadata_attempt(c, "2612.98002", 1).last_outcome == "observed"
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.98002", version=1, now_ms=NOW + 52, policy=policy
+        )
+        assert [r["repo_key"] for r in ev["repositories"]] == ["meta/repo"]
+
+        # Citation observation watermark is independent from a higher-token failed attempt.
+        obs_token = allocate_fetch_token(c, NOW + 60)
+        fail_token = allocate_fetch_token(c, NOW + 61)
+        fail_res = commit_citation_outcome(
+            c,
+            arxiv_id="2612.98003",
+            outcome=classify_semantic_scholar_response(
+                ProviderResponse(status=503, body={}), "2612.98003"
+            ),
+            now_ms=NOW + 62,
+            fetch_token=fail_token,
+        )
+        assert fail_res.accepted is True
+        citation_obs = commit_citation_outcome(
+            c,
+            arxiv_id="2612.98003",
+            outcome=classify_semantic_scholar_response(
+                _ss_ok("2612.98003", 5), "2612.98003"
+            ),
+            now_ms=NOW + 63,
+            fetch_token=obs_token,
+        )
+        assert citation_obs.accepted is True
+        assert list_citation_observations(c, "2612.98003")[0].citation_count == 5
+        assert get_citation_attempt(c, "2612.98003").last_outcome == "server_error"
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.98003", version=1, now_ms=NOW + 64, policy=policy
+        )["citation_count"]
+        assert ev["current"] is True and ev["count"] == 5
+        assert ev["latest_attempt"]["outcome"] == "server_error"
+        newer_obs_token = allocate_fetch_token(c, NOW + 65)
+        newer_obs = record_citation_observation(
+            c,
+            arxiv_id="2612.98003",
+            citation_count=6,
+            returned_arxiv_id="2612.98003",
+            now_ms=NOW + 66,
+            fetch_token=newer_obs_token,
+        )
+        assert newer_obs.accepted is True
+        assert get_citation_attempt(c, "2612.98003").last_outcome == "matched_count"
+        stale_older = record_citation_observation(
+            c,
+            arxiv_id="2612.98003",
+            citation_count=99,
+            returned_arxiv_id="2612.98003",
+            now_ms=NOW + 67,
+            fetch_token=obs_token,
+        )
+        assert stale_older.stale is True
+        assert [o.citation_count for o in list_citation_observations(c, "2612.98003")] == [6, 5]
+    finally:
+        c.close()
+
+
+def test_provider_pause_replay_waits_and_malformed_header_fallbacks(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        _seed_paper(c, "2612.98101")
+        _seed_paper(c, "2612.98102")
+        _seed_paper(c, "2612.98103", summary="Code: https://github.com/Safe/Proceed")
+        policy = FreshnessPolicy(rate_limit_pause_ms=30_000, transient_retry_ms=10_000)
+
+        rate_token = allocate_fetch_token(c, NOW + 1)
+        rate = classify_semantic_scholar_response(
+            ProviderResponse(status=429, headers={"Retry-After": "60"}), "2612.98101"
+        )
+        first = commit_citation_outcome(
+            c,
+            arxiv_id="2612.98101",
+            outcome=rate,
+            now_ms=NOW + 2,
+            fetch_token=rate_token,
+            policy=policy,
+        )
+        assert first.accepted is False and first.duplicate is False
+        assert first.details["outcome"] == "rate_limited"
+        assert first.details["paused_until"] == NOW + 2 + 60_000
+        state = get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE)
+        assert state is not None
+        paused_until = state.paused_until
+        revision = state.revision
+        failure_token = state.last_failure_token
+        assert failure_token == rate_token
+
+        # Replaying the same provider-level attempt token is idempotent.
+        replay = commit_citation_outcome(
+            c,
+            arxiv_id="2612.98102",
+            outcome=rate,
+            now_ms=NOW + 7_002,
+            fetch_token=rate_token,
+            policy=policy,
+        )
+        assert replay.duplicate is True and replay.accepted is False
+        state = get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE)
+        assert state.paused_until == paused_until
+        assert state.revision == revision
+        assert state.last_failure_token == failure_token
+        assert get_citation_attempt(c, "2612.98101") is None
+        assert get_citation_attempt(c, "2612.98102") is None
+
+        # A 503 explicit wait drives both the provider deadline and the target retry time.
+        transient_token = allocate_fetch_token(c, NOW + 10)
+        server = classify_semantic_scholar_response(
+            ProviderResponse(status=503, headers={"Retry-After": "120"}), "2612.98101"
+        )
+        server_res = commit_citation_outcome(
+            c,
+            arxiv_id="2612.98101",
+            outcome=server,
+            now_ms=NOW + 11,
+            fetch_token=transient_token,
+            policy=policy,
+        )
+        assert server_res.accepted is True
+        provider_state = get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE)
+        attempt = get_citation_attempt(c, "2612.98101")
+        assert attempt is not None
+        assert attempt.next_retry_at == NOW + 11 + 120_000
+        assert provider_state.retry_at == NOW + 11 + 120_000
+        assert provider_wait_until(c, SEMANTIC_SCHOLAR_SOURCE) == NOW + 11 + 120_000
+        assert server_res.details["outcome"] == "server_error"
+        assert server_res.details["effective_retry_at"] == NOW + 11 + 120_000
+
+        # An unexpired provider wait is preserved across a later successful completion.
+        success_token = allocate_fetch_token(c, NOW + 20)
+        success = commit_citation_outcome(
+            c,
+            arxiv_id="2612.98102",
+            outcome=classify_semantic_scholar_response(
+                _ss_ok("2612.98102", 3), "2612.98102"
+            ),
+            now_ms=NOW + 21,
+            fetch_token=success_token,
+            policy=policy,
+        )
+        assert success.accepted is True
+        provider_after_success = get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE)
+        assert provider_after_success.paused_until == provider_state.paused_until
+        assert provider_after_success.retry_at == provider_state.retry_at
+        assert provider_after_success.health == "paused"
+        assert provider_after_success.last_failure_token == transient_token
+
+        # Malformed waits fall back to configured backoff without raising or blocking other sources.
+        malformed_token = allocate_fetch_token(c, NOW + 30)
+        malformed_rate = classify_semantic_scholar_response(
+            ProviderResponse(status=429, headers={"Retry-After": "Infinity"}),
+            "2612.98101",
+        )
+        assert malformed_rate.outcome == "rate_limited"
+        assert malformed_rate.retry_after_ms is None
+        malformed_res = commit_citation_outcome(
+            c,
+            arxiv_id="2612.98101",
+            outcome=malformed_rate,
+            now_ms=NOW + 31,
+            fetch_token=malformed_token,
+            policy=policy,
+        )
+        assert malformed_res.accepted is False
+        fallback_state = get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE)
+        assert fallback_state.last_outcome == "rate_limited"
+        # Existing longer unexpired wait is still honored; configured fallback is used otherwise.
+        assert provider_wait_until(c, SEMANTIC_SCHOLAR_SOURCE) == max(
+            NOW + 31 + policy.rate_limit_pause_ms,
+            provider_state.retry_at or 0,
+            provider_state.paused_until or 0,
+        )
+        # Other sources still proceed independently.
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98103",
+            version=1,
+            now_ms=NOW + 33,
+            summary="Code: https://github.com/Safe/Proceed",
+            fetch_token=allocate_fetch_token(c, NOW + 32),
+        )
+        repo_token = allocate_fetch_token(c, NOW + 34)
+        repo_res = commit_repository_outcome(
+            c,
+            repo_key="Safe/Proceed",
+            outcome=classify_github_repository_response(
+                _gh_ok("Safe/Proceed"), "Safe/Proceed"
+            ),
+            now_ms=NOW + 35,
+            fetch_token=repo_token,
+            policy=policy,
+        )
+        assert repo_res.accepted is True
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.98103", version=1, now_ms=NOW + 36, policy=policy
+        )
+        assert ev["repositories"][0]["current"] is True
+        assert ev["repositories"][0]["stars"] == 120
+
+        # Malformed redirect port and malformed waits never escape the classifier.
+        redirect = classify_github_repository_response(
+            ProviderResponse(
+                status=302,
+                headers={"Location": "https://api.github.com:notaport/repos/Safe/Proceed"},
+            ),
+            "Safe/Proceed",
+        )
+        assert redirect.outcome == "redirect_rejected"
+        bad_wait = classify_github_repository_response(
+            ProviderResponse(status=429, headers={"Retry-After": "NaN"}),
+            "Safe/Proceed",
+        )
+        assert bad_wait.outcome == "rate_limited" and bad_wait.retry_after_ms is None
+    finally:
+        c.close()
+
+
+def test_repository_declaration_guards_deletion_removal_and_shared_survivors(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        _seed_paper(c, "2612.98201")
+        _seed_paper(c, "2612.98202")
+        _seed_paper(c, "2612.98203")
+        _seed_paper(c, "2612.98204")
+        _seed_paper(c, "2612.98205")
+
+        def _decl_id(pid: str, repo_key: str) -> int:
+            row = c.execute(
+                """SELECT declaration_id FROM quality_repository_declarations
+                   WHERE arxiv_id=? AND repo_key=? ORDER BY declaration_id DESC LIMIT 1""",
+                (pid, repo_key),
+            ).fetchone()
+            assert row is not None
+            return int(row["declaration_id"])
+
+        # Two papers share the same repository declaration/observation.
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98201",
+            version=1,
+            now_ms=NOW + 1,
+            comments="Code: https://github.com/Shared/Survive",
+        )
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98202",
+            version=1,
+            now_ms=NOW + 2,
+            comments="Code: https://github.com/Shared/Survive",
+        )
+        decl_a = _decl_id("2612.98201", "shared/survive")
+        decl_b = _decl_id("2612.98202", "shared/survive")
+        first_obs = record_repository_observation(
+            c,
+            repo_key="Shared/Survive",
+            now_ms=NOW + 3,
+            stars=4,
+            fetch_token=allocate_fetch_token(c, NOW + 2),
+            declaration_id=decl_a,
+        )
+        assert first_obs.accepted is True
+        # Delete paper A directly and prune; B keeps the declaration and shared observation.
+        with write_tx(c):
+            c.execute("DELETE FROM paper_versions WHERE arxiv_id='2612.98201'")
+            c.execute("DELETE FROM papers WHERE arxiv_id='2612.98201'")
+        pruned = prune_unreferenced_repository_evidence(c)
+        assert pruned["observations_deleted"] == 0
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_observations WHERE repo_key='shared/survive'"
+        ).fetchone()[0] == 1
+        # A write claiming the deleted declaration is rejected and does not advance publication.
+        token_before = c.execute(
+            "SELECT publication_token FROM quality_state WHERE id=1"
+        ).fetchone()[0]
+        rejected_claim = record_repository_observation(
+            c,
+            repo_key="Shared/Survive",
+            now_ms=NOW + 4,
+            stars=5,
+            fetch_token=allocate_fetch_token(c, NOW + 3),
+            declaration_id=decl_a,
+        )
+        assert rejected_claim.subject_missing is True
+        assert rejected_claim.outcome == "declaration_missing"
+        assert c.execute(
+            "SELECT publication_token FROM quality_state WHERE id=1"
+        ).fetchone()[0] == token_before
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_observations WHERE repo_key='shared/survive'"
+        ).fetchone()[0] == 1
+        # The surviving paper's declaration accepts and shares the updated observation.
+        survivor_obs = record_repository_observation(
+            c,
+            repo_key="Shared/Survive",
+            now_ms=NOW + 5,
+            stars=7,
+            fetch_token=allocate_fetch_token(c, NOW + 4),
+            declaration_id=decl_b,
+        )
+        assert survivor_obs.accepted is True
+        ev_b = project_paper_evidence(
+            c, arxiv_id="2612.98202", version=1, now_ms=NOW + 6
+        )
+        assert ev_b["repositories"][0]["current"] is True
+        assert ev_b["repositories"][0]["stars"] == 7
+
+        # Probe started before deletion: after the last declaration disappears, both write paths reject.
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98203",
+            version=1,
+            now_ms=NOW + 10,
+            comments="Code: https://github.com/Late/Probe",
+        )
+        probe_token = allocate_fetch_token(c, NOW + 11)
+        with write_tx(c):
+            c.execute("DELETE FROM paper_versions WHERE arxiv_id='2612.98203'")
+            c.execute("DELETE FROM papers WHERE arxiv_id='2612.98203'")
+        prune_unreferenced_repository_evidence(c)
+        pub_before_late = c.execute(
+            "SELECT publication_token FROM quality_state WHERE id=1"
+        ).fetchone()[0]
+        rev_before_late = c.execute(
+            "SELECT revision FROM quality_state WHERE id=1"
+        ).fetchone()[0]
+        late_obs = record_repository_observation(
+            c,
+            repo_key="Late/Probe",
+            now_ms=NOW + 12,
+            stars=1,
+            fetch_token=probe_token,
+        )
+        assert late_obs.subject_missing is True and late_obs.outcome == "declaration_missing"
+        late_attempt = record_repository_attempt(
+            c,
+            repo_key="Late/Probe",
+            outcome="timeout",
+            now_ms=NOW + 13,
+            fetch_token=allocate_fetch_token(c, NOW + 12),
+        )
+        assert late_attempt.subject_missing is True
+        late_commit = commit_repository_outcome(
+            c,
+            repo_key="Late/Probe",
+            outcome=classify_github_repository_response(
+                ProviderResponse(status=None, error_class="timeout"), "Late/Probe"
+            ),
+            now_ms=NOW + 14,
+            fetch_token=probe_token,
+        )
+        assert late_commit.subject_missing is True
+        assert c.execute(
+            "SELECT publication_token FROM quality_state WHERE id=1"
+        ).fetchone()[0] == pub_before_late
+        # No fetch-token allocation or publication advance happens for rejected claims.
+        assert c.execute(
+            "SELECT revision FROM quality_state WHERE id=1"
+        ).fetchone()[0] >= rev_before_late
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_observations WHERE repo_key='late/probe'"
+        ).fetchone()[0] == 0
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_attempts WHERE repo_key='late/probe'"
+        ).fetchone()[0] == 0
+
+        # A metadata refresh that removes a declaration invalidates late lookups for that claim.
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98204",
+            version=1,
+            now_ms=NOW + 20,
+            comments="Code: https://github.com/Removed/Repo",
+        )
+        removed_decl = _decl_id("2612.98204", "removed/repo")
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98204",
+            version=1,
+            now_ms=NOW + 21,
+            summary="Refreshed without repository",
+            comments="No link",
+        )
+        removed_lookup = record_repository_observation(
+            c,
+            repo_key="Removed/Repo",
+            now_ms=NOW + 22,
+            fetch_token=allocate_fetch_token(c, NOW + 22),
+            declaration_id=removed_decl,
+        )
+        assert removed_lookup.subject_missing is True
+        removed_attempt = record_repository_attempt(
+            c,
+            repo_key="Removed/Repo",
+            outcome="timeout",
+            now_ms=NOW + 23,
+            fetch_token=allocate_fetch_token(c, NOW + 23),
+            declaration_id=removed_decl,
+        )
+        assert removed_attempt.subject_missing is True
+
+        # A surviving active declaration can still accept shared lookups after a removal.
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98205",
+            version=1,
+            now_ms=NOW + 30,
+            comments="Code: https://github.com/Removed/Repo",
+        )
+        active_decl = _decl_id("2612.98205", "removed/repo")
+        shared_after_removal = record_repository_observation(
+            c,
+            repo_key="Removed/Repo",
+            now_ms=NOW + 31,
+            stars=2,
+            fetch_token=allocate_fetch_token(c, NOW + 30),
+            declaration_id=active_decl,
+        )
+        assert shared_after_removal.accepted is True
+    finally:
+        c.close()
+
+
+def test_projection_attempt_comments_publication_rules_and_source_identity(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        _seed_paper(c, "2612.98301")
+        _seed_paper(c, "2612.98302")
+        _seed_paper(c, "2612.98303")
+        policy = FreshnessPolicy(
+            arxiv_metadata_freshness_ms=10_000,
+            citation_freshness_ms=10_000,
+            repository_freshness_ms=10_000,
+        )
+        attempt_token = allocate_fetch_token(c, NOW + 1)
+        record_arxiv_metadata_attempt(
+            c,
+            arxiv_id="2612.98301",
+            version=1,
+            outcome="timeout",
+            now_ms=NOW + 2,
+            fetch_token=attempt_token,
+        )
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.98301", version=1, now_ms=NOW + 3, policy=policy
+        )
+        pub = ev["recorded_publication"]
+        assert pub["state"] == "unavailable"
+        assert pub["scope"] == "version"
+        assert pub["unavailable_reason"] == "timeout"
+        assert pub["latest_attempt"]["outcome"] == "timeout"
+        assert pub["latest_attempt"]["scope"] == "version"
+        assert pub["latest_attempt"]["attempted_at"] == NOW + 2
+
+        # Non-publication comments stay attributed metadata, not a publication claim.
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98301",
+            version=1,
+            now_ms=NOW + 4,
+            comments="15 pages, 2 figures",
+        )
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.98301", version=1, now_ms=NOW + 5, policy=policy
+        )
+        pub = ev["recorded_publication"]
+        assert pub["state"] == "unavailable" and pub["current"] is False
+        assert pub["unavailable_reason"] == "no_recorded_publication_info"
+        assert pub["comments"] == "15 pages, 2 figures"
+        assert pub["provenance"] == "arxiv_recorded_author_supplied"
+
+        # An actual publication statement makes it current while retaining original comments.
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98301",
+            version=1,
+            now_ms=NOW + 6,
+            comments="To appear in ExampleConf 2026; 15 pages, 2 figures",
+        )
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.98301", version=1, now_ms=NOW + 7, policy=policy
+        )
+        pub = ev["recorded_publication"]
+        assert pub["state"] == "current" and pub["current"] is True
+        assert pub["comments"] == "To appear in ExampleConf 2026; 15 pages, 2 figures"
+
+        # DOI/journal reference drive recorded publication; submitted-only comments do not.
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98302",
+            version=1,
+            now_ms=NOW + 8,
+            doi="10.1000/abc",
+        )
+        ev2 = project_paper_evidence(
+            c, arxiv_id="2612.98302", version=1, now_ms=NOW + 9, policy=policy
+        )
+        assert ev2["recorded_publication"]["current"] is True
+        assert ev2["recorded_publication"]["doi"] == "10.1000/abc"
+        record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.98303",
+            version=1,
+            now_ms=NOW + 10,
+            comments="Submitted to a workshop; 12 pages",
+        )
+        ev3 = project_paper_evidence(
+            c, arxiv_id="2612.98303", version=1, now_ms=NOW + 11, policy=policy
+        )
+        assert ev3["recorded_publication"]["current"] is False
+        assert ev3["recorded_publication"]["unavailable_reason"] == "no_recorded_publication_info"
+
+        # Rows with arbitrary source identities are not relabeled as arXiv evidence.
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO quality_arxiv_metadata_observations (
+                       arxiv_id, version, comments, journal_ref, doi, observed_at,
+                       source, source_version, fetch_token, revision
+                   ) VALUES ('2612.98303', 1, 'Accepted at Fake', NULL, NULL, ?, 'other', 'v1', ?, 999)""",
+                (NOW + 12, allocate_fetch_token(c, NOW + 12)),
+            )
+        ev3_again = project_paper_evidence(
+            c, arxiv_id="2612.98303", version=1, now_ms=NOW + 13, policy=policy
+        )
+        assert ev3_again["recorded_publication"]["current"] is False
+        assert ev3_again["recorded_publication"]["source"] == "arxiv"
+    finally:
+        c.close()
+
+
+def test_retention_schema_upgrade_boundary_before_and_after_migration(
+    isolated_env: dict[str, Path],
+) -> None:
+    import subprocess
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.execute("PRAGMA foreign_keys=OFF")
+        for name in (
+            "quality_repository_declarations",
+            "quality_repository_attempts",
+            "quality_repository_observations",
+            "quality_citation_attempts",
+            "quality_citation_observations",
+            "quality_arxiv_metadata_attempts",
+            "quality_arxiv_metadata_observations",
+            "quality_provider_state",
+            "quality_state",
+        ):
+            raw.execute(f"DROP TABLE {name}")
+        raw.execute(
+            "UPDATE schema_meta SET value='1' WHERE key='target_schema_version'"
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    with pytest.raises(DatabaseNotInitializedError):
+        conn(db_path=db_path, store_dir=store_dir)
+
+    def _fake_run_cmd(cmd: list[str], **kwargs: Any) -> Any:
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    rc, report = run_retention(
+        db_path=db_path,
+        store_dir=store_dir,
+        data_dir=isolated_env["data_dir"],
+        assets_dir=isolated_env["assets_dir"],
+        dry_run=False,
+        current_profile="prof",
+        run_cmd=_fake_run_cmd,
+        now_ms_fn=lambda: NOW,
+    )
+    assert rc == 2
+    assert report["status"] == "failed"
+    assert "target schema" in report["error"]
+
+    rep_migrate = initialize_database(db_path=db_path, store_dir=store_dir)
+    assert rep_migrate.actions["quality_state"] == "CREATE"
+    rc2, report2 = run_retention(
+        db_path=db_path,
+        store_dir=store_dir,
+        data_dir=isolated_env["data_dir"],
+        assets_dir=isolated_env["assets_dir"],
+        dry_run=False,
+        current_profile="prof",
+        run_cmd=_fake_run_cmd,
+        now_ms_fn=lambda: NOW,
+    )
+    assert rc2 == 0, report2
+    assert report2["status"] == "ok"
 
 
 def test_quality_modules_have_no_llm_or_network_client_imports() -> None:

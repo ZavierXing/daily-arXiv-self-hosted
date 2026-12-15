@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from typing import Any, Iterable
 
 from quality.models import (
+    ArxivMetadataAttempt,
     ArxivMetadataObservation,
     CitationAttempt,
     CitationObservation,
@@ -29,6 +31,14 @@ from quality.models import (
 DAY_MS = 24 * 60 * 60 * 1000
 HOUR_MS = 60 * 60 * 1000
 MINUTE_MS = 60 * 1000
+
+_PUBLICATION_STATEMENT_RE = re.compile(
+    r"(?i)(?<!not )(?:"
+    r"\baccepted\b|\bto\s+appear\b|\bappears?\s+in\b|"
+    r"\bpublished\s+(?:in|at|by|as)\b|\bto\s+be\s+published\b|"
+    r"\bproceedings\s+of\b|\boral\s+presentation\b|\bspotlight\b|\bin\s+press\b"
+    r")"
+)
 
 
 def _env_positive_seconds(name: str, default_ms: int) -> int:
@@ -98,6 +108,22 @@ def is_fresh(observed_at: int | None, freshness_ms: int, now_ms: int) -> bool:
     return int(now_ms) < int(observed_at) + int(freshness_ms)
 
 
+def comments_contain_publication_statement(comments: str | None) -> bool:
+    if not comments:
+        return False
+    return bool(_PUBLICATION_STATEMENT_RE.search(str(comments)))
+
+
+def has_recorded_publication_information(
+    comments: str | None, journal_ref: str | None, doi: str | None
+) -> bool:
+    if isinstance(journal_ref, str) and journal_ref.strip():
+        return True
+    if isinstance(doi, str) and doi.strip():
+        return True
+    return comments_contain_publication_statement(comments)
+
+
 def _obs_sort_key(obs: Any) -> tuple[int, int]:
     return (int(obs.fetch_token), int(obs.observation_id))
 
@@ -114,12 +140,25 @@ def _history_for_arxiv(obs: ArxivMetadataObservation, deadline: int | None) -> d
     }
 
 
+def _arxiv_attempt_dict(attempt: ArxivMetadataAttempt | None) -> dict[str, Any] | None:
+    if attempt is None:
+        return None
+    return {
+        "scope": "version",
+        "outcome": attempt.last_outcome,
+        "attempted_at": int(attempt.last_attempt_at),
+        "error_class": attempt.error_class,
+        "next_retry_at": attempt.next_retry_at,
+    }
+
+
 def evaluate_recorded_publication(
     observations: Iterable[ArxivMetadataObservation],
     *,
     version: int,
     now_ms: int,
     policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    latest_attempt: ArxivMetadataAttempt | None = None,
 ) -> dict[str, Any]:
     ordered = sorted(observations, key=_obs_sort_key, reverse=True)
     history = [
@@ -141,34 +180,37 @@ def evaluate_recorded_publication(
         "comments": None,
         "journal_ref": None,
         "doi": None,
+        "latest_attempt": _arxiv_attempt_dict(latest_attempt),
         "history": history,
     }
     if int(version) <= 0:
         base["unavailable_reason"] = "no_arxiv_version"
         return base
     if not ordered:
-        base["unavailable_reason"] = "metadata_not_observed"
+        if latest_attempt is not None and latest_attempt.last_outcome != "observed":
+            base["unavailable_reason"] = latest_attempt.last_outcome
+        else:
+            base["unavailable_reason"] = "metadata_not_observed"
         return base
 
     latest = ordered[0]
     deadline = freshness_deadline(latest.observed_at, policy.arxiv_metadata_freshness_ms)
     base["observed_at"] = int(latest.observed_at)
     base["freshness_deadline"] = deadline
-    has_info = any(
-        isinstance(value, str) and value.strip()
-        for value in (latest.comments, latest.journal_ref, latest.doi)
-    )
-    if not has_info:
-        base["unavailable_reason"] = "no_recorded_publication_info"
-        return base
     if not is_fresh(latest.observed_at, policy.arxiv_metadata_freshness_ms, now_ms):
         base["state"] = STATE_STALE
         base["unavailable_reason"] = "freshness_expired"
         return base
 
+    base["comments"] = latest.comments
+    if not has_recorded_publication_information(
+        latest.comments, latest.journal_ref, latest.doi
+    ):
+        base["unavailable_reason"] = "no_recorded_publication_info"
+        return base
+
     base["state"] = STATE_CURRENT
     base["current"] = True
-    base["comments"] = latest.comments
     base["journal_ref"] = latest.journal_ref
     base["doi"] = latest.doi
     return base
@@ -261,7 +303,7 @@ def evaluate_citation(
     return result
 
 
-def _repository_history_entry(
+def repository_history_entry(
     obs: RepositoryObservation, deadline: int | None
 ) -> dict[str, Any]:
     return {
@@ -276,6 +318,32 @@ def _repository_history_entry(
     }
 
 
+def _definitive_dict(attempt: RepositoryAttempt | None) -> dict[str, Any] | None:
+    if attempt is None:
+        return None
+    if attempt.definitive_outcome is None:
+        if attempt.last_outcome != REPOSITORY_INACCESSIBLE:
+            return None
+        return {
+            "outcome": REPOSITORY_INACCESSIBLE,
+            "reason": attempt.error_class,
+            "attempted_at": int(attempt.last_attempt_at),
+            "fetch_token": int(attempt.last_fetch_token),
+            "revision": int(attempt.last_revision),
+        }
+    return {
+        "outcome": attempt.definitive_outcome,
+        "reason": attempt.definitive_reason,
+        "attempted_at": (
+            int(attempt.definitive_attempted_at)
+            if attempt.definitive_attempted_at is not None
+            else None
+        ),
+        "fetch_token": attempt.definitive_fetch_token,
+        "revision": attempt.definitive_revision,
+    }
+
+
 def evaluate_repository(
     declaration: RepositoryDeclaration | None,
     *,
@@ -287,7 +355,7 @@ def evaluate_repository(
 ) -> dict[str, Any]:
     ordered = sorted(observations, key=_obs_sort_key, reverse=True)
     history = [
-        _repository_history_entry(
+        repository_history_entry(
             obs, freshness_deadline(obs.observed_at, policy.repository_freshness_ms)
         )
         for obs in ordered
@@ -317,6 +385,7 @@ def evaluate_repository(
             metadata_observed_at, policy.arxiv_metadata_freshness_ms
         ),
         "latest_attempt": _attempt_dict(latest_attempt),
+        "definitive": _definitive_dict(latest_attempt),
         "history": history,
     }
 
@@ -329,11 +398,14 @@ def evaluate_repository(
 
     blocked_token: int | None = None
     if latest_attempt is not None:
-        blocked_token = latest_attempt.inaccessible_fetch_token
-        if blocked_token is None and latest_attempt.last_outcome == REPOSITORY_INACCESSIBLE:
+        if latest_attempt.definitive_outcome == REPOSITORY_INACCESSIBLE:
+            blocked_token = latest_attempt.definitive_fetch_token
+        elif latest_attempt.definitive_fetch_token is not None:
+            blocked_token = latest_attempt.definitive_fetch_token
+        elif latest_attempt.last_outcome == REPOSITORY_INACCESSIBLE:
             blocked_token = latest_attempt.last_fetch_token
     if blocked_token is not None and (
-        latest_obs is None or blocked_token >= latest_obs.fetch_token
+        latest_obs is None or blocked_token > latest_obs.fetch_token
     ):
         result["state"] = STATE_INACCESSIBLE
         result["unavailable_reason"] = "repository_inaccessible"

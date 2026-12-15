@@ -199,7 +199,11 @@ class RepositoryAttempt:
     error_class: str | None
     last_fetch_token: int
     last_revision: int
-    inaccessible_fetch_token: int | None = None
+    definitive_outcome: str | None = None
+    definitive_reason: str | None = None
+    definitive_attempted_at: int | None = None
+    definitive_fetch_token: int | None = None
+    definitive_revision: int | None = None
 
 
 @dataclass(frozen=True)
@@ -210,7 +214,9 @@ class ProviderState:
     retry_at: int | None
     last_attempt_at: int | None
     last_success_at: int | None
+    last_outcome: str | None
     last_error_class: str | None
+    last_failure_token: int | None
     revision: int
     updated_at: int
 

@@ -32,7 +32,17 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "classify_github_repository_response",
     ),
     "parse_github_declarations": ("quality.outcomes", "parse_github_declarations"),
+    "parse_provider_arxiv_id": ("quality.outcomes", "parse_provider_arxiv_id"),
+    "strict_normalize_arxiv_id": ("quality.outcomes", "strict_normalize_arxiv_id"),
     "semantic_scholar_lookup_path": ("quality.outcomes", "semantic_scholar_lookup_path"),
+    "comments_contain_publication_statement": (
+        "quality.eligibility",
+        "comments_contain_publication_statement",
+    ),
+    "has_recorded_publication_information": (
+        "quality.eligibility",
+        "has_recorded_publication_information",
+    ),
     "allocate_fetch_token": ("quality.storage", "allocate_fetch_token"),
     "record_arxiv_metadata_observation": (
         "quality.storage",
@@ -47,6 +57,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "record_repository_attempt": ("quality.storage", "record_repository_attempt"),
     "record_provider_failure": ("quality.storage", "record_provider_failure"),
+    "get_provider_state": ("quality.storage", "get_provider_state"),
+    "provider_wait_until": ("quality.storage", "provider_wait_until"),
     "commit_citation_outcome": ("quality.storage", "commit_citation_outcome"),
     "commit_repository_outcome": ("quality.storage", "commit_repository_outcome"),
     "project_paper_evidence": ("quality.storage", "project_paper_evidence"),

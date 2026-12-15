@@ -3,19 +3,16 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass, field
-from email.utils import parsedate_to_datetime
 from datetime import timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Mapping
 from urllib.parse import unquote, urlparse
 
-from storage.schema import (
-    is_valid_arxiv_id,
-    normalize_arxiv_id,
-    parse_json_strict,
-)
+from storage.schema import parse_json_strict
 
 from quality.models import (
     CITATION_ACCEPTED,
@@ -44,12 +41,16 @@ GITHUB_REPOSITORY_HOSTS = frozenset({"github.com", "www.github.com"})
 
 _OWNER_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
 _REPO_RE = re.compile(r"\A[A-Za-z0-9._-]{1,100}\Z")
-_GITHUB_DECLARATION_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9.-])(?:https?://)?(?:www\.)?github\.com/"
-    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
-    r"([A-Za-z0-9._-]{1,100})"
+_NEW_ARXIV_BASE_RE = re.compile(r"\A\d{4}\.\d{4,5}\Z")
+_LEGACY_ARXIV_BASE_RE = re.compile(r"\A[a-z-]+(?:\.[A-Z]{2})?/\d{7}\Z")
+_ARXIV_VERSION_SUFFIX_RE = re.compile(r"\A(?P<base>.+?)v(?P<version>\d+)\Z")
+_GITHUB_FULL_URL_RE = re.compile(r"(?i)https?://[^\s<>'\"`]+")
+_GITHUB_BARE_URL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9@._/-])(?:www\.)?github\.com/[^\s<>'\"`]+"
 )
 _HEADER_SAFE_RE = re.compile(r"[^A-Za-z0-9-]")
+_URL_TRAILING_PUNCTUATION = ".,;:!?)]}>'\"`"
+_MAX_WAIT_MS = 365 * 24 * 60 * 60 * 1000
 
 
 @dataclass(frozen=True)
@@ -89,12 +90,44 @@ class CanonicalRepository:
     canonical_url: str
 
 
+def parse_provider_arxiv_id(
+    raw: Any,
+) -> tuple[str, int, bool] | None:
+    """Parse a provider-returned arXiv identifier, rejecting free-form URLs."""
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if not value or "://" in value or any(ch.isspace() for ch in value):
+        return None
+    match = _ARXIV_VERSION_SUFFIX_RE.match(value)
+    if match is not None:
+        base = match.group("base")
+        version = int(match.group("version"))
+        if version < 1:
+            return None
+        has_version = True
+    else:
+        base = value
+        version = 0
+        has_version = False
+    if not (
+        _NEW_ARXIV_BASE_RE.match(base) or _LEGACY_ARXIV_BASE_RE.match(base)
+    ):
+        return None
+    return base, version, has_version
+
+
+def strict_normalize_arxiv_id(raw: Any) -> str | None:
+    parsed = parse_provider_arxiv_id(raw)
+    return parsed[0] if parsed is not None else None
+
+
 def semantic_scholar_lookup_path(arxiv_id: str) -> str:
     """Return the fixed exact-ID Graph API path without any title or DOI fallback."""
-    base = normalize_arxiv_id(str(arxiv_id or "").strip())
-    if not is_valid_arxiv_id(base):
+    parsed = parse_provider_arxiv_id(arxiv_id)
+    if parsed is None:
         raise ValueError(f"Invalid arXiv identifier: {arxiv_id!r}")
-    return f"/graph/v1/paper/arXiv:{base}?fields=externalIds,citationCount"
+    return f"/graph/v1/paper/arXiv:{parsed[0]}?fields=externalIds,citationCount"
 
 
 def _header_value(headers: Mapping[str, Any], name: str) -> str | None:
@@ -107,6 +140,15 @@ def _header_value(headers: Mapping[str, Any], name: str) -> str | None:
     return None
 
 
+def _bounded_wait_ms(seconds: float | None) -> int | None:
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
+        return None
+    milliseconds = seconds * 1000.0
+    if not math.isfinite(milliseconds) or milliseconds > _MAX_WAIT_MS:
+        return None
+    return int(round(milliseconds))
+
+
 def _parse_wait_ms(response: ProviderResponse, *, now_ms: int | None = None) -> int | None:
     waits: list[int] = []
     retry_after = _header_value(response.headers, "Retry-After")
@@ -114,27 +156,33 @@ def _parse_wait_ms(response: ProviderResponse, *, now_ms: int | None = None) -> 
         seconds: float | None = None
         try:
             seconds = float(retry_after)
-        except ValueError:
+        except (ValueError, OverflowError):
             try:
                 dt = parsedate_to_datetime(retry_after)
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=timezone.utc)
                 now_s = (now_ms / 1000.0) if now_ms is not None else time.time()
-                seconds = max(0.0, dt.timestamp() - now_s)
-            except (TypeError, ValueError, OverflowError):
+                delta = dt.timestamp() - now_s
+                if math.isfinite(delta) and delta >= 0:
+                    seconds = delta
+            except (TypeError, ValueError, OverflowError, OSError):
                 seconds = None
-        if seconds is not None and seconds >= 0:
-            waits.append(int(round(seconds * 1000)))
+        wait = _bounded_wait_ms(seconds)
+        if wait is not None:
+            waits.append(wait)
 
     reset_header = _header_value(response.headers, "X-RateLimit-Reset")
     if reset_header:
         try:
             reset_s = int(reset_header)
-        except ValueError:
+        except (ValueError, OverflowError):
             reset_s = None
-        if reset_s is not None:
+        if reset_s is not None and reset_s >= 0:
             now_s = (now_ms / 1000.0) if now_ms is not None else time.time()
-            waits.append(max(0, int(reset_s * 1000 - now_s * 1000)))
+            delta = float(reset_s) - now_s
+            wait = _bounded_wait_ms(max(0.0, delta))
+            if wait is not None:
+                waits.append(wait)
 
     return max(waits) if waits else None
 
@@ -211,6 +259,15 @@ def _error_outcome(response: ProviderResponse, *, status: int | None) -> SourceO
     )
 
 
+def _safe_status(response: ProviderResponse) -> int | None:
+    if response.status is None or isinstance(response.status, bool):
+        return None
+    try:
+        return int(response.status)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def classify_semantic_scholar_response(
     response: ProviderResponse,
     requested_arxiv_id: str,
@@ -218,14 +275,15 @@ def classify_semantic_scholar_response(
     now_ms: int | None = None,
 ) -> SourceOutcome:
     """Classify one recorded Graph API lookup response without performing I/O."""
-    requested_base = normalize_arxiv_id(str(requested_arxiv_id or "").strip())
-    if not is_valid_arxiv_id(requested_base):
+    requested = parse_provider_arxiv_id(requested_arxiv_id)
+    if requested is None:
         raise ValueError(f"Invalid arXiv identifier: {requested_arxiv_id!r}")
+    requested_base = requested[0]
 
-    if response.error_class or response.status is None:
-        return _error_outcome(response, status=response.status)
+    status = _safe_status(response)
+    if response.error_class or status is None:
+        return _error_outcome(response, status=status)
 
-    status = int(response.status)
     if status == 200:
         try:
             payload = _response_json_object(response)
@@ -245,14 +303,15 @@ def classify_semantic_scholar_response(
                 reason=CITATION_MISSING_RETURNED_ID,
                 http_status=status,
             )
-        returned_base = normalize_arxiv_id(raw_returned.strip())
-        if not is_valid_arxiv_id(returned_base):
+        returned = parse_provider_arxiv_id(raw_returned)
+        if returned is None:
             return SourceOutcome(
                 outcome=CITATION_MISSING_RETURNED_ID,
                 category="no_count",
                 reason="malformed_returned_id",
                 http_status=status,
             )
+        returned_base = returned[0]
         if returned_base != requested_base:
             return SourceOutcome(
                 outcome=CITATION_CONFLICTING_ID,
@@ -332,13 +391,6 @@ def classify_semantic_scholar_response(
             retry_after_ms=_parse_wait_ms(response, now_ms=now_ms),
             http_status=status,
         )
-    if 400 <= status < 500:
-        return SourceOutcome(
-            outcome=PROVIDER_PROTOCOL_ERROR,
-            category="protocol_failure",
-            reason=f"http_{status}",
-            http_status=status,
-        )
     return SourceOutcome(
         outcome=PROVIDER_PROTOCOL_ERROR,
         category="protocol_failure",
@@ -347,29 +399,96 @@ def classify_semantic_scholar_response(
     )
 
 
+def _strip_url_token(token: str) -> str:
+    return token.rstrip(_URL_TRAILING_PUNCTUATION)
+
+
+def _canonical_repository_components(
+    owner: str,
+    repo: str,
+    *,
+    allow_git_suffix: bool,
+) -> CanonicalRepository | None:
+    if allow_git_suffix and repo.lower().endswith(".git"):
+        repo = repo[:-4]
+    if not _OWNER_RE.match(owner) or not _REPO_RE.match(repo):
+        return None
+    if repo in (".", ".."):
+        return None
+    key = f"{owner}/{repo}".lower()
+    return CanonicalRepository(
+        key=key,
+        owner=owner,
+        repo=repo,
+        canonical_url=f"https://github.com/{owner}/{repo}",
+    )
+
+
+def _parse_url_authority(
+    raw_url: str,
+) -> tuple[str, str, str, int | None] | None:
+    try:
+        parsed = urlparse(raw_url)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    try:
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    if port is not None and port != (443 if scheme == "https" else 80):
+        return None
+    return scheme, host, parsed.path, port
+
+
+def _repository_from_declaration_url(token: str) -> CanonicalRepository | None:
+    value = _strip_url_token(token)
+    if not value:
+        return None
+    if "://" not in value:
+        value = f"https://{value}"
+    authority = _parse_url_authority(value)
+    if authority is None:
+        return None
+    _scheme, host, path, _port = authority
+    if host not in GITHUB_REPOSITORY_HOSTS:
+        return None
+    parts = [part for part in path.split("/") if part]
+    if len(parts) < 2:
+        return None
+    return _canonical_repository_components(parts[0], parts[1], allow_git_suffix=True)
+
+
 def parse_github_declarations(text: str | None) -> tuple[CanonicalRepository, ...]:
     """Extract canonical GitHub repository identities from explicit metadata text."""
     if not text:
         return ()
+    source = str(text)
+    candidates: list[tuple[int, CanonicalRepository]] = []
+    full_spans: list[tuple[int, int]] = []
+    for match in _GITHUB_FULL_URL_RE.finditer(source):
+        full_spans.append(match.span())
+        repository = _repository_from_declaration_url(match.group(0))
+        if repository is not None:
+            candidates.append((match.start(), repository))
+    for match in _GITHUB_BARE_URL_RE.finditer(source):
+        start = match.start()
+        if any(lo <= start < hi for lo, hi in full_spans):
+            continue
+        repository = _repository_from_declaration_url(match.group(0))
+        if repository is not None:
+            candidates.append((start, repository))
     found: dict[str, CanonicalRepository] = {}
-    for match in _GITHUB_DECLARATION_RE.finditer(str(text)):
-        owner = match.group(1)
-        repo = match.group(2).rstrip(".,;:!?)]}>'\"`")
-        if repo.lower().endswith(".git"):
-            repo = repo[:-4]
-        repo = repo.rstrip(".")
-        if not _OWNER_RE.match(owner) or not _REPO_RE.match(repo):
-            continue
-        if repo in (".", ".."):
-            continue
-        key = f"{owner}/{repo}".lower()
-        if key not in found:
-            found[key] = CanonicalRepository(
-                key=key,
-                owner=owner,
-                repo=repo,
-                canonical_url=f"https://github.com/{owner}/{repo}",
-            )
+    for _start, repository in sorted(candidates, key=lambda item: item[0]):
+        if repository.key not in found:
+            found[repository.key] = repository
     return tuple(found.values())
 
 
@@ -387,44 +506,34 @@ def canonical_repository_from_identity(raw: str | None) -> CanonicalRepository |
     if not isinstance(raw, str):
         return None
     value = raw.strip()
-    if not value:
+    if not value or any(ch.isspace() for ch in value):
         return None
-    if "://" in value or value.lower().startswith(("github.com/", "www.github.com/")):
-        parsed = urlparse(value if "://" in value else f"https://{value}")
-        if parsed.scheme.lower() not in ("http", "https"):
+    if "://" in value or value.lower().startswith(
+        ("github.com/", "www.github.com/", "api.github.com/")
+    ):
+        normalized_url = value if "://" in value else f"https://{value}"
+        authority = _parse_url_authority(normalized_url)
+        if authority is None:
             return None
-        host = (parsed.hostname or "").lower()
+        _scheme, host, path, _port = authority
+        parts = [part for part in path.split("/") if part]
         if host in GITHUB_REPOSITORY_HOSTS:
-            parts = [p for p in parsed.path.split("/") if p]
             if len(parts) < 2:
                 return None
-            owner, repo = parts[0], parts[1]
-        elif host == GITHUB_API_HOST:
-            parts = [p for p in parsed.path.split("/") if p]
+            return _canonical_repository_components(
+                parts[0], parts[1], allow_git_suffix=True
+            )
+        if host == GITHUB_API_HOST:
             if len(parts) != 3 or parts[0] != "repos":
                 return None
-            owner, repo = parts[1], parts[2]
-        else:
-            return None
-    else:
-        parts = value.split("/")
-        if len(parts) != 2:
-            return None
-        owner, repo = parts
-    repo = repo.strip().rstrip(".,;:!?)]}>'\"`")
-    if repo.lower().endswith(".git"):
-        repo = repo[:-4]
-    if not _OWNER_RE.match(owner) or not _REPO_RE.match(repo):
+            return _canonical_repository_components(
+                parts[1], parts[2], allow_git_suffix=True
+            )
         return None
-    if repo in (".", ".."):
+    parts = value.split("/")
+    if len(parts) != 2:
         return None
-    key = f"{owner}/{repo}".lower()
-    return CanonicalRepository(
-        key=key,
-        owner=owner,
-        repo=repo,
-        canonical_url=f"https://github.com/{owner}/{repo}",
-    )
+    return _canonical_repository_components(parts[0], parts[1], allow_git_suffix=False)
 
 
 def canonical_repository_key(raw: str | None) -> str | None:
@@ -437,16 +546,21 @@ def _validate_github_api_redirect(
 ) -> tuple[bool, CanonicalRepository | None]:
     if not isinstance(location, str) or not location.strip():
         return False, None
-    parsed = urlparse(location.strip())
-    if parsed.scheme.lower() != "https":
+    authority = _parse_url_authority(location.strip())
+    if authority is None:
         return False, None
-    if (parsed.hostname or "").lower() != GITHUB_API_HOST:
+    scheme, host, raw_path, port = authority
+    if scheme != "https" or host != GITHUB_API_HOST:
         return False, None
-    if parsed.port not in (None, 443):
+    if port not in (None, 443):
+        return False, None
+    try:
+        parsed = urlparse(location.strip())
+    except ValueError:
         return False, None
     if parsed.query or parsed.fragment:
         return False, None
-    path = unquote(parsed.path).rstrip("/")
+    path = unquote(raw_path).rstrip("/")
     parts = [part for part in path.split("/") if part]
     if len(parts) != 3 or parts[0] != "repos":
         return False, None
@@ -471,10 +585,10 @@ def classify_github_repository_response(
     if requested is None:
         raise ValueError(f"Invalid canonical GitHub repository identity: {requested_repo!r}")
 
-    if response.error_class or response.status is None:
-        return _error_outcome(response, status=response.status)
+    status = _safe_status(response)
+    if response.error_class or status is None:
+        return _error_outcome(response, status=status)
 
-    status = int(response.status)
     if status in (301, 302, 303, 307, 308):
         location = _header_value(response.headers, "Location")
         allowed, target = _validate_github_api_redirect(location, requested)
@@ -515,17 +629,81 @@ def classify_github_repository_response(
                 canonical_repo=returned.key if returned else None,
                 http_status=status,
             )
-        private_flag = payload.get("private")
-        if isinstance(private_flag, bool) and private_flag:
+
+        private_present = "private" in payload
+        visibility_present = "visibility" in payload
+        if not private_present and not visibility_present:
+            return SourceOutcome(
+                outcome=PROVIDER_MALFORMED,
+                category="protocol_failure",
+                reason="missing_public_visibility",
+                http_status=status,
+            )
+        private_flag: bool | None = None
+        if private_present:
+            private_flag = payload.get("private")
+            if not isinstance(private_flag, bool):
+                return SourceOutcome(
+                    outcome=PROVIDER_MALFORMED,
+                    category="protocol_failure",
+                    reason="invalid_private",
+                    http_status=status,
+                )
+        visibility: str | None = None
+        if visibility_present:
+            raw_visibility = payload.get("visibility")
+            if not isinstance(raw_visibility, str) or raw_visibility.strip().lower() not in (
+                "public",
+                "private",
+                "internal",
+            ):
+                return SourceOutcome(
+                    outcome=PROVIDER_MALFORMED,
+                    category="protocol_failure",
+                    reason="invalid_visibility",
+                    http_status=status,
+                )
+            visibility = raw_visibility.strip().lower()
+
+        nonpublic_reasons: list[str] = []
+        if private_flag is True:
+            nonpublic_reasons.append("private")
+        if visibility is not None and visibility != "public":
+            nonpublic_reasons.append(f"visibility_{visibility}")
+        if nonpublic_reasons:
             return SourceOutcome(
                 outcome=REPOSITORY_INACCESSIBLE,
                 category="definitive_inaccessible",
-                reason="private",
+                reason=nonpublic_reasons[0],
                 canonical_repo=requested.key,
                 definitive_inaccessible=True,
                 http_status=status,
             )
+        if not (
+            (private_flag is False) or (visibility == "public")
+        ):
+            return SourceOutcome(
+                outcome=PROVIDER_MALFORMED,
+                category="protocol_failure",
+                reason="missing_public_visibility",
+                http_status=status,
+            )
 
+        if "archived" not in payload:
+            return SourceOutcome(
+                outcome=PROVIDER_MALFORMED,
+                category="protocol_failure",
+                reason="missing_archived",
+                http_status=status,
+            )
+        archived = payload.get("archived")
+        if not isinstance(archived, bool):
+            return SourceOutcome(
+                outcome=PROVIDER_MALFORMED,
+                category="protocol_failure",
+                reason="invalid_archived",
+                http_status=status,
+            )
         stars = payload.get("stargazers_count")
         if stars is not None and (
             isinstance(stars, bool) or not isinstance(stars, int) or stars < 0
@@ -544,14 +722,6 @@ def classify_github_repository_response(
                 outcome=PROVIDER_MALFORMED,
                 category="protocol_failure",
                 reason="invalid_forks",
-                http_status=status,
-            )
-        archived = payload.get("archived", False)
-        if not isinstance(archived, bool):
-            return SourceOutcome(
-                outcome=PROVIDER_MALFORMED,
-                category="protocol_failure",
-                reason="invalid_archived",
                 http_status=status,
             )
         pushed_at = payload.get("pushed_at")
@@ -618,11 +788,11 @@ def classify_github_repository_response(
                 http_status=status,
             )
         return SourceOutcome(
-            outcome=REPOSITORY_INACCESSIBLE,
-            category="definitive_inaccessible",
-            reason="forbidden",
-            canonical_repo=requested.key,
-            definitive_inaccessible=True,
+            outcome=PROVIDER_AUTH_FAILURE,
+            category="provider_pause",
+            reason=PROVIDER_AUTH_FAILURE,
+            paused=True,
+            authorization_failure=True,
             http_status=status,
         )
     if status == 401:

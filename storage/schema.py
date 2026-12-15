@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable
 
-TARGET_SCHEMA_VERSION = "1"
+TARGET_SCHEMA_VERSION = "2"
 
 LEGACY_REC: dict[str, str] = {
     "接收": "accept",
@@ -149,15 +149,17 @@ CREATE TABLE quality_state (
         name="quality_provider_state",
         create_sql="""
 CREATE TABLE quality_provider_state (
-    provider         TEXT PRIMARY KEY,
-    health           TEXT NOT NULL CHECK (health IN ('ok','degraded','paused')),
-    paused_until     INTEGER,
-    retry_at         INTEGER,
-    last_attempt_at  INTEGER,
-    last_success_at  INTEGER,
-    last_error_class TEXT,
-    revision         INTEGER NOT NULL,
-    updated_at       INTEGER NOT NULL
+    provider           TEXT PRIMARY KEY,
+    health             TEXT NOT NULL CHECK (health IN ('ok','degraded','paused')),
+    paused_until       INTEGER,
+    retry_at           INTEGER,
+    last_attempt_at    INTEGER,
+    last_success_at    INTEGER,
+    last_outcome       TEXT,
+    last_error_class   TEXT,
+    last_failure_token INTEGER,
+    revision           INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL
 )""".strip(),
     ),
     TableSpec(
@@ -195,6 +197,7 @@ CREATE TABLE quality_arxiv_metadata_observations (
     fetch_token    INTEGER NOT NULL,
     revision       INTEGER NOT NULL,
     UNIQUE (arxiv_id, version, fetch_token),
+    UNIQUE (observation_id, arxiv_id, version),
     FOREIGN KEY (arxiv_id, version)
         REFERENCES paper_versions(arxiv_id, version) ON DELETE CASCADE
 )""".strip(),
@@ -214,8 +217,8 @@ CREATE TABLE quality_repository_declarations (
     declared_url   TEXT NOT NULL,
     declared_at    INTEGER NOT NULL,
     UNIQUE (observation_id, repo_key),
-    FOREIGN KEY (observation_id)
-        REFERENCES quality_arxiv_metadata_observations(observation_id) ON DELETE CASCADE
+    FOREIGN KEY (observation_id, arxiv_id, version)
+        REFERENCES quality_arxiv_metadata_observations(observation_id, arxiv_id, version) ON DELETE CASCADE
 )""".strip(),
         indexes_sql=(
             "CREATE INDEX idx_q_repo_decl_version ON quality_repository_declarations(arxiv_id, version, observation_id)",
@@ -251,17 +254,21 @@ CREATE TABLE quality_repository_observations (
         name="quality_repository_attempts",
         create_sql="""
 CREATE TABLE quality_repository_attempts (
-    repo_key         TEXT PRIMARY KEY,
-    last_outcome     TEXT NOT NULL CHECK (last_outcome IN (
-                         'accessible','archived','inaccessible','identity_mismatch',
-                         'redirect_rejected','timeout','network_error','server_error',
-                         'malformed','protocol_error')),
-    last_attempt_at  INTEGER NOT NULL,
-    next_retry_at    INTEGER,
-    error_class      TEXT,
-    inaccessible_fetch_token INTEGER,
-    last_fetch_token INTEGER NOT NULL,
-    last_revision    INTEGER NOT NULL
+    repo_key                 TEXT PRIMARY KEY,
+    last_outcome             TEXT NOT NULL CHECK (last_outcome IN (
+                                 'accessible','archived','inaccessible','identity_mismatch',
+                                 'redirect_rejected','timeout','network_error','server_error',
+                                 'malformed','protocol_error')),
+    last_attempt_at          INTEGER NOT NULL,
+    next_retry_at            INTEGER,
+    error_class              TEXT,
+    definitive_outcome       TEXT CHECK (definitive_outcome IS NULL OR definitive_outcome IN ('inaccessible')),
+    definitive_reason        TEXT,
+    definitive_attempted_at  INTEGER,
+    definitive_fetch_token   INTEGER,
+    definitive_revision      INTEGER,
+    last_fetch_token         INTEGER NOT NULL,
+    last_revision            INTEGER NOT NULL
 )""".strip(),
     ),
     TableSpec(
