@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable
 
-TARGET_SCHEMA_VERSION = "4"
+TARGET_SCHEMA_VERSION = "5"
 
 LEGACY_REC: dict[str, str] = {
     "接收": "accept",
@@ -159,7 +159,8 @@ CREATE TABLE quality_provider_state (
     last_error_class   TEXT,
     last_failure_token INTEGER,
     revision           INTEGER NOT NULL,
-    updated_at         INTEGER NOT NULL
+    updated_at         INTEGER NOT NULL,
+    failure_token_cutoff INTEGER
 )""".strip(),
     ),
     TableSpec(
@@ -235,6 +236,7 @@ CREATE TABLE quality_repository_declarations (
     repo_key       TEXT NOT NULL,
     declared_url   TEXT NOT NULL,
     declared_at    INTEGER NOT NULL,
+    declaration_provenance TEXT NOT NULL DEFAULT 'legacy_unverified',
     UNIQUE (observation_id, repo_key),
     FOREIGN KEY (observation_id, arxiv_id, version)
         REFERENCES quality_arxiv_metadata_observations(observation_id, arxiv_id, version) ON DELETE CASCADE
@@ -259,6 +261,7 @@ CREATE TABLE quality_repository_associations (
     ended_at                INTEGER,
     ended_observation_id    INTEGER,
     ended_revision          INTEGER,
+    declaration_provenance  TEXT NOT NULL DEFAULT 'legacy_unverified',
     FOREIGN KEY (started_observation_id, arxiv_id, version)
         REFERENCES quality_arxiv_metadata_observations(observation_id, arxiv_id, version) ON DELETE CASCADE,
     FOREIGN KEY (ended_observation_id, arxiv_id, version)
@@ -285,6 +288,7 @@ CREATE TABLE quality_repository_observations (
     source_version TEXT NOT NULL,
     fetch_token    INTEGER NOT NULL,
     revision       INTEGER NOT NULL,
+    fact_provenance TEXT NOT NULL DEFAULT 'legacy_unverified',
     UNIQUE (repo_key, fetch_token),
     CHECK (stars IS NULL OR stars >= 0),
     CHECK (forks IS NULL OR forks >= 0)

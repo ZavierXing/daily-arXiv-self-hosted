@@ -174,6 +174,7 @@ class RepositoryDeclaration:
     repo_key: str
     declared_url: str
     declared_at: int
+    declaration_provenance: str = "verified_exact"
 
 
 @dataclass(frozen=True)
@@ -189,6 +190,7 @@ class RepositoryAssociation:
     ended_at: int | None
     ended_observation_id: int | None
     ended_revision: int | None
+    declaration_provenance: str = "verified_exact"
 
 
 @dataclass(frozen=True)
@@ -205,6 +207,7 @@ class RepositoryObservation:
     source_version: str
     fetch_token: int
     revision: int
+    fact_provenance: str = "verified_exact"
 
 
 @dataclass(frozen=True)
@@ -234,6 +237,7 @@ class ProviderState:
     last_outcome: str | None
     last_error_class: str | None
     last_failure_token: int | None
+    failure_token_cutoff: int | None
     revision: int
     updated_at: int
 

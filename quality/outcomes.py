@@ -6,7 +6,7 @@ import json
 import math
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Mapping
@@ -47,11 +47,41 @@ _LEGACY_ARXIV_BASE_RE = re.compile(r"\A[a-z-]+(?:\.[A-Z]{2})?/\d{7}\Z")
 _ARXIV_VERSION_SUFFIX_RE = re.compile(r"\A(?P<base>.+?)v(?P<version>\d+)\Z")
 _GITHUB_FULL_URL_RE = re.compile(r"(?i)https?://[^\s<>'\"`]+")
 _GITHUB_BARE_URL_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9@._/-])(?:www\.)?github\.com/[^\s<>'\"`]+"
+    r"(?i)(?<![A-Za-z0-9@._/=-])(?:www\.)?github\.com/[^\s<>'\"`]+"
 )
 _HEADER_SAFE_RE = re.compile(r"[^A-Za-z0-9-]")
 _URL_TRAILING_PUNCTUATION = ".,:!?)]}>'\"`"
 _MAX_WAIT_MS = 365 * 24 * 60 * 60 * 1000
+_ISO_TIMESTAMP_RE = re.compile(
+    r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})\Z"
+)
+_QUOTA_TEXT_MARKERS = (
+    "rate limit exceeded",
+    "ratelimit exceeded",
+    "rate_limit_exceeded",
+    "quota exceeded",
+    "quota_exceeded",
+    "quota has been exceeded",
+    "quota limit exceeded",
+    "quota exhausted",
+    "exceeded your quota",
+    "exceeded your rate limit",
+    "too many requests",
+    "resource exhausted",
+    "resource_exhausted",
+    "rate_limit_error",
+)
+_AUTH_TEXT_MARKERS = (
+    "invalid api key",
+    "invalid_api_key",
+    "invalid key",
+    "unauthorized",
+    "authentication failed",
+    "invalid credentials",
+)
+_ANY_URL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9+._-])[a-z][a-z0-9+.-]*://[^\s<>'\"`]+"
+)
 
 
 @dataclass(frozen=True)
@@ -79,6 +109,9 @@ class SourceOutcome:
     definitive_inaccessible: bool = False
     facts: dict[str, Any] = field(default_factory=dict)
     canonical_repo: str | None = None
+    requested_arxiv_id: str | None = None
+    requested_repo: str | None = None
+    returned_repo: str | None = None
     redirect_url: str | None = None
     http_status: int | None = None
 
@@ -154,6 +187,8 @@ def is_valid_provider_timestamp(value: Any) -> bool:
         value.encode("utf-8")
     except UnicodeEncodeError:
         return False
+    if not _ISO_TIMESTAMP_RE.match(value):
+        return False
     normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
         parsed = datetime.fromisoformat(normalized)
@@ -213,7 +248,7 @@ def _response_text(response: ProviderResponse) -> str:
         if isinstance(response.body, (dict, list)):
             try:
                 return json.dumps(response.body, ensure_ascii=False)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 return ""
         if isinstance(response.body, bytes):
             try:
@@ -224,25 +259,39 @@ def _response_text(response: ProviderResponse) -> str:
     return ""
 
 
+def _looks_like_auth_failure(response: ProviderResponse) -> bool:
+    lowered = _response_text(response).lower()
+    return any(marker in lowered for marker in _AUTH_TEXT_MARKERS)
+
+
 def _looks_like_rate_limit(response: ProviderResponse) -> bool:
     remaining = _header_value(response.headers, "X-RateLimit-Remaining")
     if remaining == "0":
         return True
     lowered = _response_text(response).lower()
-    return any(
-        marker in lowered
-        for marker in (
-            "rate limit",
-            "ratelimit",
-            "rate_limit",
-            "quota",
-            "too many requests",
-        )
-    )
+    return any(marker in lowered for marker in _QUOTA_TEXT_MARKERS)
+
+
+_MAX_JSON_DEPTH = 64
+
+
+def _bounded_json_depth(value: Any) -> bool:
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > _MAX_JSON_DEPTH:
+            return False
+        if isinstance(current, dict):
+            stack.extend((item, depth + 1) for item in current.values())
+        elif isinstance(current, list):
+            stack.extend((item, depth + 1) for item in current)
+    return True
 
 
 def _response_json_object(response: ProviderResponse) -> dict[str, Any]:
     if isinstance(response.body, dict):
+        if not _bounded_json_depth(response.body):
+            raise ValueError("JSON body nesting is too deep")
         return response.body
     raw: str | None = None
     if isinstance(response.body, str):
@@ -256,6 +305,8 @@ def _response_json_object(response: ProviderResponse) -> dict[str, Any]:
     parsed = parse_json_strict(raw)
     if not isinstance(parsed, dict):
         raise ValueError("JSON body is not an object")
+    if not _bounded_json_depth(parsed):
+        raise ValueError("JSON body nesting is too deep")
     return parsed
 
 
@@ -285,18 +336,12 @@ def _safe_status(response: ProviderResponse) -> int | None:
         return None
 
 
-def classify_semantic_scholar_response(
+def _classify_semantic_scholar_impl(
     response: ProviderResponse,
-    requested_arxiv_id: str,
+    requested_base: str,
     *,
     now_ms: int | None = None,
 ) -> SourceOutcome:
-    """Classify one recorded Graph API lookup response without performing I/O."""
-    requested = parse_provider_arxiv_id(requested_arxiv_id)
-    if requested is None:
-        raise ValueError(f"Invalid arXiv identifier: {requested_arxiv_id!r}")
-    requested_base = requested[0]
-
     status = _safe_status(response)
     if response.error_class or status is None:
         return _error_outcome(response, status=status)
@@ -304,7 +349,13 @@ def classify_semantic_scholar_response(
     if status == 200:
         try:
             payload = _response_json_object(response)
-        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+        except (
+            ValueError,
+            TypeError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            RecursionError,
+        ):
             return SourceOutcome(
                 outcome=PROVIDER_MALFORMED,
                 category="protocol_failure",
@@ -397,7 +448,7 @@ def classify_semantic_scholar_response(
             http_status=status,
         )
     if status == 403:
-        if _looks_like_rate_limit(response):
+        if not _looks_like_auth_failure(response) and _looks_like_rate_limit(response):
             return SourceOutcome(
                 outcome=PROVIDER_RATE_LIMITED,
                 category="provider_pause",
@@ -430,6 +481,23 @@ def classify_semantic_scholar_response(
         reason=f"http_{status}",
         http_status=status,
     )
+
+
+def classify_semantic_scholar_response(
+    response: ProviderResponse,
+    requested_arxiv_id: str,
+    *,
+    now_ms: int | None = None,
+) -> SourceOutcome:
+    """Classify one recorded Graph API lookup response without performing I/O."""
+    requested = parse_provider_arxiv_id(requested_arxiv_id)
+    if requested is None:
+        raise ValueError(f"Invalid arXiv identifier: {requested_arxiv_id!r}")
+    requested_base = requested[0]
+    outcome = _classify_semantic_scholar_impl(
+        response, requested_base, now_ms=now_ms
+    )
+    return replace(outcome, requested_arxiv_id=requested_base)
 
 
 def _strip_url_token(token: str) -> str:
@@ -552,15 +620,20 @@ def parse_github_declarations(text: str | None) -> tuple[CanonicalRepository, ..
         return ()
     source = str(text)
     candidates: list[tuple[int, CanonicalRepository]] = []
-    full_spans: list[tuple[int, int]] = []
-    for match in _GITHUB_FULL_URL_RE.finditer(source):
-        full_spans.append(match.span())
-        repository = _repository_from_declaration_url(match.group(0))
-        if repository is not None:
-            candidates.append((match.start(), repository))
+    url_spans: list[tuple[int, int]] = []
+    for match in _ANY_URL_RE.finditer(source):
+        start, end = match.span()
+        if any(lo <= start < hi for lo, hi in url_spans):
+            continue
+        url_spans.append((start, end))
+        token = match.group(0)
+        if re.match(r"(?i)^https?://", token):
+            repository = _repository_from_declaration_url(token)
+            if repository is not None:
+                candidates.append((start, repository))
     for match in _GITHUB_BARE_URL_RE.finditer(source):
         start = match.start()
-        if any(lo <= start < hi for lo, hi in full_spans):
+        if any(lo <= start < hi for lo, hi in url_spans):
             continue
         repository = _repository_from_declaration_url(match.group(0))
         if repository is not None:
@@ -700,21 +773,12 @@ def _validate_github_api_redirect(
     return identity, validated_url
 
 
-def classify_github_repository_response(
+def _classify_github_impl(
     response: ProviderResponse,
-    requested_repo: CanonicalRepository | str,
+    requested: CanonicalRepository,
     *,
     now_ms: int | None = None,
 ) -> SourceOutcome:
-    """Classify one recorded GitHub repository API response without performing I/O."""
-    requested = (
-        requested_repo
-        if isinstance(requested_repo, CanonicalRepository)
-        else canonical_repository_from_identity(requested_repo)
-    )
-    if requested is None:
-        raise ValueError(f"Invalid canonical GitHub repository identity: {requested_repo!r}")
-
     status = _safe_status(response)
     if response.error_class or status is None:
         return _error_outcome(response, status=status)
@@ -728,6 +792,7 @@ def classify_github_repository_response(
                 category="redirect",
                 reason="approved_api_identity",
                 canonical_repo=target.key,
+                returned_repo=target.key,
                 redirect_url=validated_url,
                 http_status=status,
             )
@@ -743,7 +808,13 @@ def classify_github_repository_response(
     if status == 200:
         try:
             payload = _response_json_object(response)
-        except (ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError):
+        except (
+            ValueError,
+            TypeError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            RecursionError,
+        ):
             return SourceOutcome(
                 outcome=PROVIDER_MALFORMED,
                 category="protocol_failure",
@@ -757,6 +828,7 @@ def classify_github_repository_response(
                 category="protocol_failure",
                 reason="returned_repository_mismatch",
                 canonical_repo=returned.key if returned else None,
+                returned_repo=returned.key if returned else None,
                 http_status=status,
             )
 
@@ -874,6 +946,7 @@ def classify_github_repository_response(
             accepted=True,
             category="accepted",
             canonical_repo=requested.key,
+            returned_repo=returned.key,
             facts={
                 "canonical_url": requested.canonical_url,
                 "archived": archived,
@@ -913,7 +986,7 @@ def classify_github_repository_response(
             http_status=status,
         )
     if status == 403:
-        if _looks_like_rate_limit(response):
+        if not _looks_like_auth_failure(response) and _looks_like_rate_limit(response):
             return SourceOutcome(
                 outcome=PROVIDER_RATE_LIMITED,
                 category="provider_pause",
@@ -921,6 +994,7 @@ def classify_github_repository_response(
                 retry_after_ms=_parse_wait_ms(response, now_ms=now_ms),
                 paused=True,
                 rate_limited=True,
+                canonical_repo=requested.key,
                 http_status=status,
             )
         return SourceOutcome(
@@ -930,6 +1004,7 @@ def classify_github_repository_response(
             retry_after_ms=_parse_wait_ms(response, now_ms=now_ms),
             paused=True,
             authorization_failure=True,
+            canonical_repo=requested.key,
             http_status=status,
         )
     if status == 401:
@@ -940,6 +1015,7 @@ def classify_github_repository_response(
             retry_after_ms=_parse_wait_ms(response, now_ms=now_ms),
             paused=True,
             authorization_failure=True,
+            canonical_repo=requested.key,
             http_status=status,
         )
     if 500 <= status < 600:
@@ -956,3 +1032,21 @@ def classify_github_repository_response(
         reason=f"http_{status}",
         http_status=status,
     )
+
+
+def classify_github_repository_response(
+    response: ProviderResponse,
+    requested_repo: CanonicalRepository | str,
+    *,
+    now_ms: int | None = None,
+) -> SourceOutcome:
+    """Classify one recorded GitHub repository API response without performing I/O."""
+    requested = (
+        requested_repo
+        if isinstance(requested_repo, CanonicalRepository)
+        else canonical_repository_from_identity(requested_repo)
+    )
+    if requested is None:
+        raise ValueError(f"Invalid canonical GitHub repository identity: {requested_repo!r}")
+    outcome = _classify_github_impl(response, requested, now_ms=now_ms)
+    return replace(outcome, requested_repo=requested.key)

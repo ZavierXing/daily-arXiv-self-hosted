@@ -76,6 +76,15 @@ CITATION_ATTEMPT_NON_ACCEPTED = frozenset(
         CITATION_NOT_INDEXED,
     }
 )
+_PROVIDER_WIDE_OUTCOMES = frozenset(
+    {
+        PROVIDER_AUTH_FAILURE,
+        PROVIDER_RATE_LIMITED,
+        PROVIDER_TIMEOUT,
+        PROVIDER_NETWORK_ERROR,
+        PROVIDER_SERVER_ERROR,
+    }
+)
 
 
 @contextmanager
@@ -242,6 +251,7 @@ def _provider_details_from_row(row: sqlite3.Row | None) -> dict[str, Any] | None
         "retry_at": retry,
         "effective_retry_at": max(candidates) if candidates else None,
         "last_failure_token": row["last_failure_token"],
+        "failure_token_cutoff": row["failure_token_cutoff"],
         "error_class": row["last_error_class"],
     }
 
@@ -272,6 +282,19 @@ def _record_provider_failure_locked(
             revision=int(existing["revision"]) if existing is not None else None,
             publication_token=_current_publication_token(conn),
             duplicate=True,
+            details=_provider_details_from_row(existing),
+        )
+    if (
+        existing is not None
+        and existing["failure_token_cutoff"] is not None
+        and int(fetch_token) <= int(existing["failure_token_cutoff"])
+    ):
+        return CommitResult(
+            accepted=False,
+            outcome=outcome,
+            revision=int(existing["revision"]),
+            publication_token=_current_publication_token(conn),
+            stale=True,
             details=_provider_details_from_row(existing),
         )
 
@@ -508,6 +531,7 @@ def get_provider_state(
         last_outcome=row["last_outcome"],
         last_error_class=row["last_error_class"],
         last_failure_token=row["last_failure_token"],
+        failure_token_cutoff=row["failure_token_cutoff"],
         revision=int(row["revision"]),
         updated_at=int(row["updated_at"]),
     )
@@ -711,8 +735,8 @@ def record_arxiv_metadata_observation(
             conn.execute(
                 """INSERT INTO quality_repository_declarations (
                        observation_id, arxiv_id, version, repo_key,
-                       declared_url, declared_at
-                   ) VALUES (?, ?, ?, ?, ?, ?)
+                       declared_url, declared_at, declaration_provenance
+                   ) VALUES (?, ?, ?, ?, ?, ?, 'verified_exact')
                    ON CONFLICT(observation_id, repo_key) DO NOTHING""",
                 (
                     observation_id,
@@ -745,7 +769,7 @@ def record_arxiv_metadata_observation(
             if existing_assoc is not None:
                 conn.execute(
                     """UPDATE quality_repository_associations
-                       SET declared_url=?
+                       SET declared_url=?, declaration_provenance='verified_exact'
                        WHERE association_id=?""",
                     (declaration.canonical_url, existing_assoc),
                 )
@@ -753,8 +777,9 @@ def record_arxiv_metadata_observation(
                 cur_assoc = conn.execute(
                     """INSERT INTO quality_repository_associations (
                            arxiv_id, version, repo_key, declared_url,
-                           started_at, started_observation_id, started_revision
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                           started_at, started_observation_id, started_revision,
+                           declaration_provenance
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'verified_exact')""",
                     (
                         base,
                         ver,
@@ -975,6 +1000,29 @@ def record_citation_observation(
                 publication_token=_current_publication_token(conn),
             )
         token = _resolve_fetch_token(conn, fetch_token, now_ms)
+        existing_attempt_token = conn.execute(
+            """SELECT last_outcome, last_fetch_token, last_revision
+               FROM quality_citation_attempts
+               WHERE arxiv_id=? AND provider=?""",
+            (base, provider),
+        ).fetchone()
+        if (
+            existing_attempt_token is not None
+            and int(existing_attempt_token["last_fetch_token"]) == token
+            and existing_attempt_token["last_outcome"] != "matched_count"
+        ):
+            return CommitResult(
+                accepted=False,
+                outcome="conflicting_replay",
+                publication_token=_current_publication_token(conn),
+                stale=True,
+                details={
+                    "reason": "conflicting_result_for_token",
+                    "existing_outcome": existing_attempt_token["last_outcome"],
+                    "conflicting_outcome": "matched_count",
+                    "fetch_token": token,
+                },
+            )
         duplicate = conn.execute(
             """SELECT observation_id, revision, returned_arxiv_id,
                       citation_count, source_version
@@ -1098,6 +1146,24 @@ def record_citation_attempt(
                 publication_token=_current_publication_token(conn),
             )
         token = _resolve_fetch_token(conn, fetch_token, now_ms)
+        existing_observation_token = conn.execute(
+            """SELECT revision FROM quality_citation_observations
+               WHERE arxiv_id=? AND provider=? AND fetch_token=?""",
+            (base, provider, token),
+        ).fetchone()
+        if existing_observation_token is not None:
+            return CommitResult(
+                accepted=False,
+                outcome="conflicting_replay",
+                publication_token=_current_publication_token(conn),
+                stale=True,
+                details={
+                    "reason": "conflicting_result_for_token",
+                    "existing_outcome": "matched_count",
+                    "conflicting_outcome": outcome,
+                    "fetch_token": token,
+                },
+            )
         existing = conn.execute(
             """SELECT last_outcome, last_fetch_token, last_revision
                FROM quality_citation_attempts
@@ -1177,6 +1243,7 @@ def _validate_repository_identity(repo_key: str) -> CanonicalRepository:
 _VALID_ASSOCIATION_SQL = """
     a.repo_key = ?
     AND a.ended_at IS NULL
+    AND a.declaration_provenance = 'verified_exact'
     AND EXISTS (
         SELECT 1
         FROM paper_versions pv
@@ -1191,6 +1258,7 @@ _VALID_ASSOCIATION_SQL = """
          AND d.arxiv_id = o.arxiv_id
          AND d.version = o.version
          AND d.repo_key = a.repo_key
+         AND d.declaration_provenance = 'verified_exact'
         WHERE o.arxiv_id = a.arxiv_id
           AND o.version = a.version
           AND o.source = 'arxiv'
@@ -1229,41 +1297,33 @@ def _resolve_repository_binding(
     declaration_id: int | None = None,
     association_id: int | None = None,
 ) -> int | None:
+    if association_id is None and declaration_id is None:
+        return None
     if association_id is not None:
         return (
             int(association_id)
             if _validate_open_association(conn, repo_key, int(association_id))
             else None
         )
-    if declaration_id is not None:
-        row = conn.execute(
-            f"""SELECT a.association_id
-                FROM quality_repository_declarations d
-                JOIN quality_arxiv_metadata_observations o
-                  ON o.observation_id = d.observation_id
-                 AND o.arxiv_id = d.arxiv_id
-                 AND o.version = d.version
-                JOIN quality_repository_associations a
-                  ON a.arxiv_id = d.arxiv_id
-                 AND a.version = d.version
-                 AND a.repo_key = d.repo_key
-                 AND a.started_revision <= o.revision
-                 AND (a.ended_revision IS NULL OR o.revision < a.ended_revision)
-                WHERE d.declaration_id = ?
-                  AND d.repo_key = ?
-                  AND {_VALID_ASSOCIATION_SQL}
-                ORDER BY a.association_id DESC
-                LIMIT 1""",
-            (int(declaration_id), repo_key, repo_key),
-        ).fetchone()
-        return int(row["association_id"]) if row is not None else None
     row = conn.execute(
         f"""SELECT a.association_id
-            FROM quality_repository_associations a
-            WHERE {_VALID_ASSOCIATION_SQL}
+            FROM quality_repository_declarations d
+            JOIN quality_arxiv_metadata_observations o
+              ON o.observation_id = d.observation_id
+             AND o.arxiv_id = d.arxiv_id
+             AND o.version = d.version
+            JOIN quality_repository_associations a
+              ON a.arxiv_id = d.arxiv_id
+             AND a.version = d.version
+             AND a.repo_key = d.repo_key
+             AND a.started_revision <= o.revision
+             AND (a.ended_revision IS NULL OR o.revision < a.ended_revision)
+            WHERE d.declaration_id = ?
+              AND d.repo_key = ?
+              AND {_VALID_ASSOCIATION_SQL}
             ORDER BY a.association_id DESC
             LIMIT 1""",
-        (repo_key,),
+        (int(declaration_id), repo_key, repo_key),
     ).fetchone()
     return int(row["association_id"]) if row is not None else None
 
@@ -1291,6 +1351,11 @@ def _check_repository_declaration(
             "repo_key": repo_key,
             "declaration_id": declaration_id,
             "association_id": association_id,
+            "reason": (
+                "binding_required"
+                if declaration_id is None and association_id is None
+                else "binding_not_open_or_verified"
+            ),
         },
     )
 
@@ -1373,6 +1438,16 @@ def _link_event_to_active_associations(
                ) VALUES (?, ?, ?)""",
             (int(row["association_id"]), int(event_id), int(now_ms)),
         )
+
+
+def _repository_event_for_token(
+    conn: sqlite3.Connection, repo_key: str, fetch_token: int
+) -> sqlite3.Row | None:
+    return conn.execute(
+        """SELECT * FROM quality_repository_attempt_events
+           WHERE repo_key=? AND fetch_token=?""",
+        (repo_key, int(fetch_token)),
+    ).fetchone()
 
 
 def _insert_repository_attempt_event(
@@ -1469,6 +1544,21 @@ def record_repository_observation(
         if declaration_error is not None:
             return declaration_error
         token = _resolve_fetch_token(conn, fetch_token, now_ms)
+        intended_outcome = REPOSITORY_ARCHIVED if archived else REPOSITORY_ACCESSIBLE
+        existing_event = _repository_event_for_token(conn, identity.key, token)
+        if existing_event is not None and existing_event["outcome"] != intended_outcome:
+            return CommitResult(
+                accepted=False,
+                outcome="conflicting_replay",
+                publication_token=_current_publication_token(conn),
+                stale=True,
+                details={
+                    "reason": "conflicting_result_for_token",
+                    "existing_outcome": existing_event["outcome"],
+                    "conflicting_outcome": intended_outcome,
+                    "fetch_token": token,
+                },
+            )
         duplicate = conn.execute(
             """SELECT observation_id, revision, canonical_url, archived,
                       stars, forks, pushed_at, source, source_version
@@ -1497,9 +1587,22 @@ def record_repository_observation(
                 )
             return CommitResult(
                 accepted=False,
-                outcome="stale_ignored",
+                outcome="conflicting_replay",
                 stale=True,
                 publication_token=_current_publication_token(conn),
+                details={
+                    "reason": "conflicting_observation_payload",
+                    "fetch_token": token,
+                },
+            )
+        if existing_event is not None:
+            return CommitResult(
+                accepted=False,
+                outcome=existing_event["outcome"],
+                revision=int(existing_event["revision"]),
+                publication_token=_current_publication_token(conn),
+                duplicate=True,
+                details={"reason": "duplicate_outcome_for_token"},
             )
         if token <= _latest_repository_observation_token(conn, identity.key):
             return CommitResult(
@@ -1514,8 +1617,9 @@ def record_repository_observation(
         cur = conn.execute(
             """INSERT INTO quality_repository_observations (
                    repo_key, canonical_url, archived, stars, forks, pushed_at,
-                   observed_at, source, source_version, fetch_token, revision
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   observed_at, source, source_version, fetch_token, revision,
+                   fact_provenance
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified_exact')""",
             (
                 identity.key,
                 resolved_url,
@@ -1662,6 +1766,29 @@ def record_repository_attempt(
         if declaration_error is not None:
             return declaration_error
         token = _resolve_fetch_token(conn, fetch_token, now_ms)
+        existing_event = _repository_event_for_token(conn, identity.key, token)
+        if existing_event is not None:
+            if existing_event["outcome"] != outcome:
+                return CommitResult(
+                    accepted=False,
+                    outcome="conflicting_replay",
+                    publication_token=_current_publication_token(conn),
+                    stale=True,
+                    details={
+                        "reason": "conflicting_result_for_token",
+                        "existing_outcome": existing_event["outcome"],
+                        "conflicting_outcome": outcome,
+                        "fetch_token": token,
+                    },
+                )
+            return CommitResult(
+                accepted=False,
+                outcome=outcome,
+                revision=int(existing_event["revision"]),
+                publication_token=_current_publication_token(conn),
+                duplicate=True,
+                details={"reason": "duplicate_outcome_for_token"},
+            )
         existing = conn.execute(
             "SELECT * FROM quality_repository_attempts WHERE repo_key=?",
             (identity.key,),
@@ -1874,6 +2001,29 @@ def commit_citation_outcome(
 ) -> CommitResult:
     base = _validate_base_arxiv_id(arxiv_id)
     name = outcome.outcome
+    provider_wide = name in _PROVIDER_WIDE_OUTCOMES
+    requested_arxiv = outcome.requested_arxiv_id
+    if not provider_wide:
+        if requested_arxiv is None:
+            return CommitResult(
+                accepted=False,
+                outcome="identity_mismatch",
+                publication_token=_current_publication_token(conn),
+                details={"reason": "missing_request_identity"},
+            )
+        if requested_arxiv != base:
+            return CommitResult(
+                accepted=False,
+                outcome="identity_mismatch",
+                publication_token=_current_publication_token(conn),
+                details={
+                    "reason": "outcome_request_mismatch",
+                    "outcome_requested_arxiv_id": requested_arxiv,
+                },
+            )
+    provider_mismatch = (
+        requested_arxiv is not None and requested_arxiv != base
+    )
     if name == CITATION_ACCEPTED:
         if not outcome.accepted or outcome.value is None or outcome.returned_arxiv_id is None:
             raise ValueError("Accepted citation outcome is missing its count or returned identity")
@@ -1921,7 +2071,7 @@ def commit_citation_outcome(
     if name in TRANSIENT_PROVIDER_OUTCOMES:
         with _atomic(conn):
             token = _resolve_fetch_token(conn, fetch_token, now_ms)
-            _record_provider_failure_locked(
+            provider_result = _record_provider_failure_locked(
                 conn,
                 provider=provider,
                 outcome=name,
@@ -1931,6 +2081,8 @@ def commit_citation_outcome(
                 error_class=outcome.reason,
                 policy=policy,
             )
+            if provider_mismatch or provider_result.stale:
+                return _attach_provider_details(conn, provider_result, provider)
             effective_retry_at = provider_wait_until(
                 conn, provider, now_ms=now_ms
             ) or (now_ms + policy.transient_retry_ms)
@@ -1962,72 +2114,47 @@ def commit_repository_outcome(
     policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
 ) -> CommitResult:
     identity = _validate_repository_identity(repo_key)
-    if (
-        outcome.canonical_repo is not None
-        and outcome.canonical_repo != identity.key
-    ):
-        return CommitResult(
-            accepted=False,
-            outcome="identity_mismatch",
-            publication_token=_current_publication_token(conn),
-            details={
-                "reason": "outcome_repository_mismatch",
-                "outcome_repository": outcome.canonical_repo,
-            },
-        )
     name = outcome.outcome
-    if name in (REPOSITORY_ACCESSIBLE, REPOSITORY_ARCHIVED):
-        if not outcome.accepted:
-            raise ValueError("Repository success outcome must be accepted")
-        facts = outcome.facts or {}
-        canonical_url = facts.get("canonical_url") or identity.canonical_url
-        return record_repository_observation(
-            conn,
-            repo_key=identity.key,
-            now_ms=now_ms,
-            archived=bool(facts.get("archived", name == REPOSITORY_ARCHIVED)),
-            stars=facts.get("stars"),
-            forks=facts.get("forks"),
-            pushed_at=facts.get("pushed_at"),
-            canonical_url=canonical_url,
-            fetch_token=fetch_token,
-            declaration_id=declaration_id,
-            association_id=association_id,
-            source=GITHUB_SOURCE,
-            source_version=source_version,
-        )
-    if name == REPOSITORY_REDIRECT_ALLOWED:
-        return CommitResult(
-            accepted=False,
-            outcome=name,
-            publication_token=_current_publication_token(conn),
-            details={"redirect_url": outcome.redirect_url},
-        )
-    if name in (PROVIDER_AUTH_FAILURE, PROVIDER_RATE_LIMITED):
-        return record_provider_failure(
-            conn,
-            provider=GITHUB_SOURCE,
-            outcome=name,
-            now_ms=now_ms,
-            fetch_token=fetch_token,
-            retry_after_ms=outcome.retry_after_ms,
-            error_class=outcome.reason,
-            policy=policy,
-        )
-    if name in (
-        REPOSITORY_INACCESSIBLE,
-        REPOSITORY_IDENTITY_MISMATCH,
-        REPOSITORY_REDIRECT_REJECTED,
-        PROVIDER_TIMEOUT,
-        PROVIDER_NETWORK_ERROR,
-        PROVIDER_SERVER_ERROR,
-        PROVIDER_MALFORMED,
-        PROVIDER_PROTOCOL_ERROR,
-    ):
+    provider_wide = name in _PROVIDER_WIDE_OUTCOMES
+    requested_repo = outcome.requested_repo
+    if not provider_wide:
+        if requested_repo is None:
+            return CommitResult(
+                accepted=False,
+                outcome="identity_mismatch",
+                publication_token=_current_publication_token(conn),
+                details={"reason": "missing_request_identity"},
+            )
+        if requested_repo != identity.key:
+            return CommitResult(
+                accepted=False,
+                outcome="identity_mismatch",
+                publication_token=_current_publication_token(conn),
+                details={
+                    "reason": "outcome_request_mismatch",
+                    "outcome_requested_repo": requested_repo,
+                },
+            )
+    provider_mismatch = (
+        requested_repo is not None and requested_repo != identity.key
+    )
+
+    if provider_wide:
+        if name in (PROVIDER_AUTH_FAILURE, PROVIDER_RATE_LIMITED):
+            return record_provider_failure(
+                conn,
+                provider=GITHUB_SOURCE,
+                outcome=name,
+                now_ms=now_ms,
+                fetch_token=fetch_token,
+                retry_after_ms=outcome.retry_after_ms,
+                error_class=outcome.reason,
+                policy=policy,
+            )
         if name in TRANSIENT_PROVIDER_OUTCOMES:
             with _atomic(conn):
                 token = _resolve_fetch_token(conn, fetch_token, now_ms)
-                _record_provider_failure_locked(
+                provider_result = _record_provider_failure_locked(
                     conn,
                     provider=GITHUB_SOURCE,
                     outcome=name,
@@ -2037,6 +2164,10 @@ def commit_repository_outcome(
                     error_class=outcome.reason,
                     policy=policy,
                 )
+                if provider_mismatch or provider_result.stale:
+                    return _attach_provider_details(
+                        conn, provider_result, GITHUB_SOURCE
+                    )
                 effective_retry_at = provider_wait_until(
                     conn, GITHUB_SOURCE, now_ms=now_ms
                 ) or (now_ms + policy.transient_retry_ms)
@@ -2053,19 +2184,93 @@ def commit_repository_outcome(
                     policy=policy,
                 )
                 return _attach_provider_details(conn, result, GITHUB_SOURCE)
-        return record_repository_attempt(
-            conn,
-            repo_key=identity.key,
-            outcome=name,
-            now_ms=now_ms,
-            fetch_token=fetch_token,
-            declaration_id=declaration_id,
-            association_id=association_id,
-            error_class=outcome.reason,
-            next_retry_at=None,
-            policy=policy,
+        raise ValueError(f"Unsupported repository source outcome: {name!r}")
+
+    with _atomic(conn):
+        declaration_error = _check_repository_declaration(
+            conn, identity.key, declaration_id, association_id
         )
-    raise ValueError(f"Unsupported repository source outcome: {name!r}")
+        if declaration_error is not None:
+            return declaration_error
+        if name in (REPOSITORY_ACCESSIBLE, REPOSITORY_ARCHIVED):
+            if not outcome.accepted:
+                raise ValueError("Repository success outcome must be accepted")
+            facts = outcome.facts or {}
+            canonical_url = facts.get("canonical_url") or identity.canonical_url
+            return record_repository_observation(
+                conn,
+                repo_key=identity.key,
+                now_ms=now_ms,
+                archived=bool(facts.get("archived", name == REPOSITORY_ARCHIVED)),
+                stars=facts.get("stars"),
+                forks=facts.get("forks"),
+                pushed_at=facts.get("pushed_at"),
+                canonical_url=canonical_url,
+                fetch_token=fetch_token,
+                declaration_id=declaration_id,
+                association_id=association_id,
+                source=GITHUB_SOURCE,
+                source_version=source_version,
+            )
+        if name == REPOSITORY_REDIRECT_ALLOWED:
+            return CommitResult(
+                accepted=False,
+                outcome=name,
+                publication_token=_current_publication_token(conn),
+                details={"redirect_url": outcome.redirect_url},
+            )
+        if name in (
+            REPOSITORY_INACCESSIBLE,
+            REPOSITORY_IDENTITY_MISMATCH,
+            REPOSITORY_REDIRECT_REJECTED,
+            PROVIDER_MALFORMED,
+            PROVIDER_PROTOCOL_ERROR,
+        ):
+            if name in TRANSIENT_PROVIDER_OUTCOMES:
+                token = _resolve_fetch_token(conn, fetch_token, now_ms)
+                provider_result = _record_provider_failure_locked(
+                    conn,
+                    provider=GITHUB_SOURCE,
+                    outcome=name,
+                    now_ms=now_ms,
+                    fetch_token=token,
+                    retry_after_ms=outcome.retry_after_ms,
+                    error_class=outcome.reason,
+                    policy=policy,
+                )
+                if provider_result.stale:
+                    return _attach_provider_details(
+                        conn, provider_result, GITHUB_SOURCE
+                    )
+                effective_retry_at = provider_wait_until(
+                    conn, GITHUB_SOURCE, now_ms=now_ms
+                ) or (now_ms + policy.transient_retry_ms)
+                result = record_repository_attempt(
+                    conn,
+                    repo_key=identity.key,
+                    outcome=name,
+                    now_ms=now_ms,
+                    fetch_token=token,
+                    declaration_id=declaration_id,
+                    association_id=association_id,
+                    error_class=outcome.reason,
+                    next_retry_at=effective_retry_at,
+                    policy=policy,
+                )
+                return _attach_provider_details(conn, result, GITHUB_SOURCE)
+            return record_repository_attempt(
+                conn,
+                repo_key=identity.key,
+                outcome=name,
+                now_ms=now_ms,
+                fetch_token=fetch_token,
+                declaration_id=declaration_id,
+                association_id=association_id,
+                error_class=outcome.reason,
+                next_retry_at=None,
+                policy=policy,
+            )
+        raise ValueError(f"Unsupported repository source outcome: {name!r}")
 
 
 def _row_to_arxiv_observation(row: sqlite3.Row) -> ArxivMetadataObservation:
@@ -2148,6 +2353,7 @@ def list_repository_declarations(
             repo_key=row["repo_key"],
             declared_url=row["declared_url"],
             declared_at=int(row["declared_at"]),
+            declaration_provenance=row["declaration_provenance"],
         )
         for row in rows
     ]
@@ -2176,6 +2382,7 @@ def list_repository_associations(
             ended_at=row["ended_at"],
             ended_observation_id=row["ended_observation_id"],
             ended_revision=row["ended_revision"],
+            declaration_provenance=row["declaration_provenance"],
         )
         for row in rows
     ]
@@ -2322,6 +2529,7 @@ def _row_to_repository_observation(row: sqlite3.Row) -> RepositoryObservation:
         source_version=row["source_version"],
         fetch_token=int(row["fetch_token"]),
         revision=int(row["revision"]),
+        fact_provenance=row["fact_provenance"],
     )
 
 
@@ -2413,23 +2621,49 @@ def project_paper_evidence(
         latest_metadata is not None
         and latest_metadata.identity_provenance == "verified_exact"
     )
+    latest_declarations = [
+        decl for decl in all_declarations if decl.observation_id == latest_obs_id
+    ]
     current_declarations = (
-        [decl for decl in all_declarations if decl.observation_id == latest_obs_id]
+        [
+            decl
+            for decl in latest_declarations
+            if decl.declaration_provenance == "verified_exact"
+        ]
         if latest_verified
         else []
     )
 
     repositories: list[dict[str, Any]] = []
     for declaration in current_declarations:
-        repo_observations = list_repository_observations(conn, declaration.repo_key)
+        shared_observations = list_repository_observations(
+            conn, declaration.repo_key
+        )
+        association_row = conn.execute(
+            """SELECT association_id
+               FROM quality_repository_associations
+               WHERE arxiv_id=? AND version=? AND repo_key=?
+                 AND ended_at IS NULL
+                 AND declaration_provenance='verified_exact'
+               ORDER BY association_id DESC
+               LIMIT 1""",
+            (base, ver, declaration.repo_key),
+        ).fetchone()
+        if association_row is not None:
+            history_observations = _association_linked_observations(
+                conn, int(association_row["association_id"])
+            )
+        else:
+            history_observations = shared_observations
         repo_attempt = get_repository_attempt(conn, declaration.repo_key)
         repo_entry = evaluate_repository(
             declaration,
             metadata_observed_at=metadata_observed_at,
-            observations=repo_observations,
+            observations=shared_observations,
             latest_attempt=repo_attempt,
             now_ms=now_ms,
             policy=policy,
+            history_observations=history_observations,
         )
         repositories.append(repo_entry)
 
@@ -2469,7 +2703,7 @@ def project_paper_evidence(
             for event in outcomes_payload
             if isinstance(event.get("definitive"), dict)
         ]
-        definitive_state = (
+        latest_definitive = (
             max(
                 definitive_candidates,
                 key=lambda item: (
@@ -2478,6 +2712,19 @@ def project_paper_evidence(
                 ),
             )
             if definitive_candidates
+            else None
+        )
+        success_tokens = [
+            int(event.get("fetch_token") or 0)
+            for event in outcomes_payload
+            if event.get("outcome") in ("accessible", "archived")
+        ]
+        success_tokens.extend(int(obs.fetch_token) for obs in linked_observations)
+        latest_success_token = max(success_tokens, default=-1)
+        definitive_state = (
+            latest_definitive
+            if latest_definitive is not None
+            and int(latest_definitive.get("fetch_token") or 0) > latest_success_token
             else None
         )
         declaration_history.append(
@@ -2491,11 +2738,13 @@ def project_paper_evidence(
                 "started_revision": association.started_revision,
                 "ended_revision": association.ended_revision,
                 "observation_id": association.started_observation_id,
+                "declaration_provenance": association.declaration_provenance,
                 "active": association.ended_at is None,
                 "observations": observations_payload,
                 "outcomes": outcomes_payload,
                 "latest_attempt": latest_attempt,
                 "definitive": definitive_state,
+                "definitive_history": definitive_candidates,
             }
         )
 
@@ -2517,6 +2766,8 @@ def project_paper_evidence(
         repo_status["unavailable_reason"] = "metadata_not_observed"
     elif latest_metadata.identity_provenance != "verified_exact":
         repo_status["unavailable_reason"] = "unverified_version_provenance"
+    elif latest_declarations and not current_declarations:
+        repo_status["unavailable_reason"] = "unverified_declaration_provenance"
     else:
         if not is_fresh(
             latest_metadata.observed_at,

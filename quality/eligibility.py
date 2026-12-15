@@ -36,19 +36,35 @@ _CLAUSE_SPLIT_RE = re.compile(r"[.!?;]+")
 _PENDING_OR_NEGATED_RE = re.compile(
     r"(?i)(?:"
     r"\b(?:not|never|no\s+longer)\b[^.;!?]{0,30}\b(?:accepted|published|appears?|in\s+press)\b"
-    r"|\b(?:under\s+review|in\s+review|submitted|awaiting|decision|pending|revisions?)\b"
+    r"|\b(?:under\s+review|in\s+review|submitted|awaiting|decision|pending|revisions?|whether|if)\b"
     r")"
 )
-_PAPER_SUBJECT_RE = re.compile(
-    r"(?i)\b(?:paper|work|article|manuscript|submission|preprint|version|camera-ready)\b"
+_PAPER_SUBJECT_PATTERN = (
+    r"(?:(?:this|our|the)\s+)?"
+    r"(?:(?:paper|work|article|manuscript|submission|preprint|version|"
+    r"camera-ready)(?:\s+(?:paper|version))?)"
 )
-_ACCEPTED_TAIL_RE = re.compile(
-    r"(?i)^\s*(?:(?:at|to|by|for|in|into|as)\b|[.,:!?]|$)"
+_ACCEPT_TAIL_PATTERN = r"(?:(?:at|to|by|for|in|into|as)\b|[.,:!?]|$)"
+_STANDALONE_ACCEPT_RE = re.compile(
+    rf"(?i)^\s*accepted\b\s*{_ACCEPT_TAIL_PATTERN}"
 )
-_PUBLICATION_EVENT_RE = re.compile(
-    r"(?i)\b(?:"
-    r"to\s+appear|will\s+appear|appears?|to\s+be\s+published|published"
-    r")\s+(?:in|at|by|as|online)\b|\bin\s+press\b"
+_SUBJECT_ACCEPT_RE = re.compile(
+    rf"(?i)^\s*{_PAPER_SUBJECT_PATTERN}\s+"
+    r"(?:(?:has|have|was|is|were|got|will)\s+)?(?:been\s+)?"
+    r"(?:recently\s+|now\s+|officially\s+)?accepted\b\s*"
+    + _ACCEPT_TAIL_PATTERN
+)
+_STANDALONE_PUBLICATION_RE = re.compile(
+    r"(?i)^\s*(?:to\s+appear|will\s+appear|appears?|to\s+be\s+published|"
+    r"published)\s+(?:in|at|by|as|online)\b|^\s*in\s+press\b"
+)
+_SUBJECT_PUBLICATION_RE = re.compile(
+    rf"(?i)^\s*{_PAPER_SUBJECT_PATTERN}\s+"
+    r"(?:(?:has|have|was|is|were|will|will\s+be|to\s+be)\s+)?(?:been\s+)?"
+    r"(?:to\s+appear|will\s+appear|appears?|published)\s+"
+    r"(?:in|at|by|as|online)\b|^\s*"
+    + _PAPER_SUBJECT_PATTERN
+    + r"\s+(?:is\s+|was\s+)?in\s+press\b"
 )
 
 
@@ -62,17 +78,13 @@ def comment_contains_publication_statement(comments: str | None) -> bool:
             continue
         if _PENDING_OR_NEGATED_RE.search(clause):
             continue
-        for match in re.finditer(r"(?i)\baccepted\b", clause):
-            before = clause[: match.start()].strip()
-            after = clause[match.end() :]
-            if not _ACCEPTED_TAIL_RE.match(after):
-                continue
-            if not before or _PAPER_SUBJECT_RE.search(before):
-                return True
-        for match in _PUBLICATION_EVENT_RE.finditer(clause):
-            before = clause[: match.start()].strip()
-            if not before or _PAPER_SUBJECT_RE.search(before):
-                return True
+        if (
+            _STANDALONE_ACCEPT_RE.match(clause)
+            or _SUBJECT_ACCEPT_RE.match(clause)
+            or _STANDALONE_PUBLICATION_RE.match(clause)
+            or _SUBJECT_PUBLICATION_RE.match(clause)
+        ):
+            return True
     return False
 
 
@@ -350,6 +362,8 @@ def repository_history_entry(
         "freshness_deadline": deadline,
         "source": obs.source,
         "source_version": obs.source_version,
+        "facts_scope": "repository",
+        "fact_provenance": obs.fact_provenance,
         "archived": bool(obs.archived),
         "stars": obs.stars,
         "forks": obs.forks,
@@ -391,23 +405,33 @@ def evaluate_repository(
     latest_attempt: RepositoryAttempt | None,
     now_ms: int,
     policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    history_observations: Iterable[RepositoryObservation] | None = None,
 ) -> dict[str, Any]:
     ordered = sorted(observations, key=_obs_sort_key, reverse=True)
+    history_ordered = (
+        sorted(history_observations, key=_obs_sort_key, reverse=True)
+        if history_observations is not None
+        else ordered
+    )
     history = [
         repository_history_entry(
             obs, freshness_deadline(obs.observed_at, policy.repository_freshness_ms)
         )
-        for obs in ordered
+        for obs in history_ordered
     ]
     latest_obs = ordered[0] if ordered else None
     repo_key = declaration.repo_key if declaration is not None else None
     result: dict[str, Any] = {
         "scope": "version",
+        "facts_scope": "repository",
         "source": "github",
         "repo_key": repo_key,
         "declared_url": declaration.declared_url if declaration is not None else None,
         "declared_at": int(declaration.declared_at) if declaration is not None else None,
         "declaration_state": "current" if declaration is not None else "removed",
+        "declaration_provenance": (
+            declaration.declaration_provenance if declaration is not None else None
+        ),
         "version": int(declaration.version) if declaration is not None else None,
         "state": STATE_UNAVAILABLE,
         "current": False,
@@ -476,6 +500,10 @@ def evaluate_repository(
     deadline = freshness_deadline(latest_obs.observed_at, policy.repository_freshness_ms)
     result["observed_at"] = int(latest_obs.observed_at)
     result["freshness_deadline"] = deadline
+    if latest_obs.fact_provenance != "verified_exact":
+        result["state"] = STATE_UNAVAILABLE
+        result["unavailable_reason"] = "unverified_repository_facts"
+        return result
     if not is_fresh(latest_obs.observed_at, policy.repository_freshness_ms, now_ms):
         result["state"] = STATE_STALE
         result["unavailable_reason"] = "freshness_expired"

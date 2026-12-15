@@ -975,11 +975,98 @@ def _migrate_quality_evidence_data(
     existing = _existing_tables(c)
     if not _QUALITY_MIGRATION_TABLES.issubset(existing):
         return
+    from quality.models import SQLITE_MAX_INT
+    from quality.outcomes import (
+        canonical_repository_from_identity,
+        is_valid_provider_timestamp,
+    )
+
     if previous_version == "3":
         c.execute(
             """UPDATE quality_arxiv_metadata_observations
                SET identity_provenance='verified_exact'
                WHERE identity_provenance='legacy_unverified'"""
+        )
+
+    if previous_version != "5":
+        c.execute(
+            """UPDATE quality_repository_declarations
+               SET declaration_provenance='legacy_unverified'"""
+        )
+        c.execute(
+            """UPDATE quality_repository_associations
+               SET declaration_provenance='legacy_unverified'"""
+        )
+        fact_rows = c.execute(
+            """SELECT observation_id, repo_key, canonical_url, archived,
+                      stars, forks, pushed_at, observed_at, source,
+                      source_version, fetch_token, revision
+               FROM quality_repository_observations"""
+        ).fetchall()
+        for row in fact_rows:
+            raw_pushed_at = row["pushed_at"]
+            valid_pushed_at = raw_pushed_at is None or is_valid_provider_timestamp(
+                raw_pushed_at
+            )
+            sanitized_pushed_at = raw_pushed_at if valid_pushed_at else None
+
+            raw_repo_key = row["repo_key"]
+            repo_identity = (
+                canonical_repository_from_identity(raw_repo_key)
+                if isinstance(raw_repo_key, str)
+                else None
+            )
+            raw_url = row["canonical_url"]
+            url_identity = (
+                canonical_repository_from_identity(raw_url)
+                if isinstance(raw_url, str)
+                else None
+            )
+
+            def _valid_count_or_none(value: Any) -> bool:
+                return value is None or (
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and 0 <= value <= SQLITE_MAX_INT
+                )
+
+            valid_fact = (
+                repo_identity is not None
+                and raw_repo_key == repo_identity.key
+                and url_identity is not None
+                and url_identity.key == repo_identity.key
+                and isinstance(row["archived"], int)
+                and not isinstance(row["archived"], bool)
+                and int(row["archived"]) in (0, 1)
+                and _valid_count_or_none(row["stars"])
+                and _valid_count_or_none(row["forks"])
+                and valid_pushed_at
+                and isinstance(row["observed_at"], int)
+                and not isinstance(row["observed_at"], bool)
+                and row["source"] == "github"
+                and isinstance(row["source_version"], str)
+                and bool(row["source_version"].strip())
+                and isinstance(row["fetch_token"], int)
+                and not isinstance(row["fetch_token"], bool)
+                and isinstance(row["revision"], int)
+                and not isinstance(row["revision"], bool)
+            )
+            c.execute(
+                """UPDATE quality_repository_observations
+                   SET fact_provenance=?, pushed_at=?
+                   WHERE observation_id=?""",
+                (
+                    "verified_exact" if valid_fact else "legacy_unverified",
+                    sanitized_pushed_at,
+                    int(row["observation_id"]),
+                ),
+            )
+
+    if previous_version == "2":
+        c.execute(
+            """UPDATE quality_provider_state
+               SET failure_token_cutoff=last_failure_token
+               WHERE last_failure_token IS NOT NULL"""
         )
 
     groups = c.execute(
