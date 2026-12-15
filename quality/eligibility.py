@@ -33,12 +33,46 @@ HOUR_MS = 60 * 60 * 1000
 MINUTE_MS = 60 * 1000
 
 _PUBLICATION_STATEMENT_RE = re.compile(
-    r"(?i)(?<!not )(?:"
-    r"\baccepted\b|\bto\s+appear\b|\bappears?\s+in\b|"
-    r"\bpublished\s+(?:in|at|by|as)\b|\bto\s+be\s+published\b|"
-    r"\bproceedings\s+of\b|\boral\s+presentation\b|\bspotlight\b|\bin\s+press\b"
+    r"(?i)\b(?:"
+    r"to\s+appear(?:\s+(?:in|at))?|"
+    r"will\s+appear(?:\s+(?:in|at))?|"
+    r"appears?\s+(?:in|at|as)|"
+    r"published\s+(?:in|at|by|as|online)\b|"
+    r"to\s+be\s+published\s+(?:in|at|by)\b|"
+    r"proceedings\s+of\b|"
+    r"oral\s+presentation\b|"
+    r"spotlight\b|"
+    r"in\s+press\b"
     r")"
 )
+_ACCEPTED_WORD_RE = re.compile(r"(?i)\baccepted\b")
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?i)(?:\b(?:not|never|no\s+longer)\b|\b\w+n['’]?t\b)(?:\s+\w+){0,2}\s*$"
+)
+_ACCEPTANCE_TAIL_RE = re.compile(
+    r"(?i)^\s*(?:(?:at|to|by|for|in|into|as)\b|[.;!?]|$)"
+)
+
+
+def _is_negated_at(text: str, start: int) -> bool:
+    prefix = text[max(0, start - 48) : start]
+    return bool(_NEGATION_PREFIX_RE.search(prefix))
+
+
+def comment_contains_publication_statement(comments: str | None) -> bool:
+    if not comments:
+        return False
+    text = str(comments)
+    for match in _PUBLICATION_STATEMENT_RE.finditer(text):
+        if not _is_negated_at(text, match.start()):
+            return True
+    for match in _ACCEPTED_WORD_RE.finditer(text):
+        if _is_negated_at(text, match.start()):
+            continue
+        tail = text[match.end() : match.end() + 32]
+        if _ACCEPTANCE_TAIL_RE.match(tail):
+            return True
+    return False
 
 
 def _env_positive_seconds(name: str, default_ms: int) -> int:
@@ -109,9 +143,7 @@ def is_fresh(observed_at: int | None, freshness_ms: int, now_ms: int) -> bool:
 
 
 def comments_contain_publication_statement(comments: str | None) -> bool:
-    if not comments:
-        return False
-    return bool(_PUBLICATION_STATEMENT_RE.search(str(comments)))
+    return comment_contains_publication_statement(comments)
 
 
 def has_recorded_publication_information(

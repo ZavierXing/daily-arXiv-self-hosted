@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Mapping
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 from storage.schema import parse_json_strict
 
@@ -33,6 +33,7 @@ from quality.models import (
     REPOSITORY_INACCESSIBLE,
     REPOSITORY_REDIRECT_ALLOWED,
     REPOSITORY_REDIRECT_REJECTED,
+    SQLITE_MAX_INT,
 )
 
 SEMANTIC_SCHOLAR_LOOKUP_FIELDS = ("externalIds", "citationCount")
@@ -49,7 +50,7 @@ _GITHUB_BARE_URL_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9@._/-])(?:www\.)?github\.com/[^\s<>'\"`]+"
 )
 _HEADER_SAFE_RE = re.compile(r"[^A-Za-z0-9-]")
-_URL_TRAILING_PUNCTUATION = ".,;:!?)]}>'\"`"
+_URL_TRAILING_PUNCTUATION = ".,:!?)]}>'\"`"
 _MAX_WAIT_MS = 365 * 24 * 60 * 60 * 1000
 
 
@@ -96,13 +97,18 @@ def parse_provider_arxiv_id(
     """Parse a provider-returned arXiv identifier, rejecting free-form URLs."""
     if not isinstance(raw, str):
         return None
+    if len(raw) > 128:
+        return None
     value = raw.strip()
     if not value or "://" in value or any(ch.isspace() for ch in value):
         return None
     match = _ARXIV_VERSION_SUFFIX_RE.match(value)
     if match is not None:
         base = match.group("base")
-        version = int(match.group("version"))
+        version_text = match.group("version")
+        if len(version_text) > 9:
+            return None
+        version = int(version_text)
         if version < 1:
             return None
         has_version = True
@@ -152,7 +158,7 @@ def _bounded_wait_ms(seconds: float | None) -> int | None:
 def _parse_wait_ms(response: ProviderResponse, *, now_ms: int | None = None) -> int | None:
     waits: list[int] = []
     retry_after = _header_value(response.headers, "Retry-After")
-    if retry_after:
+    if retry_after and len(retry_after) <= 64:
         seconds: float | None = None
         try:
             seconds = float(retry_after)
@@ -172,17 +178,18 @@ def _parse_wait_ms(response: ProviderResponse, *, now_ms: int | None = None) -> 
             waits.append(wait)
 
     reset_header = _header_value(response.headers, "X-RateLimit-Reset")
-    if reset_header:
-        try:
-            reset_s = int(reset_header)
-        except (ValueError, OverflowError):
-            reset_s = None
-        if reset_s is not None and reset_s >= 0:
-            now_s = (now_ms / 1000.0) if now_ms is not None else time.time()
-            delta = float(reset_s) - now_s
-            wait = _bounded_wait_ms(max(0.0, delta))
-            if wait is not None:
-                waits.append(wait)
+    if (
+        reset_header
+        and len(reset_header) <= 18
+        and reset_header.isdigit()
+    ):
+        reset_s = int(reset_header)
+        now_ms_value = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+        delta_ms = reset_s * 1000 - now_ms_value
+        if delta_ms < 0:
+            delta_ms = 0
+        if delta_ms <= _MAX_WAIT_MS:
+            waits.append(int(delta_ms))
 
     return max(waits) if waits else None
 
@@ -208,8 +215,6 @@ def _response_text(response: ProviderResponse) -> str:
 def _looks_like_rate_limit(response: ProviderResponse) -> bool:
     remaining = _header_value(response.headers, "X-RateLimit-Remaining")
     if remaining == "0":
-        return True
-    if _header_value(response.headers, "Retry-After") is not None:
         return True
     lowered = _response_text(response).lower()
     return any(
@@ -329,7 +334,12 @@ def classify_semantic_scholar_response(
                 http_status=status,
             )
         count = payload.get("citationCount")
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < 0
+            or count > SQLITE_MAX_INT
+        ):
             return SourceOutcome(
                 outcome=PROVIDER_MALFORMED,
                 category="protocol_failure",
@@ -379,6 +389,7 @@ def classify_semantic_scholar_response(
             outcome=PROVIDER_AUTH_FAILURE,
             category="provider_pause",
             reason=PROVIDER_AUTH_FAILURE,
+            retry_after_ms=_parse_wait_ms(response, now_ms=now_ms),
             paused=True,
             authorization_failure=True,
             http_status=status,
@@ -454,16 +465,40 @@ def _repository_from_declaration_url(token: str) -> CanonicalRepository | None:
         return None
     if "://" not in value:
         value = f"https://{value}"
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return None
     authority = _parse_url_authority(value)
     if authority is None:
         return None
-    _scheme, host, path, _port = authority
+    _scheme, host, _path, _port = authority
     if host not in GITHUB_REPOSITORY_HOSTS:
         return None
-    parts = [part for part in path.split("/") if part]
-    if len(parts) < 2:
+    if parsed.params or ";" in parsed.path:
         return None
-    return _canonical_repository_components(parts[0], parts[1], allow_git_suffix=True)
+    raw_path = parsed.path
+    if not raw_path.startswith("/"):
+        return None
+    rest = raw_path[1:]
+    if rest.endswith("/"):
+        rest = rest[:-1]
+    if not rest:
+        return None
+    segments = rest.split("/")
+    if len(segments) < 2 or any(not segment for segment in segments):
+        return None
+    if any(segment in (".", "..") for segment in segments):
+        return None
+    if any(";" in segment or "%" in segment or "\\" in segment for segment in segments):
+        return None
+    if len(segments) > 2:
+        for segment in segments[2:]:
+            if not re.match(r"\A[A-Za-z0-9._~-]+\Z", segment):
+                return None
+    return _canonical_repository_components(
+        segments[0], segments[1], allow_git_suffix=True
+    )
 
 
 def parse_github_declarations(text: str | None) -> tuple[CanonicalRepository, ...]:
@@ -501,6 +536,47 @@ def parse_github_declarations_from_fields(*texts: str | None) -> tuple[Canonical
     return parse_github_declarations("\n".join(combined))
 
 
+def parse_github_response_full_name(raw: Any) -> CanonicalRepository | None:
+    """Parse the GitHub API ``full_name`` field as exactly two name components."""
+    if not isinstance(raw, str):
+        return None
+    if not raw or len(raw) > 160 or any(ch.isspace() for ch in raw):
+        return None
+    parts = raw.split("/")
+    if len(parts) != 2:
+        return None
+    return _canonical_repository_components(parts[0], parts[1], allow_git_suffix=False)
+
+
+def _exact_github_url_segments(raw_url: str) -> list[str] | None:
+    authority = _parse_url_authority(raw_url)
+    if authority is None:
+        return None
+    _scheme, _host, _path, _port = authority
+    try:
+        parsed = urlparse(raw_url)
+    except ValueError:
+        return None
+    if parsed.params or ";" in parsed.path:
+        return None
+    raw_path = parsed.path
+    if not raw_path.startswith("/"):
+        return None
+    rest = raw_path[1:]
+    if rest.endswith("/"):
+        rest = rest[:-1]
+    if not rest:
+        return None
+    segments = rest.split("/")
+    if any(not segment for segment in segments):
+        return None
+    if any(segment in (".", "..") for segment in segments):
+        return None
+    if any(";" in segment or "%" in segment or "\\" in segment for segment in segments):
+        return None
+    return segments
+
+
 def canonical_repository_from_identity(raw: str | None) -> CanonicalRepository | None:
     """Parse an exact ``owner/repo`` or GitHub repository URL (not free text)."""
     if not isinstance(raw, str):
@@ -515,19 +591,21 @@ def canonical_repository_from_identity(raw: str | None) -> CanonicalRepository |
         authority = _parse_url_authority(normalized_url)
         if authority is None:
             return None
-        _scheme, host, path, _port = authority
-        parts = [part for part in path.split("/") if part]
+        _scheme, host, _path, _port = authority
+        segments = _exact_github_url_segments(normalized_url)
+        if segments is None:
+            return None
         if host in GITHUB_REPOSITORY_HOSTS:
-            if len(parts) < 2:
+            if len(segments) != 2:
                 return None
             return _canonical_repository_components(
-                parts[0], parts[1], allow_git_suffix=True
+                segments[0], segments[1], allow_git_suffix=True
             )
         if host == GITHUB_API_HOST:
-            if len(parts) != 3 or parts[0] != "repos":
+            if len(segments) != 3 or segments[0] != "repos":
                 return None
             return _canonical_repository_components(
-                parts[1], parts[2], allow_git_suffix=True
+                segments[1], segments[2], allow_git_suffix=True
             )
         return None
     parts = value.split("/")
@@ -543,31 +621,36 @@ def canonical_repository_key(raw: str | None) -> str | None:
 
 def _validate_github_api_redirect(
     location: str | None, requested: CanonicalRepository
-) -> tuple[bool, CanonicalRepository | None]:
+) -> tuple[CanonicalRepository | None, str | None]:
     if not isinstance(location, str) or not location.strip():
-        return False, None
-    authority = _parse_url_authority(location.strip())
+        return None, None
+    raw_location = location.strip()
+    authority = _parse_url_authority(raw_location)
     if authority is None:
-        return False, None
-    scheme, host, raw_path, port = authority
+        return None, None
+    scheme, host, _raw_path, port = authority
     if scheme != "https" or host != GITHUB_API_HOST:
-        return False, None
+        return None, None
     if port not in (None, 443):
-        return False, None
+        return None, None
     try:
-        parsed = urlparse(location.strip())
+        parsed = urlparse(raw_location)
     except ValueError:
-        return False, None
+        return None, None
     if parsed.query or parsed.fragment:
-        return False, None
-    path = unquote(raw_path).rstrip("/")
-    parts = [part for part in path.split("/") if part]
-    if len(parts) != 3 or parts[0] != "repos":
-        return False, None
-    identity = canonical_repository_from_identity(f"{parts[1]}/{parts[2]}")
+        return None, None
+    if parsed.params or ";" in parsed.path:
+        return None, None
+    segments = _exact_github_url_segments(raw_location)
+    if segments is None or len(segments) != 3 or segments[0] != "repos":
+        return None, None
+    identity = parse_github_response_full_name(f"{segments[1]}/{segments[2]}")
     if identity is None or identity.key != requested.key:
-        return False, None
-    return True, identity
+        return None, None
+    validated_url = (
+        f"https://{GITHUB_API_HOST}/repos/{identity.owner}/{identity.repo}"
+    )
+    return identity, validated_url
 
 
 def classify_github_repository_response(
@@ -591,14 +674,14 @@ def classify_github_repository_response(
 
     if status in (301, 302, 303, 307, 308):
         location = _header_value(response.headers, "Location")
-        allowed, target = _validate_github_api_redirect(location, requested)
-        if allowed and target is not None:
+        target, validated_url = _validate_github_api_redirect(location, requested)
+        if target is not None and validated_url is not None:
             return SourceOutcome(
                 outcome=REPOSITORY_REDIRECT_ALLOWED,
                 category="redirect",
                 reason="approved_api_identity",
                 canonical_repo=target.key,
-                redirect_url=location,
+                redirect_url=validated_url,
                 http_status=status,
             )
         return SourceOutcome(
@@ -620,7 +703,7 @@ def classify_github_repository_response(
                 reason="invalid_json",
                 http_status=status,
             )
-        returned = canonical_repository_from_identity(payload.get("full_name"))
+        returned = parse_github_response_full_name(payload.get("full_name"))
         if returned is None or returned.key != requested.key:
             return SourceOutcome(
                 outcome=REPOSITORY_IDENTITY_MISMATCH,
@@ -706,7 +789,10 @@ def classify_github_repository_response(
             )
         stars = payload.get("stargazers_count")
         if stars is not None and (
-            isinstance(stars, bool) or not isinstance(stars, int) or stars < 0
+            isinstance(stars, bool)
+            or not isinstance(stars, int)
+            or stars < 0
+            or stars > SQLITE_MAX_INT
         ):
             return SourceOutcome(
                 outcome=PROVIDER_MALFORMED,
@@ -716,7 +802,10 @@ def classify_github_repository_response(
             )
         forks = payload.get("forks_count")
         if forks is not None and (
-            isinstance(forks, bool) or not isinstance(forks, int) or forks < 0
+            isinstance(forks, bool)
+            or not isinstance(forks, int)
+            or forks < 0
+            or forks > SQLITE_MAX_INT
         ):
             return SourceOutcome(
                 outcome=PROVIDER_MALFORMED,
@@ -791,6 +880,7 @@ def classify_github_repository_response(
             outcome=PROVIDER_AUTH_FAILURE,
             category="provider_pause",
             reason=PROVIDER_AUTH_FAILURE,
+            retry_after_ms=_parse_wait_ms(response, now_ms=now_ms),
             paused=True,
             authorization_failure=True,
             http_status=status,
@@ -800,6 +890,7 @@ def classify_github_repository_response(
             outcome=PROVIDER_AUTH_FAILURE,
             category="provider_pause",
             reason=PROVIDER_AUTH_FAILURE,
+            retry_after_ms=_parse_wait_ms(response, now_ms=now_ms),
             paused=True,
             authorization_failure=True,
             http_status=status,

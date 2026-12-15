@@ -32,6 +32,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "classify_github_repository_response",
     ),
     "parse_github_declarations": ("quality.outcomes", "parse_github_declarations"),
+    "parse_github_response_full_name": (
+        "quality.outcomes",
+        "parse_github_response_full_name",
+    ),
     "parse_provider_arxiv_id": ("quality.outcomes", "parse_provider_arxiv_id"),
     "strict_normalize_arxiv_id": ("quality.outcomes", "strict_normalize_arxiv_id"),
     "semantic_scholar_lookup_path": ("quality.outcomes", "semantic_scholar_lookup_path"),
@@ -62,6 +66,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "commit_citation_outcome": ("quality.storage", "commit_citation_outcome"),
     "commit_repository_outcome": ("quality.storage", "commit_repository_outcome"),
     "project_paper_evidence": ("quality.storage", "project_paper_evidence"),
+    "list_repository_associations": ("quality.storage", "list_repository_associations"),
+    "list_repository_attempt_events": (
+        "quality.storage",
+        "list_repository_attempt_events",
+    ),
     "prune_unreferenced_repository_evidence": (
         "quality.storage",
         "prune_unreferenced_repository_evidence",

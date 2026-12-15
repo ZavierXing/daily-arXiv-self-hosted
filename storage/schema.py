@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable
 
-TARGET_SCHEMA_VERSION = "2"
+TARGET_SCHEMA_VERSION = "3"
 
 LEGACY_REC: dict[str, str] = {
     "接收": "accept",
@@ -163,6 +163,24 @@ CREATE TABLE quality_provider_state (
 )""".strip(),
     ),
     TableSpec(
+        name="quality_provider_attempts",
+        create_sql="""
+CREATE TABLE quality_provider_attempts (
+    provider     TEXT NOT NULL,
+    fetch_token  INTEGER NOT NULL,
+    outcome      TEXT NOT NULL,
+    error_class  TEXT,
+    received_at  INTEGER NOT NULL,
+    pause_until  INTEGER,
+    retry_at     INTEGER,
+    revision     INTEGER NOT NULL,
+    PRIMARY KEY (provider, fetch_token)
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_provider_attempt_retry ON quality_provider_attempts(provider, retry_at)",
+        ),
+    ),
+    TableSpec(
         name="quality_arxiv_metadata_attempts",
         create_sql="""
 CREATE TABLE quality_arxiv_metadata_attempts (
@@ -226,6 +244,31 @@ CREATE TABLE quality_repository_declarations (
         ),
     ),
     TableSpec(
+        name="quality_repository_associations",
+        create_sql="""
+CREATE TABLE quality_repository_associations (
+    association_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    arxiv_id                TEXT NOT NULL,
+    version                 INTEGER NOT NULL,
+    repo_key                TEXT NOT NULL,
+    declared_url            TEXT NOT NULL,
+    started_at              INTEGER NOT NULL,
+    started_observation_id  INTEGER NOT NULL,
+    started_revision        INTEGER NOT NULL,
+    ended_at                INTEGER,
+    ended_observation_id    INTEGER,
+    ended_revision          INTEGER,
+    FOREIGN KEY (started_observation_id, arxiv_id, version)
+        REFERENCES quality_arxiv_metadata_observations(observation_id, arxiv_id, version) ON DELETE CASCADE,
+    FOREIGN KEY (ended_observation_id, arxiv_id, version)
+        REFERENCES quality_arxiv_metadata_observations(observation_id, arxiv_id, version) ON DELETE CASCADE
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_repo_assoc_version ON quality_repository_associations(arxiv_id, version, association_id)",
+            "CREATE UNIQUE INDEX idx_q_repo_assoc_active ON quality_repository_associations(arxiv_id, version, repo_key) WHERE ended_at IS NULL",
+        ),
+    ),
+    TableSpec(
         name="quality_repository_observations",
         create_sql="""
 CREATE TABLE quality_repository_observations (
@@ -270,6 +313,29 @@ CREATE TABLE quality_repository_attempts (
     last_fetch_token         INTEGER NOT NULL,
     last_revision            INTEGER NOT NULL
 )""".strip(),
+    ),
+    TableSpec(
+        name="quality_repository_attempt_events",
+        create_sql="""
+CREATE TABLE quality_repository_attempt_events (
+    event_id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_key                  TEXT NOT NULL,
+    outcome                   TEXT NOT NULL,
+    error_class               TEXT,
+    attempted_at              INTEGER NOT NULL,
+    next_retry_at             INTEGER,
+    definitive_outcome        TEXT,
+    definitive_reason         TEXT,
+    definitive_attempted_at   INTEGER,
+    definitive_fetch_token    INTEGER,
+    definitive_revision       INTEGER,
+    fetch_token               INTEGER NOT NULL,
+    revision                  INTEGER NOT NULL,
+    UNIQUE (repo_key, fetch_token)
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_repo_attempt_events_key_rev ON quality_repository_attempt_events(repo_key, revision, event_id)",
+        ),
     ),
     TableSpec(
         name="quality_citation_observations",

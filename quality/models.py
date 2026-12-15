@@ -8,6 +8,7 @@ from typing import Any
 ARXIV_SOURCE = "arxiv"
 SEMANTIC_SCHOLAR_SOURCE = "semantic_scholar"
 GITHUB_SOURCE = "github"
+SQLITE_MAX_INT = (1 << 63) - 1
 
 KNOWN_PROVIDERS = frozenset({ARXIV_SOURCE, SEMANTIC_SCHOLAR_SOURCE, GITHUB_SOURCE})
 
@@ -172,6 +173,21 @@ class RepositoryDeclaration:
     repo_key: str
     declared_url: str
     declared_at: int
+
+
+@dataclass(frozen=True)
+class RepositoryAssociation:
+    association_id: int
+    arxiv_id: str
+    version: int
+    repo_key: str
+    declared_url: str
+    started_at: int
+    started_observation_id: int
+    started_revision: int
+    ended_at: int | None
+    ended_observation_id: int | None
+    ended_revision: int | None
 
 
 @dataclass(frozen=True)

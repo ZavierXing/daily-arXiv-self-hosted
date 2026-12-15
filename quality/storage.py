@@ -50,10 +50,12 @@ from quality.models import (
     REPOSITORY_INACCESSIBLE,
     REPOSITORY_REDIRECT_ALLOWED,
     REPOSITORY_REDIRECT_REJECTED,
+    RepositoryAssociation,
     RepositoryAttempt,
     RepositoryDeclaration,
     RepositoryObservation,
     SEMANTIC_SCHOLAR_SOURCE,
+    SQLITE_MAX_INT,
     TRANSIENT_PROVIDER_OUTCOMES,
 )
 from quality.outcomes import (
@@ -197,91 +199,32 @@ def _latest_repository_observation_token(
     return int(row["t"] or 0) if row is not None else 0
 
 
+_PROVIDER_MAX_WAIT_MS = 365 * 24 * 60 * 60 * 1000
+
+
+def _safe_retry_after_ms(retry_after_ms: Any) -> int | None:
+    if isinstance(retry_after_ms, bool) or not isinstance(retry_after_ms, int):
+        return None
+    if retry_after_ms < 0 or retry_after_ms > _PROVIDER_MAX_WAIT_MS:
+        return None
+    return int(retry_after_ms)
+
+
 def _provider_failure_values(
     outcome: str,
     *,
     retry_after_ms: int | None,
     policy: FreshnessPolicy,
 ) -> tuple[str, int | None, int]:
+    explicit_wait = _safe_retry_after_ms(retry_after_ms)
     if outcome == PROVIDER_AUTH_FAILURE:
-        delay = int(retry_after_ms) if retry_after_ms is not None else policy.auth_pause_ms
+        delay = explicit_wait if explicit_wait is not None else policy.auth_pause_ms
         return "paused", max(0, delay), max(0, delay)
     if outcome == PROVIDER_RATE_LIMITED:
-        delay = int(retry_after_ms) if retry_after_ms is not None else policy.rate_limit_pause_ms
+        delay = explicit_wait if explicit_wait is not None else policy.rate_limit_pause_ms
         return "paused", max(0, delay), max(0, delay)
-    delay = int(retry_after_ms) if retry_after_ms is not None else policy.transient_retry_ms
+    delay = explicit_wait if explicit_wait is not None else policy.transient_retry_ms
     return "degraded", None, max(0, delay)
-
-
-def _compute_provider_failure_update(
-    existing: sqlite3.Row | None,
-    outcome: str,
-    now_ms: int,
-    retry_after_ms: int | None,
-    policy: FreshnessPolicy,
-) -> dict[str, Any]:
-    health, pause_delta, retry_delay = _provider_failure_values(
-        outcome, retry_after_ms=retry_after_ms, policy=policy
-    )
-    existing_paused = (
-        int(existing["paused_until"])
-        if existing is not None and existing["paused_until"] is not None
-        else None
-    )
-    existing_retry = (
-        int(existing["retry_at"])
-        if existing is not None and existing["retry_at"] is not None
-        else None
-    )
-    if existing_paused is not None and existing_paused <= now_ms:
-        existing_paused = None
-    if existing_retry is not None and existing_retry <= now_ms:
-        existing_retry = None
-
-    if health == "paused" and pause_delta is not None:
-        target = int(now_ms) + pause_delta
-        new_paused = max(existing_paused or 0, target)
-        new_retry = max(existing_retry or 0, target, new_paused)
-        final_health = "paused"
-    else:
-        new_paused = existing_paused
-        new_retry = max(existing_retry or 0, int(now_ms) + retry_delay)
-        final_health = "paused" if new_paused is not None else "degraded"
-    effective = max(new_paused or 0, new_retry or 0)
-    return {
-        "health": final_health,
-        "paused_until": new_paused,
-        "retry_at": new_retry,
-        "effective_retry_at": effective or None,
-    }
-
-
-def _preview_provider_failure(
-    conn: sqlite3.Connection,
-    provider: str,
-    outcome: str,
-    now_ms: int,
-    fetch_token: int,
-    retry_after_ms: int | None,
-    policy: FreshnessPolicy,
-) -> tuple[bool, dict[str, Any]]:
-    existing = conn.execute(
-        "SELECT * FROM quality_provider_state WHERE provider=?", (provider,)
-    ).fetchone()
-    existing_token = (
-        int(existing["last_failure_token"])
-        if existing is not None and existing["last_failure_token"] is not None
-        else None
-    )
-    update_needed = (
-        existing is None
-        or existing_token is None
-        or fetch_token > existing_token
-    )
-    computed = _compute_provider_failure_update(
-        existing, outcome, now_ms, retry_after_ms, policy
-    )
-    return update_needed, computed
 
 
 def _provider_details_from_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
@@ -302,17 +245,104 @@ def _provider_details_from_row(row: sqlite3.Row | None) -> dict[str, Any] | None
     }
 
 
-def _write_provider_failure_state(
+def _record_provider_failure_locked(
     conn: sqlite3.Connection,
+    *,
     provider: str,
     outcome: str,
     now_ms: int,
-    revision: int,
     fetch_token: int,
+    retry_after_ms: int | None,
     error_class: str | None,
-    computed: dict[str, Any],
-    existing: sqlite3.Row | None,
-) -> None:
+    policy: FreshnessPolicy,
+) -> CommitResult:
+    existing = conn.execute(
+        "SELECT * FROM quality_provider_state WHERE provider=?", (provider,)
+    ).fetchone()
+    already = conn.execute(
+        """SELECT 1 FROM quality_provider_attempts
+           WHERE provider=? AND fetch_token=?""",
+        (provider, fetch_token),
+    ).fetchone()
+    if already is not None:
+        return CommitResult(
+            accepted=False,
+            outcome=outcome,
+            revision=int(existing["revision"]) if existing is not None else None,
+            publication_token=_current_publication_token(conn),
+            duplicate=True,
+            details=_provider_details_from_row(existing),
+        )
+
+    health, pause_delta, retry_delay = _provider_failure_values(
+        outcome, retry_after_ms=retry_after_ms, policy=policy
+    )
+    if health == "paused" and pause_delta is not None:
+        attempt_pause = int(now_ms) + pause_delta
+        attempt_retry = attempt_pause
+    else:
+        attempt_pause = None
+        attempt_retry = int(now_ms) + retry_delay
+
+    revision, publication_token = _next_state(
+        conn, now_ms, advance_publication=False
+    )
+    conn.execute(
+        """INSERT INTO quality_provider_attempts (
+               provider, fetch_token, outcome, error_class, received_at,
+               pause_until, retry_at, revision
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            provider,
+            int(fetch_token),
+            outcome,
+            error_class,
+            int(now_ms),
+            attempt_pause,
+            attempt_retry,
+            revision,
+        ),
+    )
+
+    existing_paused = (
+        int(existing["paused_until"])
+        if existing is not None and existing["paused_until"] is not None
+        else None
+    )
+    existing_retry = (
+        int(existing["retry_at"])
+        if existing is not None and existing["retry_at"] is not None
+        else None
+    )
+    if existing_paused is not None and existing_paused <= now_ms:
+        existing_paused = None
+    if existing_retry is not None and existing_retry <= now_ms:
+        existing_retry = None
+    new_paused = max(existing_paused or 0, attempt_pause or 0) or None
+    new_retry = max(existing_retry or 0, attempt_retry or 0) or None
+    if new_paused is not None:
+        final_health = "paused"
+    elif new_retry is not None:
+        final_health = "degraded"
+    else:
+        final_health = "ok"
+
+    existing_last_token = (
+        int(existing["last_failure_token"])
+        if existing is not None and existing["last_failure_token"] is not None
+        else None
+    )
+    if existing_last_token is None or fetch_token > existing_last_token:
+        last_failure_token: int | None = int(fetch_token)
+        last_outcome = outcome
+        last_error_class = error_class or outcome
+        last_attempt_at: int | None = int(now_ms)
+    else:
+        last_failure_token = existing_last_token
+        last_outcome = existing["last_outcome"]
+        last_error_class = existing["last_error_class"]
+        last_attempt_at = existing["last_attempt_at"]
+
     last_success = (
         int(existing["last_success_at"])
         if existing is not None and existing["last_success_at"] is not None
@@ -337,17 +367,27 @@ def _write_provider_failure_state(
                updated_at = excluded.updated_at""",
         (
             provider,
-            computed["health"],
-            computed["paused_until"],
-            computed["retry_at"],
-            int(now_ms),
+            final_health,
+            new_paused,
+            new_retry,
+            last_attempt_at,
             last_success,
-            outcome,
-            error_class or outcome,
-            int(fetch_token),
+            last_outcome,
+            last_error_class,
+            last_failure_token,
             int(revision),
             int(now_ms),
         ),
+    )
+    row = conn.execute(
+        "SELECT * FROM quality_provider_state WHERE provider=?", (provider,)
+    ).fetchone()
+    return CommitResult(
+        accepted=False,
+        outcome=outcome,
+        revision=revision,
+        publication_token=publication_token,
+        details=_provider_details_from_row(row),
     )
 
 
@@ -437,59 +477,15 @@ def record_provider_failure(
         raise ValueError("outcome must be a non-empty string")
     with _atomic(conn):
         token = _resolve_fetch_token(conn, fetch_token, now_ms)
-        existing = conn.execute(
-            "SELECT * FROM quality_provider_state WHERE provider=?", (provider,)
-        ).fetchone()
-        existing_token = (
-            int(existing["last_failure_token"])
-            if existing is not None and existing["last_failure_token"] is not None
-            else None
-        )
-        if existing is not None and existing_token is not None:
-            if token == existing_token:
-                return CommitResult(
-                    accepted=False,
-                    outcome=outcome,
-                    revision=int(existing["revision"]),
-                    publication_token=_current_publication_token(conn),
-                    duplicate=True,
-                    details=_provider_details_from_row(existing),
-                )
-            if token < existing_token:
-                return CommitResult(
-                    accepted=False,
-                    outcome=outcome,
-                    revision=int(existing["revision"]),
-                    publication_token=_current_publication_token(conn),
-                    stale=True,
-                    details=_provider_details_from_row(existing),
-                )
-        computed = _compute_provider_failure_update(
-            existing, outcome, now_ms, retry_after_ms, policy
-        )
-        revision, publication_token = _next_state(
-            conn, now_ms, advance_publication=False
-        )
-        _write_provider_failure_state(
+        return _record_provider_failure_locked(
             conn,
-            provider,
-            outcome,
-            now_ms,
-            revision,
-            token,
-            error_class,
-            computed,
-            existing,
-        )
-        row = conn.execute(
-            "SELECT * FROM quality_provider_state WHERE provider=?", (provider,)
-        ).fetchone()
-        return CommitResult(
-            accepted=False,
+            provider=provider,
             outcome=outcome,
-            revision=revision,
-            publication_token=publication_token,
-            details=_provider_details_from_row(row),
+            now_ms=now_ms,
+            fetch_token=token,
+            retry_after_ms=retry_after_ms,
+            error_class=error_class,
+            policy=policy,
         )
 
 
@@ -516,14 +512,18 @@ def get_provider_state(
     )
 
 
-def provider_wait_until(conn: sqlite3.Connection, provider: str) -> int | None:
+def provider_wait_until(
+    conn: sqlite3.Connection,
+    provider: str,
+    now_ms: int | None = None,
+) -> int | None:
     state = get_provider_state(conn, provider)
     if state is None:
         return None
     candidates = [
         int(value)
         for value in (state.paused_until, state.retry_at)
-        if value is not None
+        if value is not None and (now_ms is None or int(value) > int(now_ms))
     ]
     return max(candidates) if candidates else None
 
@@ -559,27 +559,27 @@ def record_arxiv_metadata_observation(
     if not isinstance(source_version, str) or not source_version.strip():
         raise ValueError("source_version must be a non-empty string")
 
-    if returned_id is not None:
-        parsed_returned = parse_provider_arxiv_id(returned_id)
-        if parsed_returned is None:
-            return CommitResult(
-                accepted=False,
-                outcome="identity_mismatch",
-                details={"reason": "invalid_returned_id"},
-            )
-        returned_base, returned_ver, has_returned_version = parsed_returned
-        if returned_base != base:
-            return CommitResult(
-                accepted=False,
-                outcome="identity_mismatch",
-                details={"reason": "returned_base_mismatch"},
-            )
-        if has_returned_version and returned_ver != ver:
-            return CommitResult(
-                accepted=False,
-                outcome="identity_mismatch",
-                details={"reason": "returned_version_mismatch"},
-            )
+    if returned_id is None:
+        return CommitResult(
+            accepted=False,
+            outcome="identity_mismatch",
+            details={"reason": "missing_returned_id"},
+        )
+    parsed_returned = parse_provider_arxiv_id(returned_id)
+    if parsed_returned is None:
+        return CommitResult(
+            accepted=False,
+            outcome="identity_mismatch",
+            details={"reason": "invalid_returned_id"},
+        )
+    returned_base, returned_ver, has_returned_version = parsed_returned
+    if returned_base != base:
+        return CommitResult(
+            accepted=False,
+            outcome="identity_mismatch",
+            details={"reason": "returned_base_mismatch"},
+        )
+    explicit_version: int | None = returned_ver if has_returned_version else None
     if returned_version is not None:
         if isinstance(returned_version, bool) or not isinstance(returned_version, int):
             return CommitResult(
@@ -587,12 +587,25 @@ def record_arxiv_metadata_observation(
                 outcome="identity_mismatch",
                 details={"reason": "invalid_returned_version"},
             )
-        if returned_version != ver:
+        if explicit_version is not None and returned_version != explicit_version:
             return CommitResult(
                 accepted=False,
                 outcome="identity_mismatch",
                 details={"reason": "returned_version_mismatch"},
             )
+        explicit_version = returned_version
+    if explicit_version is None:
+        return CommitResult(
+            accepted=False,
+            outcome="identity_mismatch",
+            details={"reason": "unversioned_returned_id"},
+        )
+    if explicit_version != ver:
+        return CommitResult(
+            accepted=False,
+            outcome="identity_mismatch",
+            details={"reason": "returned_version_mismatch"},
+        )
 
     declarations = parse_github_declarations_from_fields(
         cleaned_title,
@@ -623,12 +636,29 @@ def record_arxiv_metadata_observation(
             (base, ver, token),
         ).fetchone()
         if duplicate is not None:
+            existing_decl_rows = conn.execute(
+                """SELECT repo_key, declared_url
+                   FROM quality_repository_declarations
+                   WHERE observation_id=?
+                   ORDER BY repo_key ASC, declared_url ASC""",
+                (int(duplicate["observation_id"]),),
+            ).fetchall()
+            existing_decl_set = tuple(
+                (row["repo_key"], row["declared_url"]) for row in existing_decl_rows
+            )
+            incoming_decl_set = tuple(
+                sorted(
+                    (declaration.key, declaration.canonical_url)
+                    for declaration in declarations
+                )
+            )
             same_payload = (
                 duplicate["comments"] == cleaned_comments
                 and duplicate["journal_ref"] == cleaned_journal
                 and duplicate["doi"] == cleaned_doi
                 and duplicate["source"] == ARXIV_SOURCE
                 and duplicate["source_version"] == source_version
+                and existing_decl_set == incoming_decl_set
             )
             if same_payload:
                 return CommitResult(
@@ -690,6 +720,47 @@ def record_arxiv_metadata_observation(
                     int(now_ms),
                 ),
             )
+        active_associations = conn.execute(
+            """SELECT association_id, repo_key
+               FROM quality_repository_associations
+               WHERE arxiv_id=? AND version=? AND ended_at IS NULL""",
+            (base, ver),
+        ).fetchall()
+        active_by_key = {row["repo_key"]: int(row["association_id"]) for row in active_associations}
+        declaration_keys = {declaration.key for declaration in declarations}
+        for row in active_associations:
+            if row["repo_key"] not in declaration_keys:
+                conn.execute(
+                    """UPDATE quality_repository_associations
+                       SET ended_at=?, ended_observation_id=?, ended_revision=?
+                       WHERE association_id=?""",
+                    (int(now_ms), observation_id, revision, int(row["association_id"])),
+                )
+        for declaration in declarations:
+            existing_assoc = active_by_key.get(declaration.key)
+            if existing_assoc is not None:
+                conn.execute(
+                    """UPDATE quality_repository_associations
+                       SET declared_url=?
+                       WHERE association_id=?""",
+                    (declaration.canonical_url, existing_assoc),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO quality_repository_associations (
+                           arxiv_id, version, repo_key, declared_url,
+                           started_at, started_observation_id, started_revision
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        base,
+                        ver,
+                        declaration.key,
+                        declaration.canonical_url,
+                        int(now_ms),
+                        observation_id,
+                        revision,
+                    ),
+                )
         existing_attempt = conn.execute(
             """SELECT last_fetch_token FROM quality_arxiv_metadata_attempts
                WHERE arxiv_id=? AND version=?""",
@@ -744,6 +815,31 @@ def record_arxiv_metadata_attempt(
     if outcome not in ARXIV_ATTEMPT_OUTCOMES:
         raise ValueError(f"Unsupported arXiv metadata attempt outcome: {outcome!r}")
     with _atomic(conn):
+        token = _resolve_fetch_token(conn, fetch_token, now_ms)
+        details: dict[str, Any] | None = None
+        provider_wait: int | None = None
+        is_provider_failure = (
+            outcome in TRANSIENT_PROVIDER_OUTCOMES
+            or outcome == PROVIDER_RATE_LIMITED
+        )
+        if is_provider_failure:
+            provider_res = _record_provider_failure_locked(
+                conn,
+                provider=ARXIV_SOURCE,
+                outcome=outcome,
+                now_ms=now_ms,
+                fetch_token=token,
+                retry_after_ms=retry_after_ms,
+                error_class=error_class,
+                policy=policy,
+            )
+            details = provider_res.details
+            provider_wait = provider_wait_until(conn, ARXIV_SOURCE, now_ms=now_ms)
+            if next_retry_at is None:
+                next_retry_at = provider_wait
+        if next_retry_at is None and outcome in TRANSIENT_PROVIDER_OUTCOMES:
+            next_retry_at = now_ms + policy.transient_retry_ms
+
         exists = conn.execute(
             "SELECT 1 FROM paper_versions WHERE arxiv_id=? AND version=?",
             (base, ver),
@@ -754,8 +850,8 @@ def record_arxiv_metadata_attempt(
                 outcome="subject_missing",
                 subject_missing=True,
                 publication_token=_current_publication_token(conn),
+                details=details,
             )
-        token = _resolve_fetch_token(conn, fetch_token, now_ms)
         existing = conn.execute(
             """SELECT last_outcome, last_fetch_token, last_revision
                FROM quality_arxiv_metadata_attempts
@@ -770,12 +866,14 @@ def record_arxiv_metadata_attempt(
                     revision=int(existing["last_revision"]),
                     publication_token=_current_publication_token(conn),
                     duplicate=True,
+                    details=details,
                 )
             return CommitResult(
                 accepted=False,
                 outcome="stale_ignored",
                 stale=True,
                 publication_token=_current_publication_token(conn),
+                details=details,
             )
         if existing is not None and token < int(existing["last_fetch_token"]):
             return CommitResult(
@@ -783,26 +881,11 @@ def record_arxiv_metadata_attempt(
                 outcome="stale_ignored",
                 stale=True,
                 publication_token=_current_publication_token(conn),
+                details=details,
             )
         revision, publication_token = _next_state(
             conn, now_ms, advance_publication=True
         )
-        provider_update: dict[str, Any] | None = None
-        provider_update_needed = False
-        if outcome in TRANSIENT_PROVIDER_OUTCOMES or outcome == PROVIDER_RATE_LIMITED:
-            provider_update_needed, provider_update = _preview_provider_failure(
-                conn,
-                ARXIV_SOURCE,
-                outcome,
-                now_ms,
-                token,
-                retry_after_ms,
-                policy,
-            )
-            if next_retry_at is None:
-                next_retry_at = provider_update["effective_retry_at"]
-        if next_retry_at is None and outcome in TRANSIENT_PROVIDER_OUTCOMES:
-            next_retry_at = now_ms + policy.transient_retry_ms
         conn.execute(
             """INSERT INTO quality_arxiv_metadata_attempts (
                    arxiv_id, version, last_outcome, last_attempt_at,
@@ -826,29 +909,6 @@ def record_arxiv_metadata_attempt(
                 revision,
             ),
         )
-        details = None
-        if provider_update is not None:
-            if provider_update_needed:
-                existing_provider = conn.execute(
-                    "SELECT * FROM quality_provider_state WHERE provider=?",
-                    (ARXIV_SOURCE,),
-                ).fetchone()
-                _write_provider_failure_state(
-                    conn,
-                    ARXIV_SOURCE,
-                    outcome,
-                    now_ms,
-                    revision,
-                    token,
-                    error_class,
-                    provider_update,
-                    existing_provider,
-                )
-            provider_row = conn.execute(
-                "SELECT * FROM quality_provider_state WHERE provider=?",
-                (ARXIV_SOURCE,),
-            ).fetchone()
-            details = _provider_details_from_row(provider_row)
         return CommitResult(
             accepted=True,
             outcome=outcome,
@@ -880,9 +940,14 @@ def record_citation_observation(
         raise ValueError(
             f"Returned arXiv identifier {returned_base!r} does not match {base!r}"
         )
-    if isinstance(citation_count, bool) or not isinstance(citation_count, int) or citation_count < 0:
+    if (
+        isinstance(citation_count, bool)
+        or not isinstance(citation_count, int)
+        or citation_count < 0
+        or citation_count > SQLITE_MAX_INT
+    ):
         raise ValueError(
-            f"citation_count must be a non-negative integer, got {citation_count!r}"
+            f"citation_count must be a non-negative SQLite integer, got {citation_count!r}"
         )
     if not isinstance(source_version, str) or not source_version.strip():
         raise ValueError("source_version must be a non-empty string")
@@ -1173,9 +1238,12 @@ def record_repository_observation(
         raise ValueError("archived must be a boolean")
     for name, value in (("stars", stars), ("forks", forks)):
         if value is not None and (
-            isinstance(value, bool) or not isinstance(value, int) or value < 0
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < 0
+            or value > SQLITE_MAX_INT
         ):
-            raise ValueError(f"{name} must be a non-negative integer or None")
+            raise ValueError(f"{name} must be a non-negative SQLite integer or None")
     if pushed_at is not None and not isinstance(pushed_at, str):
         raise ValueError("pushed_at must be a string or None")
     if canonical_url is not None:
@@ -1329,6 +1397,21 @@ def record_repository_observation(
                     identity.key,
                 ),
             )
+        conn.execute(
+            """INSERT OR IGNORE INTO quality_repository_attempt_events (
+                   repo_key, outcome, error_class, attempted_at, next_retry_at,
+                   definitive_outcome, definitive_reason, definitive_attempted_at,
+                   definitive_fetch_token, definitive_revision,
+                   fetch_token, revision
+               ) VALUES (?, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)""",
+            (
+                identity.key,
+                attempt_outcome,
+                int(now_ms),
+                token,
+                revision,
+            ),
+        )
         _upsert_provider_success(conn, GITHUB_SOURCE, now_ms, revision)
         return CommitResult(
             accepted=True,
@@ -1518,6 +1601,31 @@ def record_repository_attempt(
                     identity.key,
                 ),
             )
+        event_definitive_outcome = (
+            REPOSITORY_INACCESSIBLE if definitive_update else None
+        )
+        conn.execute(
+            """INSERT OR IGNORE INTO quality_repository_attempt_events (
+                   repo_key, outcome, error_class, attempted_at, next_retry_at,
+                   definitive_outcome, definitive_reason, definitive_attempted_at,
+                   definitive_fetch_token, definitive_revision,
+                   fetch_token, revision
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                identity.key,
+                outcome,
+                error_class,
+                int(now_ms),
+                next_retry_at,
+                event_definitive_outcome,
+                error_class if definitive_update else None,
+                int(now_ms) if definitive_update else None,
+                token if definitive_update else None,
+                revision if definitive_update else None,
+                token,
+                revision,
+            ),
+        )
         return CommitResult(
             accepted=True,
             outcome=outcome,
@@ -1536,7 +1644,10 @@ def _attach_provider_details(
     row = conn.execute(
         "SELECT * FROM quality_provider_state WHERE provider=?", (provider,)
     ).fetchone()
-    return replace(result, details=_provider_details_from_row(row))
+    details = dict(result.details or {})
+    provider_details = _provider_details_from_row(row) or {}
+    details.update(provider_details)
+    return replace(result, details=details)
 
 
 def commit_citation_outcome(
@@ -1599,18 +1710,19 @@ def commit_citation_outcome(
     if name in TRANSIENT_PROVIDER_OUTCOMES:
         with _atomic(conn):
             token = _resolve_fetch_token(conn, fetch_token, now_ms)
-            update_needed, computed = _preview_provider_failure(
+            _record_provider_failure_locked(
                 conn,
-                provider,
-                name,
-                now_ms,
-                token,
-                outcome.retry_after_ms,
-                policy,
+                provider=provider,
+                outcome=name,
+                now_ms=now_ms,
+                fetch_token=token,
+                retry_after_ms=outcome.retry_after_ms,
+                error_class=outcome.reason,
+                policy=policy,
             )
-            effective_retry_at = computed["effective_retry_at"] or (
-                now_ms + policy.transient_retry_ms
-            )
+            effective_retry_at = provider_wait_until(
+                conn, provider, now_ms=now_ms
+            ) or (now_ms + policy.transient_retry_ms)
             result = record_citation_attempt(
                 conn,
                 arxiv_id=base,
@@ -1622,25 +1734,7 @@ def commit_citation_outcome(
                 next_retry_at=effective_retry_at,
                 policy=policy,
             )
-            if result.accepted and result.revision is not None and update_needed:
-                existing = conn.execute(
-                    "SELECT * FROM quality_provider_state WHERE provider=?",
-                    (provider,),
-                ).fetchone()
-                _write_provider_failure_state(
-                    conn,
-                    provider,
-                    name,
-                    now_ms,
-                    result.revision,
-                    token,
-                    outcome.reason,
-                    computed,
-                    existing,
-                )
-            if result.accepted:
-                return _attach_provider_details(conn, result, provider)
-            return result
+            return _attach_provider_details(conn, result, provider)
     raise ValueError(f"Unsupported citation source outcome: {name!r}")
 
 
@@ -1706,24 +1800,20 @@ def commit_repository_outcome(
     ):
         if name in TRANSIENT_PROVIDER_OUTCOMES:
             with _atomic(conn):
-                declaration_error = _check_repository_declaration(
-                    conn, identity.key, declaration_id
-                )
-                if declaration_error is not None:
-                    return declaration_error
                 token = _resolve_fetch_token(conn, fetch_token, now_ms)
-                update_needed, computed = _preview_provider_failure(
+                _record_provider_failure_locked(
                     conn,
-                    GITHUB_SOURCE,
-                    name,
-                    now_ms,
-                    token,
-                    outcome.retry_after_ms,
-                    policy,
+                    provider=GITHUB_SOURCE,
+                    outcome=name,
+                    now_ms=now_ms,
+                    fetch_token=token,
+                    retry_after_ms=outcome.retry_after_ms,
+                    error_class=outcome.reason,
+                    policy=policy,
                 )
-                effective_retry_at = computed["effective_retry_at"] or (
-                    now_ms + policy.transient_retry_ms
-                )
+                effective_retry_at = provider_wait_until(
+                    conn, GITHUB_SOURCE, now_ms=now_ms
+                ) or (now_ms + policy.transient_retry_ms)
                 result = record_repository_attempt(
                     conn,
                     repo_key=identity.key,
@@ -1735,25 +1825,7 @@ def commit_repository_outcome(
                     next_retry_at=effective_retry_at,
                     policy=policy,
                 )
-                if result.accepted and result.revision is not None and update_needed:
-                    existing = conn.execute(
-                        "SELECT * FROM quality_provider_state WHERE provider=?",
-                        (GITHUB_SOURCE,),
-                    ).fetchone()
-                    _write_provider_failure_state(
-                        conn,
-                        GITHUB_SOURCE,
-                        name,
-                        now_ms,
-                        result.revision,
-                        token,
-                        outcome.reason,
-                        computed,
-                        existing,
-                    )
-                if result.accepted:
-                    return _attach_provider_details(conn, result, GITHUB_SOURCE)
-                return result
+                return _attach_provider_details(conn, result, GITHUB_SOURCE)
         return record_repository_attempt(
             conn,
             repo_key=identity.key,
@@ -1850,6 +1922,68 @@ def list_repository_declarations(
         )
         for row in rows
     ]
+
+
+def list_repository_associations(
+    conn: sqlite3.Connection, arxiv_id: str, version: int
+) -> list[RepositoryAssociation]:
+    rows = conn.execute(
+        """SELECT *
+           FROM quality_repository_associations
+           WHERE arxiv_id=? AND version=?
+           ORDER BY association_id ASC""",
+        (arxiv_id, int(version)),
+    ).fetchall()
+    return [
+        RepositoryAssociation(
+            association_id=int(row["association_id"]),
+            arxiv_id=row["arxiv_id"],
+            version=int(row["version"]),
+            repo_key=row["repo_key"],
+            declared_url=row["declared_url"],
+            started_at=int(row["started_at"]),
+            started_observation_id=int(row["started_observation_id"]),
+            started_revision=int(row["started_revision"]),
+            ended_at=row["ended_at"],
+            ended_observation_id=row["ended_observation_id"],
+            ended_revision=row["ended_revision"],
+        )
+        for row in rows
+    ]
+
+
+def _repository_event_public_dict(row: sqlite3.Row) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "outcome": row["outcome"],
+        "attempted_at": int(row["attempted_at"]),
+        "error_class": row["error_class"],
+        "next_retry_at": row["next_retry_at"],
+    }
+    if row["definitive_outcome"] is not None:
+        out["definitive"] = {
+            "outcome": row["definitive_outcome"],
+            "reason": row["definitive_reason"],
+            "attempted_at": (
+                int(row["definitive_attempted_at"])
+                if row["definitive_attempted_at"] is not None
+                else None
+            ),
+            "fetch_token": row["definitive_fetch_token"],
+            "revision": row["definitive_revision"],
+        }
+    return out
+
+
+def list_repository_attempt_events(
+    conn: sqlite3.Connection, repo_key: str
+) -> list[tuple[int, dict[str, Any]]]:
+    rows = conn.execute(
+        """SELECT * FROM quality_repository_attempt_events
+           WHERE repo_key=?
+           ORDER BY revision ASC, event_id ASC""",
+        (repo_key,),
+    ).fetchall()
+    return [(int(row["revision"]), _repository_event_public_dict(row)) for row in rows]
 
 
 def _row_to_citation_observation(row: sqlite3.Row) -> CitationObservation:
@@ -1967,32 +2101,6 @@ def get_repository_attempt(
     )
 
 
-def _repository_attempt_public_dict(
-    attempt: RepositoryAttempt | None,
-) -> dict[str, Any] | None:
-    if attempt is None:
-        return None
-    out: dict[str, Any] = {
-        "outcome": attempt.last_outcome,
-        "attempted_at": int(attempt.last_attempt_at),
-        "error_class": attempt.error_class,
-        "next_retry_at": attempt.next_retry_at,
-    }
-    if attempt.definitive_outcome is not None:
-        out["definitive"] = {
-            "outcome": attempt.definitive_outcome,
-            "reason": attempt.definitive_reason,
-            "attempted_at": (
-                int(attempt.definitive_attempted_at)
-                if attempt.definitive_attempted_at is not None
-                else None
-            ),
-            "fetch_token": attempt.definitive_fetch_token,
-            "revision": attempt.definitive_revision,
-        }
-    return out
-
-
 def project_paper_evidence(
     conn: sqlite3.Connection,
     *,
@@ -2058,13 +2166,26 @@ def project_paper_evidence(
         )
         repositories.append(repo_entry)
 
-    repo_history_cache: dict[str, dict[str, Any]] = {}
-
-    def _repository_history_payload(repo_key: str) -> dict[str, Any]:
-        cached = repo_history_cache.get(repo_key)
-        if cached is not None:
-            return cached
-        observations = list_repository_observations(conn, repo_key)
+    associations = (
+        list_repository_associations(conn, base, ver) if ver > 0 else []
+    )
+    observations_by_repo: dict[str, list[RepositoryObservation]] = {}
+    events_by_repo: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    declaration_history = []
+    for association in associations:
+        repo_key = association.repo_key
+        if repo_key not in observations_by_repo:
+            observations_by_repo[repo_key] = list_repository_observations(conn, repo_key)
+        if repo_key not in events_by_repo:
+            events_by_repo[repo_key] = list_repository_attempt_events(conn, repo_key)
+        start_revision = association.started_revision
+        end_revision = association.ended_revision
+        filtered_observations = [
+            obs
+            for obs in observations_by_repo[repo_key]
+            if obs.revision >= start_revision
+            and (end_revision is None or obs.revision < end_revision)
+        ]
         observations_payload = [
             repository_history_entry(
                 obs,
@@ -2072,31 +2193,30 @@ def project_paper_evidence(
                     obs.observed_at, policy.repository_freshness_ms
                 ),
             )
-            for obs in observations
+            for obs in filtered_observations
         ]
-        attempt = get_repository_attempt(conn, repo_key)
-        payload = {
-            "observations": observations_payload,
-            "latest_attempt": _repository_attempt_public_dict(attempt),
-        }
-        repo_history_cache[repo_key] = payload
-        return payload
-
-    declaration_history = []
-    for decl in all_declarations:
-        payload = _repository_history_payload(decl.repo_key)
+        outcomes_payload = [
+            event
+            for event_revision, event in events_by_repo[repo_key]
+            if event_revision >= start_revision
+            and (end_revision is None or event_revision < end_revision)
+        ]
+        latest_attempt = outcomes_payload[-1] if outcomes_payload else None
         declaration_history.append(
             {
-                "repo_key": decl.repo_key,
-                "declared_url": decl.declared_url,
-                "declared_at": int(decl.declared_at),
-                "observation_id": int(decl.observation_id),
-                "active": bool(
-                    latest_obs_id is not None
-                    and decl.observation_id == latest_obs_id
-                ),
-                "observations": payload["observations"],
-                "latest_attempt": payload["latest_attempt"],
+                "association_id": association.association_id,
+                "repo_key": association.repo_key,
+                "declared_url": association.declared_url,
+                "declared_at": association.started_at,
+                "started_at": association.started_at,
+                "ended_at": association.ended_at,
+                "started_revision": association.started_revision,
+                "ended_revision": association.ended_revision,
+                "observation_id": association.started_observation_id,
+                "active": association.ended_at is None,
+                "observations": observations_payload,
+                "outcomes": outcomes_payload,
+                "latest_attempt": latest_attempt,
             }
         )
 
@@ -2188,4 +2308,17 @@ def prune_unreferenced_repository_evidence(
             ).rowcount
             or 0
         )
-    return {"observations_deleted": obs_deleted, "attempts_deleted": attempts_deleted}
+        events_deleted = int(
+            conn.execute(
+                """DELETE FROM quality_repository_attempt_events
+                   WHERE repo_key NOT IN (
+                       SELECT DISTINCT repo_key FROM quality_repository_declarations
+                   )"""
+            ).rowcount
+            or 0
+        )
+    return {
+        "observations_deleted": obs_deleted,
+        "attempts_deleted": attempts_deleted,
+        "attempt_events_deleted": events_deleted,
+    }

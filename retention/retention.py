@@ -933,6 +933,7 @@ def run_retention(
                             ("quality_arxiv_metadata_observations", "arxiv_id"),
                             ("quality_arxiv_metadata_attempts", "arxiv_id"),
                             ("quality_repository_declarations", "arxiv_id"),
+                            ("quality_repository_associations", "arxiv_id"),
                             ("quality_citation_observations", "arxiv_id"),
                             ("quality_citation_attempts", "arxiv_id"),
                         ):
