@@ -7,7 +7,7 @@ import math
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import timezone
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Mapping
 from urllib.parse import urlparse
@@ -146,6 +146,22 @@ def _header_value(headers: Mapping[str, Any], name: str) -> str | None:
     return None
 
 
+def is_valid_provider_timestamp(value: Any) -> bool:
+    """Validate an optional provider timestamp as UTF-8-representable ISO-8601 time."""
+    if not isinstance(value, str) or not value or len(value) > 64:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None
+
+
 def _bounded_wait_ms(seconds: float | None) -> int | None:
     if seconds is None or not math.isfinite(seconds) or seconds < 0:
         return None
@@ -178,11 +194,7 @@ def _parse_wait_ms(response: ProviderResponse, *, now_ms: int | None = None) -> 
             waits.append(wait)
 
     reset_header = _header_value(response.headers, "X-RateLimit-Reset")
-    if (
-        reset_header
-        and len(reset_header) <= 18
-        and reset_header.isdigit()
-    ):
+    if reset_header and re.fullmatch(r"[0-9]{1,18}", reset_header):
         reset_s = int(reset_header)
         now_ms_value = int(now_ms) if now_ms is not None else int(time.time() * 1000)
         delta_ms = reset_s * 1000 - now_ms_value
@@ -374,7 +386,17 @@ def classify_semantic_scholar_response(
             rate_limited=True,
             http_status=status,
         )
-    if status in (401, 403):
+    if status == 401:
+        return SourceOutcome(
+            outcome=PROVIDER_AUTH_FAILURE,
+            category="provider_pause",
+            reason=PROVIDER_AUTH_FAILURE,
+            retry_after_ms=_parse_wait_ms(response, now_ms=now_ms),
+            paused=True,
+            authorization_failure=True,
+            http_status=status,
+        )
+    if status == 403:
         if _looks_like_rate_limit(response):
             return SourceOutcome(
                 outcome=PROVIDER_RATE_LIMITED,
@@ -411,7 +433,21 @@ def classify_semantic_scholar_response(
 
 
 def _strip_url_token(token: str) -> str:
-    return token.rstrip(_URL_TRAILING_PUNCTUATION)
+    value = token
+    punctuation = set(_URL_TRAILING_PUNCTUATION)
+    while value and value[-1] in punctuation:
+        if value[-1] == "." and (
+            value.endswith("/.") or value.endswith("/..") or value.endswith("..")
+        ):
+            break
+        if (
+            value[-1] in ".,"
+            and len(value) >= 2
+            and value[-2] == value[-1]
+        ):
+            break
+        value = value[:-1]
+    return value
 
 
 def _canonical_repository_components(
@@ -424,7 +460,7 @@ def _canonical_repository_components(
         repo = repo[:-4]
     if not _OWNER_RE.match(owner) or not _REPO_RE.match(repo):
         return None
-    if repo in (".", ".."):
+    if repo in (".", "..") or repo.endswith("."):
         return None
     key = f"{owner}/{repo}".lower()
     return CanonicalRepository(
@@ -447,6 +483,13 @@ def _parse_url_authority(
         return None
     if parsed.username is not None or parsed.password is not None:
         return None
+    netloc = parsed.netloc
+    if ":" in netloc:
+        if netloc.count(":") != 1:
+            return None
+        _host_part, port_part = netloc.rsplit(":", 1)
+        if not re.fullmatch(r"[0-9]+", port_part):
+            return None
     try:
         host = (parsed.hostname or "").lower()
         port = parsed.port
@@ -462,6 +505,8 @@ def _parse_url_authority(
 def _repository_from_declaration_url(token: str) -> CanonicalRepository | None:
     value = _strip_url_token(token)
     if not value:
+        return None
+    if ";" in value:
         return None
     if "://" not in value:
         value = f"https://{value}"
@@ -549,6 +594,8 @@ def parse_github_response_full_name(raw: Any) -> CanonicalRepository | None:
 
 
 def _exact_github_url_segments(raw_url: str) -> list[str] | None:
+    if ";" in raw_url:
+        return None
     authority = _parse_url_authority(raw_url)
     if authority is None:
         return None
@@ -814,7 +861,7 @@ def classify_github_repository_response(
                 http_status=status,
             )
         pushed_at = payload.get("pushed_at")
-        if pushed_at is not None and not isinstance(pushed_at, str):
+        if pushed_at is not None and not is_valid_provider_timestamp(pushed_at):
             return SourceOutcome(
                 outcome=PROVIDER_MALFORMED,
                 category="protocol_failure",

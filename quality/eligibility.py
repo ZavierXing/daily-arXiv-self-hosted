@@ -32,46 +32,47 @@ DAY_MS = 24 * 60 * 60 * 1000
 HOUR_MS = 60 * 60 * 1000
 MINUTE_MS = 60 * 1000
 
-_PUBLICATION_STATEMENT_RE = re.compile(
-    r"(?i)\b(?:"
-    r"to\s+appear(?:\s+(?:in|at))?|"
-    r"will\s+appear(?:\s+(?:in|at))?|"
-    r"appears?\s+(?:in|at|as)|"
-    r"published\s+(?:in|at|by|as|online)\b|"
-    r"to\s+be\s+published\s+(?:in|at|by)\b|"
-    r"proceedings\s+of\b|"
-    r"oral\s+presentation\b|"
-    r"spotlight\b|"
-    r"in\s+press\b"
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?;]+")
+_PENDING_OR_NEGATED_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:not|never|no\s+longer)\b[^.;!?]{0,30}\b(?:accepted|published|appears?|in\s+press)\b"
+    r"|\b(?:under\s+review|in\s+review|submitted|awaiting|decision|pending|revisions?)\b"
     r")"
 )
-_ACCEPTED_WORD_RE = re.compile(r"(?i)\baccepted\b")
-_NEGATION_PREFIX_RE = re.compile(
-    r"(?i)(?:\b(?:not|never|no\s+longer)\b|\b\w+n['’]?t\b)(?:\s+\w+){0,2}\s*$"
+_PAPER_SUBJECT_RE = re.compile(
+    r"(?i)\b(?:paper|work|article|manuscript|submission|preprint|version|camera-ready)\b"
 )
-_ACCEPTANCE_TAIL_RE = re.compile(
-    r"(?i)^\s*(?:(?:at|to|by|for|in|into|as)\b|[.;!?]|$)"
+_ACCEPTED_TAIL_RE = re.compile(
+    r"(?i)^\s*(?:(?:at|to|by|for|in|into|as)\b|[.,:!?]|$)"
 )
-
-
-def _is_negated_at(text: str, start: int) -> bool:
-    prefix = text[max(0, start - 48) : start]
-    return bool(_NEGATION_PREFIX_RE.search(prefix))
+_PUBLICATION_EVENT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"to\s+appear|will\s+appear|appears?|to\s+be\s+published|published"
+    r")\s+(?:in|at|by|as|online)\b|\bin\s+press\b"
+)
 
 
 def comment_contains_publication_statement(comments: str | None) -> bool:
     if not comments:
         return False
     text = str(comments)
-    for match in _PUBLICATION_STATEMENT_RE.finditer(text):
-        if not _is_negated_at(text, match.start()):
-            return True
-    for match in _ACCEPTED_WORD_RE.finditer(text):
-        if _is_negated_at(text, match.start()):
+    for raw_clause in _CLAUSE_SPLIT_RE.split(text):
+        clause = raw_clause.strip()
+        if not clause:
             continue
-        tail = text[match.end() : match.end() + 32]
-        if _ACCEPTANCE_TAIL_RE.match(tail):
-            return True
+        if _PENDING_OR_NEGATED_RE.search(clause):
+            continue
+        for match in re.finditer(r"(?i)\baccepted\b", clause):
+            before = clause[: match.start()].strip()
+            after = clause[match.end() :]
+            if not _ACCEPTED_TAIL_RE.match(after):
+                continue
+            if not before or _PAPER_SUBJECT_RE.search(before):
+                return True
+        for match in _PUBLICATION_EVENT_RE.finditer(clause):
+            before = clause[: match.start()].strip()
+            if not before or _PAPER_SUBJECT_RE.search(before):
+                return True
     return False
 
 
@@ -166,6 +167,7 @@ def _history_for_arxiv(obs: ArxivMetadataObservation, deadline: int | None) -> d
         "freshness_deadline": deadline,
         "source": obs.source,
         "source_version": obs.source_version,
+        "identity_provenance": obs.identity_provenance,
         "comments": obs.comments,
         "journal_ref": obs.journal_ref,
         "doi": obs.doi,
@@ -204,6 +206,7 @@ def evaluate_recorded_publication(
         "version": int(version),
         "source": "arxiv",
         "provenance": "arxiv_recorded_author_supplied",
+        "identity_provenance": None,
         "state": STATE_UNAVAILABLE,
         "current": False,
         "unavailable_reason": None,
@@ -229,6 +232,10 @@ def evaluate_recorded_publication(
     deadline = freshness_deadline(latest.observed_at, policy.arxiv_metadata_freshness_ms)
     base["observed_at"] = int(latest.observed_at)
     base["freshness_deadline"] = deadline
+    base["identity_provenance"] = latest.identity_provenance
+    if latest.identity_provenance != "verified_exact":
+        base["unavailable_reason"] = "unverified_version_provenance"
+        return base
     if not is_fresh(latest.observed_at, policy.arxiv_metadata_freshness_ms, now_ms):
         base["state"] = STATE_STALE
         base["unavailable_reason"] = "freshness_expired"

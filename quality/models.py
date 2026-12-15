@@ -124,6 +124,7 @@ class ArxivMetadataObservation:
     source_version: str
     fetch_token: int
     revision: int
+    identity_provenance: str = "verified_exact"
 
 
 @dataclass(frozen=True)

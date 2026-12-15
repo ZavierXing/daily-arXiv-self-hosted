@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable
 
-TARGET_SCHEMA_VERSION = "3"
+TARGET_SCHEMA_VERSION = "4"
 
 LEGACY_REC: dict[str, str] = {
     "接收": "accept",
@@ -214,6 +214,7 @@ CREATE TABLE quality_arxiv_metadata_observations (
     source_version TEXT NOT NULL,
     fetch_token    INTEGER NOT NULL,
     revision       INTEGER NOT NULL,
+    identity_provenance TEXT NOT NULL DEFAULT 'legacy_unverified',
     UNIQUE (arxiv_id, version, fetch_token),
     UNIQUE (observation_id, arxiv_id, version),
     FOREIGN KEY (arxiv_id, version)
@@ -335,6 +336,40 @@ CREATE TABLE quality_repository_attempt_events (
 )""".strip(),
         indexes_sql=(
             "CREATE INDEX idx_q_repo_attempt_events_key_rev ON quality_repository_attempt_events(repo_key, revision, event_id)",
+        ),
+    ),
+    TableSpec(
+        name="quality_repository_association_observations",
+        create_sql="""
+CREATE TABLE quality_repository_association_observations (
+    association_id INTEGER NOT NULL,
+    observation_id INTEGER NOT NULL,
+    linked_at      INTEGER NOT NULL,
+    PRIMARY KEY (association_id, observation_id),
+    FOREIGN KEY (association_id)
+        REFERENCES quality_repository_associations(association_id) ON DELETE CASCADE,
+    FOREIGN KEY (observation_id)
+        REFERENCES quality_repository_observations(observation_id) ON DELETE CASCADE
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_repo_assoc_obs_obs ON quality_repository_association_observations(observation_id)",
+        ),
+    ),
+    TableSpec(
+        name="quality_repository_association_events",
+        create_sql="""
+CREATE TABLE quality_repository_association_events (
+    association_id INTEGER NOT NULL,
+    event_id       INTEGER NOT NULL,
+    linked_at      INTEGER NOT NULL,
+    PRIMARY KEY (association_id, event_id),
+    FOREIGN KEY (association_id)
+        REFERENCES quality_repository_associations(association_id) ON DELETE CASCADE,
+    FOREIGN KEY (event_id)
+        REFERENCES quality_repository_attempt_events(event_id) ON DELETE CASCADE
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_repo_assoc_events_event ON quality_repository_association_events(event_id)",
         ),
     ),
     TableSpec(

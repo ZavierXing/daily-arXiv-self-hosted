@@ -953,6 +953,355 @@ def _capture_id_stats(
     return jobs_stats, attempts_stats, attempt_job_map
 
 
+_QUALITY_MIGRATION_TABLES = frozenset(
+    {
+        "quality_arxiv_metadata_observations",
+        "quality_repository_declarations",
+        "quality_repository_observations",
+        "quality_repository_attempts",
+        "quality_repository_associations",
+        "quality_repository_attempt_events",
+        "quality_provider_state",
+        "quality_provider_attempts",
+        "quality_repository_association_observations",
+        "quality_repository_association_events",
+    }
+)
+
+
+def _migrate_quality_evidence_data(
+    c: sqlite3.Connection, previous_version: str | None
+) -> None:
+    existing = _existing_tables(c)
+    if not _QUALITY_MIGRATION_TABLES.issubset(existing):
+        return
+    if previous_version == "3":
+        c.execute(
+            """UPDATE quality_arxiv_metadata_observations
+               SET identity_provenance='verified_exact'
+               WHERE identity_provenance='legacy_unverified'"""
+        )
+
+    groups = c.execute(
+        """SELECT DISTINCT arxiv_id, version
+           FROM quality_arxiv_metadata_observations
+           WHERE source='arxiv'
+           ORDER BY arxiv_id, version"""
+    ).fetchall()
+    for group in groups:
+        arxiv_id = group["arxiv_id"]
+        version = int(group["version"])
+        if c.execute(
+            """SELECT 1 FROM quality_repository_associations
+               WHERE arxiv_id=? AND version=? LIMIT 1""",
+            (arxiv_id, version),
+        ).fetchone() is not None:
+            continue
+        observations = c.execute(
+            """SELECT observation_id, revision, observed_at
+               FROM quality_arxiv_metadata_observations
+               WHERE arxiv_id=? AND version=? AND source='arxiv'
+               ORDER BY revision ASC, observation_id ASC""",
+            (arxiv_id, version),
+        ).fetchall()
+        active: dict[str, int] = {}
+        for obs in observations:
+            declarations = c.execute(
+                """SELECT repo_key, declared_url
+                   FROM quality_repository_declarations
+                   WHERE observation_id=? AND arxiv_id=? AND version=?
+                   ORDER BY repo_key ASC""",
+                (obs["observation_id"], arxiv_id, version),
+            ).fetchall()
+            keys = {row["repo_key"] for row in declarations}
+            for key, assoc_id in list(active.items()):
+                if key not in keys:
+                    c.execute(
+                        """UPDATE quality_repository_associations
+                           SET ended_at=?, ended_observation_id=?, ended_revision=?
+                           WHERE association_id=?""",
+                        (
+                            int(obs["observed_at"]),
+                            int(obs["observation_id"]),
+                            int(obs["revision"]),
+                            assoc_id,
+                        ),
+                    )
+                    del active[key]
+            for row in declarations:
+                key = row["repo_key"]
+                if key in active:
+                    c.execute(
+                        """UPDATE quality_repository_associations
+                           SET declared_url=? WHERE association_id=?""",
+                        (row["declared_url"], active[key]),
+                    )
+                else:
+                    cur = c.execute(
+                        """INSERT INTO quality_repository_associations (
+                               arxiv_id, version, repo_key, declared_url,
+                               started_at, started_observation_id, started_revision
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            arxiv_id,
+                            version,
+                            key,
+                            row["declared_url"],
+                            int(obs["observed_at"]),
+                            int(obs["observation_id"]),
+                            int(obs["revision"]),
+                        ),
+                    )
+                    active[key] = int(cur.lastrowid)
+
+    repo_keys = {
+        row["repo_key"]
+        for row in c.execute(
+            """SELECT repo_key FROM quality_repository_observations
+               UNION
+               SELECT repo_key FROM quality_repository_attempts
+               UNION
+               SELECT repo_key FROM quality_repository_declarations"""
+        ).fetchall()
+    }
+    for repo_key in sorted(repo_keys):
+        if c.execute(
+            """SELECT 1 FROM quality_repository_attempt_events
+               WHERE repo_key=? LIMIT 1""",
+            (repo_key,),
+        ).fetchone() is not None:
+            continue
+        obs_rows = c.execute(
+            """SELECT observation_id, archived, observed_at, fetch_token, revision
+               FROM quality_repository_observations
+               WHERE repo_key=?
+               ORDER BY fetch_token ASC, observation_id ASC""",
+            (repo_key,),
+        ).fetchall()
+        for obs in obs_rows:
+            c.execute(
+                """INSERT OR IGNORE INTO quality_repository_attempt_events (
+                       repo_key, outcome, error_class, attempted_at, next_retry_at,
+                       definitive_outcome, definitive_reason, definitive_attempted_at,
+                       definitive_fetch_token, definitive_revision,
+                       fetch_token, revision
+                   ) VALUES (?, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)""",
+                (
+                    repo_key,
+                    "archived" if int(obs["archived"]) else "accessible",
+                    int(obs["observed_at"]),
+                    int(obs["fetch_token"]),
+                    int(obs["revision"]),
+                ),
+            )
+        attempt = c.execute(
+            "SELECT * FROM quality_repository_attempts WHERE repo_key=?",
+            (repo_key,),
+        ).fetchone()
+        if attempt is None:
+            continue
+        if (
+            attempt["definitive_outcome"] is not None
+            and attempt["definitive_fetch_token"] is not None
+        ):
+            c.execute(
+                """INSERT OR IGNORE INTO quality_repository_attempt_events (
+                       repo_key, outcome, error_class, attempted_at, next_retry_at,
+                       definitive_outcome, definitive_reason, definitive_attempted_at,
+                       definitive_fetch_token, definitive_revision,
+                       fetch_token, revision
+                   ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    repo_key,
+                    attempt["definitive_outcome"],
+                    attempt["definitive_reason"],
+                    int(
+                        attempt["definitive_attempted_at"]
+                        if attempt["definitive_attempted_at"] is not None
+                        else attempt["last_attempt_at"]
+                    ),
+                    attempt["definitive_outcome"],
+                    attempt["definitive_reason"],
+                    attempt["definitive_attempted_at"],
+                    attempt["definitive_fetch_token"],
+                    attempt["definitive_revision"],
+                    attempt["definitive_fetch_token"],
+                    int(
+                        attempt["definitive_revision"]
+                        if attempt["definitive_revision"] is not None
+                        else attempt["last_revision"]
+                    ),
+                ),
+            )
+        same_definitive = (
+            attempt["definitive_fetch_token"] is not None
+            and int(attempt["definitive_fetch_token"])
+            == int(attempt["last_fetch_token"])
+        )
+        c.execute(
+            """INSERT OR IGNORE INTO quality_repository_attempt_events (
+                   repo_key, outcome, error_class, attempted_at, next_retry_at,
+                   definitive_outcome, definitive_reason, definitive_attempted_at,
+                   definitive_fetch_token, definitive_revision,
+                   fetch_token, revision
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                repo_key,
+                attempt["last_outcome"],
+                attempt["error_class"],
+                int(attempt["last_attempt_at"]),
+                attempt["next_retry_at"],
+                attempt["definitive_outcome"] if same_definitive else None,
+                attempt["definitive_reason"] if same_definitive else None,
+                attempt["definitive_attempted_at"] if same_definitive else None,
+                attempt["definitive_fetch_token"] if same_definitive else None,
+                attempt["definitive_revision"] if same_definitive else None,
+                int(attempt["last_fetch_token"]),
+                int(attempt["last_revision"]),
+            ),
+        )
+
+    associations = c.execute(
+        """SELECT * FROM quality_repository_associations
+           ORDER BY association_id ASC"""
+    ).fetchall()
+    for association in associations:
+        assoc_id = int(association["association_id"])
+        repo_key = association["repo_key"]
+        started_revision = int(association["started_revision"])
+        ended_revision = (
+            int(association["ended_revision"])
+            if association["ended_revision"] is not None
+            else None
+        )
+        if c.execute(
+            """SELECT 1 FROM quality_repository_association_observations
+               WHERE association_id=? LIMIT 1""",
+            (assoc_id,),
+        ).fetchone() is None:
+            observations = c.execute(
+                """SELECT observation_id, revision, fetch_token
+                   FROM quality_repository_observations
+                   WHERE repo_key=?
+                   ORDER BY fetch_token ASC, observation_id ASC""",
+                (repo_key,),
+            ).fetchall()
+            to_link: list[int] = []
+            for obs in observations:
+                revision = int(obs["revision"])
+                if revision >= started_revision and (
+                    ended_revision is None or revision < ended_revision
+                ):
+                    to_link.append(int(obs["observation_id"]))
+            earlier = [
+                obs for obs in observations if int(obs["revision"]) < started_revision
+            ]
+            if earlier:
+                latest_earlier = max(
+                    earlier,
+                    key=lambda row: (
+                        int(row["fetch_token"]),
+                        int(row["observation_id"]),
+                    ),
+                )
+                to_link.append(int(latest_earlier["observation_id"]))
+            for observation_id in dict.fromkeys(to_link):
+                c.execute(
+                    """INSERT OR IGNORE INTO quality_repository_association_observations (
+                           association_id, observation_id, linked_at
+                       ) VALUES (?, ?, ?)""",
+                    (
+                        assoc_id,
+                        observation_id,
+                        int(association["started_at"]),
+                    ),
+                )
+        if c.execute(
+            """SELECT 1 FROM quality_repository_association_events
+               WHERE association_id=? LIMIT 1""",
+            (assoc_id,),
+        ).fetchone() is None:
+            events = c.execute(
+                """SELECT event_id, revision, fetch_token, definitive_outcome
+                   FROM quality_repository_attempt_events
+                   WHERE repo_key=?
+                   ORDER BY revision ASC, event_id ASC""",
+                (repo_key,),
+            ).fetchall()
+            event_ids: list[int] = []
+            for event in events:
+                revision = int(event["revision"])
+                if revision >= started_revision and (
+                    ended_revision is None or revision < ended_revision
+                ):
+                    event_ids.append(int(event["event_id"]))
+            earlier_events = [
+                event
+                for event in events
+                if int(event["revision"]) < started_revision
+            ]
+            if earlier_events:
+                latest_event = max(
+                    earlier_events,
+                    key=lambda row: (
+                        int(row["fetch_token"]),
+                        int(row["revision"]),
+                        int(row["event_id"]),
+                    ),
+                )
+                event_ids.append(int(latest_event["event_id"]))
+                definitive_earlier = [
+                    event
+                    for event in earlier_events
+                    if event["definitive_outcome"] is not None
+                ]
+                if definitive_earlier:
+                    latest_definitive = max(
+                        definitive_earlier,
+                        key=lambda row: (
+                            int(row["fetch_token"]),
+                            int(row["revision"]),
+                            int(row["event_id"]),
+                        ),
+                    )
+                    event_ids.append(int(latest_definitive["event_id"]))
+            for event_id in dict.fromkeys(event_ids):
+                c.execute(
+                    """INSERT OR IGNORE INTO quality_repository_association_events (
+                           association_id, event_id, linked_at
+                       ) VALUES (?, ?, ?)""",
+                    (assoc_id, event_id, int(association["started_at"])),
+                )
+
+    provider_states = c.execute(
+        "SELECT * FROM quality_provider_state"
+    ).fetchall()
+    for state_row in provider_states:
+        if state_row["last_failure_token"] is None:
+            continue
+        received_at = (
+            int(state_row["last_attempt_at"])
+            if state_row["last_attempt_at"] is not None
+            else int(state_row["updated_at"])
+        )
+        c.execute(
+            """INSERT OR IGNORE INTO quality_provider_attempts (
+                   provider, fetch_token, outcome, error_class, received_at,
+                   pause_until, retry_at, revision
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                state_row["provider"],
+                int(state_row["last_failure_token"]),
+                state_row["last_outcome"] or "migrated_failure",
+                state_row["last_error_class"],
+                received_at,
+                state_row["paused_until"],
+                state_row["retry_at"],
+                int(state_row["revision"]),
+            ),
+        )
+
+
 def initialize_database(
     db_path: str | os.PathLike[str] | None = None,
     *,
@@ -992,11 +1341,14 @@ def initialize_database(
                 configure_connection(c, busy_timeout_ms=15000, foreign_keys=True)
                 _enforce_private_permissions(resolved_store_dir, resolved_db_path)
                 existing = _existing_tables(c)
+                previous_version: str | None = None
 
                 if "schema_meta" in existing:
                     ver_row = c.execute(
                         "SELECT value FROM schema_meta WHERE key='target_schema_version'"
                     ).fetchone()
+                    if ver_row is not None:
+                        previous_version = str(ver_row["value"])
                     if (
                         ver_row
                         and ver_row["value"] == TARGET_SCHEMA_VERSION
@@ -1074,6 +1426,7 @@ def initialize_database(
                                 _rebuild_generic(c, spec)
 
                     c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+                    _migrate_quality_evidence_data(c, previous_version)
 
                     if _test_fail_hook is not None:
                         _test_fail_hook(c)

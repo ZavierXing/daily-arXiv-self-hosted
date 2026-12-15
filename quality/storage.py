@@ -62,6 +62,7 @@ from quality.outcomes import (
     CanonicalRepository,
     SourceOutcome,
     canonical_repository_from_identity,
+    is_valid_provider_timestamp,
     parse_github_declarations_from_fields,
     parse_provider_arxiv_id,
     strict_normalize_arxiv_id,
@@ -630,7 +631,7 @@ def record_arxiv_metadata_observation(
         token = _resolve_fetch_token(conn, fetch_token, now_ms)
         duplicate = conn.execute(
             """SELECT observation_id, revision, comments, journal_ref, doi,
-                      source, source_version
+                      source, source_version, identity_provenance
                FROM quality_arxiv_metadata_observations
                WHERE arxiv_id=? AND version=? AND fetch_token=?""",
             (base, ver, token),
@@ -658,6 +659,7 @@ def record_arxiv_metadata_observation(
                 and duplicate["doi"] == cleaned_doi
                 and duplicate["source"] == ARXIV_SOURCE
                 and duplicate["source_version"] == source_version
+                and duplicate["identity_provenance"] == "verified_exact"
                 and existing_decl_set == incoming_decl_set
             )
             if same_payload:
@@ -688,8 +690,9 @@ def record_arxiv_metadata_observation(
         cur = conn.execute(
             """INSERT INTO quality_arxiv_metadata_observations (
                    arxiv_id, version, comments, journal_ref, doi, observed_at,
-                   source, source_version, fetch_token, revision
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   source, source_version, fetch_token, revision,
+                   identity_provenance
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified_exact')""",
             (
                 base,
                 ver,
@@ -736,6 +739,7 @@ def record_arxiv_metadata_observation(
                        WHERE association_id=?""",
                     (int(now_ms), observation_id, revision, int(row["association_id"])),
                 )
+        new_associations: list[tuple[int, str]] = []
         for declaration in declarations:
             existing_assoc = active_by_key.get(declaration.key)
             if existing_assoc is not None:
@@ -746,7 +750,7 @@ def record_arxiv_metadata_observation(
                     (declaration.canonical_url, existing_assoc),
                 )
             else:
-                conn.execute(
+                cur_assoc = conn.execute(
                     """INSERT INTO quality_repository_associations (
                            arxiv_id, version, repo_key, declared_url,
                            started_at, started_observation_id, started_revision
@@ -761,6 +765,13 @@ def record_arxiv_metadata_observation(
                         revision,
                     ),
                 )
+                new_associations.append(
+                    (int(cur_assoc.lastrowid), declaration.key)
+                )
+        for assoc_id, repo_key in new_associations:
+            _link_reused_evidence_to_association(
+                conn, assoc_id, repo_key, now_ms
+            )
         existing_attempt = conn.execute(
             """SELECT last_fetch_token FROM quality_arxiv_metadata_attempts
                WHERE arxiv_id=? AND version=?""",
@@ -1163,57 +1174,251 @@ def _validate_repository_identity(repo_key: str) -> CanonicalRepository:
     return identity
 
 
-def _active_declarations_for_repo(
-    conn: sqlite3.Connection,
-    repo_key: str,
-    declaration_id: int | None = None,
-) -> list[sqlite3.Row]:
-    sql = """
-        SELECT d.declaration_id, d.arxiv_id, d.version, d.observation_id, d.repo_key
-        FROM quality_repository_declarations d
-        JOIN quality_arxiv_metadata_observations o
-          ON o.observation_id = d.observation_id
-         AND o.arxiv_id = d.arxiv_id
-         AND o.version = d.version
-        JOIN paper_versions pv
-          ON pv.arxiv_id = o.arxiv_id
-         AND pv.version = o.version
-        JOIN papers p
-          ON p.arxiv_id = pv.arxiv_id
-        WHERE d.repo_key = ?
+_VALID_ASSOCIATION_SQL = """
+    a.repo_key = ?
+    AND a.ended_at IS NULL
+    AND EXISTS (
+        SELECT 1
+        FROM paper_versions pv
+        JOIN papers p ON p.arxiv_id = pv.arxiv_id
+        WHERE pv.arxiv_id = a.arxiv_id AND pv.version = a.version
+    )
+    AND EXISTS (
+        SELECT 1
+        FROM quality_arxiv_metadata_observations o
+        JOIN quality_repository_declarations d
+          ON d.observation_id = o.observation_id
+         AND d.arxiv_id = o.arxiv_id
+         AND d.version = o.version
+         AND d.repo_key = a.repo_key
+        WHERE o.arxiv_id = a.arxiv_id
+          AND o.version = a.version
           AND o.source = 'arxiv'
-          AND d.observation_id = (
+          AND o.identity_provenance = 'verified_exact'
+          AND o.observation_id = (
               SELECT o2.observation_id
               FROM quality_arxiv_metadata_observations o2
-              WHERE o2.arxiv_id = d.arxiv_id AND o2.version = d.version
+              WHERE o2.arxiv_id = a.arxiv_id
+                AND o2.version = a.version
                 AND o2.source = 'arxiv'
               ORDER BY o2.fetch_token DESC, o2.observation_id DESC
               LIMIT 1
           )
-    """
-    params: list[Any] = [repo_key]
+    )
+"""
+
+
+def _validate_open_association(
+    conn: sqlite3.Connection,
+    repo_key: str,
+    association_id: int,
+) -> bool:
+    row = conn.execute(
+        f"""SELECT 1 FROM quality_repository_associations a
+            WHERE a.association_id = ? AND {_VALID_ASSOCIATION_SQL}
+            LIMIT 1""",
+        (int(association_id), repo_key),
+    ).fetchone()
+    return row is not None
+
+
+def _resolve_repository_binding(
+    conn: sqlite3.Connection,
+    repo_key: str,
+    *,
+    declaration_id: int | None = None,
+    association_id: int | None = None,
+) -> int | None:
+    if association_id is not None:
+        return (
+            int(association_id)
+            if _validate_open_association(conn, repo_key, int(association_id))
+            else None
+        )
     if declaration_id is not None:
-        sql += " AND d.declaration_id = ?"
-        params.append(int(declaration_id))
-    sql += " ORDER BY d.declaration_id ASC"
-    return conn.execute(sql, params).fetchall()
+        row = conn.execute(
+            f"""SELECT a.association_id
+                FROM quality_repository_declarations d
+                JOIN quality_arxiv_metadata_observations o
+                  ON o.observation_id = d.observation_id
+                 AND o.arxiv_id = d.arxiv_id
+                 AND o.version = d.version
+                JOIN quality_repository_associations a
+                  ON a.arxiv_id = d.arxiv_id
+                 AND a.version = d.version
+                 AND a.repo_key = d.repo_key
+                 AND a.started_revision <= o.revision
+                 AND (a.ended_revision IS NULL OR o.revision < a.ended_revision)
+                WHERE d.declaration_id = ?
+                  AND d.repo_key = ?
+                  AND {_VALID_ASSOCIATION_SQL}
+                ORDER BY a.association_id DESC
+                LIMIT 1""",
+            (int(declaration_id), repo_key, repo_key),
+        ).fetchone()
+        return int(row["association_id"]) if row is not None else None
+    row = conn.execute(
+        f"""SELECT a.association_id
+            FROM quality_repository_associations a
+            WHERE {_VALID_ASSOCIATION_SQL}
+            ORDER BY a.association_id DESC
+            LIMIT 1""",
+        (repo_key,),
+    ).fetchone()
+    return int(row["association_id"]) if row is not None else None
 
 
 def _check_repository_declaration(
     conn: sqlite3.Connection,
     repo_key: str,
     declaration_id: int | None,
+    association_id: int | None = None,
 ) -> CommitResult | None:
-    rows = _active_declarations_for_repo(conn, repo_key, declaration_id)
-    if rows:
+    resolved = _resolve_repository_binding(
+        conn,
+        repo_key,
+        declaration_id=declaration_id,
+        association_id=association_id,
+    )
+    if resolved is not None:
         return None
     return CommitResult(
         accepted=False,
         outcome="declaration_missing",
         subject_missing=True,
         publication_token=_current_publication_token(conn),
-        details={"repo_key": repo_key, "declaration_id": declaration_id},
+        details={
+            "repo_key": repo_key,
+            "declaration_id": declaration_id,
+            "association_id": association_id,
+        },
     )
+
+
+def _link_reused_evidence_to_association(
+    conn: sqlite3.Connection,
+    association_id: int,
+    repo_key: str,
+    now_ms: int,
+) -> None:
+    observation = conn.execute(
+        """SELECT observation_id FROM quality_repository_observations
+           WHERE repo_key=?
+           ORDER BY fetch_token DESC, observation_id DESC
+           LIMIT 1""",
+        (repo_key,),
+    ).fetchone()
+    if observation is not None:
+        conn.execute(
+            """INSERT OR IGNORE INTO quality_repository_association_observations (
+                   association_id, observation_id, linked_at
+               ) VALUES (?, ?, ?)""",
+            (int(association_id), int(observation["observation_id"]), int(now_ms)),
+        )
+    for query in (
+        """SELECT event_id FROM quality_repository_attempt_events
+           WHERE repo_key=?
+           ORDER BY fetch_token DESC, revision DESC, event_id DESC
+           LIMIT 1""",
+        """SELECT event_id FROM quality_repository_attempt_events
+           WHERE repo_key=? AND definitive_outcome IS NOT NULL
+           ORDER BY fetch_token DESC, revision DESC, event_id DESC
+           LIMIT 1""",
+    ):
+        event = conn.execute(query, (repo_key,)).fetchone()
+        if event is not None:
+            conn.execute(
+                """INSERT OR IGNORE INTO quality_repository_association_events (
+                       association_id, event_id, linked_at
+                   ) VALUES (?, ?, ?)""",
+                (int(association_id), int(event["event_id"]), int(now_ms)),
+            )
+
+
+def _link_observation_to_active_associations(
+    conn: sqlite3.Connection,
+    repo_key: str,
+    observation_id: int,
+    now_ms: int,
+) -> None:
+    rows = conn.execute(
+        """SELECT association_id FROM quality_repository_associations
+           WHERE repo_key=? AND ended_at IS NULL""",
+        (repo_key,),
+    ).fetchall()
+    for row in rows:
+        conn.execute(
+            """INSERT OR IGNORE INTO quality_repository_association_observations (
+                   association_id, observation_id, linked_at
+               ) VALUES (?, ?, ?)""",
+            (int(row["association_id"]), int(observation_id), int(now_ms)),
+        )
+
+
+def _link_event_to_active_associations(
+    conn: sqlite3.Connection,
+    repo_key: str,
+    event_id: int,
+    now_ms: int,
+) -> None:
+    rows = conn.execute(
+        """SELECT association_id FROM quality_repository_associations
+           WHERE repo_key=? AND ended_at IS NULL""",
+        (repo_key,),
+    ).fetchall()
+    for row in rows:
+        conn.execute(
+            """INSERT OR IGNORE INTO quality_repository_association_events (
+                   association_id, event_id, linked_at
+               ) VALUES (?, ?, ?)""",
+            (int(row["association_id"]), int(event_id), int(now_ms)),
+        )
+
+
+def _insert_repository_attempt_event(
+    conn: sqlite3.Connection,
+    *,
+    repo_key: str,
+    outcome: str,
+    error_class: str | None,
+    attempted_at: int,
+    next_retry_at: int | None,
+    definitive_outcome: str | None,
+    definitive_reason: str | None,
+    definitive_attempted_at: int | None,
+    definitive_fetch_token: int | None,
+    definitive_revision: int | None,
+    fetch_token: int,
+    revision: int,
+) -> int | None:
+    conn.execute(
+        """INSERT OR IGNORE INTO quality_repository_attempt_events (
+               repo_key, outcome, error_class, attempted_at, next_retry_at,
+               definitive_outcome, definitive_reason, definitive_attempted_at,
+               definitive_fetch_token, definitive_revision,
+               fetch_token, revision
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            repo_key,
+            outcome,
+            error_class,
+            int(attempted_at),
+            next_retry_at,
+            definitive_outcome,
+            definitive_reason,
+            definitive_attempted_at,
+            definitive_fetch_token,
+            definitive_revision,
+            int(fetch_token),
+            int(revision),
+        ),
+    )
+    row = conn.execute(
+        """SELECT event_id FROM quality_repository_attempt_events
+           WHERE repo_key=? AND fetch_token=?""",
+        (repo_key, int(fetch_token)),
+    ).fetchone()
+    return int(row["event_id"]) if row is not None else None
 
 
 def record_repository_observation(
@@ -1228,6 +1433,7 @@ def record_repository_observation(
     canonical_url: str | None = None,
     fetch_token: int | None = None,
     declaration_id: int | None = None,
+    association_id: int | None = None,
     source: str = GITHUB_SOURCE,
     source_version: str = "github_repo_v1",
 ) -> CommitResult:
@@ -1244,8 +1450,8 @@ def record_repository_observation(
             or value > SQLITE_MAX_INT
         ):
             raise ValueError(f"{name} must be a non-negative SQLite integer or None")
-    if pushed_at is not None and not isinstance(pushed_at, str):
-        raise ValueError("pushed_at must be a string or None")
+    if pushed_at is not None and not is_valid_provider_timestamp(pushed_at):
+        raise ValueError("pushed_at must be a valid ISO-8601 timestamp or None")
     if canonical_url is not None:
         parsed_url = canonical_repository_from_identity(canonical_url)
         if parsed_url is None or parsed_url.key != identity.key:
@@ -1258,7 +1464,7 @@ def record_repository_observation(
 
     with _atomic(conn):
         declaration_error = _check_repository_declaration(
-            conn, identity.key, declaration_id
+            conn, identity.key, declaration_id, association_id
         )
         if declaration_error is not None:
             return declaration_error
@@ -1397,21 +1603,28 @@ def record_repository_observation(
                     identity.key,
                 ),
             )
-        conn.execute(
-            """INSERT OR IGNORE INTO quality_repository_attempt_events (
-                   repo_key, outcome, error_class, attempted_at, next_retry_at,
-                   definitive_outcome, definitive_reason, definitive_attempted_at,
-                   definitive_fetch_token, definitive_revision,
-                   fetch_token, revision
-               ) VALUES (?, ?, NULL, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)""",
-            (
-                identity.key,
-                attempt_outcome,
-                int(now_ms),
-                token,
-                revision,
-            ),
+        event_id = _insert_repository_attempt_event(
+            conn,
+            repo_key=identity.key,
+            outcome=attempt_outcome,
+            error_class=None,
+            attempted_at=now_ms,
+            next_retry_at=None,
+            definitive_outcome=None,
+            definitive_reason=None,
+            definitive_attempted_at=None,
+            definitive_fetch_token=None,
+            definitive_revision=None,
+            fetch_token=token,
+            revision=revision,
         )
+        _link_observation_to_active_associations(
+            conn, identity.key, observation_id, now_ms
+        )
+        if event_id is not None:
+            _link_event_to_active_associations(
+                conn, identity.key, event_id, now_ms
+            )
         _upsert_provider_success(conn, GITHUB_SOURCE, now_ms, revision)
         return CommitResult(
             accepted=True,
@@ -1430,6 +1643,7 @@ def record_repository_attempt(
     now_ms: int,
     fetch_token: int | None = None,
     declaration_id: int | None = None,
+    association_id: int | None = None,
     error_class: str | None = None,
     next_retry_at: int | None = None,
     policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
@@ -1443,7 +1657,7 @@ def record_repository_attempt(
         raise ValueError(f"Unsupported repository attempt outcome: {outcome!r}")
     with _atomic(conn):
         declaration_error = _check_repository_declaration(
-            conn, identity.key, declaration_id
+            conn, identity.key, declaration_id, association_id
         )
         if declaration_error is not None:
             return declaration_error
@@ -1604,28 +1818,25 @@ def record_repository_attempt(
         event_definitive_outcome = (
             REPOSITORY_INACCESSIBLE if definitive_update else None
         )
-        conn.execute(
-            """INSERT OR IGNORE INTO quality_repository_attempt_events (
-                   repo_key, outcome, error_class, attempted_at, next_retry_at,
-                   definitive_outcome, definitive_reason, definitive_attempted_at,
-                   definitive_fetch_token, definitive_revision,
-                   fetch_token, revision
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                identity.key,
-                outcome,
-                error_class,
-                int(now_ms),
-                next_retry_at,
-                event_definitive_outcome,
-                error_class if definitive_update else None,
-                int(now_ms) if definitive_update else None,
-                token if definitive_update else None,
-                revision if definitive_update else None,
-                token,
-                revision,
-            ),
+        event_id = _insert_repository_attempt_event(
+            conn,
+            repo_key=identity.key,
+            outcome=outcome,
+            error_class=error_class,
+            attempted_at=now_ms,
+            next_retry_at=next_retry_at,
+            definitive_outcome=event_definitive_outcome,
+            definitive_reason=error_class if definitive_update else None,
+            definitive_attempted_at=now_ms if definitive_update else None,
+            definitive_fetch_token=token if definitive_update else None,
+            definitive_revision=revision if definitive_update else None,
+            fetch_token=token,
+            revision=revision,
         )
+        if event_id is not None:
+            _link_event_to_active_associations(
+                conn, identity.key, event_id, now_ms
+            )
         return CommitResult(
             accepted=True,
             outcome=outcome,
@@ -1746,10 +1957,24 @@ def commit_repository_outcome(
     now_ms: int,
     fetch_token: int | None = None,
     declaration_id: int | None = None,
+    association_id: int | None = None,
     source_version: str = "github_repo_v1",
     policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
 ) -> CommitResult:
     identity = _validate_repository_identity(repo_key)
+    if (
+        outcome.canonical_repo is not None
+        and outcome.canonical_repo != identity.key
+    ):
+        return CommitResult(
+            accepted=False,
+            outcome="identity_mismatch",
+            publication_token=_current_publication_token(conn),
+            details={
+                "reason": "outcome_repository_mismatch",
+                "outcome_repository": outcome.canonical_repo,
+            },
+        )
     name = outcome.outcome
     if name in (REPOSITORY_ACCESSIBLE, REPOSITORY_ARCHIVED):
         if not outcome.accepted:
@@ -1767,6 +1992,7 @@ def commit_repository_outcome(
             canonical_url=canonical_url,
             fetch_token=fetch_token,
             declaration_id=declaration_id,
+            association_id=association_id,
             source=GITHUB_SOURCE,
             source_version=source_version,
         )
@@ -1821,6 +2047,7 @@ def commit_repository_outcome(
                     now_ms=now_ms,
                     fetch_token=token,
                     declaration_id=declaration_id,
+                    association_id=association_id,
                     error_class=outcome.reason,
                     next_retry_at=effective_retry_at,
                     policy=policy,
@@ -1833,6 +2060,7 @@ def commit_repository_outcome(
             now_ms=now_ms,
             fetch_token=fetch_token,
             declaration_id=declaration_id,
+            association_id=association_id,
             error_class=outcome.reason,
             next_retry_at=None,
             policy=policy,
@@ -1853,6 +2081,7 @@ def _row_to_arxiv_observation(row: sqlite3.Row) -> ArxivMetadataObservation:
         source_version=row["source_version"],
         fetch_token=int(row["fetch_token"]),
         revision=int(row["revision"]),
+        identity_provenance=row["identity_provenance"],
     )
 
 
@@ -1958,6 +2187,8 @@ def _repository_event_public_dict(row: sqlite3.Row) -> dict[str, Any]:
         "attempted_at": int(row["attempted_at"]),
         "error_class": row["error_class"],
         "next_retry_at": row["next_retry_at"],
+        "fetch_token": int(row["fetch_token"]),
+        "revision": int(row["revision"]),
     }
     if row["definitive_outcome"] is not None:
         out["definitive"] = {
@@ -1984,6 +2215,36 @@ def list_repository_attempt_events(
         (repo_key,),
     ).fetchall()
     return [(int(row["revision"]), _repository_event_public_dict(row)) for row in rows]
+
+
+def _association_linked_observations(
+    conn: sqlite3.Connection, association_id: int
+) -> list[RepositoryObservation]:
+    rows = conn.execute(
+        """SELECT o.*
+           FROM quality_repository_association_observations ao
+           JOIN quality_repository_observations o
+             ON o.observation_id = ao.observation_id
+           WHERE ao.association_id=?
+           ORDER BY o.fetch_token DESC, o.observation_id DESC""",
+        (int(association_id),),
+    ).fetchall()
+    return [_row_to_repository_observation(row) for row in rows]
+
+
+def _association_linked_events(
+    conn: sqlite3.Connection, association_id: int
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """SELECT e.*
+           FROM quality_repository_association_events ae
+           JOIN quality_repository_attempt_events e
+             ON e.event_id = ae.event_id
+           WHERE ae.association_id=?
+           ORDER BY e.revision ASC, e.event_id ASC""",
+        (int(association_id),),
+    ).fetchall()
+    return [_repository_event_public_dict(row) for row in rows]
 
 
 def _row_to_citation_observation(row: sqlite3.Row) -> CitationObservation:
@@ -2148,9 +2409,15 @@ def project_paper_evidence(
     latest_metadata = arxiv_obs[0] if arxiv_obs else None
     latest_obs_id = latest_metadata.observation_id if latest_metadata is not None else None
     metadata_observed_at = latest_metadata.observed_at if latest_metadata is not None else None
-    current_declarations = [
-        decl for decl in all_declarations if decl.observation_id == latest_obs_id
-    ]
+    latest_verified = (
+        latest_metadata is not None
+        and latest_metadata.identity_provenance == "verified_exact"
+    )
+    current_declarations = (
+        [decl for decl in all_declarations if decl.observation_id == latest_obs_id]
+        if latest_verified
+        else []
+    )
 
     repositories: list[dict[str, Any]] = []
     for declaration in current_declarations:
@@ -2169,23 +2436,11 @@ def project_paper_evidence(
     associations = (
         list_repository_associations(conn, base, ver) if ver > 0 else []
     )
-    observations_by_repo: dict[str, list[RepositoryObservation]] = {}
-    events_by_repo: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     declaration_history = []
     for association in associations:
-        repo_key = association.repo_key
-        if repo_key not in observations_by_repo:
-            observations_by_repo[repo_key] = list_repository_observations(conn, repo_key)
-        if repo_key not in events_by_repo:
-            events_by_repo[repo_key] = list_repository_attempt_events(conn, repo_key)
-        start_revision = association.started_revision
-        end_revision = association.ended_revision
-        filtered_observations = [
-            obs
-            for obs in observations_by_repo[repo_key]
-            if obs.revision >= start_revision
-            and (end_revision is None or obs.revision < end_revision)
-        ]
+        linked_observations = _association_linked_observations(
+            conn, association.association_id
+        )
         observations_payload = [
             repository_history_entry(
                 obs,
@@ -2193,15 +2448,38 @@ def project_paper_evidence(
                     obs.observed_at, policy.repository_freshness_ms
                 ),
             )
-            for obs in filtered_observations
+            for obs in linked_observations
         ]
-        outcomes_payload = [
-            event
-            for event_revision, event in events_by_repo[repo_key]
-            if event_revision >= start_revision
-            and (end_revision is None or event_revision < end_revision)
+        outcomes_payload = _association_linked_events(
+            conn, association.association_id
+        )
+        latest_attempt = (
+            max(
+                outcomes_payload,
+                key=lambda event: (
+                    int(event.get("fetch_token") or 0),
+                    int(event.get("revision") or 0),
+                ),
+            )
+            if outcomes_payload
+            else None
+        )
+        definitive_candidates = [
+            event["definitive"]
+            for event in outcomes_payload
+            if isinstance(event.get("definitive"), dict)
         ]
-        latest_attempt = outcomes_payload[-1] if outcomes_payload else None
+        definitive_state = (
+            max(
+                definitive_candidates,
+                key=lambda item: (
+                    int(item.get("fetch_token") or 0),
+                    int(item.get("revision") or 0),
+                ),
+            )
+            if definitive_candidates
+            else None
+        )
         declaration_history.append(
             {
                 "association_id": association.association_id,
@@ -2217,6 +2495,7 @@ def project_paper_evidence(
                 "observations": observations_payload,
                 "outcomes": outcomes_payload,
                 "latest_attempt": latest_attempt,
+                "definitive": definitive_state,
             }
         )
 
@@ -2236,6 +2515,8 @@ def project_paper_evidence(
         repo_status["unavailable_reason"] = "no_arxiv_version"
     elif latest_metadata is None:
         repo_status["unavailable_reason"] = "metadata_not_observed"
+    elif latest_metadata.identity_provenance != "verified_exact":
+        repo_status["unavailable_reason"] = "unverified_version_provenance"
     else:
         if not is_fresh(
             latest_metadata.observed_at,

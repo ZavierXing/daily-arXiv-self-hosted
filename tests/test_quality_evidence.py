@@ -152,6 +152,29 @@ def _validated_store(isolated_env: dict[str, Path]) -> sqlite3.Connection:
     return conn(db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"])
 
 
+def _downgrade_to_v2_schema(db_path: Path) -> None:
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.execute("PRAGMA foreign_keys=OFF")
+        for name in (
+            "quality_repository_association_events",
+            "quality_repository_association_observations",
+            "quality_repository_attempt_events",
+            "quality_repository_associations",
+            "quality_provider_attempts",
+        ):
+            raw.execute(f"DROP TABLE {name}")
+        raw.execute(
+            "ALTER TABLE quality_arxiv_metadata_observations DROP COLUMN identity_provenance"
+        )
+        raw.execute(
+            "UPDATE schema_meta SET value='2' WHERE key='target_schema_version'"
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+
 def _ss_ok(arxiv_id: str, count: Any) -> ProviderResponse:
     return ProviderResponse(
         status=200,
@@ -197,6 +220,8 @@ def test_schema_migration_upgrade_idempotency_and_foreign_keys(
             "quality_arxiv_metadata_observations",
             "quality_repository_declarations",
             "quality_repository_associations",
+            "quality_repository_association_observations",
+            "quality_repository_association_events",
             "quality_citation_observations",
             "quality_citation_attempts",
         }
@@ -212,6 +237,8 @@ def test_schema_migration_upgrade_idempotency_and_foreign_keys(
     try:
         raw.execute("PRAGMA foreign_keys=OFF")
         for name in (
+            "quality_repository_association_events",
+            "quality_repository_association_observations",
             "quality_repository_attempt_events",
             "quality_repository_associations",
             "quality_repository_declarations",
@@ -2274,6 +2301,8 @@ def test_retention_schema_upgrade_boundary_before_and_after_migration(
     try:
         raw.execute("PRAGMA foreign_keys=OFF")
         for name in (
+            "quality_repository_association_events",
+            "quality_repository_association_observations",
             "quality_repository_attempt_events",
             "quality_repository_associations",
             "quality_repository_declarations",
@@ -2861,7 +2890,8 @@ def test_historical_declaration_intervals_removal_redeclaration_and_shared_refre
         assert len(ev_b["repository_status"]["declaration_history"]) == 1
         assert ev_b["repository_status"]["declaration_history"][0]["active"] is True
 
-        # Redeclaration starts a separate interval; older shared evidence is not retroactively added.
+        # Redeclaration starts a separate interval that reuses the current shared observation
+        # while retaining its original observation time; the closed interval stays frozen.
         _record_meta(
             c,
             arxiv_id="2612.99201",
@@ -2879,9 +2909,10 @@ def test_historical_declaration_intervals_removal_redeclaration_and_shared_refre
         new_interval = history_a2[1]
         assert new_interval["active"] is True
         assert new_interval["started_at"] == 130
-        assert new_interval["observations"] == []
-        assert new_interval["outcomes"] == []
-        assert new_interval["latest_attempt"] is None
+        assert [o["stars"] for o in new_interval["observations"]] == [9]
+        assert new_interval["observations"][0]["observed_at"] == 120
+        assert new_interval["latest_attempt"]["outcome"] == "accessible"
+        assert new_interval["outcomes"]
 
         _record_meta(
             c,
@@ -2913,7 +2944,7 @@ def test_historical_declaration_intervals_removal_redeclaration_and_shared_refre
         )
         history_a3 = ev_a3["repository_status"]["declaration_history"]
         assert [o["stars"] for o in history_a3[0]["observations"]] == [1]
-        assert [o["stars"] for o in history_a3[1]["observations"]] == [12]
+        assert [o["stars"] for o in history_a3[1]["observations"]] == [12, 9]
         ev_b3 = project_paper_evidence(
             c, arxiv_id="2612.99202", version=1, now_ms=141, policy=policy
         )
@@ -2939,6 +2970,10 @@ def test_projection_publication_statement_negative_pending_unrelated_and_positiv
         "Submitted to ExampleConf; 12 pages",
         "Not published in a journal yet.",
         "The system accepted 5 inputs.",
+        "We discuss the proceedings of MLSys.",
+        "Under review, with a decision to appear next week.",
+        "We were delighted that our artifact was accepted at MLSys.",
+        "Not (yet) accepted at MLSys.",
     )
     for comments in false_cases:
         assert comments_contain_publication_statement(comments) is False, comments
@@ -2958,6 +2993,10 @@ def test_projection_publication_statement_negative_pending_unrelated_and_positiv
         _seed_paper(c, "2612.99301")
         _seed_paper(c, "2612.99302")
         _seed_paper(c, "2612.99303")
+        _seed_paper(c, "2612.99304")
+        _seed_paper(c, "2612.99305")
+        _seed_paper(c, "2612.99306")
+        _seed_paper(c, "2612.99307")
         _record_meta(
             c,
             arxiv_id="2612.99301",
@@ -2979,9 +3018,26 @@ def test_projection_publication_statement_negative_pending_unrelated_and_positiv
             now_ms=NOW + 3,
             comments="Accepted at MLSys 2026.",
         )
+        extra_false = (
+            ("2612.99304", "We discuss the proceedings of MLSys."),
+            ("2612.99305", "Under review, with a decision to appear next week."),
+            ("2612.99306", "We were delighted that our artifact was accepted at MLSys."),
+            ("2612.99307", "Not (yet) accepted at MLSys."),
+        )
+        for idx, (pid, comments) in enumerate(extra_false, start=1):
+            _record_meta(
+                c,
+                arxiv_id=pid,
+                version=1,
+                now_ms=NOW + 10 + idx,
+                comments=comments,
+            )
         for pid, expected in (
-            ("2612.99301", "Not yet accepted for publication."),
-            ("2612.99302", "We tested 5 accepted inputs."),
+            (
+                ("2612.99301", "Not yet accepted for publication."),
+                ("2612.99302", "We tested 5 accepted inputs."),
+            )
+            + extra_false
         ):
             pub = project_paper_evidence(
                 c, arxiv_id=pid, version=1, now_ms=NOW + 4
@@ -3154,6 +3210,940 @@ def test_provider_input_bounds_parser_to_commit_and_other_sources_continue(
         )
         assert ev_repo["repositories"][0]["current"] is True
         assert ev_repo["repositories"][0]["stars"] == 1
+    finally:
+        c.close()
+
+
+def _binding_ids(c: sqlite3.Connection, pid: str, repo_key: str) -> tuple[int, int]:
+    decl = c.execute(
+        """SELECT declaration_id FROM quality_repository_declarations
+           WHERE arxiv_id=? AND repo_key=? ORDER BY declaration_id DESC LIMIT 1""",
+        (pid, repo_key),
+    ).fetchone()
+    assoc = c.execute(
+        """SELECT association_id FROM quality_repository_associations
+           WHERE arxiv_id=? AND repo_key=? ORDER BY association_id DESC LIMIT 1""",
+        (pid, repo_key),
+    ).fetchone()
+    assert decl is not None and assoc is not None
+    return int(decl["declaration_id"]), int(assoc["association_id"])
+
+
+def test_repository_binding_tracks_continuous_association_and_rejects_removal_redeclaration_deletion(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        policy = FreshnessPolicy(
+            arxiv_metadata_freshness_ms=10_000_000,
+            repository_freshness_ms=10_000_000,
+        )
+        # Continuous refresh keeps the stable association open while replacing the declaration row.
+        _seed_paper(c, "2612.99601")
+        _record_meta(
+            c,
+            arxiv_id="2612.99601",
+            version=1,
+            now_ms=NOW + 1,
+            comments="Code: https://github.com/Continue/Repo",
+        )
+        old_decl, assoc_id = _binding_ids(c, "2612.99601", "continue/repo")
+        check_token = allocate_fetch_token(c, NOW + 2)
+        _record_meta(
+            c,
+            arxiv_id="2612.99601",
+            version=1,
+            now_ms=NOW + 3,
+            comments="Code: https://github.com/Continue/Repo",
+            journal_ref="Journal 2026",
+        )
+        new_decl, assoc_id_after = _binding_ids(c, "2612.99601", "continue/repo")
+        assert new_decl != old_decl and assoc_id_after == assoc_id
+        continuous = commit_repository_outcome(
+            c,
+            repo_key="Continue/Repo",
+            outcome=classify_github_repository_response(
+                ProviderResponse(status=451, body={"message": "legal"}),
+                "Continue/Repo",
+            ),
+            now_ms=NOW + 4,
+            fetch_token=check_token,
+            declaration_id=old_decl,
+            policy=policy,
+        )
+        assert continuous.accepted is True
+        attempt = get_repository_attempt(c, "continue/repo")
+        assert attempt.definitive_outcome == "inaccessible"
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.99601", version=1, now_ms=NOW + 5, policy=policy
+        )
+        assert ev["repositories"][0]["state"] == "inaccessible"
+
+        # Stable association_id binding survives refresh too.
+        _seed_paper(c, "2612.99602")
+        _record_meta(
+            c,
+            arxiv_id="2612.99602",
+            version=1,
+            now_ms=NOW + 10,
+            comments="Code: https://github.com/Stable/Repo",
+        )
+        _decl_b, assoc_b = _binding_ids(c, "2612.99602", "stable/repo")
+        _record_meta(
+            c,
+            arxiv_id="2612.99602",
+            version=1,
+            now_ms=NOW + 11,
+            comments="Code: https://github.com/Stable/Repo",
+        )
+        bound_obs = commit_repository_outcome(
+            c,
+            repo_key="Stable/Repo",
+            outcome=classify_github_repository_response(
+                _gh_ok("Stable/Repo", stargazers_count=7), "Stable/Repo"
+            ),
+            now_ms=NOW + 12,
+            fetch_token=allocate_fetch_token(c, NOW + 11),
+            association_id=assoc_b,
+            policy=policy,
+        )
+        assert bound_obs.accepted is True
+
+        # Removal terminates the association; a check bound before removal is rejected.
+        _seed_paper(c, "2612.99603")
+        _record_meta(
+            c,
+            arxiv_id="2612.99603",
+            version=1,
+            now_ms=NOW + 20,
+            comments="Code: https://github.com/Removed/Repo",
+        )
+        removed_decl, removed_assoc = _binding_ids(c, "2612.99603", "removed/repo")
+        removal_token = allocate_fetch_token(c, NOW + 21)
+        _record_meta(
+            c,
+            arxiv_id="2612.99603",
+            version=1,
+            now_ms=NOW + 22,
+            comments="No link",
+            summary="Removed",
+        )
+        rejected_removed = commit_repository_outcome(
+            c,
+            repo_key="Removed/Repo",
+            outcome=classify_github_repository_response(
+                _gh_ok("Removed/Repo"), "Removed/Repo"
+            ),
+            now_ms=NOW + 23,
+            fetch_token=removal_token,
+            declaration_id=removed_decl,
+            association_id=removed_assoc,
+            policy=policy,
+        )
+        assert rejected_removed.subject_missing is True
+        assert list_repository_observations(c, "removed/repo") == []
+
+        # Redeclaration opens a new interval; old bindings stay invalid, new bindings work.
+        _seed_paper(c, "2612.99604")
+        _record_meta(
+            c,
+            arxiv_id="2612.99604",
+            version=1,
+            now_ms=NOW + 30,
+            comments="Code: https://github.com/Redeclare/Repo",
+        )
+        first_decl, first_assoc = _binding_ids(c, "2612.99604", "redeclare/repo")
+        first_token = allocate_fetch_token(c, NOW + 31)
+        _record_meta(
+            c,
+            arxiv_id="2612.99604",
+            version=1,
+            now_ms=NOW + 32,
+            comments="No link",
+        )
+        _record_meta(
+            c,
+            arxiv_id="2612.99604",
+            version=1,
+            now_ms=NOW + 33,
+            comments="Code: https://github.com/Redeclare/Repo",
+        )
+        second_decl, second_assoc = _binding_ids(c, "2612.99604", "redeclare/repo")
+        assert second_assoc != first_assoc
+        stale_redeclare = commit_repository_outcome(
+            c,
+            repo_key="Redeclare/Repo",
+            outcome=classify_github_repository_response(
+                _gh_ok("Redeclare/Repo"), "Redeclare/Repo"
+            ),
+            now_ms=NOW + 34,
+            fetch_token=first_token,
+            declaration_id=first_decl,
+            association_id=first_assoc,
+            policy=policy,
+        )
+        assert stale_redeclare.subject_missing is True
+        fresh_redeclare = commit_repository_outcome(
+            c,
+            repo_key="Redeclare/Repo",
+            outcome=classify_github_repository_response(
+                _gh_ok("Redeclare/Repo", stargazers_count=3), "Redeclare/Repo"
+            ),
+            now_ms=NOW + 35,
+            fetch_token=allocate_fetch_token(c, NOW + 34),
+            declaration_id=second_decl,
+            association_id=second_assoc,
+            policy=policy,
+        )
+        assert fresh_redeclare.accepted is True
+
+        # Shared surviving association remains valid for its own check after another paper is deleted.
+        _seed_paper(c, "2612.99605")
+        _seed_paper(c, "2612.99606")
+        _record_meta(
+            c,
+            arxiv_id="2612.99605",
+            version=1,
+            now_ms=NOW + 40,
+            comments="Code: https://github.com/Shared/Live",
+        )
+        _record_meta(
+            c,
+            arxiv_id="2612.99606",
+            version=1,
+            now_ms=NOW + 41,
+            comments="Code: https://github.com/Shared/Live",
+        )
+        _decl_deleted, assoc_deleted = _binding_ids(c, "2612.99605", "shared/live")
+        _decl_survivor, assoc_survivor = _binding_ids(c, "2612.99606", "shared/live")
+        survivor_token = allocate_fetch_token(c, NOW + 42)
+        deleted_token = allocate_fetch_token(c, NOW + 43)
+        with write_tx(c):
+            c.execute("DELETE FROM paper_versions WHERE arxiv_id='2612.99605'")
+            c.execute("DELETE FROM papers WHERE arxiv_id='2612.99605'")
+        rejected_deleted = commit_repository_outcome(
+            c,
+            repo_key="Shared/Live",
+            outcome=classify_github_repository_response(
+                _gh_ok("Shared/Live", stargazers_count=1), "Shared/Live"
+            ),
+            now_ms=NOW + 44,
+            fetch_token=deleted_token,
+            declaration_id=_decl_deleted,
+            association_id=assoc_deleted,
+            policy=policy,
+        )
+        assert rejected_deleted.subject_missing is True
+        survivor_result = commit_repository_outcome(
+            c,
+            repo_key="Shared/Live",
+            outcome=classify_github_repository_response(
+                _gh_ok("Shared/Live", stargazers_count=11), "Shared/Live"
+            ),
+            now_ms=NOW + 45,
+            fetch_token=survivor_token,
+            declaration_id=_decl_survivor,
+            association_id=assoc_survivor,
+            policy=policy,
+        )
+        assert survivor_result.accepted is True
+        ev_survivor = project_paper_evidence(
+            c, arxiv_id="2612.99606", version=1, now_ms=NOW + 46, policy=policy
+        )
+        assert ev_survivor["repositories"][0]["current"] is True
+        assert ev_survivor["repositories"][0]["stars"] == 11
+    finally:
+        c.close()
+
+
+def test_populated_schema_v2_upgrade_reconstructs_history_provenance_and_replay_fence(
+    isolated_env: dict[str, Path],
+) -> None:
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    _downgrade_to_v2_schema(db_path)
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.execute("PRAGMA foreign_keys=ON")
+        for pid in ("2612.99501", "2612.99502"):
+            raw.execute(
+                """INSERT INTO papers (
+                       arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                       first_seen_at, latest_version_first_seen_at, latest_version,
+                       categories_json, primary_category, abs_url, pdf_url,
+                       created_at, updated_at
+                   ) VALUES (?, '2025-12-10', ?, ?, ?, ?, 1, '["cs.LG"]', 'cs.LG',
+                             ?, ?, ?, ?)""",
+                (
+                    pid,
+                    NOW,
+                    NOW,
+                    NOW,
+                    NOW,
+                    f"https://arxiv.org/abs/{pid}",
+                    f"https://arxiv.org/pdf/{pid}",
+                    NOW,
+                    NOW,
+                ),
+            )
+            raw.execute(
+                """INSERT INTO paper_versions (
+                       arxiv_id, version, title, summary, authors_json, content_hash,
+                       content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+                   ) VALUES (?, 1, 'Title', 'Summary', '["A"]', ?, 'arxiv_api', ?, ?, ?)""",
+                (pid, f"hash_{pid}", NOW, NOW, NOW),
+            )
+        raw.execute(
+            """INSERT INTO quality_state (id, revision, publication_token, updated_at)
+               VALUES (1, 20, 10, ?)""",
+            (NOW,),
+        )
+        raw.execute(
+            """INSERT INTO quality_arxiv_metadata_observations (
+                   arxiv_id, version, comments, journal_ref, doi, observed_at,
+                   source, source_version, fetch_token, revision
+               ) VALUES ('2612.99501', 1, 'Code: https://github.com/Legacy/Repo',
+                         NULL, NULL, 100, 'arxiv', 'arxiv_metadata_v1', 1, 1)"""
+        )
+        obs_a1 = int(raw.execute("SELECT MAX(observation_id) FROM quality_arxiv_metadata_observations").fetchone()[0])
+        raw.execute(
+            """INSERT INTO quality_repository_declarations (
+                   observation_id, arxiv_id, version, repo_key, declared_url, declared_at
+               ) VALUES (?, '2612.99501', 1, 'legacy/repo',
+                         'https://github.com/Legacy/Repo', 100)""",
+            (obs_a1,),
+        )
+        raw.execute(
+            """INSERT INTO quality_repository_observations (
+                   repo_key, canonical_url, archived, stars, forks, pushed_at,
+                   observed_at, source, source_version, fetch_token, revision
+               ) VALUES ('legacy/repo', 'https://github.com/Legacy/Repo', 0, 5, 1,
+                         '2026-12-01T12:00:00Z', 110, 'github', 'github_repo_v1', 2, 2)"""
+        )
+        raw.execute(
+            """INSERT INTO quality_repository_attempts (
+                   repo_key, last_outcome, last_attempt_at, next_retry_at,
+                   error_class, definitive_outcome, definitive_reason,
+                   definitive_attempted_at, definitive_fetch_token, definitive_revision,
+                   last_fetch_token, last_revision
+               ) VALUES ('legacy/repo', 'timeout', 120, 130, 'timeout',
+                         NULL, NULL, NULL, NULL, NULL, 3, 3)"""
+        )
+        raw.execute(
+            """INSERT INTO quality_arxiv_metadata_observations (
+                   arxiv_id, version, comments, journal_ref, doi, observed_at,
+                   source, source_version, fetch_token, revision
+               ) VALUES ('2612.99501', 1, 'No link now', NULL, NULL, 130,
+                         'arxiv', 'arxiv_metadata_v1', 4, 4)"""
+        )
+        raw.execute(
+            """INSERT INTO quality_arxiv_metadata_observations (
+                   arxiv_id, version, comments, journal_ref, doi, observed_at,
+                   source, source_version, fetch_token, revision
+               ) VALUES ('2612.99502', 1,
+                         'Accepted at MLSys 2026. Code: https://github.com/Legacy/Repo',
+                         NULL, NULL, 140, 'arxiv', 'arxiv_metadata_v1', 5, 5)"""
+        )
+        obs_b1 = int(raw.execute("SELECT MAX(observation_id) FROM quality_arxiv_metadata_observations").fetchone()[0])
+        raw.execute(
+            """INSERT INTO quality_repository_declarations (
+                   observation_id, arxiv_id, version, repo_key, declared_url, declared_at
+               ) VALUES (?, '2612.99502', 1, 'legacy/repo',
+                         'https://github.com/Legacy/Repo', 140)""",
+            (obs_b1,),
+        )
+        raw.execute(
+            """INSERT INTO quality_provider_state (
+                   provider, health, paused_until, retry_at, last_attempt_at,
+                   last_success_at, last_outcome, last_error_class,
+                   last_failure_token, revision, updated_at
+               ) VALUES ('semantic_scholar', 'paused', 2000, 2000, 1000,
+                         NULL, 'rate_limited', 'rate_limited', 77, 9, 1000)"""
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    rep = initialize_database(db_path=db_path, store_dir=store_dir)
+    assert rep.actions["quality_repository_associations"] == "CREATE"
+    assert rep.actions["quality_provider_attempts"] == "CREATE"
+    c = conn(db_path=db_path, store_dir=store_dir)
+    ref = _build_reference_db()
+    try:
+        assert _validate_target_schema(c, ref) == []
+        assert (
+            c.execute(
+                "SELECT COUNT(*) FROM quality_arxiv_metadata_observations WHERE identity_provenance='legacy_unverified'"
+            ).fetchone()[0]
+            == 3
+        )
+        associations = c.execute(
+            "SELECT * FROM quality_repository_associations ORDER BY association_id"
+        ).fetchall()
+        assert len(associations) == 2
+        assert associations[0]["arxiv_id"] == "2612.99501"
+        assert associations[0]["ended_at"] == 130
+        assert associations[1]["arxiv_id"] == "2612.99502"
+        assert associations[1]["ended_at"] is None
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_attempt_events"
+        ).fetchone()[0] >= 2
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_association_observations"
+        ).fetchone()[0] >= 2
+        provider_attempt = c.execute(
+            "SELECT * FROM quality_provider_attempts WHERE provider='semantic_scholar'"
+        ).fetchone()
+        assert provider_attempt is not None
+        assert int(provider_attempt["fetch_token"]) == 77
+        assert provider_attempt["retry_at"] == 2000
+
+        policy = FreshnessPolicy(
+            arxiv_metadata_freshness_ms=10_000_000,
+            repository_freshness_ms=10_000_000,
+        )
+        ev_a = project_paper_evidence(
+            c, arxiv_id="2612.99501", version=1, now_ms=150, policy=policy
+        )
+        assert ev_a["recorded_publication"]["current"] is False
+        assert (
+            ev_a["recorded_publication"]["unavailable_reason"]
+            == "unverified_version_provenance"
+        )
+        assert len(ev_a["recorded_publication"]["history"]) == 2
+        assert all(
+            entry["identity_provenance"] == "legacy_unverified"
+            for entry in ev_a["recorded_publication"]["history"]
+        )
+        history_a = ev_a["repository_status"]["declaration_history"]
+        assert len(history_a) == 1
+        assert history_a[0]["ended_at"] == 130
+        assert [o["stars"] for o in history_a[0]["observations"]] == [5]
+        assert history_a[0]["observations"][0]["observed_at"] == 110
+        assert history_a[0]["latest_attempt"]["outcome"] == "timeout"
+
+        ev_b = project_paper_evidence(
+            c, arxiv_id="2612.99502", version=1, now_ms=150, policy=policy
+        )
+        assert ev_b["repositories"] == []
+        assert (
+            ev_b["repository_status"]["unavailable_reason"]
+            == "unverified_version_provenance"
+        )
+        history_b = ev_b["repository_status"]["declaration_history"]
+        assert len(history_b) == 1
+        assert history_b[0]["active"] is True
+        assert [o["stars"] for o in history_b[0]["observations"]] == [5]
+        assert history_b[0]["observations"][0]["observed_at"] == 110
+        assert history_b[0]["latest_attempt"]["outcome"] == "timeout"
+
+        # Verified refresh promotes paper B and retains legacy metadata in history.
+        refresh = _record_meta(
+            c,
+            arxiv_id="2612.99502",
+            version=1,
+            now_ms=200,
+            comments=(
+                "Accepted at MLSys 2026. Code: https://github.com/Legacy/Repo"
+            ),
+        )
+        assert refresh.accepted is True
+        ev_b2 = project_paper_evidence(
+            c, arxiv_id="2612.99502", version=1, now_ms=201, policy=policy
+        )
+        assert ev_b2["recorded_publication"]["current"] is True
+        assert ev_b2["recorded_publication"]["identity_provenance"] == "verified_exact"
+        assert [
+            entry["identity_provenance"]
+            for entry in ev_b2["recorded_publication"]["history"]
+        ] == ["verified_exact", "legacy_unverified"]
+        assert ev_b2["repositories"][0]["current"] is True
+        assert ev_b2["repositories"][0]["stars"] == 5
+        assert len(ev_b2["repository_status"]["declaration_history"]) == 1
+
+        # Replaying the migrated 429 token after its deadline cannot arm a new wait.
+        pub_before_replay = c.execute(
+            "SELECT publication_token FROM quality_state WHERE id=1"
+        ).fetchone()[0]
+        replay = commit_citation_outcome(
+            c,
+            arxiv_id="2612.99501",
+            outcome=classify_semantic_scholar_response(
+                ProviderResponse(status=429, headers={"Retry-After": "5"}),
+                "2612.99501",
+            ),
+            now_ms=5000,
+            fetch_token=77,
+            policy=policy,
+        )
+        assert replay.duplicate is True and replay.accepted is False
+        state = get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE)
+        assert state.paused_until == 2000 and state.retry_at == 2000
+        assert state.revision == 9
+        assert provider_wait_until(
+            c, SEMANTIC_SCHOLAR_SOURCE, now_ms=5000
+        ) is None
+        assert c.execute(
+            "SELECT publication_token FROM quality_state WHERE id=1"
+        ).fetchone()[0] == pub_before_replay
+        assert get_citation_attempt(c, "2612.99501") is None
+    finally:
+        ref.close()
+        c.close()
+
+    rep_rerun = initialize_database(db_path=db_path, store_dir=store_dir)
+    assert all(action == "UNCHANGED" for action in rep_rerun.actions.values())
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_associations"
+        ).fetchone()[0] == 2
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_association_observations"
+        ).fetchone()[0] == 2
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_provider_attempts"
+        ).fetchone()[0] == 1
+        with write_tx(c):
+            c.execute("DELETE FROM paper_versions WHERE arxiv_id IN ('2612.99501','2612.99502')")
+            c.execute("DELETE FROM papers WHERE arxiv_id IN ('2612.99501','2612.99502')")
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_associations"
+        ).fetchone()[0] == 0
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_association_observations"
+        ).fetchone()[0] == 0
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_association_events"
+        ).fetchone()[0] == 0
+        pruned = prune_unreferenced_repository_evidence(c)
+        assert pruned["observations_deleted"] >= 1
+        assert pruned["attempt_events_deleted"] >= 1
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_observations"
+        ).fetchone()[0] == 0
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_attempt_events"
+        ).fetchone()[0] == 0
+    finally:
+        c.close()
+
+
+def test_github_strict_paths_and_cross_repository_outcome_rejection(
+    isolated_env: dict[str, Path],
+) -> None:
+    reject_decls = (
+        "https://github.com/demo/project/..",
+        "https://github.com/demo/project/.",
+        "https://github.com/demo/project;",
+        "https://github.com/demo/project;other",
+        "https://github.com:/demo/project",
+        "https://github.com:bad/demo/project",
+    )
+    for text in reject_decls:
+        assert parse_github_declarations(text) == (), text
+    assert [d.key for d in parse_github_declarations(
+        "See https://github.com/demo/project. and https://github.com/demo/project,"
+    )] == ["demo/project"]
+
+    requested = canonical_repository_from_identity("demo/project")
+    allowed = classify_github_repository_response(
+        ProviderResponse(
+            status=302,
+            headers={"Location": "https://api.github.com/repos/demo/project"},
+        ),
+        requested,
+    )
+    assert allowed.outcome == "redirect_allowed"
+    assert allowed.redirect_url == "https://api.github.com/repos/demo/project"
+    for location in (
+        "https://api.github.com:/repos/demo/project",
+        "https://api.github.com:bad/repos/demo/project",
+        "https://api.github.com/repos/demo/project;",
+        "https://api.github.com/repos/demo/project/..",
+    ):
+        rejected = classify_github_repository_response(
+            ProviderResponse(status=302, headers={"Location": location}), requested
+        )
+        assert rejected.outcome == "redirect_rejected", location
+
+    c = _validated_store(isolated_env)
+    try:
+        _seed_paper(c, "2612.99701")
+        _record_meta(
+            c,
+            arxiv_id="2612.99701",
+            version=1,
+            now_ms=NOW + 1,
+            comments="Code: https://github.com/Demo/Project",
+        )
+        current = commit_repository_outcome(
+            c,
+            repo_key="Demo/Project",
+            outcome=classify_github_repository_response(
+                _gh_ok("Demo/Project", stargazers_count=5), "Demo/Project"
+            ),
+            now_ms=NOW + 2,
+            fetch_token=allocate_fetch_token(c, NOW + 1),
+        )
+        assert current.accepted is True
+        attempt_before = get_repository_attempt(c, "demo/project")
+        pub_before = c.execute(
+            "SELECT publication_token FROM quality_state WHERE id=1"
+        ).fetchone()[0]
+        wrong_repo_outcome = classify_github_repository_response(
+            ProviderResponse(status=451, body={"message": "legal"}),
+            "Other/Project",
+        )
+        assert wrong_repo_outcome.canonical_repo == "other/project"
+        wrong_commit = commit_repository_outcome(
+            c,
+            repo_key="Demo/Project",
+            outcome=wrong_repo_outcome,
+            now_ms=NOW + 3,
+            fetch_token=allocate_fetch_token(c, NOW + 2),
+        )
+        assert wrong_commit.accepted is False
+        assert wrong_commit.details["reason"] == "outcome_repository_mismatch"
+        assert get_repository_attempt(c, "demo/project") == attempt_before
+        assert c.execute(
+            "SELECT publication_token FROM quality_state WHERE id=1"
+        ).fetchone()[0] == pub_before
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.99701", version=1, now_ms=NOW + 4
+        )
+        assert ev["repositories"][0]["current"] is True
+        assert ev["repositories"][0]["stars"] == 5
+        assert ev["repositories"][0]["state"] == "current"
+    finally:
+        c.close()
+
+
+def test_association_history_reuse_closure_and_latest_attempt_token_ordering(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        for pid in ("2612.99801", "2612.99802", "2612.99803", "2612.99804"):
+            _seed_paper(c, pid)
+        policy = FreshnessPolicy(
+            arxiv_metadata_freshness_ms=10_000_000,
+            repository_freshness_ms=10_000_000,
+        )
+        _record_meta(
+            c,
+            arxiv_id="2612.99801",
+            version=1,
+            now_ms=100,
+            comments="Code: https://github.com/Shared/Reuse",
+        )
+        initial_obs = commit_repository_outcome(
+            c,
+            repo_key="Shared/Reuse",
+            outcome=classify_github_repository_response(
+                _gh_ok("Shared/Reuse", stargazers_count=5), "Shared/Reuse"
+            ),
+            now_ms=110,
+            fetch_token=allocate_fetch_token(c, 109),
+            policy=policy,
+        )
+        assert initial_obs.accepted is True
+
+        # Paper B declares the same repo at 120; it reuses the accepted observation from 110.
+        _record_meta(
+            c,
+            arxiv_id="2612.99802",
+            version=1,
+            now_ms=120,
+            comments="Code: https://github.com/Shared/Reuse",
+        )
+        ev_b = project_paper_evidence(
+            c, arxiv_id="2612.99802", version=1, now_ms=121, policy=policy
+        )
+        assert ev_b["repositories"][0]["current"] is True
+        assert ev_b["repositories"][0]["stars"] == 5
+        hist_b = ev_b["repository_status"]["declaration_history"]
+        assert len(hist_b) == 1
+        assert [o["stars"] for o in hist_b[0]["observations"]] == [5]
+        assert hist_b[0]["observations"][0]["observed_at"] == 110
+        assert hist_b[0]["latest_attempt"]["outcome"] == "accessible"
+
+        # Closing B's association freezes its linked evidence.
+        _record_meta(
+            c,
+            arxiv_id="2612.99802",
+            version=1,
+            now_ms=130,
+            comments="Removed link",
+        )
+        refreshed = commit_repository_outcome(
+            c,
+            repo_key="Shared/Reuse",
+            outcome=classify_github_repository_response(
+                _gh_ok("Shared/Reuse", stargazers_count=9), "Shared/Reuse"
+            ),
+            now_ms=140,
+            fetch_token=allocate_fetch_token(c, 139),
+            policy=policy,
+        )
+        assert refreshed.accepted is True
+        ev_a = project_paper_evidence(
+            c, arxiv_id="2612.99801", version=1, now_ms=141, policy=policy
+        )
+        assert ev_a["repositories"][0]["stars"] == 9
+        ev_b_closed = project_paper_evidence(
+            c, arxiv_id="2612.99802", version=1, now_ms=141, policy=policy
+        )
+        hist_b_closed = ev_b_closed["repository_status"]["declaration_history"]
+        assert hist_b_closed[0]["ended_at"] == 130
+        assert [o["stars"] for o in hist_b_closed[0]["observations"]] == [5]
+        assert hist_b_closed[0]["latest_attempt"]["outcome"] == "accessible"
+        assert len(hist_b_closed[0]["outcomes"]) == 1
+
+        # Higher-token timeout committed first, lower-token definitive 451 later:
+        # latest attempt stays timeout by fetch token while definitive state is retained.
+        _record_meta(
+            c,
+            arxiv_id="2612.99803",
+            version=1,
+            now_ms=200,
+            comments="Code: https://github.com/Order/Repo",
+        )
+        low = allocate_fetch_token(c, 210)
+        high = allocate_fetch_token(c, 211)
+        assert low < high
+        timeout = commit_repository_outcome(
+            c,
+            repo_key="Order/Repo",
+            outcome=classify_github_repository_response(
+                ProviderResponse(status=None, error_class="timeout"), "Order/Repo"
+            ),
+            now_ms=220,
+            fetch_token=high,
+            policy=policy,
+        )
+        assert timeout.accepted is True
+        definitive = commit_repository_outcome(
+            c,
+            repo_key="Order/Repo",
+            outcome=classify_github_repository_response(
+                ProviderResponse(status=451, body={"message": "legal"}), "Order/Repo"
+            ),
+            now_ms=230,
+            fetch_token=low,
+            policy=policy,
+        )
+        assert definitive.accepted is True
+        assert get_repository_attempt(c, "order/repo").last_outcome == "timeout"
+        ev_order = project_paper_evidence(
+            c, arxiv_id="2612.99803", version=1, now_ms=231, policy=policy
+        )
+        entry = ev_order["repository_status"]["declaration_history"][0]
+        assert entry["latest_attempt"]["outcome"] == "timeout"
+        assert entry["latest_attempt"]["fetch_token"] == high
+        assert entry["definitive"]["outcome"] == "inaccessible"
+        assert entry["definitive"]["reason"] == "legal_block"
+        assert {item["outcome"] for item in entry["outcomes"]} == {
+            "timeout",
+            "inaccessible",
+        }
+        assert ev_order["repositories"][0]["state"] == "inaccessible"
+
+        # Reverse order: lower-token definitive first, higher-token timeout later.
+        _record_meta(
+            c,
+            arxiv_id="2612.99804",
+            version=1,
+            now_ms=300,
+            comments="Code: https://github.com/Order/Two",
+        )
+        low2 = allocate_fetch_token(c, 310)
+        high2 = allocate_fetch_token(c, 311)
+        first_def = commit_repository_outcome(
+            c,
+            repo_key="Order/Two",
+            outcome=classify_github_repository_response(
+                ProviderResponse(status=404, body={"message": "gone"}), "Order/Two"
+            ),
+            now_ms=320,
+            fetch_token=low2,
+            policy=policy,
+        )
+        assert first_def.accepted is True
+        later_timeout = commit_repository_outcome(
+            c,
+            repo_key="Order/Two",
+            outcome=classify_github_repository_response(
+                ProviderResponse(status=None, error_class="timeout"), "Order/Two"
+            ),
+            now_ms=330,
+            fetch_token=high2,
+            policy=policy,
+        )
+        assert later_timeout.accepted is True
+        ev_order2 = project_paper_evidence(
+            c, arxiv_id="2612.99804", version=1, now_ms=331, policy=policy
+        )
+        entry2 = ev_order2["repository_status"]["declaration_history"][0]
+        assert entry2["latest_attempt"]["outcome"] == "timeout"
+        assert entry2["latest_attempt"]["fetch_token"] == high2
+        assert entry2["definitive"]["outcome"] == "inaccessible"
+        assert entry2["definitive"]["reason"] == "private_or_missing"
+    finally:
+        c.close()
+
+
+def test_semantic_scholar_401_with_quota_header_stays_authorization_failure(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        _seed_paper(c, "2612.99901")
+        policy = FreshnessPolicy(auth_pause_ms=60_000, rate_limit_pause_ms=1_000)
+        outcome = classify_semantic_scholar_response(
+            ProviderResponse(
+                status=401,
+                headers={
+                    "Retry-After": "10",
+                    "X-RateLimit-Remaining": "0",
+                },
+                body={"error": "Invalid API key"},
+            ),
+            "2612.99901",
+            now_ms=NOW,
+        )
+        assert outcome.outcome == "authorization_failure"
+        assert outcome.authorization_failure is True
+        assert outcome.rate_limited is False
+        assert outcome.retry_after_ms == 10_000
+        result = commit_citation_outcome(
+            c,
+            arxiv_id="2612.99901",
+            outcome=outcome,
+            now_ms=NOW + 5,
+            fetch_token=allocate_fetch_token(c, NOW + 4),
+            policy=policy,
+        )
+        assert result.accepted is False
+        state = get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE)
+        assert state.last_outcome == "authorization_failure"
+        assert state.health == "paused"
+        assert state.paused_until == NOW + 5 + 10_000
+        assert get_citation_attempt(c, "2612.99901") is None
+        assert list_citation_observations(c, "2612.99901") == []
+    finally:
+        c.close()
+
+
+def test_malformed_reset_and_pushed_at_inputs_do_not_abort_collection(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        policy = FreshnessPolicy(rate_limit_pause_ms=7_000, transient_retry_ms=3_000)
+        _seed_paper(c, "2612.99911")
+        _seed_paper(c, "2612.99912")
+        _record_meta(
+            c,
+            arxiv_id="2612.99912",
+            version=1,
+            now_ms=NOW + 1,
+            comments="Code: https://github.com/Malformed/Repo",
+        )
+        weird_reset = classify_semantic_scholar_response(
+            ProviderResponse(
+                status=429,
+                headers={"X-RateLimit-Reset": "²"},
+            ),
+            "2612.99911",
+            now_ms=NOW,
+        )
+        assert weird_reset.outcome == "rate_limited"
+        assert weird_reset.retry_after_ms is None
+        weird_commit = commit_citation_outcome(
+            c,
+            arxiv_id="2612.99911",
+            outcome=weird_reset,
+            now_ms=NOW + 2,
+            fetch_token=allocate_fetch_token(c, NOW + 1),
+            policy=policy,
+        )
+        assert weird_commit.accepted is False
+        assert provider_wait_until(c, SEMANTIC_SCHOLAR_SOURCE) == NOW + 2 + 7_000
+
+        for bad_pushed_at in (
+            "yesterday",
+            "2026-12-01T12:00:00Z" + "\ud800",
+            "2026-12-01",
+            12345,
+        ):
+            malformed = classify_github_repository_response(
+                _gh_ok("Malformed/Repo", pushed_at=bad_pushed_at), "Malformed/Repo"
+            )
+            assert malformed.outcome == "malformed", bad_pushed_at
+            assert malformed.reason == "invalid_pushed_at"
+            malformed_commit = commit_repository_outcome(
+                c,
+                repo_key="Malformed/Repo",
+                outcome=malformed,
+                now_ms=NOW + 10,
+                fetch_token=allocate_fetch_token(c, NOW + 9),
+                policy=policy,
+            )
+            assert list_repository_observations(c, "malformed/repo") == []
+            assert get_repository_attempt(c, "malformed/repo").last_outcome == "malformed"
+            assert malformed_commit.accepted is True
+            # Clear attempt/token state for the next malformed fixture without changing provider waits.
+            with write_tx(c):
+                c.execute("DELETE FROM quality_repository_attempt_events WHERE repo_key='malformed/repo'")
+                c.execute("DELETE FROM quality_repository_attempts WHERE repo_key='malformed/repo'")
+
+        with pytest.raises(ValueError):
+            record_repository_observation(
+                c,
+                repo_key="Malformed/Repo",
+                now_ms=NOW + 20,
+                pushed_at="yesterday",
+                fetch_token=allocate_fetch_token(c, NOW + 19),
+            )
+        with pytest.raises(ValueError):
+            record_repository_observation(
+                c,
+                repo_key="Malformed/Repo",
+                now_ms=NOW + 21,
+                pushed_at="2026-12-01T12:00:00Z" + "\ud800",
+                fetch_token=allocate_fetch_token(c, NOW + 20),
+            )
+        valid = commit_repository_outcome(
+            c,
+            repo_key="Malformed/Repo",
+            outcome=classify_github_repository_response(
+                _gh_ok(
+                    "Malformed/Repo",
+                    stargazers_count=2,
+                    pushed_at="2026-12-01T12:00:00Z",
+                ),
+                "Malformed/Repo",
+            ),
+            now_ms=NOW + 30,
+            fetch_token=allocate_fetch_token(c, NOW + 29),
+            policy=policy,
+        )
+        assert valid.accepted is True
+        other_metadata = _record_meta(
+            c,
+            arxiv_id="2612.99911",
+            version=1,
+            now_ms=NOW + 31,
+            comments="Accepted at MLSys 2026.",
+        )
+        assert other_metadata.accepted is True
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.99912", version=1, now_ms=NOW + 32, policy=policy
+        )
+        assert ev["repositories"][0]["current"] is True
+        assert ev["repositories"][0]["stars"] == 2
     finally:
         c.close()
 
