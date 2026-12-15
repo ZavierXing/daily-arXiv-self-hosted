@@ -1,0 +1,73 @@
+"""Source-backed evidence contracts, eligibility rules, and transactional storage."""
+
+from __future__ import annotations
+
+from importlib import import_module
+from typing import Any
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ArxivMetadataAttempt": ("quality.models", "ArxivMetadataAttempt"),
+    "ArxivMetadataObservation": ("quality.models", "ArxivMetadataObservation"),
+    "CitationAttempt": ("quality.models", "CitationAttempt"),
+    "CitationObservation": ("quality.models", "CitationObservation"),
+    "CommitResult": ("quality.models", "CommitResult"),
+    "ProviderState": ("quality.models", "ProviderState"),
+    "RepositoryAttempt": ("quality.models", "RepositoryAttempt"),
+    "RepositoryDeclaration": ("quality.models", "RepositoryDeclaration"),
+    "RepositoryObservation": ("quality.models", "RepositoryObservation"),
+    "FreshnessPolicy": ("quality.eligibility", "FreshnessPolicy"),
+    "DEFAULT_FRESHNESS_POLICY": ("quality.eligibility", "DEFAULT_FRESHNESS_POLICY"),
+    "evaluate_recorded_publication": ("quality.eligibility", "evaluate_recorded_publication"),
+    "evaluate_citation": ("quality.eligibility", "evaluate_citation"),
+    "evaluate_repository": ("quality.eligibility", "evaluate_repository"),
+    "ProviderResponse": ("quality.outcomes", "ProviderResponse"),
+    "SourceOutcome": ("quality.outcomes", "SourceOutcome"),
+    "CanonicalRepository": ("quality.outcomes", "CanonicalRepository"),
+    "classify_semantic_scholar_response": (
+        "quality.outcomes",
+        "classify_semantic_scholar_response",
+    ),
+    "classify_github_repository_response": (
+        "quality.outcomes",
+        "classify_github_repository_response",
+    ),
+    "parse_github_declarations": ("quality.outcomes", "parse_github_declarations"),
+    "semantic_scholar_lookup_path": ("quality.outcomes", "semantic_scholar_lookup_path"),
+    "allocate_fetch_token": ("quality.storage", "allocate_fetch_token"),
+    "record_arxiv_metadata_observation": (
+        "quality.storage",
+        "record_arxiv_metadata_observation",
+    ),
+    "record_arxiv_metadata_attempt": ("quality.storage", "record_arxiv_metadata_attempt"),
+    "record_citation_observation": ("quality.storage", "record_citation_observation"),
+    "record_citation_attempt": ("quality.storage", "record_citation_attempt"),
+    "record_repository_observation": (
+        "quality.storage",
+        "record_repository_observation",
+    ),
+    "record_repository_attempt": ("quality.storage", "record_repository_attempt"),
+    "record_provider_failure": ("quality.storage", "record_provider_failure"),
+    "commit_citation_outcome": ("quality.storage", "commit_citation_outcome"),
+    "commit_repository_outcome": ("quality.storage", "commit_repository_outcome"),
+    "project_paper_evidence": ("quality.storage", "project_paper_evidence"),
+    "prune_unreferenced_repository_evidence": (
+        "quality.storage",
+        "prune_unreferenced_repository_evidence",
+    ),
+}
+
+__all__ = sorted(_LAZY_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    try:
+        module_name, attribute = _LAZY_EXPORTS[name]
+    except KeyError as exc:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+    value = getattr(import_module(module_name), attribute)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(__all__)

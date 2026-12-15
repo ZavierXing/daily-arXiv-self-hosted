@@ -136,6 +136,175 @@ CREATE TABLE analysis_results (
         ),
     ),
     TableSpec(
+        name="quality_state",
+        create_sql="""
+CREATE TABLE quality_state (
+    id                INTEGER PRIMARY KEY CHECK (id = 1),
+    revision          INTEGER NOT NULL DEFAULT 0,
+    publication_token INTEGER NOT NULL DEFAULT 0,
+    updated_at        INTEGER NOT NULL
+)""".strip(),
+    ),
+    TableSpec(
+        name="quality_provider_state",
+        create_sql="""
+CREATE TABLE quality_provider_state (
+    provider         TEXT PRIMARY KEY,
+    health           TEXT NOT NULL CHECK (health IN ('ok','degraded','paused')),
+    paused_until     INTEGER,
+    retry_at         INTEGER,
+    last_attempt_at  INTEGER,
+    last_success_at  INTEGER,
+    last_error_class TEXT,
+    revision         INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+)""".strip(),
+    ),
+    TableSpec(
+        name="quality_arxiv_metadata_attempts",
+        create_sql="""
+CREATE TABLE quality_arxiv_metadata_attempts (
+    arxiv_id         TEXT NOT NULL,
+    version          INTEGER NOT NULL,
+    last_outcome     TEXT NOT NULL CHECK (last_outcome IN (
+                         'observed','timeout','network_error','server_error',
+                         'rate_limited','redirect_rejected','malformed','protocol_error')),
+    last_attempt_at  INTEGER NOT NULL,
+    next_retry_at    INTEGER,
+    error_class      TEXT,
+    last_fetch_token INTEGER NOT NULL,
+    last_revision    INTEGER NOT NULL,
+    PRIMARY KEY (arxiv_id, version),
+    FOREIGN KEY (arxiv_id, version)
+        REFERENCES paper_versions(arxiv_id, version) ON DELETE CASCADE
+)""".strip(),
+    ),
+    TableSpec(
+        name="quality_arxiv_metadata_observations",
+        create_sql="""
+CREATE TABLE quality_arxiv_metadata_observations (
+    observation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    arxiv_id       TEXT NOT NULL,
+    version        INTEGER NOT NULL,
+    comments       TEXT,
+    journal_ref    TEXT,
+    doi            TEXT,
+    observed_at    INTEGER NOT NULL,
+    source         TEXT NOT NULL DEFAULT 'arxiv',
+    source_version TEXT NOT NULL,
+    fetch_token    INTEGER NOT NULL,
+    revision       INTEGER NOT NULL,
+    UNIQUE (arxiv_id, version, fetch_token),
+    FOREIGN KEY (arxiv_id, version)
+        REFERENCES paper_versions(arxiv_id, version) ON DELETE CASCADE
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_arxiv_obs_latest ON quality_arxiv_metadata_observations(arxiv_id, version, fetch_token DESC, observation_id DESC)",
+        ),
+    ),
+    TableSpec(
+        name="quality_repository_declarations",
+        create_sql="""
+CREATE TABLE quality_repository_declarations (
+    declaration_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    observation_id INTEGER NOT NULL,
+    arxiv_id       TEXT NOT NULL,
+    version        INTEGER NOT NULL,
+    repo_key       TEXT NOT NULL,
+    declared_url   TEXT NOT NULL,
+    declared_at    INTEGER NOT NULL,
+    UNIQUE (observation_id, repo_key),
+    FOREIGN KEY (observation_id)
+        REFERENCES quality_arxiv_metadata_observations(observation_id) ON DELETE CASCADE
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_repo_decl_version ON quality_repository_declarations(arxiv_id, version, observation_id)",
+            "CREATE INDEX idx_q_repo_decl_key ON quality_repository_declarations(repo_key)",
+        ),
+    ),
+    TableSpec(
+        name="quality_repository_observations",
+        create_sql="""
+CREATE TABLE quality_repository_observations (
+    observation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_key       TEXT NOT NULL,
+    canonical_url  TEXT NOT NULL,
+    archived       INTEGER NOT NULL CHECK (archived IN (0,1)),
+    stars          INTEGER,
+    forks          INTEGER,
+    pushed_at      TEXT,
+    observed_at    INTEGER NOT NULL,
+    source         TEXT NOT NULL DEFAULT 'github',
+    source_version TEXT NOT NULL,
+    fetch_token    INTEGER NOT NULL,
+    revision       INTEGER NOT NULL,
+    UNIQUE (repo_key, fetch_token),
+    CHECK (stars IS NULL OR stars >= 0),
+    CHECK (forks IS NULL OR forks >= 0)
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_repo_obs_latest ON quality_repository_observations(repo_key, fetch_token DESC, observation_id DESC)",
+            "CREATE INDEX idx_q_repo_obs_observed_at ON quality_repository_observations(observed_at)",
+        ),
+    ),
+    TableSpec(
+        name="quality_repository_attempts",
+        create_sql="""
+CREATE TABLE quality_repository_attempts (
+    repo_key         TEXT PRIMARY KEY,
+    last_outcome     TEXT NOT NULL CHECK (last_outcome IN (
+                         'accessible','archived','inaccessible','identity_mismatch',
+                         'redirect_rejected','timeout','network_error','server_error',
+                         'malformed','protocol_error')),
+    last_attempt_at  INTEGER NOT NULL,
+    next_retry_at    INTEGER,
+    error_class      TEXT,
+    inaccessible_fetch_token INTEGER,
+    last_fetch_token INTEGER NOT NULL,
+    last_revision    INTEGER NOT NULL
+)""".strip(),
+    ),
+    TableSpec(
+        name="quality_citation_observations",
+        create_sql="""
+CREATE TABLE quality_citation_observations (
+    observation_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    arxiv_id          TEXT NOT NULL,
+    provider          TEXT NOT NULL,
+    returned_arxiv_id TEXT NOT NULL,
+    citation_count    INTEGER NOT NULL CHECK (citation_count >= 0),
+    observed_at       INTEGER NOT NULL,
+    source_version    TEXT NOT NULL,
+    fetch_token       INTEGER NOT NULL,
+    revision          INTEGER NOT NULL,
+    UNIQUE (arxiv_id, provider, fetch_token),
+    FOREIGN KEY (arxiv_id) REFERENCES papers(arxiv_id) ON DELETE CASCADE
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_citation_obs_latest ON quality_citation_observations(arxiv_id, provider, fetch_token DESC, observation_id DESC)",
+        ),
+    ),
+    TableSpec(
+        name="quality_citation_attempts",
+        create_sql="""
+CREATE TABLE quality_citation_attempts (
+    arxiv_id         TEXT NOT NULL,
+    provider         TEXT NOT NULL,
+    last_outcome     TEXT NOT NULL CHECK (last_outcome IN (
+                         'matched_count','matched_without_count','missing_returned_id',
+                         'conflicting_id','not_indexed','timeout','network_error',
+                         'server_error','malformed','protocol_error')),
+    last_attempt_at  INTEGER NOT NULL,
+    next_retry_at    INTEGER,
+    no_record_until  INTEGER,
+    error_class      TEXT,
+    last_fetch_token INTEGER NOT NULL,
+    last_revision    INTEGER NOT NULL,
+    PRIMARY KEY (arxiv_id, provider),
+    FOREIGN KEY (arxiv_id) REFERENCES papers(arxiv_id) ON DELETE CASCADE
+)""".strip(),
+    ),
+    TableSpec(
         name="producer_state",
         create_sql="""
 CREATE TABLE producer_state (

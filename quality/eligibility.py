@@ -1,0 +1,394 @@
+"""Freshness policy and pure current-eligibility versus dated-history evaluation."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Any, Iterable
+
+from quality.models import (
+    ArxivMetadataObservation,
+    CitationAttempt,
+    CitationObservation,
+    PROVIDER_AUTH_FAILURE,
+    PROVIDER_RATE_LIMITED,
+    PROVIDER_TIMEOUT,
+    REPOSITORY_ACCESSIBLE,
+    REPOSITORY_ARCHIVED,
+    REPOSITORY_INACCESSIBLE,
+    RepositoryDeclaration,
+    RepositoryAttempt,
+    RepositoryObservation,
+    SEMANTIC_SCHOLAR_SOURCE,
+    STATE_CURRENT,
+    STATE_INACCESSIBLE,
+    STATE_STALE,
+    STATE_UNAVAILABLE,
+)
+
+DAY_MS = 24 * 60 * 60 * 1000
+HOUR_MS = 60 * 60 * 1000
+MINUTE_MS = 60 * 1000
+
+
+def _env_positive_seconds(name: str, default_ms: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default_ms
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer number of seconds, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be > 0, got {value}")
+    return value * 1000
+
+
+@dataclass(frozen=True)
+class FreshnessPolicy:
+    """Configurable source freshness, retry, and negative-result lifetimes."""
+
+    arxiv_metadata_freshness_ms: int = 30 * DAY_MS
+    citation_freshness_ms: int = 30 * DAY_MS
+    repository_freshness_ms: int = 7 * DAY_MS
+    not_indexed_ttl_ms: int = DAY_MS
+    transient_retry_ms: int = HOUR_MS
+    auth_pause_ms: int = HOUR_MS
+    rate_limit_pause_ms: int = MINUTE_MS
+
+    @classmethod
+    def from_env(cls) -> "FreshnessPolicy":
+        return cls(
+            arxiv_metadata_freshness_ms=_env_positive_seconds(
+                "QUALITY_ARXIV_FRESHNESS_SECONDS", cls.arxiv_metadata_freshness_ms
+            ),
+            citation_freshness_ms=_env_positive_seconds(
+                "QUALITY_CITATION_FRESHNESS_SECONDS", cls.citation_freshness_ms
+            ),
+            repository_freshness_ms=_env_positive_seconds(
+                "QUALITY_REPOSITORY_FRESHNESS_SECONDS", cls.repository_freshness_ms
+            ),
+            not_indexed_ttl_ms=_env_positive_seconds(
+                "QUALITY_NOT_INDEXED_TTL_SECONDS", cls.not_indexed_ttl_ms
+            ),
+            transient_retry_ms=_env_positive_seconds(
+                "QUALITY_TRANSIENT_RETRY_SECONDS", cls.transient_retry_ms
+            ),
+            auth_pause_ms=_env_positive_seconds(
+                "QUALITY_AUTH_PAUSE_SECONDS", cls.auth_pause_ms
+            ),
+            rate_limit_pause_ms=_env_positive_seconds(
+                "QUALITY_RATE_LIMIT_PAUSE_SECONDS", cls.rate_limit_pause_ms
+            ),
+        )
+
+
+DEFAULT_FRESHNESS_POLICY = FreshnessPolicy()
+
+
+def freshness_deadline(observed_at: int | None, freshness_ms: int) -> int | None:
+    if observed_at is None:
+        return None
+    return int(observed_at) + int(freshness_ms)
+
+
+def is_fresh(observed_at: int | None, freshness_ms: int, now_ms: int) -> bool:
+    if observed_at is None:
+        return False
+    return int(now_ms) < int(observed_at) + int(freshness_ms)
+
+
+def _obs_sort_key(obs: Any) -> tuple[int, int]:
+    return (int(obs.fetch_token), int(obs.observation_id))
+
+
+def _history_for_arxiv(obs: ArxivMetadataObservation, deadline: int | None) -> dict[str, Any]:
+    return {
+        "observed_at": int(obs.observed_at),
+        "freshness_deadline": deadline,
+        "source": obs.source,
+        "source_version": obs.source_version,
+        "comments": obs.comments,
+        "journal_ref": obs.journal_ref,
+        "doi": obs.doi,
+    }
+
+
+def evaluate_recorded_publication(
+    observations: Iterable[ArxivMetadataObservation],
+    *,
+    version: int,
+    now_ms: int,
+    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+) -> dict[str, Any]:
+    ordered = sorted(observations, key=_obs_sort_key, reverse=True)
+    history = [
+        _history_for_arxiv(
+            obs, freshness_deadline(obs.observed_at, policy.arxiv_metadata_freshness_ms)
+        )
+        for obs in ordered
+    ]
+    base: dict[str, Any] = {
+        "scope": "version",
+        "version": int(version),
+        "source": "arxiv",
+        "provenance": "arxiv_recorded_author_supplied",
+        "state": STATE_UNAVAILABLE,
+        "current": False,
+        "unavailable_reason": None,
+        "observed_at": None,
+        "freshness_deadline": None,
+        "comments": None,
+        "journal_ref": None,
+        "doi": None,
+        "history": history,
+    }
+    if int(version) <= 0:
+        base["unavailable_reason"] = "no_arxiv_version"
+        return base
+    if not ordered:
+        base["unavailable_reason"] = "metadata_not_observed"
+        return base
+
+    latest = ordered[0]
+    deadline = freshness_deadline(latest.observed_at, policy.arxiv_metadata_freshness_ms)
+    base["observed_at"] = int(latest.observed_at)
+    base["freshness_deadline"] = deadline
+    has_info = any(
+        isinstance(value, str) and value.strip()
+        for value in (latest.comments, latest.journal_ref, latest.doi)
+    )
+    if not has_info:
+        base["unavailable_reason"] = "no_recorded_publication_info"
+        return base
+    if not is_fresh(latest.observed_at, policy.arxiv_metadata_freshness_ms, now_ms):
+        base["state"] = STATE_STALE
+        base["unavailable_reason"] = "freshness_expired"
+        return base
+
+    base["state"] = STATE_CURRENT
+    base["current"] = True
+    base["comments"] = latest.comments
+    base["journal_ref"] = latest.journal_ref
+    base["doi"] = latest.doi
+    return base
+
+
+def _attempt_dict(attempt: CitationAttempt | RepositoryAttempt | None) -> dict[str, Any] | None:
+    if attempt is None:
+        return None
+    out: dict[str, Any] = {
+        "outcome": attempt.last_outcome,
+        "attempted_at": int(attempt.last_attempt_at),
+        "error_class": attempt.error_class,
+        "next_retry_at": attempt.next_retry_at,
+    }
+    if isinstance(attempt, CitationAttempt):
+        out["no_record_until"] = attempt.no_record_until
+    return out
+
+
+def _citation_reason_from_attempt(attempt: CitationAttempt | None) -> str:
+    if attempt is None:
+        return "never_checked"
+    outcome = attempt.last_outcome
+    if outcome in (
+        "matched_without_count",
+        "missing_returned_id",
+        "conflicting_id",
+        "not_indexed",
+        PROVIDER_TIMEOUT,
+        "network_error",
+        "server_error",
+        "malformed",
+        "protocol_error",
+    ):
+        return outcome
+    return "provider_unavailable"
+
+
+def evaluate_citation(
+    observations: Iterable[CitationObservation],
+    *,
+    latest_attempt: CitationAttempt | None,
+    now_ms: int,
+    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    provider: str = SEMANTIC_SCHOLAR_SOURCE,
+) -> dict[str, Any]:
+    ordered = sorted(observations, key=_obs_sort_key, reverse=True)
+    filtered = [obs for obs in ordered if obs.provider == provider]
+    history = [
+        {
+            "count": int(obs.citation_count),
+            "observed_at": int(obs.observed_at),
+            "freshness_deadline": freshness_deadline(
+                obs.observed_at, policy.citation_freshness_ms
+            ),
+            "source": obs.provider,
+            "source_version": obs.source_version,
+            "returned_arxiv_id": obs.returned_arxiv_id,
+        }
+        for obs in filtered
+    ]
+    result: dict[str, Any] = {
+        "scope": "paper",
+        "source": provider,
+        "state": STATE_UNAVAILABLE,
+        "current": False,
+        "unavailable_reason": None,
+        "count": None,
+        "observed_at": None,
+        "freshness_deadline": None,
+        "latest_attempt": _attempt_dict(latest_attempt),
+        "history": history,
+    }
+    if not filtered:
+        result["unavailable_reason"] = _citation_reason_from_attempt(latest_attempt)
+        return result
+
+    latest = filtered[0]
+    deadline = freshness_deadline(latest.observed_at, policy.citation_freshness_ms)
+    result["observed_at"] = int(latest.observed_at)
+    result["freshness_deadline"] = deadline
+    if not is_fresh(latest.observed_at, policy.citation_freshness_ms, now_ms):
+        result["state"] = STATE_STALE
+        result["unavailable_reason"] = "freshness_expired"
+        return result
+
+    result["state"] = STATE_CURRENT
+    result["current"] = True
+    result["count"] = int(latest.citation_count)
+    return result
+
+
+def _repository_history_entry(
+    obs: RepositoryObservation, deadline: int | None
+) -> dict[str, Any]:
+    return {
+        "observed_at": int(obs.observed_at),
+        "freshness_deadline": deadline,
+        "source": obs.source,
+        "source_version": obs.source_version,
+        "archived": bool(obs.archived),
+        "stars": obs.stars,
+        "forks": obs.forks,
+        "pushed_at": obs.pushed_at,
+    }
+
+
+def evaluate_repository(
+    declaration: RepositoryDeclaration | None,
+    *,
+    metadata_observed_at: int | None,
+    observations: Iterable[RepositoryObservation],
+    latest_attempt: RepositoryAttempt | None,
+    now_ms: int,
+    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+) -> dict[str, Any]:
+    ordered = sorted(observations, key=_obs_sort_key, reverse=True)
+    history = [
+        _repository_history_entry(
+            obs, freshness_deadline(obs.observed_at, policy.repository_freshness_ms)
+        )
+        for obs in ordered
+    ]
+    latest_obs = ordered[0] if ordered else None
+    repo_key = declaration.repo_key if declaration is not None else None
+    result: dict[str, Any] = {
+        "scope": "version",
+        "source": "github",
+        "repo_key": repo_key,
+        "declared_url": declaration.declared_url if declaration is not None else None,
+        "declared_at": int(declaration.declared_at) if declaration is not None else None,
+        "declaration_state": "current" if declaration is not None else "removed",
+        "version": int(declaration.version) if declaration is not None else None,
+        "state": STATE_UNAVAILABLE,
+        "current": False,
+        "unavailable_reason": None,
+        "accessible": None,
+        "archived": None,
+        "stars": None,
+        "forks": None,
+        "pushed_at": None,
+        "observed_at": None,
+        "freshness_deadline": None,
+        "declaration_observed_at": metadata_observed_at,
+        "declaration_freshness_deadline": freshness_deadline(
+            metadata_observed_at, policy.arxiv_metadata_freshness_ms
+        ),
+        "latest_attempt": _attempt_dict(latest_attempt),
+        "history": history,
+    }
+
+    if declaration is None:
+        result["unavailable_reason"] = "declaration_removed"
+        return result
+    if metadata_observed_at is None:
+        result["unavailable_reason"] = "metadata_not_observed"
+        return result
+
+    blocked_token: int | None = None
+    if latest_attempt is not None:
+        blocked_token = latest_attempt.inaccessible_fetch_token
+        if blocked_token is None and latest_attempt.last_outcome == REPOSITORY_INACCESSIBLE:
+            blocked_token = latest_attempt.last_fetch_token
+    if blocked_token is not None and (
+        latest_obs is None or blocked_token >= latest_obs.fetch_token
+    ):
+        result["state"] = STATE_INACCESSIBLE
+        result["unavailable_reason"] = "repository_inaccessible"
+        result["accessible"] = False
+        return result
+
+    metadata_fresh = is_fresh(
+        metadata_observed_at, policy.arxiv_metadata_freshness_ms, now_ms
+    )
+    if not metadata_fresh:
+        if latest_obs is not None:
+            result["state"] = STATE_STALE
+            result["observed_at"] = int(latest_obs.observed_at)
+            result["freshness_deadline"] = freshness_deadline(
+                latest_obs.observed_at, policy.repository_freshness_ms
+            )
+        result["unavailable_reason"] = "declaration_freshness_expired"
+        return result
+
+    if latest_obs is None:
+        if latest_attempt is None:
+            result["unavailable_reason"] = "never_checked"
+        elif latest_attempt.last_outcome in (REPOSITORY_ACCESSIBLE, REPOSITORY_ARCHIVED):
+            result["unavailable_reason"] = "observation_missing"
+        else:
+            result["unavailable_reason"] = latest_attempt.last_outcome
+        return result
+
+    deadline = freshness_deadline(latest_obs.observed_at, policy.repository_freshness_ms)
+    result["observed_at"] = int(latest_obs.observed_at)
+    result["freshness_deadline"] = deadline
+    if not is_fresh(latest_obs.observed_at, policy.repository_freshness_ms, now_ms):
+        result["state"] = STATE_STALE
+        result["unavailable_reason"] = "freshness_expired"
+        return result
+
+    result["state"] = STATE_CURRENT
+    result["current"] = True
+    result["accessible"] = True
+    result["archived"] = bool(latest_obs.archived)
+    result["stars"] = latest_obs.stars
+    result["forks"] = latest_obs.forks
+    result["pushed_at"] = latest_obs.pushed_at
+    return result
+
+
+def provider_pause_outcome(
+    outcome: str, *, retry_after_ms: int | None, policy: FreshnessPolicy
+) -> tuple[str, int | None, int]:
+    """Return (health, paused_until_delta_ms, retry_delay_ms) for a provider outcome."""
+    if outcome == PROVIDER_AUTH_FAILURE:
+        delay = retry_after_ms if retry_after_ms is not None else policy.auth_pause_ms
+        return "paused", delay, delay
+    if outcome == PROVIDER_RATE_LIMITED:
+        delay = retry_after_ms if retry_after_ms is not None else policy.rate_limit_pause_ms
+        return "paused", delay, delay
+    delay = retry_after_ms if retry_after_ms is not None else policy.transient_retry_ms
+    return "degraded", None, delay

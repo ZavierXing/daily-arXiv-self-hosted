@@ -30,6 +30,7 @@ from consumer.queue import (
 from consumer.scheduler import reconcile_consumer_schedule
 from producer.producer import DEFAULT_STAGING_TTL_HOURS, _parse_pos_int
 from publisher.publisher import rebuild_all_from_db, validate_existing_managed_jsonl
+from quality.storage import prune_unreferenced_repository_evidence
 from storage.config import (
     capture_profile_snapshot,
     get_assets_dir,
@@ -920,6 +921,7 @@ def run_retention(
                             raise RuntimeError(
                                 f"Retention audit mismatch: deleted_papers={deleted_papers} != candidate_count={candidate_count}"
                             )
+                        prune_unreferenced_repository_evidence(c)
                         for tbl, col in (
                             ("paper_versions", "arxiv_id"),
                             ("analysis_results", "arxiv_id"),
@@ -928,6 +930,11 @@ def run_retention(
                             ("staging_papers", "arxiv_id"),
                             ("review_inflight", "arxiv_id"),
                             ("reviews", "id"),
+                            ("quality_arxiv_metadata_observations", "arxiv_id"),
+                            ("quality_arxiv_metadata_attempts", "arxiv_id"),
+                            ("quality_repository_declarations", "arxiv_id"),
+                            ("quality_citation_observations", "arxiv_id"),
+                            ("quality_citation_attempts", "arxiv_id"),
                         ):
                             rem = int(
                                 c.execute(
