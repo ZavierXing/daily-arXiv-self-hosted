@@ -63,7 +63,7 @@ def _find_reserved_metadata_object(
     c: sqlite3.Connection,
 ) -> tuple[str, str] | None:
     rows = c.execute(
-        "SELECT type, name FROM sqlite_master WHERE type IN ('table','view')"
+        "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
     ).fetchall()
     matches = sorted(
         ((str(row["type"]), str(row["name"])) for row in rows

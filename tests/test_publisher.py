@@ -23,6 +23,15 @@ from publisher.publisher import (
     drain_dirty_from_db,
     rebuild_all_from_db,
 )
+from publisher.selection import (
+    build_appendix_c_sql as selection_sql,
+    iter_displayed_records,
+    resolve_paper_target,
+    resolve_selection_context,
+    resolve_target,
+    resolve_version_target,
+    select_displayed_records,
+)
 from storage.config import (
     LEGACY_IMPORT_PROFILE,
     ConfigError,
@@ -711,5 +720,286 @@ def test_publisher_empty_queue_fast_path_and_consumer_split_quota_exit_drain(
     try:
         assert c.execute("SELECT COUNT(*) FROM publisher_dirty_dates").fetchone()[0] == 0
         assert c.execute("SELECT status FROM analysis_jobs WHERE arxiv_id='2612.40002'").fetchone()[0] == "DEFERRED_QUOTA"
+    finally:
+        c.close()
+
+
+def test_shared_selection_and_target_resolution_contract(
+    isolated_env: dict[str, Path],
+) -> None:
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        now0 = 1_765_200_000_000
+
+        def add_analysis(
+            aid: str,
+            version: int,
+            profile: str,
+            decision: str,
+            relevance: int,
+            updated_at: int,
+            tldr: str = "tldr",
+        ) -> None:
+            with write_tx(c):
+                c.execute(
+                    """INSERT INTO analysis_results (
+                           arxiv_id, version, analysis_profile, input_hash,
+                           prompt_version, decision, relevance, payload_json,
+                           created_at, updated_at
+                       ) VALUES (?, ?, ?, ?, 'v1', ?, ?, ?, ?, ?)""",
+                    (
+                        aid,
+                        version,
+                        profile,
+                        f"ih_{aid}_{version}_{profile}",
+                        decision,
+                        relevance,
+                        dumps_json_strict(
+                            {
+                                "tldr": tldr,
+                                "motivation": "m",
+                                "method": "me",
+                                "result": "r",
+                                "conclusion": "c",
+                            }
+                        ),
+                        updated_at,
+                        updated_at,
+                    ),
+                )
+
+        # P1: current profile ranks newest version; both versions have valid rows.
+        _seed_versioned_paper(
+            c, "2612.61001", paper_date="2026-12-01", version=1, now_ms=now0
+        )
+        _seed_versioned_paper(
+            c, "2612.61001", paper_date="2026-12-01", version=2, now_ms=now0 + 1
+        )
+        add_analysis("2612.61001", 1, "prof_curr", "INCLUDE", 9, now0 + 1, "v1")
+        add_analysis("2612.61001", 2, "prof_curr", "INCLUDE", 10, now0 + 2, "v2")
+
+        # P2: prof_old fallback precedes legacy_import_v1 on the same version.
+        _seed_versioned_paper(
+            c, "2612.61002", paper_date="2026-12-01", version=1, now_ms=now0 + 2
+        )
+        add_analysis(
+            "2612.61002", 1, LEGACY_IMPORT_PROFILE, "INCLUDE", 7, now0 + 2, "legacy"
+        )
+        add_analysis("2612.61002", 1, "prof_old", "INCLUDE", 7, now0 + 3, "old")
+
+        # P3: legacy fallback only.
+        _seed_versioned_paper(
+            c, "2612.61003", paper_date="2026-12-01", version=1, now_ms=now0 + 4
+        )
+        add_analysis(
+            "2612.61003", 1, LEGACY_IMPORT_PROFILE, "INCLUDE", 5, now0 + 4, "p3"
+        )
+
+        # P4: current EXCLUDE beats legacy INCLUDE after ranking, then is filtered out.
+        _seed_versioned_paper(
+            c, "2612.61004", paper_date="2026-12-01", version=1, now_ms=now0 + 5
+        )
+        add_analysis("2612.61004", 1, "prof_curr", "EXCLUDE", 10, now0 + 5, "ex")
+        add_analysis(
+            "2612.61004", 1, LEGACY_IMPORT_PROFILE, "INCLUDE", 9, now0 + 6, "inc"
+        )
+
+        # P5: category exclusion removes a candidate from the display contract.
+        _seed_versioned_paper(
+            c,
+            "2612.61005",
+            paper_date="2026-12-01",
+            version=1,
+            categories=["cs.CR", "cs.LG"],
+            now_ms=now0 + 7,
+        )
+        add_analysis("2612.61005", 1, "prof_curr", "INCLUDE", 9, now0 + 7, "cr")
+
+        # P6: legacy synthetic v0 displayed identity plus a stored v1 row.
+        _seed_versioned_paper(
+            c,
+            "2612.61006",
+            paper_date="2026-12-01",
+            version=0,
+            content_source="legacy_inferred",
+            now_ms=now0 + 8,
+        )
+        _seed_versioned_paper(
+            c, "2612.61006", paper_date="2026-12-01", version=1, now_ms=now0 + 9
+        )
+        add_analysis(
+            "2612.61006",
+            0,
+            LEGACY_IMPORT_PROFILE,
+            "INCLUDE",
+            6,
+            now0 + 8,
+            "v0",
+        )
+
+        # P7: normal displayed paper with a requested missing version.
+        _seed_versioned_paper(
+            c, "2612.61007", paper_date="2026-12-01", version=1, now_ms=now0 + 10
+        )
+        add_analysis("2612.61007", 1, "prof_curr", "INCLUDE", 8, now0 + 10, "p7")
+
+        # P8: same date/relevance tie orders by arxiv_id ascending.
+        _seed_versioned_paper(
+            c, "2612.61009", paper_date="2026-12-01", version=1, now_ms=now0 + 11
+        )
+        add_analysis("2612.61009", 1, "prof_curr", "INCLUDE", 8, now0 + 11, "p9")
+        _seed_versioned_paper(
+            c, "2612.61008", paper_date="2026-12-01", version=1, now_ms=now0 + 12
+        )
+        add_analysis("2612.61008", 1, "prof_curr", "INCLUDE", 8, now0 + 12, "p8")
+
+        # P9: earlier date sorts first, then relevance descending within a date.
+        _seed_versioned_paper(
+            c, "2612.61010", paper_date="2026-11-30", version=1, now_ms=now0 + 13
+        )
+        add_analysis("2612.61010", 1, "prof_curr", "INCLUDE", 2, now0 + 13, "p10")
+        _seed_versioned_paper(
+            c, "2612.61011", paper_date="2026-12-01", version=1, now_ms=now0 + 14
+        )
+        add_analysis("2612.61011", 1, "prof_curr", "INCLUDE", 4, now0 + 14, "p11")
+
+        context = resolve_selection_context(
+            current_profile="prof_curr",
+            legacy_profiles=["prof_old", LEGACY_IMPORT_PROFILE],
+            decisions=("INCLUDE", "UNCERTAIN"),
+            excluded_categories=("cs.CR",),
+        )
+        assert context.current_profile == "prof_curr"
+        assert context.legacy_profiles == ("prof_old", LEGACY_IMPORT_PROFILE)
+        assert context.decisions == ("INCLUDE", "UNCERTAIN")
+        assert context.excluded_categories == ("cs.CR",)
+        assert selection_sql(context=context) == build_appendix_c_sql(
+            decisions=context.decisions,
+            excluded_categories=context.excluded_categories,
+        )
+
+        dump_before = "\n".join(c.iterdump())
+        records = select_displayed_records(c, context)
+        by_id = {rec["arxiv_id"]: rec for rec in records}
+        assert set(by_id) == {
+            "2612.61001",
+            "2612.61002",
+            "2612.61003",
+            "2612.61006",
+            "2612.61007",
+            "2612.61008",
+            "2612.61009",
+            "2612.61010",
+            "2612.61011",
+        }
+        assert by_id["2612.61001"]["version"] == 2
+        assert by_id["2612.61001"]["analysis_profile"] == "prof_curr"
+        assert by_id["2612.61002"]["analysis_profile"] == "prof_old"
+        assert by_id["2612.61003"]["analysis_profile"] == LEGACY_IMPORT_PROFILE
+        assert by_id["2612.61006"]["version"] == 0
+        assert "2612.61004" not in by_id  # current EXCLUDE filtered after ranking
+        assert "2612.61005" not in by_id  # excluded category
+
+        order_keys = [
+            (rec["paper_date"], -float(rec["relevance"]), rec["arxiv_id"])
+            for rec in records
+        ]
+        assert order_keys == sorted(order_keys)
+        ids_order = [rec["arxiv_id"] for rec in records]
+        assert ids_order.index("2612.61008") < ids_order.index("2612.61009")
+        assert ids_order[0] == "2612.61010"
+
+        selected_for_date = select_displayed_records(
+            c, context, paper_date="2026-11-30"
+        )
+        assert [rec["arxiv_id"] for rec in selected_for_date] == ["2612.61010"]
+        assert list(iter_displayed_records(c, context, paper_date="2026-12-01")) == [
+            rec for rec in records if rec["paper_date"] == "2026-12-01"
+        ]
+
+        plan_rows = c.execute(
+            "EXPLAIN QUERY PLAN "
+            + selection_sql(pushdown_date=True, context=context),
+            context.params(paper_date="2026-12-01"),
+        ).fetchall()
+        assert "idx_papers_date" in " | ".join(str(r["detail"]) for r in plan_rows)
+
+        # Explicit paper targets.
+        displayed = resolve_paper_target(c, "2612.61001", context)
+        assert displayed.outcome == "displayed"
+        assert displayed.displayed_version == 2
+        assert displayed.arxiv_version == 2
+        assert displayed.arxiv_outcome == "resolved"
+        assert displayed.paper_scoped is True and displayed.version_scoped is True
+        assert displayed.displayed_record["version"] == 2
+
+        no_display = resolve_paper_target(c, "2612.61004", context)
+        assert no_display.outcome == "no_display_record"
+        assert no_display.paper_scoped is True
+        assert no_display.version_scoped is False
+        assert no_display.displayed_record is None
+        assert no_display.paper_date == "2026-12-01"
+
+        excluded_cat = resolve_paper_target(c, "2612.61005", context)
+        assert excluded_cat.outcome == "no_display_record"
+        assert excluded_cat.paper_scoped is True
+
+        missing = resolve_paper_target(c, "2612.99999", context)
+        assert missing.outcome == "missing_paper"
+        assert missing.paper_exists is False
+        assert missing.paper_scoped is False
+
+        # Synthetic v0 identity and arXiv work outcome.
+        v0 = resolve_paper_target(c, "2612.61006", context)
+        assert v0.outcome == "displayed"
+        assert v0.displayed_version == 0
+        assert v0.displayed_record["version"] == 0
+        assert v0.arxiv_version is None
+        assert v0.arxiv_outcome == "no_arxiv_version"
+        assert v0.version_scoped is False
+        v0_explicit = resolve_version_target(c, "2612.61006", 0, context)
+        assert v0_explicit.outcome == "displayed"
+        assert v0_explicit.arxiv_outcome == "no_arxiv_version"
+        v1_stored = resolve_version_target(c, "2612.61006", 1, context)
+        assert v1_stored.outcome == "stored_not_displayed"
+        assert v1_stored.arxiv_version == 1
+        assert v1_stored.arxiv_outcome == "resolved"
+        assert v1_stored.version_scoped is True
+
+        # Explicit version outcomes.
+        explicit_displayed = resolve_target(
+            c, "2612.61001", context, version=2
+        )
+        assert explicit_displayed.outcome == "displayed"
+        assert explicit_displayed.displayed_version == 2
+        older = resolve_version_target(c, "2612.61001", 1, context)
+        assert older.outcome == "stored_not_displayed"
+        assert older.version_exists is True
+        assert older.requested_version == 1
+        assert older.displayed_version == 2
+        assert older.displayed_record is None
+        assert older.arxiv_version == 1
+        assert older.version_scoped is True
+        hidden_excluded = resolve_version_target(c, "2612.61004", 1, context)
+        assert hidden_excluded.outcome == "stored_not_displayed"
+        assert hidden_excluded.displayed_version is None
+        assert hidden_excluded.arxiv_version == 1
+        missing_version = resolve_version_target(c, "2612.61007", 2, context)
+        assert missing_version.outcome == "missing_version"
+        assert missing_version.paper_exists is True
+        assert missing_version.version_exists is False
+        assert missing_version.paper_scoped is False
+        missing_paper_version = resolve_version_target(
+            c, "2612.99999", 1, context
+        )
+        assert missing_paper_version.outcome == "missing_paper"
+        assert missing_paper_version.paper_exists is False
+        assert missing_paper_version.paper_scoped is False
+
+        # No resolver call mutated database state.
+        assert "\n".join(c.iterdump()) == dump_before
     finally:
         c.close()

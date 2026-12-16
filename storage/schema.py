@@ -630,8 +630,8 @@ def is_valid_arxiv_id(raw_id: str) -> bool:
 
 
 def is_valid_date_str(date_str: str) -> bool:
-    """Return True iff date_str is a valid YYYY-MM-DD calendar date."""
-    if not re.match(r"\A\d{4}-\d{2}-\d{2}\Z", date_str):
+    """Return True iff date_str is a valid ASCII YYYY-MM-DD calendar date."""
+    if not re.match(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z", date_str):
         return False
     try:
         datetime.strptime(date_str, "%Y-%m-%d")

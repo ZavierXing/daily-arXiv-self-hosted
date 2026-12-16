@@ -118,5 +118,18 @@
         "summaries": {}
       }
     }
+  },
+  "non_ascii_date_key": {
+    "schema_version": 1,
+    "dates": {
+      "２０２６-12-10": {
+        "summaries": {
+          "English": {
+            "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "provenance": "db_published"
+          }
+        }
+      }
+    }
   }
 }

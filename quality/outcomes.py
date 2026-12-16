@@ -12,8 +12,6 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
-from storage.schema import parse_json_strict
-
 from quality.models import (
     MAX_ARXIV_ID_LENGTH,
     MAX_ARXIV_VERSION_DIGITS,
@@ -48,6 +46,27 @@ from quality.models import (
     REPOSITORY_REDIRECT_REJECTED,
     SQLITE_MAX_INT,
 )
+
+def _parse_provider_wire_json(raw: str) -> Any:
+    def reject_constant(token: str) -> Any:
+        raise ValueError(f"Non-standard JSON constant {token!r}")
+
+    def reject_duplicate_object_pairs(
+        pairs: list[tuple[str, Any]],
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate JSON object key: {key!r}")
+            result[key] = value
+        return result
+
+    return json.loads(
+        raw,
+        object_pairs_hook=reject_duplicate_object_pairs,
+        parse_constant=reject_constant,
+    )
+
 
 SEMANTIC_SCHOLAR_LOOKUP_FIELDS = ("externalIds", "citationCount")
 GITHUB_API_HOST = "api.github.com"
@@ -543,7 +562,7 @@ def _response_json_object(response: ProviderResponse) -> dict[str, Any]:
         raw = response.text
     else:
         raise ValueError("Missing JSON body")
-    parsed = parse_json_strict(raw)
+    parsed = _parse_provider_wire_json(raw)
     if not isinstance(parsed, dict):
         raise ValueError("JSON body is not an object")
     _validate_bounded_json_value(parsed)

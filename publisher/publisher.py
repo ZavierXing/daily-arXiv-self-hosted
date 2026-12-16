@@ -10,7 +10,7 @@ import sqlite3
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Iterable, Mapping, TextIO
 
 from storage.config import (
     LEGACY_IMPORT_PROFILE,
@@ -35,6 +35,18 @@ from storage.schema import (
     parse_managed_english_filename,
 )
 
+from publisher.selection import (
+    SelectionContext,
+    TargetResolution,
+    build_appendix_c_sql,
+    iter_displayed_records,
+    resolve_paper_target,
+    resolve_selection_context,
+    resolve_target,
+    resolve_version_target,
+    select_displayed_records,
+)
+
 _MANAGED_ZH_RE = re.compile(
     r"\A(?:data/)?(?P<name>(?P<date>\d{4}-\d{2}-\d{2})_AI_enhanced_Chinese\.jsonl)\Z"
 )
@@ -43,149 +55,6 @@ _MANAGED_EN_LINE_RE = re.compile(
 )
 _REQUIRED_CORE_AI_KEYS = ("tldr", "motivation", "method", "result", "conclusion")
 _TOP_LEVEL_META_KEYS = {"topic", "relevance_reason", "deep", "trend_tags", "legacy_relevance_exact"}
-
-
-_PUBLISH_DECISION_SET = frozenset({"INCLUDE", "UNCERTAIN", "EXCLUDE"})
-_CATEGORY_RE = re.compile(r"\A[A-Za-z0-9-]+\.[A-Za-z0-9-]+\Z")
-
-
-def _publish_excluded_categories() -> tuple[str, ...]:
-    raw = os.environ.get("PUBLISH_EXCLUDED_CATEGORIES", "")
-    categories = tuple(
-        dict.fromkeys(part.strip() for part in raw.split(",") if part.strip())
-    )
-    invalid = [category for category in categories if not _CATEGORY_RE.match(category)]
-    if invalid:
-        raise ValueError(
-            "PUBLISH_EXCLUDED_CATEGORIES must be comma-separated arXiv categories, "
-            f"got {raw!r}"
-        )
-    return categories
-
-
-def _publish_decisions() -> tuple[str, ...]:
-    raw = os.environ.get("PUBLISH_DECISIONS", "INCLUDE,UNCERTAIN")
-    decisions = tuple(
-        dict.fromkeys(
-            part.strip().upper() for part in raw.split(",") if part.strip()
-        )
-    )
-    invalid = [decision for decision in decisions if decision not in _PUBLISH_DECISION_SET]
-    if not decisions or invalid:
-        raise ValueError(
-            "PUBLISH_DECISIONS must be a comma-separated subset of "
-            f"{sorted(_PUBLISH_DECISION_SET)}, got {raw!r}"
-        )
-    return decisions
-
-
-def build_appendix_c_sql(
-    *,
-    pushdown_date: bool = False,
-    decision_filter: bool = True,
-    decisions: tuple[str, ...] | None = None,
-    excluded_categories: tuple[str, ...] | None = None,
-) -> str:
-    """Return Appendix C selection SQL with optional indexed p.paper_date pushdown in candidates."""
-    if decision_filter:
-        chosen = decisions or _publish_decisions()
-        decision_clause = "\n  AND x.decision IN (" + ",".join(
-            f"'{decision}'" for decision in chosen
-        ) + ")"
-    else:
-        decision_clause = ""
-    if pushdown_date:
-        where_clause = (
-            "WHERE p.paper_date = :paper_date\n"
-            "      AND (\n"
-            "          r.analysis_profile = :current_profile\n"
-            "          OR r.analysis_profile IN (\n"
-            "               SELECT value FROM json_each(:legacy_profiles_json)\n"
-            "          )\n"
-            "      )"
-        )
-    else:
-        where_clause = (
-            "WHERE (\n"
-            "          r.analysis_profile = :current_profile\n"
-            "          OR r.analysis_profile IN (\n"
-            "               SELECT value FROM json_each(:legacy_profiles_json)\n"
-            "          )\n"
-            "      )"
-        )
-    excluded = (
-        excluded_categories
-        if excluded_categories is not None
-        else _publish_excluded_categories()
-    )
-    if excluded:
-        where_clause += "\n      AND p.primary_category NOT IN (" + ",".join(
-            f"'{category}'" for category in excluded
-        ) + ")"
-    return f"""
-WITH candidates AS (
-    SELECT
-        r.arxiv_id,
-        r.version,
-        r.analysis_profile,
-        r.decision,
-        r.relevance,
-        r.payload_json,
-        r.updated_at,
-        p.paper_date,
-        p.categories_json,
-        p.primary_category,
-        p.abs_url AS abs,
-        p.pdf_url AS pdf,
-        CASE WHEN r.analysis_profile = :current_profile THEN 1 ELSE 0 END AS is_current,
-        CASE
-            WHEN r.analysis_profile = :current_profile THEN 0
-            ELSE 1 + lp.key
-        END AS profile_rank
-    FROM papers p
-    JOIN analysis_results r
-      ON r.arxiv_id = p.arxiv_id
-    LEFT JOIN json_each(:legacy_profiles_json) lp
-           ON lp.value = r.analysis_profile
-    {where_clause}
-),
-ranked AS (
-    SELECT
-        c.*,
-        ROW_NUMBER() OVER (
-            PARTITION BY c.arxiv_id
-            ORDER BY
-                c.is_current DESC,
-                CASE WHEN c.is_current = 1 THEN c.version END DESC,
-                CASE WHEN c.is_current = 0 THEN c.version END DESC,
-                c.profile_rank ASC,
-                c.updated_at DESC,
-                c.analysis_profile ASC
-        ) AS rn
-    FROM candidates c
-)
-SELECT
-    x.arxiv_id,
-    x.paper_date,
-    pv.version,
-    pv.title,
-    pv.summary,
-    pv.authors_json,
-    x.categories_json,
-    x.primary_category,
-    x.abs,
-    x.pdf,
-    x.payload_json,
-    x.decision,
-    x.relevance,
-    x.analysis_profile
-FROM ranked x
-JOIN paper_versions pv
-  ON pv.arxiv_id = x.arxiv_id
- AND pv.version = x.version
-WHERE x.rn = 1{decision_clause}
-ORDER BY x.paper_date, x.relevance DESC, x.arxiv_id
-"""
 
 
 _APPENDIX_C_BASE_SQL = build_appendix_c_sql(pushdown_date=False)
@@ -493,17 +362,17 @@ def _read_preserved_chinese_entries(file_list_path: Path, data_dir: Path) -> lis
 
 
 def _stream_rows_to_temp_files(
-    cur: sqlite3.Cursor,
+    rows: Iterable[Mapping[str, Any]],
     *,
     resolved_data_dir: Path,
     temp_files: list[tuple[str, Path, Path]],
     report: RebuildReport,
 ) -> None:
-    """Stream sorted Appendix C rows grouped by paper_date into fsynced temp files."""
+    """Stream sorted displayed rows grouped by paper_date into fsynced temp files."""
     active_fh: TextIO | None = None
     current_date: str | None = None
     try:
-        for row in cur:
+        for row in rows:
             pdate = row["paper_date"]
             if pdate != current_date:
                 if active_fh is not None:
@@ -620,7 +489,7 @@ def _resolve_publish_context(
     assets_dir: str | os.PathLike[str] | None,
     current_profile: str | None,
     legacy_profiles: list[str] | None,
-) -> tuple[Path, Path, Path, Path, str, list[str]]:
+) -> tuple[Path, Path, Path, Path, str, list[str], SelectionContext]:
     resolved_data_dir = get_data_dir(data_dir)
     resolved_assets_dir = get_assets_dir(assets_dir)
     resolved_store_dir = get_store_dir(store_dir)
@@ -633,6 +502,10 @@ def _resolve_publish_context(
     resolved_legacy = _validate_legacy_profiles(
         list(legacy_profiles) if legacy_profiles is not None else get_publish_legacy_profiles()
     )
+    selection_context = resolve_selection_context(
+        current_profile=resolved_current,
+        legacy_profiles=resolved_legacy,
+    )
     return (
         resolved_data_dir,
         resolved_assets_dir,
@@ -640,6 +513,7 @@ def _resolve_publish_context(
         resolved_db_path,
         resolved_current,
         resolved_legacy,
+        selection_context,
     )
 
 
@@ -683,6 +557,7 @@ def rebuild_all_from_db(
         resolved_db_path,
         resolved_current,
         resolved_legacy,
+        selection_context,
     ) = _resolve_publish_context(
         db_path=db_path,
         store_dir=store_dir,
@@ -710,15 +585,8 @@ def rebuild_all_from_db(
                         "SELECT paper_date, updated_at FROM publisher_dirty_dates ORDER BY paper_date"
                     ).fetchall()
                 ]
-                cur = c.execute(
-                    build_appendix_c_sql(pushdown_date=False),
-                    {
-                        "current_profile": resolved_current,
-                        "legacy_profiles_json": json.dumps(resolved_legacy),
-                    },
-                )
                 _stream_rows_to_temp_files(
-                    cur,
+                    iter_displayed_records(c, selection_context),
                     resolved_data_dir=resolved_data_dir,
                     temp_files=temp_files,
                     report=report,
@@ -781,6 +649,7 @@ def drain_dirty_from_db(
         resolved_db_path,
         resolved_current,
         resolved_legacy,
+        selection_context,
     ) = _resolve_publish_context(
         db_path=db_path,
         store_dir=store_dir,
@@ -827,20 +696,12 @@ def drain_dirty_from_db(
                             file_list_path, resolved_data_dir
                         )
                         report.chinese_preserved = list(preserved_zh)
-                        pushdown_sql = build_appendix_c_sql(pushdown_date=True)
-                        legacy_json = json.dumps(resolved_legacy)
                         for pdate, _ in observed_dirty:
                             ensure_managed_english_filename(f"{pdate}_AI_enhanced_English.jsonl")
-                            cur = c.execute(
-                                pushdown_sql,
-                                {
-                                    "current_profile": resolved_current,
-                                    "legacy_profiles_json": legacy_json,
-                                    "paper_date": pdate,
-                                },
-                            )
                             _stream_rows_to_temp_files(
-                                cur,
+                                iter_displayed_records(
+                                    c, selection_context, paper_date=pdate
+                                ),
                                 resolved_data_dir=resolved_data_dir,
                                 temp_files=temp_files,
                                 report=report,

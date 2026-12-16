@@ -100,35 +100,97 @@ _PROGRAM_COMMITTEE_RE = re.compile(
 _VENUE_KEYWORD_RE = re.compile(
     r"(?i)\b(?:"
     r"conference|conf\b|proceedings|proceeding|journal|workshop|symposium|"
-    r"transactions|letters|magazine|review|nature|science|cell|special\s+issue|"
-    r"volume|annual|international|ieee|acm|springer|elsevier|arxiv|preprint|"
-    r"technical\s+report|thesis|dissertation|book\s+chapter"
+    r"transactions|letters|magazine|review|nature|science|cell|lancet|bmj|"
+    r"jama|nejm|pnas|jmlr|tmlr|special\s+issue|volume|annual|international|"
+    r"ieee|acm|springer|elsevier|wiley|taylor\s*&?\s*francis|arxiv|preprint|"
+    r"technical\s+report|thesis|dissertation|book\s+chapter|publisher|"
+    r"publishers|publishing|press|oxford\s+university\s+press|"
+    r"cambridge\s+university\s+press"
     r")\b"
 )
-_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
-_BLOCKED_TARGET_FIRST_TOKENS = frozenset(
+_VENUE_NAME_SUFFIX_RE = re.compile(
+    r"(?i)\b[A-Za-z0-9]+(?:conf|conference|symposium|workshop|journal|"
+    r"proceedings|transactions|letters|review|magazine)\b"
+)
+_PUBLICATION_BY_KEYWORD_RE = re.compile(
+    r"(?i)\b(?:journal|proceedings|transactions|letters|magazine|review|"
+    r"publisher|publishers|publishing|press|ieee|acm|springer|elsevier|wiley|"
+    r"taylor\s*&?\s*francis|nature|science|cell|arxiv|oxford\s+university\s+press|"
+    r"cambridge\s+university\s+press)\b"
+)
+_KNOWN_VENUE_NAMES = frozenset(
     {
-        "our",
-        "the",
-        "a",
-        "an",
-        "this",
-        "these",
-        "that",
-        "those",
-        "my",
-        "your",
-        "their",
-        "his",
-        "her",
-        "its",
-        "we",
-        "i",
-        "internal",
-        "some",
-        "any",
+        "mlsys",
+        "cvpr",
+        "iccv",
+        "eccv",
+        "iclr",
+        "icml",
+        "neurips",
+        "nips",
+        "acl",
+        "emnlp",
+        "naacl",
+        "coling",
+        "aaai",
+        "ijcai",
+        "uai",
+        "aistats",
+        "kdd",
+        "sigmod",
+        "vldb",
+        "icde",
+        "osdi",
+        "sosp",
+        "nsdi",
+        "eurosys",
+        "asplos",
+        "isca",
+        "micro",
+        "hpca",
+        "pldi",
+        "popl",
+        "oopsla",
+        "cav",
+        "icse",
+        "fse",
+        "ase",
+        "chi",
+        "uist",
+        "rss",
+        "corg",
+        "icra",
+        "iros",
+        "ijrr",
+        "jmlr",
+        "tmlr",
+        "pnas",
+        "bmj",
+        "jama",
+        "nejm",
+        "lancet",
+        "nature",
+        "science",
+        "cell",
+        "ieee",
+        "acm",
     }
 )
+_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+
+
+def _has_recognized_venue(cleaned: str) -> bool:
+    if _VENUE_KEYWORD_RE.search(cleaned):
+        return True
+    if _VENUE_NAME_SUFFIX_RE.search(cleaned):
+        return True
+    for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9&+.-]*", cleaned):
+        bare = token.strip(".,:;!?()[]").lower()
+        if bare in _KNOWN_VENUE_NAMES:
+            return True
+        if len(re.findall(r"[A-Z]", token)) >= 2:
+            return True
+    return False
 
 
 def _is_publication_target(cleaned: str) -> bool:
@@ -138,14 +200,17 @@ def _is_publication_target(cleaned: str) -> bool:
         return False
     if _PROGRAM_COMMITTEE_RE.match(cleaned):
         return True
-    if _VENUE_KEYWORD_RE.search(cleaned):
+    return _has_recognized_venue(cleaned)
+
+
+def _is_publication_by_target(cleaned: str) -> bool:
+    if not cleaned or _NON_PAPER_TARGET_RE.search(cleaned):
+        return False
+    if _PROGRAM_COMMITTEE_RE.match(cleaned):
         return True
-    if _YEAR_RE.search(cleaned):
-        return True
-    first_token = cleaned.split()[0]
-    if re.match(r"\A[A-Z][A-Za-z0-9&.+/-]*\Z", first_token):
-        return first_token.lower() not in _BLOCKED_TARGET_FIRST_TOKENS
-    return False
+    return _is_publication_target(cleaned) and bool(
+        _PUBLICATION_BY_KEYWORD_RE.search(cleaned)
+    )
 
 
 def _for_publication_target_is_affirmative(cleaned: str) -> bool:
@@ -163,7 +228,14 @@ def _for_publication_target_is_affirmative(cleaned: str) -> bool:
         r"(?i)^inclusion\s+(?:in|into|at)\s+(.+?)\s*$", cleaned
     )
     if inclusion is not None:
-        return _is_publication_target(inclusion.group(1).strip())
+        remainder = inclusion.group(1).strip()
+        if _NON_PAPER_TARGET_RE.search(remainder):
+            return False
+        if re.match(r"(?i)^(?:the\s+)?(?:proceedings|journal)\b", remainder):
+            return _is_publication_target(remainder)
+        return _is_publication_target(remainder) and bool(
+            _PUBLICATION_BY_KEYWORD_RE.search(remainder)
+        )
     if re.match(r"(?i)^(?:the\s+)?(?:proceedings|journal)\b", cleaned):
         return _is_publication_target(cleaned)
     return False
@@ -197,6 +269,8 @@ def _publication_target_is_affirmative(
         return _for_publication_target_is_affirmative(cleaned)
     if normalized_prep == "as":
         return _PUBLICATION_AS_TARGET_RE.match(cleaned) is not None
+    if normalized_prep == "by":
+        return _is_publication_by_target(cleaned)
     return _is_publication_target(cleaned)
 
 

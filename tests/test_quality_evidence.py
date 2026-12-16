@@ -6439,6 +6439,25 @@ def test_schema_v5_released_v1_upgrade_and_fail_closed_markers(
     assert _db_state(view_db) == before
     assert _db_state(view_db)[1] == "delete"
 
+    # An index occupying the reserved metadata name is corrupt and rejected before WAL.
+    index_store = tmp_path / "index_reserved_metadata"
+    index_db = _create_released_v1_store(index_store, tmp_path, marker="99", seed=True)
+    raw = sqlite3.connect(str(index_db))
+    try:
+        raw.execute("ALTER TABLE schema_meta RENAME TO original_schema_meta")
+        raw.execute(
+            "CREATE INDEX Schema_Meta ON original_schema_meta(value)"
+        )
+        raw.commit()
+    finally:
+        raw.close()
+    assert _db_state(index_db)[1] == "delete"
+    before = _db_state(index_db)
+    with pytest.raises(MigrationError, match="reserved schema_meta name is a index"):
+        initialize_database(db_path=index_db, store_dir=index_store)
+    assert _db_state(index_db) == before
+    assert _db_state(index_db)[1] == "delete"
+
     # A case-variant quality table is still quality evidence when the marker is missing.
     case_quality_store = tmp_path / "case_variant_quality_table"
     case_quality_db = case_quality_store / "store.sqlite3"
@@ -7316,6 +7335,9 @@ def test_question_and_non_paper_comments_never_project_publication_claims(
         "Accepted by our supervisor.",
         "Published in our lab.",
         "Accepted for inclusion in the internal reading list.",
+        "Accepted by Alice.",
+        "Accepted at our department in 2026.",
+        "Accepted for inclusion in the 2026 planning packet.",
     )
     true_comments = (
         "Accepted at MLSys 2026.",
@@ -7333,7 +7355,7 @@ def test_question_and_non_paper_comments_never_project_publication_claims(
     try:
         policy = FreshnessPolicy(arxiv_metadata_freshness_ms=10_000_000)
         for idx, comments in enumerate(false_comments, start=1):
-            pid = f"2612.9080{idx}"
+            pid = f"2612.{90800 + idx:05d}"
             _seed_paper(c, pid)
             result = _record_meta(
                 c,
@@ -7353,7 +7375,7 @@ def test_question_and_non_paper_comments_never_project_publication_claims(
             assert ev["provenance"] == "arxiv_recorded_author_supplied"
 
         for idx, comments in enumerate(true_comments, start=1):
-            pid = f"2612.9081{idx}"
+            pid = f"2612.{90820 + idx:05d}"
             _seed_paper(c, pid)
             result = _record_meta(
                 c,
@@ -8073,10 +8095,41 @@ def test_digest_manifest_contract_fixtures_and_bounds(tmp_path: Path) -> None:
         parse_digest_manifest(at_limit + " ")
     with pytest.raises(ManifestError):
         parse_digest_manifest((at_limit + " ").encode("utf-8"))
-    # Decoded object compact size limit.
-    big_valid = json.loads(valid_text)
-    big_valid["schema_version"] = 1
-    assert parse_digest_manifest(big_valid) == valid
+    # Decoded object compact size limit: otherwise valid large manifests cross the boundary.
+    from datetime import date, timedelta
+
+    def large_decoded_manifest(count: int) -> dict[str, Any]:
+        start = date(2020, 1, 1)
+        dates: dict[str, Any] = {}
+        for idx in range(count):
+            dates[(start + timedelta(days=idx)).isoformat()] = {
+                "summaries": {
+                    "English": {
+                        "digest": "a" * 64,
+                        "provenance": "db_published",
+                    }
+                }
+            }
+        return {"schema_version": 1, "dates": dates}
+
+    in_limit = large_decoded_manifest(500)
+    assert len(
+        json.dumps(in_limit, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    ) < MAX_MANIFEST_JSON_BYTES
+    assert parse_digest_manifest(in_limit) == in_limit
+    too_large = large_decoded_manifest(9900)
+    assert len(too_large["dates"]) <= MAX_MANIFEST_JSON_COLLECTION_SIZE
+    assert len(
+        json.dumps(too_large, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    ) > MAX_MANIFEST_JSON_BYTES
+    with pytest.raises(ManifestError):
+        parse_digest_manifest(too_large)
+    with pytest.raises(ManifestError):
+        validate_digest_manifest(too_large)
 
     # Structural bounds: depth, string length, collection size, invalid types.
     nested: Any = 0
@@ -8096,3 +8149,60 @@ def test_digest_manifest_contract_fixtures_and_bounds(tmp_path: Path) -> None:
                 "x": [0] * (MAX_MANIFEST_JSON_COLLECTION_SIZE + 1),
             }
         )
+
+
+def test_provider_wire_duplicate_keys_rejected_before_materialization() -> None:
+    duplicate_ss = (
+        '{"externalIds":{"ArXiv":"2612.00002","ArXiv":"2612.00001"},'
+        '"citationCount":0}'
+    )
+    duplicate_gh = (
+        '{"full_name":"Other/Repo","full_name":"Limit/Repo","private":false,'
+        '"visibility":"public","archived":true,"stargazers_count":1,'
+        '"forks_count":0,"pushed_at":"2026-12-01T12:00:00Z"}'
+    )
+    surrogate_ss = (
+        '{"externalIds":{"ArXiv":"2612.00006"},"citationCount":0,'
+        '"other":"\\ud800","other":"ok"}'
+    )
+    surrogate_gh = (
+        '{"full_name":"Limit/Repo","private":false,"visibility":"public",'
+        '"archived":true,"stargazers_count":1,"forks_count":0,'
+        '"pushed_at":"2026-12-01T12:00:00Z",'
+        '"other":"\\ud800","other":"ok"}'
+    )
+    for raw in (duplicate_ss, surrogate_ss):
+        for response in (
+            ProviderResponse(status=200, body=raw.encode("utf-8")),
+            ProviderResponse(status=200, body=raw),
+            ProviderResponse(status=200, text=raw),
+        ):
+            outcome = classify_semantic_scholar_response(response, "2612.00001")
+            assert outcome.outcome == "malformed"
+            assert outcome.reason == "invalid_json"
+            assert outcome.accepted is False
+            assert outcome.value is None
+    for raw in (duplicate_gh, surrogate_gh):
+        for response in (
+            ProviderResponse(status=200, body=raw.encode("utf-8")),
+            ProviderResponse(status=200, body=raw),
+            ProviderResponse(status=200, text=raw),
+        ):
+            outcome = classify_github_repository_response(response, "Limit/Repo")
+            assert outcome.outcome == "malformed"
+            assert outcome.reason == "invalid_json"
+            assert outcome.accepted is False
+    # Duplicate keys in nested objects and top-level objects are also rejected.
+    nested = (
+        '{"externalIds":{"ArXiv":"2612.00001","nested":{"k":1,"k":2}},'
+        '"citationCount":0}'
+    )
+    top_dup = (
+        '{"externalIds":{"ArXiv":"2612.00001"},"citationCount":0,"citationCount":0}'
+    )
+    for raw in (nested, top_dup):
+        outcome = classify_semantic_scholar_response(
+            ProviderResponse(status=200, body=raw), "2612.00001"
+        )
+        assert outcome.outcome == "malformed"
+        assert outcome.accepted is False

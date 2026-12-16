@@ -42,6 +42,7 @@ MANIFEST_SCHEMA_VERSION = 1
 SUMMARY_LOCALES = frozenset({"English", "Chinese"})
 MANIFEST_PROVENANCES = frozenset({"db_published", "preserved_snapshot"})
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_ASCII_DATE_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 _OBJECTS_DIRNAME = "objects"
 
 
@@ -138,7 +139,11 @@ def _validate_manifest_schema(document: Any) -> dict[str, Any]:
         _reject()
     normalized_dates: dict[str, Any] = {}
     for date_key, date_entry in dates.items():
-        if not isinstance(date_key, str) or not is_valid_date_str(date_key):
+        if (
+            not isinstance(date_key, str)
+            or not _ASCII_DATE_RE.match(date_key)
+            or not is_valid_date_str(date_key)
+        ):
             _reject()
         if not isinstance(date_entry, dict):
             _reject()
