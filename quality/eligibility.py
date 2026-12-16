@@ -33,7 +33,7 @@ DAY_MS = 24 * 60 * 60 * 1000
 HOUR_MS = 60 * 60 * 1000
 MINUTE_MS = 60 * 1000
 
-_CLAUSE_RE = re.compile(r"[^.!?;]+[.!?;]?")
+_BOUNDARY_RE = re.compile(r"(?:[.!?;]+(?=\s|$)|\n+)")
 _PENDING_OR_NEGATED_RE = re.compile(
     r"(?i)(?:"
     r"\b(?:not|never|no\s+longer)\b[^.;!?]{0,30}\b(?:accepted|published|appears?|in\s+press)\b"
@@ -45,30 +45,65 @@ _PAPER_SUBJECT_PATTERN = (
     r"(?:(?:paper|work|article|manuscript|submission|preprint|version|"
     r"camera-ready)(?:\s+(?:paper|version))?)"
 )
-_ACCEPT_TAIL_PATTERN = r"(?:(?:at|to|by|for|in|into|as)\b|[.,:!?]|$)"
+_VENUE_PREPOSITION = r"(?:in|at|by|as)"
+_ACCEPT_PREPOSITION = r"(?:at|to|by|for|in|into|as)"
 _STANDALONE_ACCEPT_RE = re.compile(
-    rf"(?i)^\s*accepted\b\s*{_ACCEPT_TAIL_PATTERN}"
+    rf"(?i)^\s*accepted(?:\s+{_ACCEPT_PREPOSITION}\b\s*(?P<target>.+?))?\s*$"
 )
 _SUBJECT_ACCEPT_RE = re.compile(
     rf"(?i)^\s*{_PAPER_SUBJECT_PATTERN}\s+"
     r"(?:(?:has|have|was|is|were|got|will)\s+)?(?:been\s+)?"
-    r"(?:recently\s+|now\s+|officially\s+)?accepted\b\s*"
-    + _ACCEPT_TAIL_PATTERN
+    r"(?:recently\s+|now\s+|officially\s+)?accepted"
+    rf"(?:\s+(?:at|to|by|for|in|into|as)\b\s*(?P<target>.+?))?\s*$"
 )
-_VENUE_PREPOSITION = r"(?:in|at|by|as)"
+_PUBLICATION_VERB = (
+    r"(?:to\s+appear|will\s+appear|appears?|to\s+be\s+published|"
+    r"published(?:\s+online)?)"
+)
 _STANDALONE_PUBLICATION_RE = re.compile(
-    rf"(?i)^\s*(?:to\s+appear|will\s+appear|appears?|to\s+be\s+published|"
-    rf"published)\s+(?:{_VENUE_PREPOSITION}\b|online\s+{_VENUE_PREPOSITION}\b)"
-    r"|^\s*in\s+press\b"
+    rf"(?i)^\s*(?:{_PUBLICATION_VERB}\s+{_VENUE_PREPOSITION}\b\s*"
+    r"(?P<target>.+?)|in\s+press)\s*$"
 )
 _SUBJECT_PUBLICATION_RE = re.compile(
     rf"(?i)^\s*{_PAPER_SUBJECT_PATTERN}\s+"
     r"(?:(?:has|have|was|is|were|will|will\s+be|to\s+be)\s+)?(?:been\s+)?"
-    rf"(?:to\s+appear|will\s+appear|appears?|published)\s+"
-    rf"(?:{_VENUE_PREPOSITION}\b|online\s+{_VENUE_PREPOSITION}\b)|^\s*"
-    + _PAPER_SUBJECT_PATTERN
-    + r"\s+(?:is\s+|was\s+)?in\s+press\b"
+    rf"{_PUBLICATION_VERB}\s+{_VENUE_PREPOSITION}\b\s*(?P<target>.+?)\s*$"
 )
+_SUBJECT_IN_PRESS_RE = re.compile(
+    rf"(?i)^\s*{_PAPER_SUBJECT_PATTERN}\s+(?:is\s+|was\s+)?in\s+press\s*$"
+)
+_NON_PAPER_TARGET_RE = re.compile(
+    r"(?i)\b(?:"
+    r"github|github\.com|gitlab|bitbucket|repository|repositories|repo|"
+    r"pull\s+request|pull-request|merge\s+request|commit|commits|branch|"
+    r"issue|issues|website|web\s+site|blog|dataset|datasets|data\s+set|"
+    r"codebase|code\s+base|source\s+code|package|library|readme|wiki|"
+    r"twitter|mastodon|profile|account|channel|server|service|api|toolkit|"
+    r"benchmark\s+suite"
+    r")\b"
+)
+
+
+def _iter_sentences(text: str) -> Iterable[str]:
+    start = 0
+    for match in _BOUNDARY_RE.finditer(text):
+        segment = text[start : match.end()]
+        start = match.end()
+        if segment.strip():
+            yield segment
+    if start < len(text):
+        segment = text[start:]
+        if segment.strip():
+            yield segment
+
+
+def _publication_target_is_affirmative(target: str | None) -> bool:
+    if target is None:
+        return True
+    cleaned = target.strip().strip(".,:;!? ")
+    if not cleaned:
+        return False
+    return _NON_PAPER_TARGET_RE.search(cleaned) is None
 
 
 def comment_contains_publication_statement(comments: str | None) -> bool:
@@ -77,12 +112,11 @@ def comment_contains_publication_statement(comments: str | None) -> bool:
     text = str(comments)
     if len(text) > MAX_ARXIV_COMMENTS_LENGTH:
         return False
-    for match in _CLAUSE_RE.finditer(text):
-        raw_clause = match.group(0)
+    for raw_clause in _iter_sentences(text):
         stripped = raw_clause.strip()
         if not stripped:
             continue
-        # A question mark keeps the clause interrogative and never affirmative.
+        # A question mark anywhere in a sentence keeps it interrogative.
         if "?" in raw_clause:
             continue
         clause = stripped.rstrip(".!?;").strip()
@@ -90,13 +124,19 @@ def comment_contains_publication_statement(comments: str | None) -> bool:
             continue
         if _PENDING_OR_NEGATED_RE.search(clause):
             continue
-        if (
-            _STANDALONE_ACCEPT_RE.match(clause + ".")
-            or _SUBJECT_ACCEPT_RE.match(clause + ".")
-            or _STANDALONE_PUBLICATION_RE.match(clause + ".")
-            or _SUBJECT_PUBLICATION_RE.match(clause + ".")
-        ):
+        if _SUBJECT_IN_PRESS_RE.match(clause):
             return True
+        for pattern in (
+            _STANDALONE_ACCEPT_RE,
+            _SUBJECT_ACCEPT_RE,
+            _STANDALONE_PUBLICATION_RE,
+            _SUBJECT_PUBLICATION_RE,
+        ):
+            match = pattern.match(clause)
+            if match is not None and _publication_target_is_affirmative(
+                match.groupdict().get("target")
+            ):
+                return True
     return False
 
 

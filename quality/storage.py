@@ -70,6 +70,7 @@ from quality.outcomes import (
     is_valid_provider_timestamp,
     parse_github_declarations_from_fields,
     parse_provider_arxiv_id,
+    sanitize_outcome_reason,
     strict_normalize_arxiv_id,
 )
 
@@ -281,6 +282,62 @@ def _provider_details_from_row(row: sqlite3.Row | None) -> dict[str, Any] | None
     }
 
 
+def _provider_token_outcome(
+    conn: sqlite3.Connection, provider: str, fetch_token: int
+) -> str | None:
+    row = conn.execute(
+        """SELECT outcome FROM quality_provider_attempts
+           WHERE provider=? AND fetch_token=?""",
+        (provider, int(fetch_token)),
+    ).fetchone()
+    return str(row["outcome"]) if row is not None else None
+
+
+def _insert_citation_terminal_outcome_locked(
+    conn: sqlite3.Connection,
+    *,
+    provider: str,
+    fetch_token: int,
+    outcome: str,
+    error_class: str | None,
+    now_ms: int,
+    revision: int,
+) -> CommitResult | None:
+    existing_outcome = _provider_token_outcome(conn, provider, fetch_token)
+    if existing_outcome is not None:
+        if existing_outcome != outcome:
+            return CommitResult(
+                accepted=False,
+                outcome="conflicting_replay",
+                publication_token=_current_publication_token(conn),
+                stale=True,
+                details={
+                    "reason": "conflicting_result_for_token",
+                    "existing_outcome": existing_outcome,
+                    "conflicting_outcome": outcome,
+                    "fetch_token": int(fetch_token),
+                },
+            )
+        return None
+    # Terminal lookup dispositions live in the provider-attempt ledger for replay
+    # fencing only; their NULL wait columns never affect provider pause calculation.
+    conn.execute(
+        """INSERT INTO quality_provider_attempts (
+               provider, fetch_token, outcome, error_class, received_at,
+               pause_until, retry_at, revision
+           ) VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)""",
+        (
+            provider,
+            int(fetch_token),
+            outcome,
+            error_class,
+            int(now_ms),
+            int(revision),
+        ),
+    )
+    return None
+
+
 def _record_provider_failure_locked(
     conn: sqlite3.Connection,
     *,
@@ -292,6 +349,7 @@ def _record_provider_failure_locked(
     error_class: str | None,
     policy: FreshnessPolicy,
 ) -> CommitResult:
+    error_class = sanitize_outcome_reason(outcome, error_class)
     existing = conn.execute(
         "SELECT * FROM quality_provider_state WHERE provider=?", (provider,)
     ).fetchone()
@@ -916,6 +974,7 @@ def record_arxiv_metadata_attempt(
         raise ValueError("Accepted arXiv metadata outcomes require an accepted observation")
     if outcome not in ARXIV_ATTEMPT_OUTCOMES:
         raise ValueError(f"Unsupported arXiv metadata attempt outcome: {outcome!r}")
+    error_class = sanitize_outcome_reason(outcome, error_class)
     with _atomic(conn):
         token = _resolve_fetch_token(conn, fetch_token, now_ms)
         details: dict[str, Any] | None = None
@@ -1066,6 +1125,20 @@ def record_citation_observation(
                 publication_token=_current_publication_token(conn),
             )
         token = _resolve_fetch_token(conn, fetch_token, now_ms)
+        provider_outcome = _provider_token_outcome(conn, provider, token)
+        if provider_outcome is not None and provider_outcome != "matched_count":
+            return CommitResult(
+                accepted=False,
+                outcome="conflicting_replay",
+                publication_token=_current_publication_token(conn),
+                stale=True,
+                details={
+                    "reason": "conflicting_result_for_token",
+                    "existing_outcome": provider_outcome,
+                    "conflicting_outcome": "matched_count",
+                    "fetch_token": token,
+                },
+            )
         existing_attempt_token = conn.execute(
             """SELECT last_outcome, last_fetch_token, last_revision
                FROM quality_citation_attempts
@@ -1127,6 +1200,17 @@ def record_citation_observation(
         revision, publication_token = _next_state(
             conn, now_ms, advance_publication=True
         )
+        terminal_error = _insert_citation_terminal_outcome_locked(
+            conn,
+            provider=provider,
+            fetch_token=token,
+            outcome="matched_count",
+            error_class=None,
+            now_ms=now_ms,
+            revision=revision,
+        )
+        if terminal_error is not None:
+            return terminal_error
         cur = conn.execute(
             """INSERT INTO quality_citation_observations (
                    arxiv_id, provider, returned_arxiv_id, citation_count,
@@ -1200,6 +1284,7 @@ def record_citation_attempt(
         )
     if outcome not in CITATION_ATTEMPT_OUTCOMES:
         raise ValueError(f"Unsupported citation attempt outcome: {outcome!r}")
+    error_class = sanitize_outcome_reason(outcome, error_class)
     with _atomic(conn):
         exists = conn.execute(
             "SELECT 1 FROM papers WHERE arxiv_id=?", (base,)
@@ -1212,6 +1297,20 @@ def record_citation_attempt(
                 publication_token=_current_publication_token(conn),
             )
         token = _resolve_fetch_token(conn, fetch_token, now_ms)
+        provider_outcome = _provider_token_outcome(conn, provider, token)
+        if provider_outcome is not None and provider_outcome != outcome:
+            return CommitResult(
+                accepted=False,
+                outcome="conflicting_replay",
+                publication_token=_current_publication_token(conn),
+                stale=True,
+                details={
+                    "reason": "conflicting_result_for_token",
+                    "existing_outcome": provider_outcome,
+                    "conflicting_outcome": outcome,
+                    "fetch_token": token,
+                },
+            )
         existing_observation_token = conn.execute(
             """SELECT revision FROM quality_citation_observations
                WHERE arxiv_id=? AND provider=? AND fetch_token=?""",
@@ -1265,6 +1364,17 @@ def record_citation_attempt(
             next_retry_at = now_ms + policy.transient_retry_ms
         if outcome == CITATION_NOT_INDEXED and no_record_until is None:
             no_record_until = now_ms + policy.not_indexed_ttl_ms
+        terminal_error = _insert_citation_terminal_outcome_locked(
+            conn,
+            provider=provider,
+            fetch_token=token,
+            outcome=outcome,
+            error_class=error_class,
+            now_ms=now_ms,
+            revision=revision,
+        )
+        if terminal_error is not None:
+            return terminal_error
         conn.execute(
             """INSERT INTO quality_citation_attempts (
                    arxiv_id, provider, last_outcome, last_attempt_at,
@@ -1825,6 +1935,7 @@ def record_repository_attempt(
         )
     if outcome not in REPOSITORY_ATTEMPT_OUTCOMES:
         raise ValueError(f"Unsupported repository attempt outcome: {outcome!r}")
+    error_class = sanitize_outcome_reason(outcome, error_class)
     with _atomic(conn):
         declaration_error = _check_repository_declaration(
             conn, identity.key, declaration_id, association_id

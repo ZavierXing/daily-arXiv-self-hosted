@@ -85,6 +85,115 @@ _QUOTA_TEXT_MARKERS = (
     "resource_exhausted",
     "rate_limit_error",
 )
+_TIMEOUT_ERROR_CODES = frozenset({"timeout", "timed_out", "deadline_exceeded"})
+_NETWORK_ERROR_CODES = frozenset(
+    {
+        "network_error",
+        "connection_reset",
+        "connection_refused",
+        "connection_aborted",
+        "connection_error",
+        "dns_error",
+        "tls_error",
+        "ssl_error",
+        "socket_error",
+        "read_error",
+        "remote_disconnected",
+        "network_pre_send",
+        "network_post_send",
+        "http_client_error",
+    }
+)
+_ALLOWED_REASON_CODES: dict[str, frozenset[str]] = {
+    "timeout": frozenset({PROVIDER_TIMEOUT}),
+    "network_error": _NETWORK_ERROR_CODES,
+    "server_error": frozenset({"server_error"}),
+    "rate_limited": frozenset({"rate_limited", "quota_exhausted"}),
+    "authorization_failure": frozenset({"authorization_failure"}),
+    "malformed": frozenset(
+        {
+            "malformed",
+            "invalid_json",
+            "invalid_citation_count",
+            "missing_public_visibility",
+            "invalid_private",
+            "invalid_visibility",
+            "missing_archived",
+            "invalid_archived",
+            "invalid_stars",
+            "invalid_forks",
+            "invalid_pushed_at",
+        }
+    ),
+    "protocol_error": frozenset({"protocol_error"}),
+    "matched_without_count": frozenset({"matched_without_count"}),
+    "missing_returned_id": frozenset(
+        {"missing_returned_id", "malformed_returned_id"}
+    ),
+    "conflicting_id": frozenset({"conflicting_id"}),
+    "not_indexed": frozenset({"not_indexed"}),
+    "inaccessible": frozenset(
+        {
+            "inaccessible",
+            "private_or_missing",
+            "legal_block",
+            "private",
+            "visibility_private",
+            "visibility_internal",
+            "repository_inaccessible",
+        }
+    ),
+    "identity_mismatch": frozenset(
+        {"identity_mismatch", "returned_repository_mismatch"}
+    ),
+    "redirect_allowed": frozenset({"approved_api_identity"}),
+    "redirect_rejected": frozenset({"unapproved_redirect"}),
+}
+_REASON_FALLBACKS: dict[str, str] = {
+    "timeout": PROVIDER_TIMEOUT,
+    "network_error": PROVIDER_NETWORK_ERROR,
+    "server_error": PROVIDER_SERVER_ERROR,
+    "rate_limited": PROVIDER_RATE_LIMITED,
+    "authorization_failure": PROVIDER_AUTH_FAILURE,
+    "malformed": PROVIDER_MALFORMED,
+    "protocol_error": PROVIDER_PROTOCOL_ERROR,
+    "matched_without_count": CITATION_MATCHED_WITHOUT_COUNT,
+    "missing_returned_id": CITATION_MISSING_RETURNED_ID,
+    "conflicting_id": CITATION_CONFLICTING_ID,
+    "not_indexed": CITATION_NOT_INDEXED,
+    "inaccessible": REPOSITORY_INACCESSIBLE,
+    "identity_mismatch": REPOSITORY_IDENTITY_MISMATCH,
+    "redirect_allowed": "approved_api_identity",
+    "redirect_rejected": REPOSITORY_REDIRECT_REJECTED,
+}
+_SUCCESS_OUTCOMES = frozenset(
+    {
+        CITATION_ACCEPTED,
+        "matched_count",
+        "observed",
+        REPOSITORY_ACCESSIBLE,
+        REPOSITORY_ARCHIVED,
+    }
+)
+
+
+def sanitize_outcome_reason(outcome: str, reason: Any) -> str | None:
+    """Return only a documented fixed reason code; never arbitrary exception text."""
+    if outcome in _SUCCESS_OUTCOMES:
+        return None
+    if reason is None:
+        return None
+    if not isinstance(reason, str):
+        return _REASON_FALLBACKS.get(outcome, outcome)
+    value = reason.strip().lower()
+    if outcome in ("server_error", "protocol_error") and re.fullmatch(
+        r"http_[0-9]{3}", value
+    ):
+        return value
+    allowed = _ALLOWED_REASON_CODES.get(outcome)
+    if allowed is not None and value in allowed:
+        return value
+    return _REASON_FALLBACKS.get(outcome, outcome)
 _AUTH_TEXT_MARKERS = (
     "invalid api key",
     "invalid_api_key",
@@ -319,9 +428,21 @@ def _looks_like_rate_limit(response: ProviderResponse) -> bool:
     return any(marker in lowered for marker in _QUOTA_TEXT_MARKERS)
 
 
+def _strict_utf8_byte_len(value: str, *, label: str) -> int:
+    try:
+        return len(value.encode("utf-8", errors="strict"))
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{label} is not valid UTF-8") from exc
+
+
+def _captured_utf8_byte_len(value: str) -> int:
+    return len(value.encode("utf-8", errors="surrogatepass"))
+
+
 def _validate_bounded_json_value(value: Any) -> None:
     stack: list[tuple[Any, int]] = [(value, 1)]
     node_count = 0
+    total_bytes = 2
     while stack:
         current, depth = stack.pop()
         node_count += 1
@@ -332,36 +453,69 @@ def _validate_bounded_json_value(value: Any) -> None:
         if isinstance(current, dict):
             if len(current) > MAX_PROVIDER_JSON_COLLECTION_SIZE:
                 raise ValueError("JSON body object is too large")
+            total_bytes += 2 + len(current)
             for key, item in current.items():
                 if not isinstance(key, str):
                     raise ValueError("JSON object key is not a string")
-                if len(key) > MAX_PROVIDER_JSON_STRING_LENGTH:
+                key_bytes = _captured_utf8_byte_len(key)
+                if (
+                    len(key) > MAX_PROVIDER_JSON_STRING_LENGTH
+                    or key_bytes > MAX_PROVIDER_JSON_STRING_LENGTH
+                ):
                     raise ValueError("JSON object key is too long")
+                total_bytes += key_bytes + 3
                 stack.append((item, depth + 1))
         elif isinstance(current, (list, tuple)):
             if len(current) > MAX_PROVIDER_JSON_COLLECTION_SIZE:
                 raise ValueError("JSON body array is too large")
+            total_bytes += 2 + len(current) - 1
             stack.extend((item, depth + 1) for item in current)
         elif isinstance(current, str):
-            if len(current) > MAX_PROVIDER_JSON_STRING_LENGTH:
+            encoded_bytes = _captured_utf8_byte_len(current)
+            if (
+                len(current) > MAX_PROVIDER_JSON_STRING_LENGTH
+                or encoded_bytes > MAX_PROVIDER_JSON_STRING_LENGTH
+            ):
                 raise ValueError("JSON string value is too long")
+            total_bytes += encoded_bytes + 2
         elif isinstance(current, bool):
-            pass
+            total_bytes += 5
         elif isinstance(current, int):
             if abs(current) > MAX_PROVIDER_JSON_ABS_NUMBER:
                 raise ValueError("JSON number is out of range")
+            total_bytes += len(str(current)) + 1
         elif isinstance(current, float):
             if not math.isfinite(current):
                 raise ValueError("JSON number is not finite")
             if abs(current) > MAX_PROVIDER_JSON_ABS_NUMBER:
                 raise ValueError("JSON number is out of range")
-        elif current is not None:
+            total_bytes += len(repr(current)) + 1
+        elif current is None:
+            total_bytes += 4
+        else:
             raise ValueError("JSON value has an unsupported type")
+        if total_bytes > MAX_PROVIDER_RESPONSE_BYTES:
+            raise ValueError("Response body exceeds the byte limit")
+
+
+def _validate_decoded_json_size(value: Any) -> None:
+    _validate_bounded_json_value(value)
+    try:
+        serialized = json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8", errors="strict")
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise ValueError("JSON body cannot be encoded as strict UTF-8") from exc
+    if len(serialized) > MAX_PROVIDER_RESPONSE_BYTES:
+        raise ValueError("Response body exceeds the byte limit")
 
 
 def _response_json_object(response: ProviderResponse) -> dict[str, Any]:
     if isinstance(response.body, str):
-        if len(response.body) > MAX_PROVIDER_RESPONSE_BYTES:
+        if _strict_utf8_byte_len(response.body, label="Response body") > MAX_PROVIDER_RESPONSE_BYTES:
             raise ValueError("Response body exceeds the byte limit")
         raw: str = response.body
     elif isinstance(response.body, bytes):
@@ -372,7 +526,7 @@ def _response_json_object(response: ProviderResponse) -> dict[str, Any]:
         _validate_bounded_json_value(response.body)
         return response.body
     elif response.text is not None:
-        if len(response.text) > MAX_PROVIDER_RESPONSE_BYTES:
+        if _strict_utf8_byte_len(response.text, label="Response text") > MAX_PROVIDER_RESPONSE_BYTES:
             raise ValueError("Response body exceeds the byte limit")
         raw = response.text
     else:
@@ -386,17 +540,18 @@ def _response_json_object(response: ProviderResponse) -> dict[str, Any]:
 
 def _error_outcome(response: ProviderResponse, *, status: int | None) -> SourceOutcome:
     raw_error = str(response.error_class or "").strip().lower()
-    if raw_error in ("timeout", "timed_out", "deadline_exceeded"):
+    if raw_error in _TIMEOUT_ERROR_CODES:
         return SourceOutcome(
             outcome=PROVIDER_TIMEOUT,
             category="transient",
-            reason=raw_error or PROVIDER_TIMEOUT,
+            reason=PROVIDER_TIMEOUT,
             http_status=status,
         )
+    reason = raw_error if raw_error in _NETWORK_ERROR_CODES else PROVIDER_NETWORK_ERROR
     return SourceOutcome(
         outcome=PROVIDER_NETWORK_ERROR,
         category="transient",
-        reason=raw_error or PROVIDER_NETWORK_ERROR,
+        reason=reason,
         http_status=status,
     )
 
@@ -423,6 +578,7 @@ def _classify_semantic_scholar_impl(
     if status == 200:
         try:
             payload = _response_json_object(response)
+            _validate_decoded_json_size(payload)
         except (
             ValueError,
             TypeError,
@@ -912,6 +1068,20 @@ def _classify_github_impl(
                 outcome=PROVIDER_MALFORMED,
                 category="protocol_failure",
                 reason="invalid_json",
+                http_status=status,
+            )
+        try:
+            _validate_decoded_json_size(payload)
+        except (ValueError, TypeError):
+            reason = "invalid_json"
+            if "pushed_at" in payload and not is_valid_provider_timestamp(
+                payload.get("pushed_at")
+            ):
+                reason = "invalid_pushed_at"
+            return SourceOutcome(
+                outcome=PROVIDER_MALFORMED,
+                category="protocol_failure",
+                reason=reason,
                 http_status=status,
             )
         returned = parse_github_response_full_name(payload.get("full_name"))

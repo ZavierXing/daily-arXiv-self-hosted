@@ -33,6 +33,44 @@ class MigrationError(RuntimeError):
 # Legacy version "0" is the historical migration sentinel used by older stores/tests;
 # unreleased intermediate versions 2-4 remain advisory for existing upgrade coverage.
 _KNOWN_SCHEMA_VERSIONS = frozenset({"0", "1", "2", "3", "4", "5"})
+_QUALITY_TABLE_NAMES = frozenset(
+    spec.name for spec in TARGET_TABLES if spec.name.startswith("quality_")
+)
+
+
+def _validate_existing_schema_marker(
+    c: sqlite3.Connection, existing: set[str]
+) -> str | None:
+    if "schema_meta" in existing:
+        try:
+            rows = c.execute(
+                "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+            ).fetchall()
+        except sqlite3.Error as exc:
+            raise MigrationError(
+                "Schema metadata is unreadable; refusing to migrate"
+            ) from exc
+        if len(rows) > 1:
+            raise MigrationError(
+                "Corrupt schema metadata: duplicate target_schema_version markers"
+            )
+        if not rows:
+            if any(name in existing for name in _QUALITY_TABLE_NAMES):
+                raise MigrationError(
+                    "Missing schema version marker on a database with quality tables"
+                )
+            return None
+        value = rows[0]["value"]
+        if not isinstance(value, str) or value not in _KNOWN_SCHEMA_VERSIONS:
+            raise MigrationError(
+                f"Unsupported or corrupt schema version: {value!r}"
+            )
+        return value
+    if any(name in existing for name in _QUALITY_TABLE_NAMES):
+        raise MigrationError(
+            "Missing schema metadata on a database with quality tables"
+        )
+    return None
 
 
 class _MigrationCursor(sqlite3.Cursor):
@@ -1430,30 +1468,20 @@ def initialize_database(
                 factory=_MigrationConnection,
             )
             try:
+                c.row_factory = sqlite3.Row
+                existing = _existing_tables(c)
+                previous_version = _validate_existing_schema_marker(c, existing)
                 c.execute("PRAGMA journal_mode=WAL")
                 configure_connection(c, busy_timeout_ms=15000, foreign_keys=True)
                 _enforce_private_permissions(resolved_store_dir, resolved_db_path)
-                existing = _existing_tables(c)
-                previous_version: str | None = None
-
+                ver_row = (
+                    c.execute(
+                        "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+                    ).fetchone()
+                    if "schema_meta" in existing
+                    else None
+                )
                 if "schema_meta" in existing:
-                    try:
-                        ver_row = c.execute(
-                            "SELECT value FROM schema_meta WHERE key='target_schema_version'"
-                        ).fetchone()
-                    except sqlite3.Error as exc:
-                        raise MigrationError(
-                            "Schema metadata is unreadable; refusing to migrate"
-                        ) from exc
-                    if ver_row is not None:
-                        previous_version = str(ver_row["value"])
-                    if (
-                        previous_version is not None
-                        and previous_version not in _KNOWN_SCHEMA_VERSIONS
-                    ):
-                        raise MigrationError(
-                            f"Unsupported or corrupt schema version: {previous_version!r}"
-                        )
                     if (
                         ver_row
                         and ver_row["value"] == TARGET_SCHEMA_VERSION

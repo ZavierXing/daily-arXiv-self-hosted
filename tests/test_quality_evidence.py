@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -6188,59 +6191,123 @@ def _quality_state_snapshot(c: sqlite3.Connection) -> tuple[Any, ...]:
         rows("SELECT * FROM quality_repository_observations ORDER BY observation_id"),
         rows("SELECT * FROM quality_repository_association_events ORDER BY association_id, event_id"),
         rows("SELECT * FROM quality_repository_association_observations ORDER BY association_id, observation_id"),
+        rows("SELECT * FROM quality_citation_attempts ORDER BY arxiv_id, provider"),
+        rows("SELECT * FROM quality_citation_observations ORDER BY observation_id"),
+        rows("SELECT * FROM quality_arxiv_metadata_observations ORDER BY observation_id"),
+        rows("SELECT * FROM quality_arxiv_metadata_attempts ORDER BY arxiv_id, version"),
     )
 
 
-def test_schema_v5_fresh_v1_upgrade_and_fail_closed_unknown_versions(
+def _released_v1_schema_tables(tmp_path: Path) -> tuple[Any, ...]:
+    baseline_src = subprocess.check_output(
+        ["git", "show", "23d8bcf:storage/schema.py"],
+        cwd=str(Path(__file__).resolve().parent.parent),
+        text=True,
+    )
+    schema_path = tmp_path / "released_v1_schema.py"
+    schema_path.write_text(baseline_src, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("released_v1_schema_fixture", schema_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.TARGET_TABLES
+
+
+def _create_released_v1_store(
+    store_dir: Path,
+    tmp_path: Path,
+    *,
+    marker: str = "1",
+    seed: bool = False,
+) -> Path:
+    store_dir.mkdir(parents=True, exist_ok=True)
+    store_dir.chmod(0o700)
+    db_path = store_dir / "store.sqlite3"
+    raw = sqlite3.connect(str(db_path))
+    try:
+        for table_spec in _released_v1_schema_tables(tmp_path):
+            raw.execute(table_spec.create_sql)
+            for index_sql in table_spec.indexes_sql:
+                raw.execute(index_sql)
+        raw.execute(
+            "INSERT INTO schema_meta(key, value) VALUES ('target_schema_version', ?)",
+            (marker,),
+        )
+        if seed:
+            raw.execute(
+                """INSERT INTO papers (
+                       arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
+                       first_seen_at, latest_version_first_seen_at, latest_version,
+                       categories_json, primary_category, abs_url, pdf_url,
+                       created_at, updated_at
+                   ) VALUES ('2612.90111','2026-12-10',1000,1000,1000,1000,1,
+                             '["cs.LG"]','cs.LG',
+                             'https://arxiv.org/abs/2612.90111',
+                             'https://arxiv.org/pdf/2612.90111',1000,1000)"""
+            )
+            raw.execute(
+                """INSERT INTO paper_versions (
+                       arxiv_id, version, title, summary, authors_json, content_hash,
+                       content_source, arxiv_published_at, arxiv_updated_at, first_seen_at
+                   ) VALUES ('2612.90111',1,'Released title','Released summary',
+                             '["Author"]','released_hash','arxiv_api',1000,1000,1000)"""
+            )
+            raw.execute(
+                """INSERT INTO analysis_results (
+                       arxiv_id, version, analysis_profile, input_hash, prompt_version,
+                       decision, relevance, payload_json, created_at, updated_at
+                   ) VALUES ('2612.90111',1,'profile','input_hash','prompt_v1',
+                             'INCLUDE',4,'{"summary":"kept"}',1000,1000)"""
+            )
+            raw.execute(
+                "INSERT INTO publisher_dirty_dates(paper_date, updated_at) VALUES ('2026-12-10', 2000)"
+            )
+        raw.commit()
+    finally:
+        raw.close()
+    db_path.chmod(0o600)
+    return db_path
+
+
+def _db_state(db_path: Path) -> tuple[bytes, str]:
+    probe = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        mode = str(probe.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+    finally:
+        probe.close()
+    return db_path.read_bytes(), mode
+
+
+def test_schema_v5_released_v1_upgrade_and_fail_closed_markers(
     isolated_env: dict[str, Path], tmp_path: Path
 ) -> None:
-    db_path = isolated_env["db_path"]
-    store_dir = isolated_env["store_dir"]
-    initialize_database(db_path=db_path, store_dir=store_dir)
-    c = conn(db_path=db_path, store_dir=store_dir)
+    # Fresh creation remains canonical v5.
+    fresh_store = tmp_path / "fresh_v5"
+    initialize_database(db_path=fresh_store / "store.sqlite3", store_dir=fresh_store)
+    fresh = conn(db_path=fresh_store / "store.sqlite3", store_dir=fresh_store)
     ref = _build_reference_db()
     try:
         assert (
-            c.execute(
+            fresh.execute(
                 "SELECT value FROM schema_meta WHERE key='target_schema_version'"
             ).fetchone()[0]
             == TARGET_SCHEMA_VERSION
             == "5"
         )
-        assert _validate_target_schema(c, ref) == []
-        _seed_paper(c, "2612.90101")
+        assert _validate_target_schema(fresh, ref) == []
     finally:
-        c.close()
+        ref.close()
+        fresh.close()
 
-    raw = sqlite3.connect(str(db_path))
-    try:
-        raw.execute("PRAGMA foreign_keys=OFF")
-        for name in (
-            "quality_repository_association_events",
-            "quality_repository_association_observations",
-            "quality_repository_attempt_events",
-            "quality_repository_associations",
-            "quality_repository_declarations",
-            "quality_repository_attempts",
-            "quality_repository_observations",
-            "quality_citation_attempts",
-            "quality_citation_observations",
-            "quality_arxiv_metadata_attempts",
-            "quality_arxiv_metadata_observations",
-            "quality_provider_attempts",
-            "quality_provider_state",
-            "quality_state",
-        ):
-            raw.execute(f"DROP TABLE {name}")
-        raw.execute("UPDATE schema_meta SET value='1' WHERE key='target_schema_version'")
-        raw.commit()
-    finally:
-        raw.close()
-
-    report = initialize_database(db_path=db_path, store_dir=store_dir)
+    # Positive released-v1 fixture is built from the released 23d8bcf DDL, not by
+    # downgrading a v5 database, and preserves seeded released data through upgrade.
+    v1_store = tmp_path / "released_v1"
+    v1_db = _create_released_v1_store(v1_store, tmp_path, marker="1", seed=True)
+    report = initialize_database(db_path=v1_db, store_dir=v1_store)
     assert report.actions["quality_state"] == "CREATE"
     assert report.actions["quality_repository_associations"] == "CREATE"
-    c = conn(db_path=db_path, store_dir=store_dir)
+    c = conn(db_path=v1_db, store_dir=v1_store)
     ref = _build_reference_db()
     try:
         assert _validate_target_schema(c, ref) == []
@@ -6250,64 +6317,119 @@ def test_schema_v5_fresh_v1_upgrade_and_fail_closed_unknown_versions(
             ).fetchone()[0]
             == "5"
         )
-        assert c.execute(
-            "SELECT COUNT(*) FROM papers WHERE arxiv_id='2612.90101'"
-        ).fetchone()[0] == 1
-        assert c.execute(
-            "SELECT COUNT(*) FROM paper_versions WHERE arxiv_id='2612.90101'"
-        ).fetchone()[0] == 1
+        assert tuple(
+            c.execute(
+                """SELECT arxiv_id, paper_date, latest_version FROM papers
+                   WHERE arxiv_id='2612.90111'"""
+            ).fetchone()
+        ) == ("2612.90111", "2026-12-10", 1)
+        assert tuple(
+            c.execute(
+                """SELECT title, summary, content_source FROM paper_versions
+                   WHERE arxiv_id='2612.90111' AND version=1"""
+            ).fetchone()
+        ) == ("Released title", "Released summary", "arxiv_api")
+        assert tuple(
+            c.execute(
+                """SELECT decision, relevance, payload_json FROM analysis_results
+                   WHERE arxiv_id='2612.90111' AND version=1"""
+            ).fetchone()
+        ) == ("INCLUDE", 4, '{"summary":"kept"}')
+        assert tuple(
+            c.execute(
+                "SELECT paper_date, updated_at FROM publisher_dirty_dates"
+            ).fetchone()
+        ) == ("2026-12-10", 2000)
+        assert c.execute("PRAGMA foreign_key_check").fetchall() == []
     finally:
         ref.close()
         c.close()
-    rerun = initialize_database(db_path=db_path, store_dir=store_dir)
+    rerun = initialize_database(db_path=v1_db, store_dir=v1_store)
     assert all(action == "UNCHANGED" for action in rerun.actions.values())
 
-    # Unknown/corrupt versions fail closed before changing schema or data.
-    unknown_store = tmp_path / "unknown_version"
-    unknown_db = unknown_store / "store.sqlite3"
-    initialize_database(db_path=unknown_db, store_dir=unknown_store)
-    raw = sqlite3.connect(str(unknown_db))
+    # Missing marker on a populated v5 database fails before changing bytes/mode.
+    missing_store = tmp_path / "missing_marker"
+    missing_db = _create_released_v1_store(missing_store, tmp_path, marker="1", seed=True)
+    initialize_database(db_path=missing_db, store_dir=missing_store)
+    raw = sqlite3.connect(str(missing_db))
     try:
-        raw.execute("PRAGMA foreign_keys=OFF")
-        raw.execute("DROP INDEX idx_papers_date")
-        raw.execute("UPDATE schema_meta SET value='99' WHERE key='target_schema_version'")
+        raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        raw.execute("PRAGMA journal_mode=DELETE")
+        raw.execute("DELETE FROM schema_meta WHERE key='target_schema_version'")
         raw.commit()
     finally:
         raw.close()
-    with pytest.raises(MigrationError, match="Unsupported or corrupt schema version"):
-        initialize_database(db_path=unknown_db, store_dir=unknown_store)
-    check = sqlite3.connect(str(unknown_db))
-    try:
-        assert (
-            check.execute(
-                "SELECT value FROM schema_meta WHERE key='target_schema_version'"
-            ).fetchone()[0]
-            == "99"
-        )
-        assert check.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_papers_date'"
-        ).fetchone() is None
-    finally:
-        check.close()
+    before = _db_state(missing_db)
+    with pytest.raises(MigrationError, match="Missing schema version marker"):
+        initialize_database(db_path=missing_db, store_dir=missing_store)
+    assert _db_state(missing_db) == before
 
-    corrupt_store = tmp_path / "corrupt_schema_meta"
-    corrupt_db = corrupt_store / "store.sqlite3"
-    corrupt_store.mkdir(parents=True)
-    raw = sqlite3.connect(str(corrupt_db))
+    # Missing schema_meta table on a database with quality tables fails closed.
+    no_meta_store = tmp_path / "missing_schema_meta"
+    no_meta_db = no_meta_store / "store.sqlite3"
+    initialize_database(db_path=no_meta_db, store_dir=no_meta_store)
+    raw = sqlite3.connect(str(no_meta_db))
+    try:
+        raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        raw.execute("PRAGMA journal_mode=DELETE")
+        raw.execute("DROP TABLE schema_meta")
+        raw.commit()
+    finally:
+        raw.close()
+    before = _db_state(no_meta_db)
+    with pytest.raises(MigrationError, match="Missing schema metadata"):
+        initialize_database(db_path=no_meta_db, store_dir=no_meta_store)
+    assert _db_state(no_meta_db) == before
+
+    # Unsupported marker in DELETE journal mode raises without byte or WAL changes.
+    unsupported_store = tmp_path / "unsupported_marker"
+    unsupported_db = _create_released_v1_store(
+        unsupported_store, tmp_path, marker="99", seed=True
+    )
+    assert _db_state(unsupported_db)[1] == "delete"
+    before = _db_state(unsupported_db)
+    with pytest.raises(MigrationError, match="Unsupported or corrupt schema version"):
+        initialize_database(db_path=unsupported_db, store_dir=unsupported_store)
+    assert _db_state(unsupported_db) == before
+    assert _db_state(unsupported_db)[1] == "delete"
+
+    # Duplicate markers fail closed and leave contents/mode untouched.
+    duplicate_store = tmp_path / "duplicate_marker"
+    duplicate_store.mkdir(parents=True)
+    duplicate_store.chmod(0o700)
+    duplicate_db = duplicate_store / "store.sqlite3"
+    raw = sqlite3.connect(str(duplicate_db))
+    try:
+        raw.execute("CREATE TABLE schema_meta (key TEXT, value TEXT)")
+        raw.execute(
+            "INSERT INTO schema_meta VALUES ('target_schema_version','5'), "
+            "('target_schema_version','4')"
+        )
+        raw.commit()
+    finally:
+        raw.close()
+    duplicate_db.chmod(0o600)
+    before = _db_state(duplicate_db)
+    with pytest.raises(MigrationError, match="duplicate target_schema_version"):
+        initialize_database(db_path=duplicate_db, store_dir=duplicate_store)
+    assert _db_state(duplicate_db) == before
+
+    # Unreadable schema_meta fails closed and leaves contents/mode untouched.
+    unreadable_store = tmp_path / "unreadable_marker"
+    unreadable_store.mkdir(parents=True)
+    unreadable_store.chmod(0o700)
+    unreadable_db = unreadable_store / "store.sqlite3"
+    raw = sqlite3.connect(str(unreadable_db))
     try:
         raw.execute("CREATE TABLE schema_meta (key TEXT PRIMARY KEY)")
         raw.commit()
     finally:
         raw.close()
+    unreadable_db.chmod(0o600)
+    before = _db_state(unreadable_db)
     with pytest.raises(MigrationError, match="Schema metadata is unreadable"):
-        initialize_database(db_path=corrupt_db, store_dir=corrupt_store)
-    check = sqlite3.connect(str(corrupt_db))
-    try:
-        assert check.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
-        ).fetchone()[0] == 1
-    finally:
-        check.close()
+        initialize_database(db_path=unreadable_db, store_dir=unreadable_store)
+    assert _db_state(unreadable_db) == before
 
 
 def test_conflicting_repository_replays_do_not_mutate_provider_target_or_publication(
@@ -6878,5 +7000,379 @@ def test_bounded_metadata_and_provider_payload_limits(
                 association_id=assoc_id,
             )
             assert list_repository_observations(c, "demo/project") == []
+    finally:
+        c.close()
+
+
+def test_provider_json_utf8_byte_limit_and_invalid_unicode_matrix() -> None:
+    big_strings = ["界" * 12_000 for _ in range(10)]
+
+    ss_payload = {
+        "externalIds": {"ArXiv": "2612.90601"},
+        "citationCount": 0,
+        "extra": big_strings,
+    }
+    ss_text = json.dumps(ss_payload, ensure_ascii=False)
+    assert len(ss_text) < MAX_PROVIDER_RESPONSE_BYTES
+    assert len(ss_text.encode("utf-8")) > MAX_PROVIDER_RESPONSE_BYTES
+    ss_responses = (
+        ProviderResponse(status=200, body=ss_text.encode("utf-8")),
+        ProviderResponse(status=200, body=ss_text),
+        ProviderResponse(status=200, text=ss_text),
+        ProviderResponse(status=200, body=ss_payload),
+    )
+    for response in ss_responses:
+        outcome = classify_semantic_scholar_response(response, "2612.90601")
+        assert outcome.outcome == "malformed"
+        assert outcome.reason == "invalid_json"
+        assert outcome.accepted is False
+
+    gh_payload = {
+        "full_name": "Limit/Repo",
+        "private": False,
+        "visibility": "public",
+        "archived": False,
+        "stargazers_count": 1,
+        "forks_count": 0,
+        "pushed_at": "2026-12-01T12:00:00Z",
+        "extra": big_strings,
+    }
+    gh_text = json.dumps(gh_payload, ensure_ascii=False)
+    assert len(gh_text) < MAX_PROVIDER_RESPONSE_BYTES
+    assert len(gh_text.encode("utf-8")) > MAX_PROVIDER_RESPONSE_BYTES
+    gh_responses = (
+        ProviderResponse(status=200, body=gh_text.encode("utf-8")),
+        ProviderResponse(status=200, body=gh_text),
+        ProviderResponse(status=200, text=gh_text),
+        ProviderResponse(status=200, body=gh_payload),
+    )
+    for response in gh_responses:
+        outcome = classify_github_repository_response(response, "Limit/Repo")
+        assert outcome.outcome == "malformed"
+        assert outcome.reason == "invalid_json"
+        assert outcome.accepted is False
+
+    bad_unicode = "bad-\ud800"
+    ss_bad_payload = {
+        "externalIds": {"ArXiv": "2612.90601"},
+        "citationCount": 0,
+        "extra": bad_unicode,
+    }
+    ss_bad_text = json.dumps(ss_bad_payload, ensure_ascii=True)
+    for response in (
+        ProviderResponse(status=200, body=ss_bad_text.encode("utf-8")),
+        ProviderResponse(status=200, body=ss_bad_text),
+        ProviderResponse(status=200, text=ss_bad_text),
+        ProviderResponse(status=200, body=ss_bad_payload),
+    ):
+        outcome = classify_semantic_scholar_response(response, "2612.90601")
+        assert outcome.outcome == "malformed"
+        assert outcome.reason == "invalid_json"
+
+    gh_bad_payload = dict(gh_payload)
+    gh_bad_payload["extra"] = bad_unicode
+    assert gh_bad_payload["pushed_at"] == "2026-12-01T12:00:00Z"
+    gh_bad_text = json.dumps(gh_bad_payload, ensure_ascii=True)
+    for response in (
+        ProviderResponse(status=200, body=gh_bad_text.encode("utf-8")),
+        ProviderResponse(status=200, body=gh_bad_text),
+        ProviderResponse(status=200, text=gh_bad_text),
+        ProviderResponse(status=200, body=gh_bad_payload),
+    ):
+        outcome = classify_github_repository_response(response, "Limit/Repo")
+        assert outcome.outcome == "malformed"
+        assert outcome.reason == "invalid_json"
+
+    # Valid zero citation and archived repository success remain accepted.
+    zero = classify_semantic_scholar_response(
+        _ss_ok("2612.90602", 0), "2612.90602"
+    )
+    assert zero.outcome == CITATION_ACCEPTED and zero.accepted is True
+    assert zero.value == 0
+    archived = classify_github_repository_response(
+        _gh_ok("Limit/Repo", archived=True), "Limit/Repo"
+    )
+    assert archived.outcome == "archived" and archived.accepted is True
+    assert archived.facts["archived"] is True
+
+
+def test_superseded_citation_token_replay_conflict_and_inflight_older_success(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        policy = FreshnessPolicy(
+            citation_freshness_ms=10_000_000,
+            transient_retry_ms=5_000,
+        )
+        _seed_paper(c, "2612.90701")
+        _seed_paper(c, "2612.90702")
+
+        token_a = allocate_fetch_token(c, NOW + 1)
+        not_indexed = classify_semantic_scholar_response(
+            ProviderResponse(status=404, body={"error": "not found"}),
+            "2612.90701",
+        )
+        assert not_indexed.outcome == "not_indexed"
+        first = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90701",
+            outcome=not_indexed,
+            now_ms=NOW + 2,
+            fetch_token=token_a,
+            policy=policy,
+        )
+        assert first.accepted is True
+        assert get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE) is None
+        assert provider_wait_until(c, SEMANTIC_SCHOLAR_SOURCE) is None
+        row_a = c.execute(
+            """SELECT outcome, pause_until, retry_at FROM quality_provider_attempts
+               WHERE provider='semantic_scholar' AND fetch_token=?""",
+            (token_a,),
+        ).fetchone()
+        assert tuple(row_a) == ("not_indexed", None, None)
+
+        token_b = allocate_fetch_token(c, NOW + 3)
+        assert token_b > token_a
+        matched_without_count = classify_semantic_scholar_response(
+            ProviderResponse(
+                status=200,
+                body={"externalIds": {"ArXiv": "2612.90701"}},
+            ),
+            "2612.90701",
+        )
+        assert matched_without_count.outcome == "matched_without_count"
+        second = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90701",
+            outcome=matched_without_count,
+            now_ms=NOW + 4,
+            fetch_token=token_b,
+            policy=policy,
+        )
+        assert second.accepted is True
+        assert get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE) is None
+        assert get_citation_attempt(c, "2612.90701").last_outcome == "matched_without_count"
+        snapshot = _quality_state_snapshot(c)
+
+        replay_zero = classify_semantic_scholar_response(
+            _ss_ok("2612.90701", 0), "2612.90701"
+        )
+        assert replay_zero.outcome == CITATION_ACCEPTED
+        conflict = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90701",
+            outcome=replay_zero,
+            now_ms=NOW + 5,
+            fetch_token=token_a,
+            policy=policy,
+        )
+        assert conflict.accepted is False
+        assert conflict.outcome == "conflicting_replay"
+        assert conflict.details["existing_outcome"] == "not_indexed"
+        assert _quality_state_snapshot(c) == snapshot
+        assert list_citation_observations(c, "2612.90701") == []
+        assert get_citation_attempt(c, "2612.90701").last_outcome == "matched_without_count"
+        assert get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE) is None
+
+        # A genuinely in-flight older success after a newer transient failure remains valid.
+        old_token = allocate_fetch_token(c, NOW + 10)
+        new_token = allocate_fetch_token(c, NOW + 11)
+        assert old_token < new_token
+        transient = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90702",
+            outcome=classify_semantic_scholar_response(
+                ProviderResponse(status=503, headers={"Retry-After": "30"}),
+                "2612.90702",
+            ),
+            now_ms=NOW + 12,
+            fetch_token=new_token,
+            policy=policy,
+        )
+        assert transient.accepted is True
+        assert get_citation_attempt(c, "2612.90702").last_outcome == "server_error"
+        older_success = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90702",
+            outcome=classify_semantic_scholar_response(
+                _ss_ok("2612.90702", 5), "2612.90702"
+            ),
+            now_ms=NOW + 13,
+            fetch_token=old_token,
+            policy=policy,
+        )
+        assert older_success.accepted is True
+        assert [o.citation_count for o in list_citation_observations(c, "2612.90702")] == [5]
+        assert get_citation_attempt(c, "2612.90702").last_outcome == "server_error"
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.90702", version=1, now_ms=NOW + 14, policy=policy
+        )
+        assert ev["citation_count"]["current"] is True
+        assert ev["citation_count"]["count"] == 5
+    finally:
+        c.close()
+
+
+def test_question_and_non_paper_comments_never_project_publication_claims(
+    isolated_env: dict[str, Path],
+) -> None:
+    false_comments = (
+        "Accepted at MLSys 2.0?",
+        "Accepted as a GitHub pull request.",
+        "Published in our GitHub repository.",
+    )
+    for comments in false_comments:
+        assert comments_contain_publication_statement(comments) is False, comments
+    for comments in (
+        "Accepted at MLSys 2026.",
+        "Our paper was accepted at MLSys 2026.",
+    ):
+        assert comments_contain_publication_statement(comments) is True, comments
+
+    c = _validated_store(isolated_env)
+    try:
+        policy = FreshnessPolicy(arxiv_metadata_freshness_ms=10_000_000)
+        for idx, comments in enumerate(false_comments, start=1):
+            pid = f"2612.9080{idx}"
+            _seed_paper(c, pid)
+            result = _record_meta(
+                c,
+                arxiv_id=pid,
+                version=1,
+                now_ms=NOW + idx,
+                comments=comments,
+            )
+            assert result.accepted is True
+            ev = project_paper_evidence(
+                c, arxiv_id=pid, version=1, now_ms=NOW + 10, policy=policy
+            )["recorded_publication"]
+            assert ev["current"] is False
+            assert ev["state"] == "unavailable"
+            assert ev["unavailable_reason"] == "no_recorded_publication_info"
+            assert ev["comments"] == comments
+            assert ev["provenance"] == "arxiv_recorded_author_supplied"
+
+        _seed_paper(c, "2612.90810")
+        _record_meta(
+            c,
+            arxiv_id="2612.90810",
+            version=1,
+            now_ms=NOW + 20,
+            comments="Accepted at MLSys 2026.",
+        )
+        positive = project_paper_evidence(
+            c, arxiv_id="2612.90810", version=1, now_ms=NOW + 21, policy=policy
+        )["recorded_publication"]
+        assert positive["current"] is True
+        assert positive["comments"] == "Accepted at MLSys 2026."
+    finally:
+        c.close()
+
+
+def test_transport_error_codes_are_fixed_and_redact_synthetic_text(
+    isolated_env: dict[str, Path], caplog: pytest.LogCaptureFixture
+) -> None:
+    marker = "synthetic-credential-marker-7f3a"
+    caplog.set_level("DEBUG")
+    ss_outcome = classify_semantic_scholar_response(
+        ProviderResponse(status=None, error_class=marker), "2612.90901"
+    )
+    gh_outcome = classify_github_repository_response(
+        ProviderResponse(status=None, error_class=marker), "Safe/Repo"
+    )
+    for outcome in (ss_outcome, gh_outcome):
+        assert outcome.outcome == "network_error"
+        assert outcome.reason == "network_error"
+        assert marker not in repr(outcome)
+
+    c = _validated_store(isolated_env)
+    try:
+        policy = FreshnessPolicy(transient_retry_ms=5_000)
+        _seed_paper(c, "2612.90901")
+        _seed_paper(c, "2612.90902")
+        _record_meta(
+            c,
+            arxiv_id="2612.90902",
+            version=1,
+            now_ms=NOW + 1,
+            comments="Code: https://github.com/Safe/Repo",
+        )
+        decl_id, assoc_id = _binding_ids(c, "2612.90902", "safe/repo")
+
+        ss_commit = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90901",
+            outcome=ss_outcome,
+            now_ms=NOW + 10,
+            fetch_token=allocate_fetch_token(c, NOW + 9),
+            policy=policy,
+        )
+        gh_commit = commit_repository_outcome(
+            c,
+            repo_key="Safe/Repo",
+            outcome=gh_outcome,
+            now_ms=NOW + 11,
+            fetch_token=allocate_fetch_token(c, NOW + 10),
+            declaration_id=decl_id,
+            association_id=assoc_id,
+            policy=policy,
+        )
+        for commit_result in (ss_commit, gh_commit):
+            assert marker not in repr(commit_result)
+            assert commit_result.details["error_class"] == "network_error"
+
+        # Even a directly constructed typed outcome carrying marker text is sanitized.
+        typed_ss = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90901",
+            outcome=SourceOutcome(
+                outcome="server_error",
+                reason=marker,
+                requested_arxiv_id="2612.90901",
+                retry_after_ms=5_000,
+            ),
+            now_ms=NOW + 12,
+            fetch_token=allocate_fetch_token(c, NOW + 11),
+            policy=policy,
+        )
+        typed_gh = commit_repository_outcome(
+            c,
+            repo_key="Safe/Repo",
+            outcome=SourceOutcome(
+                outcome="server_error",
+                reason=marker,
+                requested_repo="safe/repo",
+                retry_after_ms=5_000,
+            ),
+            now_ms=NOW + 13,
+            fetch_token=allocate_fetch_token(c, NOW + 12),
+            declaration_id=decl_id,
+            association_id=assoc_id,
+            policy=policy,
+        )
+        for commit_result in (typed_ss, typed_gh):
+            assert marker not in repr(commit_result)
+            assert commit_result.details["error_class"] == "server_error"
+
+        database_dump = []
+        for table in (
+            "quality_provider_state",
+            "quality_provider_attempts",
+            "quality_citation_attempts",
+            "quality_citation_observations",
+            "quality_repository_attempts",
+            "quality_repository_attempt_events",
+            "quality_repository_observations",
+            "quality_arxiv_metadata_attempts",
+            "quality_arxiv_metadata_observations",
+        ):
+            database_dump.extend(
+                tuple(row) for row in c.execute(f"SELECT * FROM {table}").fetchall()
+            )
+        assert marker not in repr(database_dump)
+        assert marker not in repr(get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE))
+        assert marker not in repr(get_provider_state(c, GITHUB_SOURCE))
+        assert marker not in caplog.text
     finally:
         c.close()
