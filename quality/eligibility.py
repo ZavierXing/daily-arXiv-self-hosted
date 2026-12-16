@@ -348,7 +348,7 @@ def _ieee_acm_target(match: re.Match[str], *, depth: int) -> bool:
         if depth <= 3 and _is_publication_target_impl(tail, depth=depth + 1):
             return True
         return _is_publication_name_tail(tail)
-    return _is_publication_name_tail(remainder)
+    return False
 
 
 def _is_venue_target_impl(cleaned: str, *, depth: int = 0) -> bool:

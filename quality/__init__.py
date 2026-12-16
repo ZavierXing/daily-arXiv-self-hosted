@@ -75,6 +75,16 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "quality.storage",
         "prune_unreferenced_repository_evidence",
     ),
+    "MAX_TARGET_SET_SIZE": ("quality.targets", "MAX_TARGET_SET_SIZE"),
+    "TargetRecord": ("quality.targets", "TargetRecord"),
+    "TargetRequest": ("quality.targets", "TargetRequest"),
+    "TargetSet": ("quality.targets", "TargetSet"),
+    "TargetSetError": ("quality.targets", "TargetSetError"),
+    "TargetSetLimitError": ("quality.targets", "TargetSetLimitError"),
+    "build_target_set": ("quality.targets", "build_target_set"),
+    "create_target_set": ("quality.targets", "create_target_set"),
+    "load_target_set": ("quality.targets", "load_target_set"),
+    "persist_target_set": ("quality.targets", "persist_target_set"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS)

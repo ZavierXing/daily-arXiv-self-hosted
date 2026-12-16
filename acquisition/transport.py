@@ -27,6 +27,7 @@ MAX_CHUNK_SIZE_LINE_BYTES = 1024
 MAX_TRAILER_LINE_BYTES = 8192
 MAX_BODY_CHUNK_BYTES = 4096
 _HEX_CHUNK_SIZE_RE = re.compile(rb"\A[0-9A-Fa-f]+\Z")
+_TRAILER_FIELD_NAME_RE = re.compile(rb"\A[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
 
 
 @dataclass(frozen=True)
@@ -319,10 +320,45 @@ def _stream_entity_until_eof_or_cap(
         on_data(piece)
 
 
+def _extract_framing_headers(
+    raw_headers: list[tuple[str, str]],
+) -> tuple[bool, int | None]:
+    content_lengths: list[str] = []
+    transfer_encodings: list[str] = []
+    for raw_name, raw_value in raw_headers:
+        name = str(raw_name).strip().lower()
+        value = str(raw_value).strip()
+        if name == "content-length":
+            content_lengths.append(value)
+        elif name == "transfer-encoding":
+            transfer_encodings.append(value.lower())
+    if content_lengths and transfer_encodings:
+        raise _BodyStreamError("network_error")
+    chunked = False
+    if transfer_encodings:
+        if len(transfer_encodings) != 1 or transfer_encodings[0] != "chunked":
+            raise _BodyStreamError("network_error")
+        chunked = True
+    content_length: int | None = None
+    if content_lengths:
+        tokens: list[str] = []
+        for value in content_lengths:
+            for token in value.split(","):
+                stripped = token.strip()
+                if not stripped or not stripped.isdigit():
+                    raise _BodyStreamError("network_error")
+                tokens.append(stripped)
+        if not tokens or len(set(tokens)) != 1:
+            raise _BodyStreamError("network_error")
+        content_length = int(tokens[0])
+    return chunked, content_length
+
+
 def _stream_response_body(
     response: Any,
     *,
-    headers: Mapping[str, str],
+    chunked: bool,
+    content_length: int | None,
     cap: int,
     deadline: float,
     sock: Any,
@@ -331,18 +367,6 @@ def _stream_response_body(
 ) -> None:
     """Stream a complete (or bounded-partial for 403) decoded entity body."""
     raw = _raw_from_response(response)
-    lower_headers = {str(k).lower(): str(v) for k, v in headers.items()}
-    transfer_encoding = lower_headers.get("transfer-encoding", "").strip().lower()
-    chunked = transfer_encoding == "chunked"
-    content_length: int | None = None
-    if not chunked:
-        raw_length = lower_headers.get("content-length")
-        if raw_length is not None and raw_length.strip():
-            if not raw_length.strip().isdigit():
-                if allow_partial:
-                    return
-                raise _BodyStreamError("network_error")
-            content_length = int(raw_length.strip())
 
     try:
         if chunked:
@@ -371,7 +395,13 @@ def _stream_response_body(
                         )
                         if trailer == b"":
                             return
-                        if b":" not in trailer:
+                        colon = trailer.find(b":")
+                        if colon <= 0:
+                            raise _BodyStreamError("network_error")
+                        if (
+                            _TRAILER_FIELD_NAME_RE.fullmatch(trailer[:colon])
+                            is None
+                        ):
                             raise _BodyStreamError("network_error")
                 remaining_cap = cap - body_total
                 if remaining_cap <= 0:
@@ -423,6 +453,21 @@ def _stream_response_body(
         raise
 
 
+def _set_parent_death_signal(parent_pid: int) -> None:
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+    try:
+        if os.getppid() != parent_pid:
+            os._exit(0)
+    except Exception:
+        pass
+
+
 def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
@@ -450,31 +495,58 @@ def _child_exchange(
 ) -> None:
     connection = None
     response = None
+    deadline = time.monotonic() + max(0.001, timeout_seconds)
     try:
-        connection = http.client.HTTPSConnection(
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("child request deadline exceeded")
+        connection_cls = (
+            http.client.HTTPSConnection
+            if request.scheme == "https"
+            else http.client.HTTPConnection
+        )
+        connection = connection_cls(
             request.host,
             request.port,
-            timeout=max(0.001, timeout_seconds),
+            timeout=max(0.001, remaining),
         )
         connection.response_class = _HeaderHTTPResponse
         connection.connect()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("child request deadline exceeded")
+        sock = _socket_for_connection(connection)
+        if sock is not None:
+            try:
+                sock.settimeout(max(0.001, remaining))
+            except OSError:
+                pass
         connection.request(
             request.method,
             request.path,
             headers=dict(request.headers),
         )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("child request deadline exceeded")
+        if sock is not None:
+            try:
+                sock.settimeout(max(0.001, remaining))
+            except OSError:
+                pass
         response = connection.getresponse()
         status = int(response.status)
+        raw_headers = list(response.getheaders())
+        chunked, content_length = _extract_framing_headers(raw_headers)
         headers = bounded_response_headers(
-            {key: value for key, value in response.getheaders()}
+            {key: value for key, value in raw_headers}
         )
         _child_send_frame(write_fd, ("headers", status, headers))
-        deadline = time.monotonic() + timeout_seconds
-        sock = _socket_for_connection(connection)
         if status in (200, 403):
             _stream_response_body(
                 response,
-                headers=headers,
+                chunked=chunked,
+                content_length=content_length,
                 cap=effective_limit + 1,
                 deadline=deadline,
                 sock=sock,
@@ -589,13 +661,15 @@ def https_transport(
     *,
     allowed_host: str,
     allowed_port: int = 443,
+    allowed_scheme: str = "https",
     max_response_bytes: int | None = None,
     monotonic: Callable[[], float] | None = None,
+    inherited_lock_fds: tuple[int, ...] = (),
 ) -> HttpResponse:
     """Send one restricted GET with a hard child-process deadline and byte cap."""
     if (
         request.method != "GET"
-        or request.scheme != "https"
+        or request.scheme != allowed_scheme
         or request.host != allowed_host
         or request.port != allowed_port
         or not isinstance(request.path, str)
@@ -609,7 +683,13 @@ def https_transport(
         else int(getattr(request, "max_response_bytes", MAX_PROVIDER_RESPONSE_BYTES))
     )
     effective_limit = max(1, min(requested_limit, MAX_PROVIDER_RESPONSE_BYTES))
-    timeout_seconds = max(1, int(timeout_ms)) / 1000.0
+    try:
+        timeout_int = int(timeout_ms)
+    except (TypeError, ValueError):
+        return HttpResponse(status=None, error_class="network_error")
+    if timeout_int <= 0:
+        return HttpResponse(status=None, error_class="timeout")
+    timeout_seconds = timeout_int / 1000.0
     mono = monotonic if monotonic is not None else time.monotonic
     real_deadline = time.monotonic() + timeout_seconds
     logical_deadline = mono() + timeout_seconds
@@ -617,6 +697,7 @@ def https_transport(
         read_fd, write_fd = os.pipe()
     except OSError:
         return HttpResponse(status=None, error_class="network_error")
+    parent_pid = os.getpid()
     try:
         pid = os.fork()
     except OSError:
@@ -627,7 +708,10 @@ def https_transport(
     if pid == 0:
         try:
             os.close(read_fd)
-            _close_inherited_store_descriptors({write_fd})
+            _set_parent_death_signal(parent_pid)
+            _close_inherited_store_descriptors(
+                {write_fd, *inherited_lock_fds}
+            )
             _child_exchange(request, timeout_seconds, effective_limit, write_fd)
         except BaseException:
             pass

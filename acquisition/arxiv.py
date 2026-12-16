@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import email.utils
 import json
+import math
 import os
 import re
 import signal
@@ -17,13 +18,18 @@ from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import arxiv
+import requests
+from requests.adapters import HTTPAdapter
+from requests.structures import CaseInsensitiveDict
 
 from quality.outcomes import parse_provider_arxiv_id
 from quality.storage import allocate_fetch_token
 from storage.config import get_lock_path
 from storage.db import write_tx
+from acquisition.transport import HttpRequest, https_transport
 from storage.locks import (
     BoundedIOTimeoutError,
+    LockAcquisitionError,
     acquire_handoff_lock_fd,
     file_lock,
     release_handoff_lock_fd,
@@ -178,13 +184,50 @@ def _extra_loopback_origin(client: Any) -> tuple[str, str, int | None] | None:
                     port = None
                 else:
                     return "http", host, port
-    # Offline fixtures may subclass the pinned client's _format_url to emit a
-    # loopback metadata endpoint while leaving query_url_format at its default.
-    if getattr(client, "_format_url", None).__func__ is not getattr(
-        arxiv.Client, "_format_url", None
-    ):
-        return "http", "__loopback__", None
     return None
+
+
+def _normalize_loopback_origin(
+    origin: str | tuple[str, str, int | None] | None,
+) -> tuple[str, str, int | None] | None:
+    if origin is None:
+        return None
+    if isinstance(origin, str):
+        raw = origin.strip()
+        try:
+            parsed = urlsplit(raw)
+            host = (parsed.hostname or "").lower()
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError("invalid loopback origin") from exc
+        scheme = parsed.scheme.lower()
+        if (
+            scheme not in ("http", "https")
+            or host not in ("127.0.0.1", "localhost")
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("loopback_origin must be an explicit loopback origin")
+    else:
+        try:
+            raw_scheme, raw_host, port = origin
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid loopback origin tuple") from exc
+        scheme = str(raw_scheme).lower()
+        host = str(raw_host).lower()
+        if scheme not in ("http", "https") or host not in (
+            "127.0.0.1",
+            "localhost",
+        ):
+            raise ValueError("loopback_origin must be an explicit loopback origin")
+    if isinstance(port, bool) or (
+        port is not None and (not isinstance(port, int) or port < 1 or port > 65535)
+    ):
+        raise ValueError("loopback origin port must be an integer in 1..65535")
+    return scheme, host, port
 
 
 def validate_arxiv_query_url(
@@ -214,14 +257,14 @@ def validate_arxiv_query_url(
         parsed.scheme == "https" and host == ARXIV_API_HOST and port in (None, 443)
     )
     approved_loopback = False
-    if extra_loopback_origin is not None and parsed.scheme == extra_loopback_origin[0]:
-        if extra_loopback_origin[1] == "__loopback__":
-            approved_loopback = host in ("127.0.0.1", "localhost")
-        else:
-            approved_loopback = (
-                host == extra_loopback_origin[1]
-                and port == extra_loopback_origin[2]
-            )
+    if extra_loopback_origin is not None:
+        origin_scheme, origin_host, origin_port = extra_loopback_origin
+        approved_loopback = (
+            origin_host in ("127.0.0.1", "localhost")
+            and parsed.scheme == origin_scheme
+            and host == origin_host
+            and port == origin_port
+        )
     if not approved_https and not approved_loopback:
         raise ArxivAttemptRejected("unapproved arXiv metadata host")
 
@@ -330,35 +373,53 @@ def _write_attempt_state(
     )
 
 
-def _retry_after_ms(headers: Any, *, receipt_ms: int) -> int | None:
+def _retry_after_ms(
+    headers: Any, *, receipt_ms: int, max_ms: int
+) -> int | None:
     if headers is None:
         return None
+    raw = None
     try:
-        raw = headers.get("Retry-After") if hasattr(headers, "get") else None
+        if hasattr(headers, "get"):
+            raw = headers.get("Retry-After")
+            if raw is None:
+                raw = headers.get("retry-after")
+        if raw is None and hasattr(headers, "items"):
+            for key, value in headers.items():
+                if str(key).strip().lower() == "retry-after":
+                    raw = value
+                    break
     except Exception:
         raw = None
     if raw is None:
         return None
     text = str(raw).strip()
-    if not text or len(text) > 64:
+    if not text or len(text) > 128:
         return None
     seconds: float | None = None
     try:
-        seconds = float(text)
-    except ValueError:
+        numeric = float(text)
+        if math.isfinite(numeric) and numeric >= 0:
+            seconds = numeric
+    except (ValueError, OverflowError):
+        seconds = None
+    if seconds is None:
         try:
             dt = email.utils.parsedate_to_datetime(text)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
             delta = dt.timestamp() - (receipt_ms / 1000.0)
-            if delta >= 0:
+            if math.isfinite(delta) and delta >= 0:
                 seconds = delta
         except Exception:
             seconds = None
-    if seconds is None or seconds < 0:
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
         return None
-    ms = int(round(seconds * 1000.0))
-    if ms < 0 or ms > 3_600_000:
+    try:
+        ms = int(round(seconds * 1000.0))
+    except (ValueError, OverflowError):
+        return None
+    if ms < 0 or ms > max_ms:
         return None
     return ms
 
@@ -407,6 +468,7 @@ class ArxivAttemptSession:
         clock_ms: Callable[[], int] | None = None,
         state_clock_ms: Callable[[], int] | None = None,
         monotonic: Callable[[], float] | None = None,
+        loopback_origin: str | tuple[str, str, int | None] | None = None,
     ) -> None:
         if mode not in ("producer", "backfill"):
             raise ValueError("mode must be 'producer' or 'backfill'")
@@ -421,13 +483,65 @@ class ArxivAttemptSession:
             state_clock_ms if state_clock_ms is not None else _default_epoch_ms
         )
         self.monotonic = monotonic if monotonic is not None else time.monotonic
-        self.extra_loopback_origin = _extra_loopback_origin(client)
+        existing_controller = getattr(client, "_arxiv_attempt_session", None)
+        if isinstance(existing_controller, ArxivAttemptSession):
+            existing_controller.restore()
+        if loopback_origin is not None:
+            self.extra_loopback_origin = _normalize_loopback_origin(loopback_origin)
+        else:
+            self.extra_loopback_origin = _extra_loopback_origin(client)
         self.session = getattr(client, "_session", None)
         if self.session is None or not hasattr(self.session, "get"):
             raise ValueError("arXiv client is missing its requests session get seam")
-        self._original_get = self.session.get
+        current_get = self.session.get
+        current_bound = getattr(current_get, "__self__", None)
+        current_func = getattr(current_get, "__func__", None)
+        if (
+            isinstance(current_bound, ArxivAttemptSession)
+            and current_func is ArxivAttemptSession.get
+        ):
+            self._original_get = current_bound._original_get
+        else:
+            self._original_get = current_get
+        self._had_session_get_attr = "get" in getattr(self.session, "__dict__", {})
+        self._old_session_get_attr = getattr(self.session, "__dict__", {}).get("get")
+        self._had_controller_attr = "_arxiv_attempt_session" in getattr(
+            client, "__dict__", {}
+        )
+        self._old_controller_attr = getattr(client, "__dict__", {}).get(
+            "_arxiv_attempt_session"
+        )
+        self._restored = False
+        self._custom_adapters = any(
+            prefix in ("http://", "https://") and type(adapter) is not HTTPAdapter
+            for prefix, adapter in getattr(self.session, "adapters", {}).items()
+        )
         self.last_attempt: ArxivAttemptReceipt | None = None
         self.attempts: list[ArxivAttemptRecord] = []
+
+    def restore(self) -> None:
+        if self._restored:
+            return
+        self._restored = True
+        current_controller = getattr(self.client, "_arxiv_attempt_session", None)
+        bound_method = getattr(self.session, "__dict__", {}).get("get")
+        bound_self = getattr(bound_method, "__self__", None)
+        if bound_self is self:
+            try:
+                if self._had_session_get_attr:
+                    self.session.get = self._old_session_get_attr
+                elif "get" in getattr(self.session, "__dict__", {}):
+                    del self.session.__dict__["get"]
+            except Exception:
+                pass
+        if current_controller is self:
+            try:
+                if self._had_controller_attr:
+                    self.client._arxiv_attempt_session = self._old_controller_attr
+                elif "_arxiv_attempt_session" in getattr(self.client, "__dict__", {}):
+                    del self.client.__dict__["_arxiv_attempt_session"]
+            except Exception:
+                pass
 
     def reset_last_attempt(self) -> None:
         self.last_attempt = None
@@ -444,6 +558,11 @@ class ArxivAttemptSession:
         except BoundedIOTimeoutError:
             return None
 
+    def _release_permit(self, permit_fd: int | None) -> None:
+        if permit_fd is None:
+            return
+        release_handoff_lock_fd(permit_fd)
+
     def _admit_send(
         self,
         *,
@@ -457,76 +576,222 @@ class ArxivAttemptSession:
                 raise ArxivAttemptTimeout("arXiv attempt deadline exceeded")
             if permit_wait_cap is not None and now_mono >= permit_wait_cap:
                 raise ArxivAttemptTimeout("producer permit wait exceeded")
-
+            remaining = deadline_mono - now_mono
+            if remaining <= 0:
+                raise ArxivAttemptTimeout("arXiv attempt deadline exceeded")
             decision: tuple[str, Any] | None = None
-            with file_lock(
-                ARXIV_ADMISSION_LOCK,
-                store_dir=self.store_dir,
-                timeout=max(0.001, min(1.0, deadline_mono - now_mono)),
-            ):
-                with write_tx(self.conn):
-                    now_ms = int(self.state_clock_ms())
-                    state = _read_attempt_state(self.conn)
-                    if self.mode == "backfill" and _producer_intent_active(
-                        self.store_dir
+            permit_fd: int | None = None
+            try:
+                try:
+                    with file_lock(
+                        ARXIV_ADMISSION_LOCK,
+                        store_dir=self.store_dir,
+                        timeout=remaining,
                     ):
-                        decision = ("wait_intent", None)
-                    else:
-                        permit_fd = self._try_lock_fd(ARXIV_RUN_PERMIT_LOCK)
-                        if permit_fd is None:
-                            if self.mode == "producer":
-                                active_until = int(state.get("active_until_ms") or 0)
-                                remaining_ms = max(0, active_until - now_ms)
-                                if permit_wait_cap is None:
-                                    permit_wait_cap = min(
-                                        deadline_mono,
-                                        self.monotonic()
-                                        + (remaining_ms + self.config.spacing_ms) / 1000.0,
+                        try:
+                            with write_tx(
+                                self.conn,
+                                deadline_mono=deadline_mono,
+                                mono_fn=self.monotonic,
+                            ):
+                                if self.monotonic() >= deadline_mono:
+                                    raise ArxivAttemptTimeout(
+                                        "arXiv attempt deadline exceeded"
                                     )
-                            decision = ("wait_permit", None)
-                        else:
-                            available_ms = max(
-                                int(state.get("next_permitted_at_ms") or 0),
-                                int(state.get("cooldown_until_ms") or 0),
-                            )
-                            if now_ms < available_ms:
-                                release_handoff_lock_fd(permit_fd)
-                                decision = (
-                                    "wait_time",
-                                    max(0, available_ms - now_ms),
+                                now_ms = int(self.state_clock_ms())
+                                state = _read_attempt_state(self.conn)
+                                available_ms = max(
+                                    int(state.get("next_permitted_at_ms") or 0),
+                                    int(state.get("cooldown_until_ms") or 0),
                                 )
-                            else:
-                                remaining_ms_mono = max(
-                                    1,
-                                    int((deadline_mono - self.monotonic()) * 1000),
+                                if (
+                                    self.mode == "backfill"
+                                    and _producer_intent_active(self.store_dir)
+                                ):
+                                    decision = ("wait_intent", None)
+                                elif now_ms < available_ms:
+                                    decision = (
+                                        "wait_time",
+                                        max(0, available_ms - now_ms),
+                                    )
+                                else:
+                                    permit_fd = self._try_lock_fd(
+                                        ARXIV_RUN_PERMIT_LOCK
+                                    )
+                                    if permit_fd is None:
+                                        if self.mode == "producer":
+                                            active_until = int(
+                                                state.get("active_until_ms") or 0
+                                            )
+                                            remaining_ms = max(
+                                                0, active_until - now_ms
+                                            )
+                                            if permit_wait_cap is None:
+                                                permit_wait_cap = min(
+                                                    deadline_mono,
+                                                    self.monotonic()
+                                                    + (
+                                                        remaining_ms
+                                                        + self.config.spacing_ms
+                                                    )
+                                                    / 1000.0,
+                                                )
+                                        decision = ("wait_permit", None)
+                                    else:
+                                        try:
+                                            if (
+                                                self.mode == "backfill"
+                                                and _producer_intent_active(
+                                                    self.store_dir
+                                                )
+                                            ):
+                                                self._release_permit(permit_fd)
+                                                permit_fd = None
+                                                decision = (
+                                                    "wait_intent",
+                                                    None,
+                                                )
+                                            else:
+                                                if (
+                                                    self.monotonic()
+                                                    >= deadline_mono
+                                                ):
+                                                    raise ArxivAttemptTimeout(
+                                                        "arXiv attempt deadline exceeded"
+                                                    )
+                                                # Sample admission time only
+                                                # after all waiting/locks.
+                                                now_ms = int(
+                                                    self.state_clock_ms()
+                                                )
+                                                available_ms = max(
+                                                    int(
+                                                        state.get(
+                                                            "next_permitted_at_ms"
+                                                        )
+                                                        or 0
+                                                    ),
+                                                    int(
+                                                        state.get(
+                                                            "cooldown_until_ms"
+                                                        )
+                                                        or 0
+                                                    ),
+                                                )
+                                                if now_ms < available_ms:
+                                                    self._release_permit(
+                                                        permit_fd
+                                                    )
+                                                    permit_fd = None
+                                                    decision = (
+                                                        "wait_time",
+                                                        max(
+                                                            0,
+                                                            available_ms
+                                                            - now_ms,
+                                                        ),
+                                                    )
+                                                else:
+                                                    rem_seconds = (
+                                                        deadline_mono
+                                                        - self.monotonic()
+                                                    )
+                                                    if rem_seconds <= 0:
+                                                        raise ArxivAttemptTimeout(
+                                                            "arXiv attempt deadline exceeded"
+                                                        )
+                                                    rem_ms = int(
+                                                        rem_seconds * 1000
+                                                    )
+                                                    if rem_ms <= 0:
+                                                        raise ArxivAttemptTimeout(
+                                                            "arXiv attempt deadline exceeded"
+                                                        )
+                                                    send_timeout_ms = min(
+                                                        self.config.timeout_ms,
+                                                        rem_ms,
+                                                    )
+                                                    if send_timeout_ms <= 0:
+                                                        raise ArxivAttemptTimeout(
+                                                            "arXiv attempt deadline exceeded"
+                                                        )
+                                                    token = allocate_fetch_token(
+                                                        self.conn, now_ms
+                                                    )
+                                                    state[
+                                                        "next_permitted_at_ms"
+                                                    ] = now_ms + max(
+                                                        0,
+                                                        self.config.spacing_ms,
+                                                    )
+                                                    state["active_mode"] = (
+                                                        self.mode
+                                                    )
+                                                    state["active_token"] = (
+                                                        token
+                                                    )
+                                                    state["active_until_ms"] = (
+                                                        now_ms
+                                                        + send_timeout_ms
+                                                    )
+                                                    _write_attempt_state(
+                                                        self.conn, state
+                                                    )
+                                                    decision = (
+                                                        "send",
+                                                        (
+                                                            token,
+                                                            now_ms,
+                                                            send_timeout_ms,
+                                                        ),
+                                                    )
+                                        except BaseException:
+                                            self._release_permit(permit_fd)
+                                            permit_fd = None
+                                            raise
+                        except sqlite3.OperationalError:
+                            self._release_permit(permit_fd)
+                            permit_fd = None
+                            if self.monotonic() >= deadline_mono:
+                                raise ArxivAttemptTimeout(
+                                    "arXiv admission storage deadline exceeded"
                                 )
-                                send_timeout_ms = max(
-                                    1,
-                                    min(self.config.timeout_ms, remaining_ms_mono),
-                                )
-                                token = allocate_fetch_token(self.conn, now_ms)
-                                state["next_permitted_at_ms"] = now_ms + max(
-                                    0, self.config.spacing_ms
-                                )
-                                state["active_mode"] = self.mode
-                                state["active_token"] = token
-                                state["active_until_ms"] = now_ms + send_timeout_ms
-                                _write_attempt_state(self.conn, state)
-                                decision = (
-                                    "send",
-                                    (permit_fd, token, now_ms, send_timeout_ms),
-                                )
-
+                            decision = ("wait_busy", None)
+                except LockAcquisitionError:
+                    self._release_permit(permit_fd)
+                    permit_fd = None
+                    if self.monotonic() >= deadline_mono:
+                        raise ArxivAttemptTimeout(
+                            "arXiv admission lock deadline exceeded"
+                        )
+                    decision = ("wait_busy", None)
+            except BaseException:
+                self._release_permit(permit_fd)
+                permit_fd = None
+                raise
             assert decision is not None
             kind, payload = decision
             if kind == "send":
-                permit_fd, token, admitted_ms, send_timeout_ms = payload
-                return permit_fd, token, admitted_ms, send_timeout_ms
+                owned_permit_fd = permit_fd
+                permit_fd = None
+                if owned_permit_fd is None:
+                    raise RuntimeError("arXiv admission missing send permit")
+                token, admitted_ms, send_timeout_ms = payload
+                return (
+                    owned_permit_fd,
+                    int(token),
+                    int(admitted_ms),
+                    int(send_timeout_ms),
+                )
+            self._release_permit(permit_fd)
+            permit_fd = None
+            if kind == "timeout":
+                raise ArxivAttemptTimeout("arXiv attempt deadline exceeded")
+            remaining = deadline_mono - self.monotonic()
+            if remaining <= 0:
+                raise ArxivAttemptTimeout("arXiv attempt deadline exceeded")
             if kind == "wait_time":
                 wait_ms = int(payload)
-                remaining = deadline_mono - self.monotonic()
-                if remaining <= 0:
-                    raise ArxivAttemptTimeout("arXiv attempt deadline exceeded")
                 sleep_s = min(
                     max(0.001, wait_ms / 1000.0),
                     remaining,
@@ -534,9 +799,6 @@ class ArxivAttemptSession:
                 )
                 time.sleep(max(0.001, sleep_s))
             else:
-                remaining = deadline_mono - self.monotonic()
-                if remaining <= 0:
-                    raise ArxivAttemptTimeout("arXiv attempt deadline exceeded")
                 time.sleep(
                     max(
                         0.001,
@@ -559,7 +821,11 @@ class ArxivAttemptSession:
             except Exception:
                 status = 0
             headers = getattr(response, "headers", None)
-            retry_ms = _retry_after_ms(headers, receipt_ms=receipt_ms)
+            retry_ms = _retry_after_ms(
+                headers,
+                receipt_ms=receipt_ms,
+                max_ms=self.config.max_retry_after_ms,
+            )
             if status == 429:
                 cooldown_ms = (
                     retry_ms
@@ -593,11 +859,100 @@ class ArxivAttemptSession:
                     )
                 _write_attempt_state(self.conn, state)
 
+    def _supervised_http_get(
+        self,
+        url: str,
+        headers: Any,
+        *,
+        timeout_ms: int,
+        permit_fd: int,
+    ) -> Any:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        scheme = parsed.scheme
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        request = HttpRequest(
+            method="GET",
+            scheme=scheme,
+            host=host,
+            port=port,
+            path=path,
+            headers=dict(headers or {}),
+        )
+        http_response = https_transport(
+            request,
+            timeout_ms,
+            allowed_host=host,
+            allowed_port=port,
+            allowed_scheme=scheme,
+            inherited_lock_fds=(permit_fd,),
+        )
+        if http_response.error_class:
+            if http_response.error_class == "timeout":
+                raise ArxivAttemptTimeout("arXiv request deadline exceeded")
+            raise requests.exceptions.ConnectionError(url)
+        response = requests.Response()
+        response.status_code = (
+            int(http_response.status) if http_response.status is not None else 0
+        )
+        response._content = bytes(http_response.body or b"")
+        response.headers = CaseInsensitiveDict(
+            {str(k): str(v) for k, v in http_response.headers.items()}
+        )
+        response.url = url
+        response.encoding = "utf-8"
+        return response
+
+    def _send_once(
+        self,
+        current_url: str,
+        headers: Any,
+        *,
+        send_timeout_ms: int,
+        attempt_deadline_mono: float,
+        permit_fd: int,
+    ) -> Any:
+        if not self._custom_adapters:
+            remaining_ms = int(
+                (attempt_deadline_mono - self.monotonic()) * 1000
+            )
+            if remaining_ms <= 0:
+                raise ArxivAttemptTimeout("arXiv request deadline exceeded")
+            return self._supervised_http_get(
+                current_url,
+                headers,
+                timeout_ms=remaining_ms,
+                permit_fd=permit_fd,
+            )
+        remaining_seconds = attempt_deadline_mono - self.monotonic()
+        if remaining_seconds <= 0:
+            raise ArxivAttemptTimeout("arXiv request deadline exceeded")
+        timeout_s = remaining_seconds
+        if threading.current_thread() is threading.main_thread():
+            with _deadline_guard(attempt_deadline_mono, self.monotonic):
+                response = self._original_get(
+                    current_url,
+                    headers=headers,
+                    allow_redirects=False,
+                    timeout=(timeout_s, timeout_s),
+                )
+        else:
+            response = self._original_get(
+                current_url,
+                headers=headers,
+                allow_redirects=False,
+                timeout=(timeout_s, timeout_s),
+            )
+        if self.monotonic() > attempt_deadline_mono:
+            raise ArxivAttemptTimeout("arXiv request deadline exceeded")
+        return response
+
     def get(self, url: str, **kwargs: Any) -> Any:
         headers = kwargs.get("headers")
-        deadline = self.deadline_mono
-        if deadline is None:
-            deadline = self.monotonic() + (
+        outer_deadline = self.deadline_mono
+        if outer_deadline is None:
+            outer_deadline = self.monotonic() + (
                 self.config.timeout_ms + self.config.spacing_ms
             ) / 1000.0
         current_url = str(url)
@@ -612,7 +967,7 @@ class ArxivAttemptSession:
             intent_fd = acquire_handoff_lock_fd(
                 intent_path,
                 store_dir=self.store_dir,
-                deadline_mono=deadline,
+                deadline_mono=outer_deadline,
                 mono_fn=self.monotonic,
             )
         try:
@@ -626,31 +981,28 @@ class ArxivAttemptSession:
                     current_url, extra_loopback_origin=self.extra_loopback_origin
                 )
                 permit_fd, token, admitted_ms, send_timeout_ms = self._admit_send(
-                    deadline_mono=deadline,
+                    deadline_mono=outer_deadline,
                     intent_held=intent_fd is not None,
                 )
                 response = None
                 receipt_ms: int | None = None
                 try:
-                    timeout_s = max(0.001, send_timeout_ms / 1000.0)
-                    with _deadline_guard(deadline, self.monotonic):
-                        try:
-                            response = self._original_get(
-                                current_url,
-                                headers=headers,
-                                allow_redirects=False,
-                                timeout=(timeout_s, timeout_s),
-                            )
-                        except TypeError as exc:
-                            message = str(exc)
-                            if (
-                                "allow_redirects" not in message
-                                and "timeout" not in message
-                            ):
-                                raise
-                            response = self._original_get(
-                                current_url, headers=headers
-                            )
+                    now_mono = self.monotonic()
+                    attempt_deadline = min(
+                        outer_deadline,
+                        now_mono + send_timeout_ms / 1000.0,
+                    )
+                    if attempt_deadline <= now_mono:
+                        raise ArxivAttemptTimeout(
+                            "arXiv attempt deadline exceeded"
+                        )
+                    response = self._send_once(
+                        current_url,
+                        headers,
+                        send_timeout_ms=send_timeout_ms,
+                        attempt_deadline_mono=attempt_deadline,
+                        permit_fd=permit_fd,
+                    )
                     receipt_ms = int(self.clock_ms())
                     state_receipt_ms = int(self.state_clock_ms())
                     self._finish_attempt(
@@ -745,6 +1097,7 @@ def install_arxiv_attempt_session(
     clock_ms: Callable[[], int] | None = None,
     state_clock_ms: Callable[[], int] | None = None,
     monotonic: Callable[[], float] | None = None,
+    loopback_origin: str | tuple[str, str, int | None] | None = None,
 ) -> ArxivAttemptSession:
     controller = ArxivAttemptSession(
         client,
@@ -756,10 +1109,45 @@ def install_arxiv_attempt_session(
         clock_ms=clock_ms,
         state_clock_ms=state_clock_ms,
         monotonic=monotonic,
+        loopback_origin=loopback_origin,
     )
     client._session.get = controller.get
     client._arxiv_attempt_session = controller
     return controller
+
+
+@contextmanager
+def arxiv_attempt_session(
+    client: Any,
+    conn: sqlite3.Connection,
+    *,
+    store_dir: str | os.PathLike[str],
+    mode: str = "producer",
+    config: ArxivAttemptConfig | None = None,
+    deadline_mono: float | None = None,
+    clock_ms: Callable[[], int] | None = None,
+    state_clock_ms: Callable[[], int] | None = None,
+    monotonic: Callable[[], float] | None = None,
+    loopback_origin: str | tuple[str, str, int | None] | None = None,
+) -> Any:
+    controller = install_arxiv_attempt_session(
+        client,
+        conn,
+        store_dir=store_dir,
+        mode=mode,
+        config=config,
+        deadline_mono=deadline_mono,
+        clock_ms=clock_ms,
+        state_clock_ms=state_clock_ms,
+        monotonic=monotonic,
+        loopback_origin=loopback_origin,
+    )
+    try:
+        yield controller
+    finally:
+        controller.restore()
+
+
 
 
 def fetch_exact_arxiv_versions(*args: Any, **kwargs: Any) -> Any:

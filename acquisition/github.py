@@ -514,17 +514,6 @@ class GitHubAdapter:
                 send_timeout_ms = max(1, min(self.config.timeout_ms, remaining_ms))
             else:
                 with write_tx(conn):
-                    remaining_seconds = deadline - self.monotonic()
-                    remaining_ms = int(remaining_seconds * 1000)
-                    if remaining_seconds <= 0 or remaining_ms <= 0:
-                        return self._stopped_result(
-                            repo_key=identity.key,
-                            status="stopped_deadline",
-                            sent=True,
-                            fetch_token=token,
-                            sent_count=sent_count,
-                            received_at_ms=last_received_at,
-                        )
                     resolved = resolve_repository_declaration_binding(
                         conn, declaration_id
                     )
@@ -554,6 +543,17 @@ class GitHubAdapter:
                             sent_count=sent_count,
                             received_at_ms=last_received_at,
                             wait_until=wait_until,
+                        )
+                    remaining_seconds = deadline - self.monotonic()
+                    remaining_ms = int(remaining_seconds * 1000)
+                    if remaining_seconds <= 0 or remaining_ms <= 0:
+                        return self._stopped_result(
+                            repo_key=identity.key,
+                            status="stopped_deadline",
+                            sent=True,
+                            fetch_token=token,
+                            sent_count=sent_count,
+                            received_at_ms=last_received_at,
                         )
                     if not self.budget.try_consume():
                         return self._stopped_result(

@@ -177,7 +177,7 @@ def _feed(**kwargs: Any) -> tuple[int, bytes]:
 
 
 def test_task4a_two_page_fence_receipts_and_request_count(
-    isolated_env: dict[str, Path],
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db_path = isolated_env["db_path"]
     store_dir = isolated_env["store_dir"]
@@ -267,6 +267,18 @@ def test_task4a_two_page_fence_receipts_and_request_count(
         return _feed(total_results=0, start_index=start, items_per_page=ipp, entries_xml=[])
 
     client, adapter = _make_atom_client(responder, page_size=1)
+    import producer.producer as producer_module
+    installed_controllers = []
+    original_install = producer_module.install_arxiv_attempt_session
+
+    def capture_install(*args: Any, **kwargs: Any):
+        controller = original_install(*args, **kwargs)
+        installed_controllers.append(controller)
+        return controller
+
+    monkeypatch.setattr(
+        producer_module, "install_arxiv_attempt_session", capture_install
+    )
     times = iter([t_start, t_page1, t_page2, t_flush, t_end])
 
     def _now() -> datetime:
@@ -286,7 +298,10 @@ def test_task4a_two_page_fence_receipts_and_request_count(
     assert external_done["done"] is True
     assert report.papers_inserted >= 1
     assert len(adapter.urls) == 3
-    controller = getattr(client, "_arxiv_attempt_session")
+    assert len(installed_controllers) == 1
+    controller = installed_controllers[0]
+    assert not hasattr(client, "_arxiv_attempt_session")
+    assert "get" not in client._session.__dict__
     assert len(controller.attempts) == 3
     assert controller.attempts[0].received_at_ms == int(t_page1.timestamp() * 1000)
     assert controller.attempts[1].received_at_ms == int(t_page2.timestamp() * 1000)
@@ -589,9 +604,10 @@ def test_task4b_pinned_retry_manual_redirect_and_query_rejection(tmp_path: Path)
         controller4 = install_arxiv_attempt_session(
             client4, c, store_dir=store_dir, mode="producer", config=config
         )
-        revision_before = c.execute(
+        revision_row = c.execute(
             "SELECT revision FROM quality_state WHERE id=1"
-        ).fetchone()[0]
+        ).fetchone()
+        revision_before = int(revision_row[0]) if revision_row is not None else 0
         with pytest.raises(ArxivAttemptRejected):
             controller4.get(
                 "https://example.com/api/query?search_query=cat%3Acs.LG&start=0&max_results=200",
@@ -890,5 +906,776 @@ except BaseException:
         )
         assert after_exit["status"] in ("matched", "missing_exact_entry")
         assert len(adapter_after.urls) == 1
+    finally:
+        c.close()
+
+
+def test_task4a_rejected_metadata_refresh_preserves_link_then_valid_removal_closes(
+    isolated_env: dict[str, Path],
+) -> None:
+    from quality.models import MAX_ARXIV_COMMENTS_LENGTH
+    from tests.test_producer import _parse_query_params as _pq
+
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    t_pub = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 8, 13, 0, tzinfo=timezone.utc)
+    t3 = datetime(2026, 12, 8, 14, 0, tzinfo=timezone.utc)
+
+    def _run(comments: str, t_run: datetime):
+        def responder(url: str):
+            _, field_name, _, _, start, ipp = _pq(url)
+            if field_name == "submittedDate":
+                entry = _atom_entry_xml(
+                    "2612.79540v1",
+                    "Refresh Paper",
+                    "Refresh Abstract",
+                    ["cs.LG"],
+                    t_pub,
+                    t_pub,
+                    comment=comments,
+                )
+                return _feed(
+                    total_results=1,
+                    start_index=start,
+                    items_per_page=ipp,
+                    entries_xml=[entry],
+                )
+            return _feed(total_results=0, start_index=start, items_per_page=ipp)
+
+        client, _ = _make_atom_client(responder)
+        run_producer(
+            db_path=db_path,
+            store_dir=store_dir,
+            categories=["cs.LG"],
+            update_strategy="range",
+            client_factory=lambda _cfg: client,
+            now_fn=lambda: t_run,
+        )
+
+    _run("Code: https://github.com/Org/Preserved", t1)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        before = c.execute(
+            """SELECT comments, fetch_token FROM quality_arxiv_metadata_observations
+               WHERE arxiv_id='2612.79540' ORDER BY fetch_token ASC"""
+        ).fetchall()
+        assert len(before) == 1
+        assoc_before = c.execute(
+            """SELECT association_id, ended_at FROM quality_repository_associations
+               WHERE arxiv_id='2612.79540' AND repo_key='org/preserved'"""
+        ).fetchone()
+        assert assoc_before is not None and assoc_before["ended_at"] is None
+    finally:
+        c.close()
+
+    # Bounded comment field is rejected rather than treated as an absent link.
+    _run(
+        "Code: https://github.com/Org/Preserved " + "x" * MAX_ARXIV_COMMENTS_LENGTH,
+        t2,
+    )
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        after_reject = c.execute(
+            """SELECT comments, fetch_token FROM quality_arxiv_metadata_observations
+               WHERE arxiv_id='2612.79540' ORDER BY fetch_token ASC"""
+        ).fetchall()
+        assert len(after_reject) == 1
+        assert after_reject[0]["comments"] == "Code: https://github.com/Org/Preserved"
+        assoc = c.execute(
+            """SELECT ended_at FROM quality_repository_associations
+               WHERE arxiv_id='2612.79540' AND repo_key='org/preserved'"""
+        ).fetchone()
+        assert assoc is not None and assoc["ended_at"] is None
+    finally:
+        c.close()
+
+    # Complete valid refresh that removes the link still ends the association.
+    _run("No repository link in final version.", t3)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        final = c.execute(
+            """SELECT comments FROM quality_arxiv_metadata_observations
+               WHERE arxiv_id='2612.79540' ORDER BY fetch_token ASC"""
+        ).fetchall()
+        assert [r["comments"] for r in final] == [
+            "Code: https://github.com/Org/Preserved",
+            "No repository link in final version.",
+        ]
+        assoc = c.execute(
+            """SELECT ended_at FROM quality_repository_associations
+               WHERE arxiv_id='2612.79540' AND repo_key='org/preserved'"""
+        ).fetchone()
+        assert assoc is not None and assoc["ended_at"] is not None
+    finally:
+        c.close()
+
+
+def test_task4b_backfill_rejects_truncated_bozo_feed_and_missing_receipt(
+    tmp_path: Path,
+) -> None:
+    c, store_dir, _ = _store(tmp_path, "bozo_backfill")
+    try:
+        config = ArxivAttemptConfig(spacing_ms=0, timeout_ms=1000, poll_interval_ms=5)
+        t_pub = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+        entry = _atom_entry_xml(
+            "2612.79550v1",
+            "Complete Entry",
+            "Abstract",
+            ["cs.LG"],
+            t_pub,
+            t_pub,
+        )
+        complete = _atom_feed_xml(
+            total_results=1, start_index=0, items_per_page=1, entries_xml=[entry]
+        )
+        truncated = complete[: complete.rfind(b"</feed>")]
+        client_trunc, _ = _client_with_adapter(lambda _u: (200, truncated))
+        result = fetch_exact_arxiv_version(
+            c,
+            "2612.79550",
+            1,
+            store_dir=store_dir,
+            client=client_trunc,
+            config=config,
+            wait_timeout_ms=1000,
+        )
+        assert result["status"] == "protocol_error"
+        assert result["error_class"] == "malformed_feed"
+        assert result["entry"] is None
+
+        client_ok, _ = _client_with_adapter(lambda _u: (200, complete))
+        ok = fetch_exact_arxiv_version(
+            c,
+            "2612.79550",
+            1,
+            store_dir=store_dir,
+            client=client_ok,
+            config=config,
+            wait_timeout_ms=1000,
+        )
+        assert ok["status"] == "matched"
+        assert ok["entry"]["arxiv_id"] == "2612.79550"
+
+        # A feed returned without a controller receipt is rejected.
+        client_missing, _ = _client_with_adapter(lambda _u: (200, complete))
+        original_parse = client_missing._parse_feed
+
+        def no_session_parse(url, first_page=True, _try_index=0):
+            return __import__("feedparser").parse(complete)
+
+        client_missing._parse_feed = no_session_parse
+        missing = fetch_exact_arxiv_version(
+            c,
+            "2612.79550",
+            1,
+            store_dir=store_dir,
+            client=client_missing,
+            config=config,
+            wait_timeout_ms=1000,
+        )
+        assert missing["status"] == "protocol_error"
+        assert missing["error_class"] == "missing_receipt"
+
+        # Over-limit optional metadata is rejected before accepting the exact entry.
+        from quality.models import MAX_ARXIV_COMMENTS_LENGTH
+
+        bad_entry = _atom_entry_xml(
+            "2612.79550v1",
+            "Complete Entry",
+            "Abstract",
+            ["cs.LG"],
+            t_pub,
+            t_pub,
+            comment="x" * (MAX_ARXIV_COMMENTS_LENGTH + 1),
+        )
+        client_bad, _ = _client_with_adapter(
+            lambda _u: _feed(
+                total_results=1,
+                start_index=0,
+                items_per_page=1,
+                entries_xml=[bad_entry],
+            )
+        )
+        invalid_meta = fetch_exact_arxiv_version(
+            c,
+            "2612.79550",
+            1,
+            store_dir=store_dir,
+            client=client_bad,
+            config=config,
+            wait_timeout_ms=1000,
+        )
+        assert invalid_meta["status"] == "invalid_metadata"
+        assert invalid_meta["error_class"] == "invalid_metadata"
+        assert invalid_meta["entry"] is None
+
+        # Empty feeds and duplicate exact entries have stable outcomes.
+        client_empty, _ = _client_with_adapter(lambda _u: _feed())
+        empty = fetch_exact_arxiv_version(
+            c,
+            "2612.79550",
+            1,
+            store_dir=store_dir,
+            client=client_empty,
+            config=config,
+            wait_timeout_ms=1000,
+        )
+        assert empty["status"] == "missing_exact_entry"
+        duplicate_xml = _atom_entry_xml(
+            "2612.79551v1",
+            "Duplicate Entry",
+            "Abstract",
+            ["cs.LG"],
+            t_pub,
+            t_pub,
+        )
+        client_dup, _ = _client_with_adapter(
+            lambda _u: _feed(
+                total_results=2,
+                start_index=0,
+                items_per_page=2,
+                entries_xml=[duplicate_xml, duplicate_xml],
+            )
+        )
+        duplicate = fetch_exact_arxiv_version(
+            c,
+            "2612.79551",
+            1,
+            store_dir=store_dir,
+            client=client_dup,
+            config=config,
+            wait_timeout_ms=1000,
+        )
+        assert duplicate["status"] == "duplicate_entry"
+    finally:
+        c.close()
+
+
+def test_task4b_admission_deadlines_send_supervision_and_reused_client(tmp_path: Path) -> None:
+    c, store_dir, db_path = _store(tmp_path, "deadlines")
+    try:
+        config = ArxivAttemptConfig(spacing_ms=0, timeout_ms=500, poll_interval_ms=5)
+
+        # Independent writer holds SQLite write lock for 380ms; 90ms permit wait exits near deadline.
+        import threading
+
+        release = threading.Event()
+        locked = threading.Event()
+
+        def hold_write():
+            other = conn(db_path=db_path, store_dir=store_dir)
+            try:
+                with write_tx(other):
+                    locked.set()
+                    release.wait(1.0)
+            finally:
+                other.close()
+
+        writer = threading.Thread(target=hold_write, daemon=True)
+        writer.start()
+        assert locked.wait(timeout=1.0)
+        revision_row = c.execute(
+            "SELECT revision FROM quality_state WHERE id=1"
+        ).fetchone()
+        revision_before = int(revision_row[0]) if revision_row is not None else 0
+        client_contended, adapter_contended = _client_with_adapter(lambda _u: _feed())
+        started = time.monotonic()
+        contended = fetch_exact_arxiv_version(
+            c,
+            "2612.79560",
+            1,
+            store_dir=store_dir,
+            client=client_contended,
+            config=config,
+            wait_timeout_ms=90,
+        )
+        elapsed = time.monotonic() - started
+        release.set()
+        writer.join(timeout=1.0)
+        assert contended["status"] == "timeout"
+        assert adapter_contended.urls == []
+        assert elapsed < 0.25
+        revision_after_row = c.execute(
+            "SELECT revision FROM quality_state WHERE id=1"
+        ).fetchone()
+        revision_after = (
+            int(revision_after_row[0]) if revision_after_row is not None else 0
+        )
+        assert revision_after == revision_before
+        state_row = c.execute(
+            "SELECT value FROM schema_meta WHERE key=?", (ARXIV_ATTEMPT_STATE_KEY,)
+        ).fetchone()
+        if state_row is not None:
+            state = json.loads(state_row[0])
+            assert state["active_token"] is None
+            assert state["next_permitted_at_ms"] == 0
+
+        # 55ms per-attempt timeout under 500ms backfill wait stops the 130ms simulated send.
+        def slow_send(_url: str) -> tuple[int, bytes]:
+            time.sleep(0.13)
+            return _feed()
+
+        client_sim, adapter_sim = _client_with_adapter(slow_send)
+        fast_config = ArxivAttemptConfig(
+            spacing_ms=0, timeout_ms=55, backfill_wait_ms=500, poll_interval_ms=5
+        )
+        started = time.monotonic()
+        simulated = fetch_exact_arxiv_version(
+            c,
+            "2612.79561",
+            1,
+            store_dir=store_dir,
+            client=client_sim,
+            config=fast_config,
+            wait_timeout_ms=500,
+        )
+        elapsed = time.monotonic() - started
+        assert simulated["status"] == "timeout"
+        assert elapsed < 0.35
+        assert len(adapter_sim.urls) == 1
+        state = json.loads(
+            c.execute(
+                "SELECT value FROM schema_meta WHERE key=?", (ARXIV_ATTEMPT_STATE_KEY,)
+            ).fetchone()[0]
+        )
+        assert state["active_token"] is None
+
+        # Reusing one client across two exact lookups succeeds with one send/token each.
+        lookups: list[str] = []
+
+        def responsive(url: str) -> tuple[int, bytes]:
+            lookups.append(url)
+            t_pub = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+            query_id = parse_qs(urlparse(url).query)["id_list"][0]
+            base, ver = query_id.split("v")
+            entry = _atom_entry_xml(
+                f"{base}v{ver}", "Reuse", "Abstract", ["cs.LG"], t_pub, t_pub
+            )
+            return _feed(
+                total_results=1,
+                start_index=0,
+                items_per_page=1,
+                entries_xml=[entry],
+            )
+
+        reuse_client, reuse_adapter = _client_with_adapter(responsive)
+        one = fetch_exact_arxiv_version(
+            c,
+            "2612.79562",
+            1,
+            store_dir=store_dir,
+            client=reuse_client,
+            config=ArxivAttemptConfig(spacing_ms=0, timeout_ms=1000, poll_interval_ms=5),
+            wait_timeout_ms=1000,
+        )
+        two = fetch_exact_arxiv_version(
+            c,
+            "2612.79562",
+            1,
+            store_dir=store_dir,
+            client=reuse_client,
+            config=ArxivAttemptConfig(spacing_ms=0, timeout_ms=1000, poll_interval_ms=5),
+            wait_timeout_ms=1000,
+        )
+        assert one["status"] == "matched"
+        assert two["status"] == "matched"
+        assert len(reuse_adapter.urls) == 2
+        assert one["fetch_token"] != two["fetch_token"]
+        assert "get" not in reuse_client._session.__dict__
+        assert not hasattr(reuse_client, "_arxiv_attempt_session")
+
+        # Two producer runs and a producer-to-backfill transition on one client.
+        t_pub = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+        t_run = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+        run_urls: list[str] = []
+
+        def producer_responder(url: str):
+            run_urls.append(url)
+            if "id_list=" in url and "id_list=&" not in url:
+                return responsive(url)
+            _, field_name, _, _, start, ipp = _parse_query_params(url)
+            if field_name == "submittedDate":
+                entry = _atom_entry_xml(
+                    "2612.79563v1",
+                    "Producer Reuse",
+                    "Abstract",
+                    ["cs.LG"],
+                    t_pub,
+                    t_pub,
+                )
+                return _feed(
+                    total_results=1,
+                    start_index=start,
+                    items_per_page=ipp,
+                    entries_xml=[entry],
+                )
+            return _feed(total_results=0, start_index=start, items_per_page=ipp)
+
+        shared_client, shared_adapter = _make_atom_client(producer_responder)
+        for _ in range(2):
+            run_producer(
+                db_path=db_path,
+                store_dir=store_dir,
+                categories=["cs.LG"],
+                update_strategy="range",
+                client_factory=lambda _cfg: shared_client,
+                now_fn=lambda: t_run,
+            )
+            assert "get" not in shared_client._session.__dict__
+            assert not hasattr(shared_client, "_arxiv_attempt_session")
+        before_backfill = len(shared_adapter.urls)
+        after_producer = fetch_exact_arxiv_version(
+            c,
+            "2612.79563",
+            1,
+            store_dir=store_dir,
+            client=shared_client,
+            config=ArxivAttemptConfig(spacing_ms=0, timeout_ms=1000, poll_interval_ms=5),
+            wait_timeout_ms=1000,
+        )
+        assert after_producer["status"] == "matched"
+        assert len(shared_adapter.urls) == before_backfill + 1
+        assert "get" not in shared_client._session.__dict__
+    finally:
+        c.close()
+
+
+def test_task4b_worker_thread_trickling_body_and_header_cooldowns(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    def _run_loopback_server(handler_cls):
+        srv = HTTPServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        return srv
+
+    # Real loopback steady body trickle on a worker thread must time out at per-attempt timeout.
+    class TrickleHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"></feed>'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/atom+xml")
+            self.send_header("Content-Length", str(len(body) + 1000))
+            self.end_headers()
+            try:
+                for idx in range(40):
+                    self.wfile.write(b"x" * 5)
+                    self.wfile.flush()
+                    time.sleep(0.02)
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    trickle_srv = _run_loopback_server(TrickleHandler)
+    try:
+        port = trickle_srv.server_port
+
+        class LocalClient(arxiv.Client):
+            def _format_url(self, search, start, page_size):
+                base = super()._format_url(search, start, page_size)
+                return f"http://127.0.0.1:{port}/api/query?" + urlparse(base).query
+
+        local_client = LocalClient(page_size=1, delay_seconds=0.0, num_retries=0)
+        # A subclass URL alone is not an approved origin; binding must be explicit.
+        probe_conn, probe_store, _ = _store(tmp_path, "unbound_loopback")
+        try:
+            unbound_probe = LocalClient(page_size=1, delay_seconds=0.0, num_retries=0)
+            unbound = fetch_exact_arxiv_version(
+                probe_conn,
+                "2612.79569",
+                1,
+                store_dir=probe_store,
+                client=unbound_probe,
+                config=ArxivAttemptConfig(spacing_ms=0, timeout_ms=100, poll_interval_ms=5),
+                wait_timeout_ms=100,
+            )
+            assert unbound["status"] == "rejected"
+        finally:
+            probe_conn.close()
+        init_conn, store_dir, db_path = _store(tmp_path, "worker_trickle")
+        init_conn.close()
+        config = ArxivAttemptConfig(
+            spacing_ms=0, timeout_ms=100, backfill_wait_ms=150, poll_interval_ms=5
+        )
+        box: dict[str, Any] = {}
+
+        def run():
+            worker_conn = conn(db_path=db_path, store_dir=store_dir)
+            try:
+                started = time.monotonic()
+                box["result"] = fetch_exact_arxiv_version(
+                    worker_conn,
+                    "2612.79570",
+                    1,
+                    store_dir=store_dir,
+                    client=local_client,
+                    config=config,
+                    wait_timeout_ms=150,
+                    loopback_origin=f"http://127.0.0.1:{port}",
+                )
+                box["elapsed"] = time.monotonic() - started
+            finally:
+                worker_conn.close()
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        worker.join(timeout=3)
+        assert not worker.is_alive()
+        assert box["result"]["status"] == "timeout"
+        assert box["elapsed"] < 0.35
+    finally:
+        trickle_srv.shutdown()
+        trickle_srv.server_close()
+
+    # Stalled 429 header block persists its explicit Retry-After wait before body stalls.
+    class Stall429Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(429)
+            self.send_header("Retry-After", "1")
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            try:
+                self.wfile.flush()
+                time.sleep(0.4)
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    stall_srv = _run_loopback_server(Stall429Handler)
+    try:
+        port = stall_srv.server_port
+
+        class StallClient(arxiv.Client):
+            def _format_url(self, search, start, page_size):
+                base = super()._format_url(search, start, page_size)
+                return f"http://127.0.0.1:{port}/api/query?" + urlparse(base).query
+
+        stall_client = StallClient(page_size=1, delay_seconds=0.0, num_retries=0)
+        c, store_dir, _ = _store(tmp_path, "stall_429")
+        try:
+            config = ArxivAttemptConfig(
+                spacing_ms=0,
+                timeout_ms=1000,
+                cooldown_429_ms=60_000,
+                poll_interval_ms=5,
+            )
+            started = time.monotonic()
+            result = fetch_exact_arxiv_version(
+                c,
+                "2612.79571",
+                1,
+                store_dir=store_dir,
+                client=stall_client,
+                config=config,
+                wait_timeout_ms=1000,
+                loopback_origin=f"http://127.0.0.1:{port}",
+            )
+            elapsed = time.monotonic() - started
+            assert elapsed < 0.5
+            assert result["status"] == "error"
+            state = json.loads(
+                c.execute(
+                    "SELECT value FROM schema_meta WHERE key=?",
+                    (ARXIV_ATTEMPT_STATE_KEY,),
+                ).fetchone()[0]
+            )
+            assert state["cooldown_until_ms"] > int(time.time() * 1000)
+            # A second backfill attempt respects the persisted wait and exits unsent.
+            class _BoomAdapter(requests.adapters.BaseAdapter):
+                def __init__(self):
+                    super().__init__()
+                    self.urls = []
+
+                def send(self, request, **kwargs):
+                    self.urls.append(request.url)
+                    raise AssertionError("should not send during cooldown")
+
+                def close(self):
+                    pass
+
+            client2, adapter2 = _client_with_adapter(lambda _u: _feed())
+            blocked = fetch_exact_arxiv_version(
+                c,
+                "2612.79572",
+                1,
+                store_dir=store_dir,
+                client=client2,
+                config=config,
+                wait_timeout_ms=80,
+            )
+            assert blocked["status"] == "timeout"
+            assert adapter2.urls == []
+        finally:
+            c.close()
+    finally:
+        stall_srv.shutdown()
+        stall_srv.server_close()
+
+    # Malformed Retry-After falls back to configured cooldown and clears active token.
+    c, store_dir, _ = _store(tmp_path, "malformed_retry")
+    try:
+        config = ArxivAttemptConfig(
+            spacing_ms=0,
+            timeout_ms=1000,
+            cooldown_429_ms=7000,
+            poll_interval_ms=5,
+        )
+        client_bad, _ = _client_with_adapter(
+            lambda _u: (429, b"", {"Retry-After": "NaN"})
+        )
+        result = fetch_exact_arxiv_version(
+            c,
+            "2612.79573",
+            1,
+            store_dir=store_dir,
+            client=client_bad,
+            config=config,
+            wait_timeout_ms=1000,
+        )
+        assert result["status"] == "error"
+        state = json.loads(
+            c.execute(
+                "SELECT value FROM schema_meta WHERE key=?", (ARXIV_ATTEMPT_STATE_KEY,)
+            ).fetchone()[0]
+        )
+        assert state["active_token"] is None
+        assert state["cooldown_until_ms"] > int(time.time() * 1000) + 1000
+    finally:
+        c.close()
+
+
+
+def test_task4b_503_stalled_body_and_http_date_retry_after_use_receipt_clock(
+    tmp_path: Path,
+) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from datetime import timedelta
+    import threading
+
+    fixed_now = 1_765_000_000_000
+
+    class Stall503Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(503)
+            retry_at = datetime.fromtimestamp(
+                (fixed_now + 12_000) / 1000.0, tz=timezone.utc
+            )
+            self.send_header(
+                "Retry-After",
+                retry_at.strftime("%a, %d %b %Y %H:%M:%S GMT"),
+            )
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            try:
+                self.wfile.flush()
+                time.sleep(0.4)
+            except OSError:
+                pass
+
+        def log_message(self, *args):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), Stall503Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port = srv.server_port
+
+        class StallClient(arxiv.Client):
+            def _format_url(self, search, start, page_size):
+                base = super()._format_url(search, start, page_size)
+                return f"http://127.0.0.1:{port}/api/query?" + urlparse(base).query
+
+        c, store_dir, _ = _store(tmp_path, "stall_503")
+        try:
+            client = StallClient(page_size=1, delay_seconds=0.0, num_retries=0)
+            config = ArxivAttemptConfig(
+                spacing_ms=0,
+                timeout_ms=1000,
+                cooldown_503_ms=5000,
+                poll_interval_ms=5,
+            )
+            started = time.monotonic()
+            result = fetch_exact_arxiv_version(
+                c,
+                "2612.79580",
+                1,
+                store_dir=store_dir,
+                client=client,
+                config=config,
+                wait_timeout_ms=1000,
+                clock_ms=lambda: fixed_now,
+                state_clock_ms=lambda: fixed_now,
+                loopback_origin=f"http://127.0.0.1:{port}",
+            )
+            assert time.monotonic() - started < 0.5
+            assert result["status"] == "error"
+            state = json.loads(
+                c.execute(
+                    "SELECT value FROM schema_meta WHERE key=?",
+                    (ARXIV_ATTEMPT_STATE_KEY,),
+                ).fetchone()[0]
+            )
+            assert state["active_token"] is None
+            assert state["cooldown_until_ms"] == fixed_now + 12_000
+        finally:
+            c.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_task4b_session_reinstall_restores_original_hook(tmp_path: Path) -> None:
+    from acquisition.arxiv import arxiv_attempt_session
+
+    client, adapter = _client_with_adapter(lambda _u: _feed())
+    c, store_dir, _ = _store(tmp_path, "reinstall")
+    try:
+        config = ArxivAttemptConfig(spacing_ms=0, timeout_ms=500, poll_interval_ms=5)
+        first = install_arxiv_attempt_session(
+            client, c, store_dir=store_dir, mode="backfill", config=config
+        )
+        second = install_arxiv_attempt_session(
+            client, c, store_dir=store_dir, mode="backfill", config=config
+        )
+        assert getattr(client, "_arxiv_attempt_session") is second
+        assert client._session.get.__self__ is second
+        first.restore()
+        assert getattr(client, "_arxiv_attempt_session") is second
+        second.restore()
+        assert not hasattr(client, "_arxiv_attempt_session")
+        assert "get" not in client._session.__dict__
+        with arxiv_attempt_session(
+            client,
+            c,
+            store_dir=store_dir,
+            mode="backfill",
+            config=config,
+            loopback_origin=("http", "127.0.0.1", 12345),
+        ) as controller:
+            assert controller.extra_loopback_origin == ("http", "127.0.0.1", 12345)
+            assert client._session.get.__self__ is controller
+        assert "get" not in client._session.__dict__
+        assert not hasattr(client, "_arxiv_attempt_session")
+        with pytest.raises(ValueError):
+            with arxiv_attempt_session(
+                client,
+                c,
+                store_dir=store_dir,
+                mode="backfill",
+                config=config,
+                loopback_origin=("http", "__loopback__", None),
+            ):
+                pass
+        assert not hasattr(client, "_arxiv_attempt_session")
+        assert "get" not in client._session.__dict__
+        assert adapter.urls == []
     finally:
         c.close()

@@ -23,6 +23,7 @@ from acquisition.arxiv import (
     ArxivAttemptConfig,
     ArxivAttemptRejected,
     ArxivAttemptTimeout,
+    arxiv_attempt_session,
     install_arxiv_attempt_session,
 )
 
@@ -275,19 +276,28 @@ def _format_arxiv_minute_bounds(start_dt: datetime, end_dt: datetime) -> tuple[s
     return start_min.strftime("%Y%m%d%H%M"), end_min.strftime("%Y%m%d%H%M")
 
 
-def _sanitize_optional_text(value: Any, limit: int) -> str | None:
+def _sanitize_optional_field(
+    value: Any, limit: int
+) -> tuple[str | None, bool]:
+    if value is None:
+        return None, True
     if not isinstance(value, str):
-        return None
+        return None, False
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
-        return None
+        return None, False
     if "\x00" in value:
-        return None
+        return None, False
     if len(value) > limit:
-        return None
+        return None, False
     stripped = value.strip()
-    return stripped or None
+    return (stripped or None), True
+
+
+def _sanitize_optional_text(value: Any, limit: int) -> str | None:
+    cleaned, _valid = _sanitize_optional_field(value, limit)
+    return cleaned
 
 
 def _validate_atom_entry_id(
@@ -371,6 +381,30 @@ def _extract_result_record(result: Any) -> dict[str, Any]:
     validated_returned_id = _validate_atom_entry_id(
         getattr(result, "entry_id", None), base_id, version
     )
+    comments_value, comments_valid = _sanitize_optional_field(
+        getattr(result, "comment", None), MAX_ARXIV_COMMENTS_LENGTH
+    )
+    journal_value, journal_valid = _sanitize_optional_field(
+        getattr(result, "journal_ref", None), MAX_ARXIV_JOURNAL_REF_LENGTH
+    )
+    doi_value, doi_valid = _sanitize_optional_field(
+        getattr(result, "doi", None), MAX_ARXIV_DOI_LENGTH
+    )
+    evidence_title, title_valid = _sanitize_optional_field(
+        title, MAX_ARXIV_TITLE_LENGTH
+    )
+    evidence_summary, summary_valid = _sanitize_optional_field(
+        summary, MAX_ARXIV_SUMMARY_LENGTH
+    )
+    metadata_valid = all(
+        (
+            comments_valid,
+            journal_valid,
+            doi_valid,
+            title_valid,
+            summary_valid,
+        )
+    )
 
     return {
         "arxiv_id": base_id,
@@ -386,19 +420,14 @@ def _extract_result_record(result: Any) -> dict[str, Any]:
         "primary_category": primary_cat,
         "categories": cats,
         "categories_json": dumps_json_strict(cats),
-        "comments": _sanitize_optional_text(
-            getattr(result, "comment", None), MAX_ARXIV_COMMENTS_LENGTH
-        ),
-        "journal_ref": _sanitize_optional_text(
-            getattr(result, "journal_ref", None), MAX_ARXIV_JOURNAL_REF_LENGTH
-        ),
-        "doi": _sanitize_optional_text(
-            getattr(result, "doi", None), MAX_ARXIV_DOI_LENGTH
-        ),
-        "evidence_title": _sanitize_optional_text(title, MAX_ARXIV_TITLE_LENGTH),
-        "evidence_summary": _sanitize_optional_text(summary, MAX_ARXIV_SUMMARY_LENGTH),
+        "comments": comments_value,
+        "journal_ref": journal_value,
+        "doi": doi_value,
+        "evidence_title": evidence_title,
+        "evidence_summary": evidence_summary,
         "returned_id": validated_returned_id,
-        "evidence_valid": validated_returned_id is not None,
+        "metadata_valid": metadata_valid,
+        "evidence_valid": bool(metadata_valid and validated_returned_id is not None),
     }
 
 
@@ -451,6 +480,7 @@ def _ensure_staging_evidence_table(c: sqlite3.Connection) -> None:
                evidence_title TEXT,
                evidence_summary TEXT,
                returned_id TEXT,
+               metadata_valid INTEGER NOT NULL,
                evidence_valid INTEGER NOT NULL,
                received_at_ms INTEGER NOT NULL,
                fetch_token INTEGER,
@@ -475,25 +505,49 @@ def _evidence_payload_from_item(
             returned_id = f"{arxiv_id}v{version}"
         else:
             returned_id = _validate_atom_entry_id(raw_returned, arxiv_id, version)
+    comments, comments_valid = _sanitize_optional_field(
+        item.get("comments"), MAX_ARXIV_COMMENTS_LENGTH
+    )
+    journal_ref, journal_valid = _sanitize_optional_field(
+        item.get("journal_ref"), MAX_ARXIV_JOURNAL_REF_LENGTH
+    )
+    doi, doi_valid = _sanitize_optional_field(
+        item.get("doi"), MAX_ARXIV_DOI_LENGTH
+    )
+    evidence_title, title_valid = _sanitize_optional_field(
+        item.get("evidence_title", item.get("title")), MAX_ARXIV_TITLE_LENGTH
+    )
+    evidence_summary, summary_valid = _sanitize_optional_field(
+        item.get("evidence_summary", item.get("summary")), MAX_ARXIV_SUMMARY_LENGTH
+    )
+    metadata_valid = all(
+        (
+            comments_valid,
+            journal_valid,
+            doi_valid,
+            title_valid,
+            summary_valid,
+        )
+    )
+    explicit_metadata_valid = item.get("metadata_valid")
+    if explicit_metadata_valid is False:
+        metadata_valid = False
     explicit_valid = item.get("evidence_valid")
-    evidence_valid = bool(explicit_valid is not False and returned_id is not None)
+    evidence_valid = bool(
+        metadata_valid
+        and explicit_valid is not False
+        and returned_id is not None
+    )
     if not evidence_valid:
         returned_id = None
     return {
-        "comments": _sanitize_optional_text(
-            item.get("comments"), MAX_ARXIV_COMMENTS_LENGTH
-        ),
-        "journal_ref": _sanitize_optional_text(
-            item.get("journal_ref"), MAX_ARXIV_JOURNAL_REF_LENGTH
-        ),
-        "doi": _sanitize_optional_text(item.get("doi"), MAX_ARXIV_DOI_LENGTH),
-        "evidence_title": _sanitize_optional_text(
-            item.get("evidence_title", item.get("title")), MAX_ARXIV_TITLE_LENGTH
-        ),
-        "evidence_summary": _sanitize_optional_text(
-            item.get("evidence_summary", item.get("summary")), MAX_ARXIV_SUMMARY_LENGTH
-        ),
+        "comments": comments,
+        "journal_ref": journal_ref,
+        "doi": doi,
+        "evidence_title": evidence_title,
+        "evidence_summary": evidence_summary,
         "returned_id": returned_id,
+        "metadata_valid": metadata_valid,
         "evidence_valid": 1 if evidence_valid else 0,
     }
 
@@ -512,9 +566,9 @@ def _insert_staging_evidence(
     c.execute(
         """INSERT INTO _staging_evidence (
                run_id, category, arxiv_id, version, comments, journal_ref, doi,
-               evidence_title, evidence_summary, returned_id, evidence_valid,
-               received_at_ms, fetch_token
-           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+               evidence_title, evidence_summary, returned_id, metadata_valid,
+               evidence_valid, received_at_ms, fetch_token
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(run_id, category, arxiv_id, version) DO UPDATE SET
                comments = excluded.comments,
                journal_ref = excluded.journal_ref,
@@ -522,6 +576,7 @@ def _insert_staging_evidence(
                evidence_title = excluded.evidence_title,
                evidence_summary = excluded.evidence_summary,
                returned_id = excluded.returned_id,
+               metadata_valid = excluded.metadata_valid,
                evidence_valid = excluded.evidence_valid,
                received_at_ms = excluded.received_at_ms,
                fetch_token = excluded.fetch_token""",
@@ -536,6 +591,7 @@ def _insert_staging_evidence(
             payload["evidence_title"],
             payload["evidence_summary"],
             payload["returned_id"],
+            int(payload.get("metadata_valid", payload["evidence_valid"])),
             int(payload["evidence_valid"]),
             int(received_at_ms),
             None if fetch_token is None else int(fetch_token),
@@ -1517,6 +1573,7 @@ def fetch_exact_arxiv_versions(
     clock_ms: Callable[[], int] | None = None,
     state_clock_ms: Callable[[], int] | None = None,
     monotonic: Callable[[], float] | None = None,
+    loopback_origin: str | tuple[str, str, int | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch exact versioned arXiv entries through the shared attempt seam."""
     normalized = _normalize_exact_targets(targets)
@@ -1537,17 +1594,6 @@ def fetch_exact_arxiv_versions(
             delay_seconds=0.0,
             num_retries=0,
         )
-    controller = install_arxiv_attempt_session(
-        client,
-        conn,
-        store_dir=store_dir,
-        mode="backfill",
-        config=effective_config,
-        deadline_mono=deadline_mono,
-        clock_ms=clock_ms,
-        state_clock_ms=state_clock_ms,
-        monotonic=monotonic,
-    )
     requested_ids = [f"{base}v{version}" for base, version in normalized]
 
     def _base_results() -> list[dict[str, Any]]:
@@ -1565,87 +1611,136 @@ def fetch_exact_arxiv_versions(
         ]
 
     results = _base_results()
-    try:
-        search = arxiv.Search(
-            id_list=requested_ids,
-            max_results=len(requested_ids),
-        )
-        page_url = client._format_url(search, 0, len(requested_ids))
-        controller.reset_last_attempt()
-        feed = client._parse_feed(page_url, first_page=True)
-    except ArxivAttemptTimeout:
-        for result in results:
-            result["status"] = "timeout"
-            result["error_class"] = "timeout"
-        return results
-    except ArxivAttemptRejected:
-        for result in results:
-            result["status"] = "rejected"
-            result["error_class"] = "rejected_destination"
-        return results
-    except Exception as exc:
-        error_class = "http_error" if isinstance(exc, arxiv.HTTPError) else "network_error"
-        for result in results:
-            result["status"] = "error"
-            result["error_class"] = error_class
-        return results
-
-    receipt = controller.last_attempt
-    entries = getattr(feed, "entries", None) or []
-    parsed_records: list[dict[str, Any]] = []
-    for entry in entries:
+    with arxiv_attempt_session(
+        client,
+        conn,
+        store_dir=store_dir,
+        mode="backfill",
+        config=effective_config,
+        deadline_mono=deadline_mono,
+        clock_ms=clock_ms,
+        state_clock_ms=state_clock_ms,
+        monotonic=monotonic,
+        loopback_origin=loopback_origin,
+    ) as controller:
         try:
-            res = arxiv.Result._from_feed_entry(entry)
-            rec = _extract_result_record(res)
-        except Exception:
-            continue
-        parsed_records.append(rec)
-    for result, (base, version) in zip(results, normalized):
-        matches = [
-            rec
-            for rec in parsed_records
-            if rec.get("arxiv_id") == base
-            and rec.get("version") == version
-            and rec.get("evidence_valid") is True
-            and rec.get("returned_id") == f"{base}v{version}"
-        ]
-        if len(matches) == 1:
-            rec = dict(matches[0])
-            rec["fetch_token"] = receipt.fetch_token if receipt else None
-            rec["received_at_ms"] = receipt.received_at_ms if receipt else None
-            result.update(
-                {
-                    "status": "matched",
-                    "entry": rec,
-                    "fetch_token": receipt.fetch_token if receipt else None,
-                    "received_at_ms": receipt.received_at_ms if receipt else None,
-                    "error_class": None,
-                }
+            search = arxiv.Search(
+                id_list=requested_ids,
+                max_results=len(requested_ids),
             )
-            continue
-        same_base = [
-            rec
-            for rec in parsed_records
-            if rec.get("arxiv_id") == base and rec.get("evidence_valid") is True
-        ]
-        invalid_identity = [
-            rec for rec in parsed_records if rec.get("evidence_valid") is not True
-        ]
-        if len(matches) > 1:
-            result["status"] = "duplicate_entry"
-            result["error_class"] = "duplicate_exact_entry"
-        elif invalid_identity:
-            result["status"] = "invalid_identity"
-            result["error_class"] = "invalid_returned_identity"
-        elif same_base:
-            result["status"] = "mismatched_entry"
-            result["error_class"] = "mismatched_version"
-        else:
-            result["status"] = "missing_exact_entry"
-            result["error_class"] = "missing_exact_entry"
-        if receipt is not None:
-            result["fetch_token"] = receipt.fetch_token
-            result["received_at_ms"] = receipt.received_at_ms
+            page_url = client._format_url(search, 0, len(requested_ids))
+            controller.reset_last_attempt()
+            feed = client._parse_feed(page_url, first_page=True)
+        except ArxivAttemptTimeout:
+            for result in results:
+                result["status"] = "timeout"
+                result["error_class"] = "timeout"
+            return results
+        except ArxivAttemptRejected:
+            for result in results:
+                result["status"] = "rejected"
+                result["error_class"] = "rejected_destination"
+            return results
+        except Exception as exc:
+            error_class = (
+                "http_error" if isinstance(exc, arxiv.HTTPError) else "network_error"
+            )
+            for result in results:
+                result["status"] = "error"
+                result["error_class"] = error_class
+            return results
+
+        if getattr(feed, "bozo", False):
+            for result in results:
+                result["status"] = "protocol_error"
+                result["error_class"] = "malformed_feed"
+            return results
+        receipt = controller.last_attempt
+        attempts = getattr(controller, "attempts", None) or []
+        receipt_ok = bool(
+            receipt is not None
+            and receipt.status_code == 200
+            and receipt.fetch_token > 0
+            and receipt.received_at_ms >= 0
+            and any(
+                attempt.fetch_token == receipt.fetch_token
+                and attempt.status_code == 200
+                for attempt in attempts
+            )
+        )
+        if not receipt_ok:
+            for result in results:
+                result["status"] = "protocol_error"
+                result["error_class"] = "missing_receipt"
+            return results
+        entries = getattr(feed, "entries", None) or []
+        parsed_records: list[dict[str, Any]] = []
+        for entry in entries:
+            try:
+                res = arxiv.Result._from_feed_entry(entry)
+                rec = _extract_result_record(res)
+            except Exception:
+                continue
+            parsed_records.append(rec)
+        for result, (base, version) in zip(results, normalized):
+            matches = [
+                rec
+                for rec in parsed_records
+                if rec.get("arxiv_id") == base
+                and rec.get("version") == version
+                and rec.get("metadata_valid") is True
+                and rec.get("evidence_valid") is True
+                and rec.get("returned_id") == f"{base}v{version}"
+            ]
+            if len(matches) == 1:
+                rec = dict(matches[0])
+                rec["fetch_token"] = receipt.fetch_token if receipt else None
+                rec["received_at_ms"] = receipt.received_at_ms if receipt else None
+                result.update(
+                    {
+                        "status": "matched",
+                        "entry": rec,
+                        "fetch_token": receipt.fetch_token if receipt else None,
+                        "received_at_ms": receipt.received_at_ms if receipt else None,
+                        "error_class": None,
+                    }
+                )
+                continue
+            same_base = [
+                rec
+                for rec in parsed_records
+                if rec.get("arxiv_id") == base
+                and rec.get("metadata_valid") is True
+                and rec.get("evidence_valid") is True
+            ]
+            invalid_metadata = [
+                rec
+                for rec in parsed_records
+                if rec.get("arxiv_id") == base
+                and rec.get("version") == version
+                and rec.get("metadata_valid") is False
+            ]
+            invalid_identity = [
+                rec for rec in parsed_records if rec.get("evidence_valid") is not True
+            ]
+            if len(matches) > 1:
+                result["status"] = "duplicate_entry"
+                result["error_class"] = "duplicate_exact_entry"
+            elif invalid_metadata:
+                result["status"] = "invalid_metadata"
+                result["error_class"] = "invalid_metadata"
+            elif invalid_identity:
+                result["status"] = "invalid_identity"
+                result["error_class"] = "invalid_returned_identity"
+            elif same_base:
+                result["status"] = "mismatched_entry"
+                result["error_class"] = "mismatched_version"
+            else:
+                result["status"] = "missing_exact_entry"
+                result["error_class"] = "missing_exact_entry"
+            if receipt is not None:
+                result["fetch_token"] = receipt.fetch_token
+                result["received_at_ms"] = receipt.received_at_ms
     return results
 
 
@@ -1662,6 +1757,7 @@ def fetch_exact_arxiv_version(
     clock_ms: Callable[[], int] | None = None,
     state_clock_ms: Callable[[], int] | None = None,
     monotonic: Callable[[], float] | None = None,
+    loopback_origin: str | tuple[str, str, int | None] | None = None,
 ) -> dict[str, Any]:
     return fetch_exact_arxiv_versions(
         conn,
@@ -1674,6 +1770,7 @@ def fetch_exact_arxiv_version(
         clock_ms=clock_ms,
         state_clock_ms=state_clock_ms,
         monotonic=monotonic,
+        loopback_origin=loopback_origin,
     )[0]
 
 
@@ -1724,6 +1821,7 @@ def run_producer(
 
     with file_lock("producer", store_dir=resolved_store_dir):
         c = db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir)
+        attempt_controller = None
         try:
             if hasattr(client, "_session") and hasattr(client, "_parse_feed"):
                 try:
@@ -1741,7 +1839,7 @@ def run_producer(
                 attempt_config = ArxivAttemptConfig.from_env(
                     default_spacing_ms=client_delay_ms
                 )
-                install_arxiv_attempt_session(
+                attempt_controller = install_arxiv_attempt_session(
                     client,
                     c,
                     store_dir=resolved_store_dir,
@@ -1837,6 +1935,8 @@ def run_producer(
                     pass
                 raise
         finally:
+            if attempt_controller is not None:
+                attempt_controller.restore()
             c.close()
 
     return report
