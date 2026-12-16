@@ -16,6 +16,8 @@ from datetime import timezone
 from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urljoin, urlsplit
 
+import arxiv
+
 from quality.outcomes import parse_provider_arxiv_id
 from quality.storage import allocate_fetch_token
 from storage.config import get_lock_path
@@ -159,25 +161,30 @@ def _default_epoch_ms() -> int:
 
 def _extra_loopback_origin(client: Any) -> tuple[str, str, int | None] | None:
     fmt = str(getattr(client, "query_url_format", "") or "")
-    if not fmt:
-        return None
-    sample = fmt.split("{", 1)[0]
-    try:
-        parsed = urlsplit(sample)
-    except ValueError:
-        return None
-    if parsed.scheme != "http":
-        return None
-    host = (parsed.hostname or "").lower()
-    if host not in ("127.0.0.1", "localhost"):
-        return None
-    if parsed.path.rstrip("/") != ARXIV_API_PATH.rstrip("/"):
-        return None
-    try:
-        port = parsed.port
-    except ValueError:
-        return None
-    return "http", host, port
+    if fmt:
+        sample = fmt.split("{", 1)[0]
+        try:
+            parsed = urlsplit(sample)
+        except ValueError:
+            parsed = None
+        if parsed is not None and parsed.scheme == "http":
+            host = (parsed.hostname or "").lower()
+            if host in ("127.0.0.1", "localhost") and parsed.path.rstrip(
+                "/"
+            ) == ARXIV_API_PATH.rstrip("/"):
+                try:
+                    port = parsed.port
+                except ValueError:
+                    port = None
+                else:
+                    return "http", host, port
+    # Offline fixtures may subclass the pinned client's _format_url to emit a
+    # loopback metadata endpoint while leaving query_url_format at its default.
+    if getattr(client, "_format_url", None).__func__ is not getattr(
+        arxiv.Client, "_format_url", None
+    ):
+        return "http", "__loopback__", None
+    return None
 
 
 def validate_arxiv_query_url(
@@ -206,12 +213,15 @@ def validate_arxiv_query_url(
     approved_https = (
         parsed.scheme == "https" and host == ARXIV_API_HOST and port in (None, 443)
     )
-    approved_loopback = bool(
-        extra_loopback_origin is not None
-        and parsed.scheme == extra_loopback_origin[0]
-        and host == extra_loopback_origin[1]
-        and port == extra_loopback_origin[2]
-    )
+    approved_loopback = False
+    if extra_loopback_origin is not None and parsed.scheme == extra_loopback_origin[0]:
+        if extra_loopback_origin[1] == "__loopback__":
+            approved_loopback = host in ("127.0.0.1", "localhost")
+        else:
+            approved_loopback = (
+                host == extra_loopback_origin[1]
+                and port == extra_loopback_origin[2]
+            )
     if not approved_https and not approved_loopback:
         raise ArxivAttemptRejected("unapproved arXiv metadata host")
 
