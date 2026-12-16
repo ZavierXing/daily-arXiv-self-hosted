@@ -49,6 +49,7 @@ from quality.worker import (
     WORK_STATUS_TERMINAL,
     WorkerError,
     WorkerFetchResult,
+    WorkerSettlement,
     WorkerStateError,
     create_successor_worker_run,
     initialize_worker_run,
@@ -351,7 +352,7 @@ def test_worker_global_fetch_tokens_fence_out_of_order_runs_and_require_matching
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 10, outcome="accepted_count", citation_count=1, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=NOW + 10,
             )
@@ -409,7 +410,7 @@ def test_worker_global_fetch_tokens_fence_out_of_order_runs_and_require_matching
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 20, outcome="accepted_count", citation_count=2, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=NOW + 20,
             )
@@ -480,25 +481,25 @@ def test_worker_global_fetch_tokens_fence_out_of_order_runs_and_require_matching
             assert ctx.consume_send() is True
             token = ctx.fetch_token
             assert token is not None
-
-            def commit(conn: sqlite3.Connection) -> Any:
-                other_token = allocate_fetch_token(
-                    conn, clock_box[0] + 5
-                )
-                return record_citation_observation(
-                    conn,
-                    arxiv_id=aid_mismatch,
-                    citation_count=9,
-                    returned_arxiv_id=aid_mismatch,
-                    now_ms=NOW + 20,
-                    fetch_token=other_token,
-                )
-
+            other = conn(
+                db_path=isolated_env["db_path"],
+                store_dir=isolated_env["store_dir"],
+            )
+            try:
+                other_token = allocate_fetch_token(other, clock_box[0] + 5)
+            finally:
+                other.close()
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
-                fetch_token=token,
-                received_at_ms=NOW + 20,
+                settlements=(
+                    WorkerSettlement(
+                        fetch_token=other_token,
+                        received_at_ms=NOW + 20,
+                        outcome="accepted_count",
+                        citation_count=9,
+                        returned_arxiv_id=aid_mismatch,
+                    ),
+                ),
             )
 
         mismatch = run_quality_worker(
@@ -513,7 +514,7 @@ def test_worker_global_fetch_tokens_fence_out_of_order_runs_and_require_matching
         mismatch_item = mismatch.state.items[0]
         assert mismatch_item.status == WORK_STATUS_RETRY_WAIT
         assert mismatch_item.last_outcome == WORK_OUTCOME_FAILED
-        assert mismatch_item.error_class == "commit_mismatch"
+        assert mismatch_item.error_class == "commit_token_mismatch"
         assert list_citation_observations(c1, aid_mismatch) == []
     finally:
         c1.close()
@@ -585,7 +586,7 @@ def test_worker_fresh_observation_and_active_not_indexed_lifetime_skip_sends(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token_now, received_at_ms=clock_box[0], outcome="accepted_count", citation_count=3, returned_arxiv_id=aid_negative),),
                 fetch_token=token_now,
                 received_at_ms=clock_box[0],
             )
@@ -825,21 +826,25 @@ def test_repository_runs_with_existing_verified_declaration_when_arxiv_is_paused
                     association_id=association_id,
                 )
 
+            settlement = WorkerSettlement(
+                fetch_token=token,
+                received_at_ms=clock_box[0],
+                outcome="accessible",
+                stars=5,
+                forks=1,
+                pushed_at="2026-12-01T12:00:00Z",
+            )
             if len(completed) == 0:
                 return WorkerFetchResult(
                     outcome=WORK_OUTCOME_RETRYABLE,
-                    commit=commit,
-                    fetch_token=token,
-                    received_at_ms=clock_box[0],
+                    settlements=(settlement,),
                     retry_after_ms=500,
                     error_class="partial_bindings",
                     completed_bindings=(todo[0],),
                 )
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
-                fetch_token=token,
-                received_at_ms=clock_box[0],
+                settlements=(settlement,),
             )
 
         handlers = {
@@ -946,7 +951,7 @@ def test_worker_reports_missing_target_dispositions_and_source_counts(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 10, outcome="accepted_count", citation_count=0, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=NOW + 10,
             )
@@ -969,7 +974,7 @@ def test_worker_reports_missing_target_dispositions_and_source_counts(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 10, outcome="observed", comments="No repository link"),),
                 fetch_token=token,
                 received_at_ms=NOW + 10,
             )

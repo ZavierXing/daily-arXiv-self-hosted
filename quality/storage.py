@@ -51,7 +51,9 @@ from quality.outcomes import (
 )
 from quality.publication_state import (
     record_evidence_dirty,
+    remember_effective_policy,
     remove_freshness_event,
+    resolve_effective_policy,
     upsert_freshness_event,
 )
 from quality.storage_core import (
@@ -90,6 +92,7 @@ from quality.storage_provider import (
     _write_citation_attempt_locked,
     commit_citation_outcome,
     get_provider_state,
+    persist_prepared_arxiv_metadata_observation,
     provider_wait_until,
     record_arxiv_metadata_attempt,
     record_arxiv_metadata_observation,
@@ -451,7 +454,7 @@ def record_repository_observation(
     association_id: int | None = None,
     source: str = GITHUB_SOURCE,
     source_version: str = "github_repo_v1",
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
 ) -> CommitResult:
     identity = _validate_repository_identity(repo_key)
     if source != GITHUB_SOURCE:
@@ -552,6 +555,8 @@ def record_repository_observation(
                 stale=True,
                 publication_token=_current_publication_token(conn),
             )
+        effective_policy, _ = resolve_effective_policy(conn, policy, persist=False)
+        remember_effective_policy(conn, effective_policy)
         revision, publication_token = _next_state(
             conn, now_ms, advance_publication=True
         )
@@ -682,7 +687,7 @@ def record_repository_observation(
             source="repository",
             repo_key=identity.key,
             revision=revision,
-            due_at_ms=int(now_ms) + policy.repository_freshness_ms,
+            due_at_ms=int(now_ms) + effective_policy.repository_freshness_ms,
         )
         return CommitResult(
             accepted=True,
@@ -704,7 +709,7 @@ def record_repository_attempt(
     association_id: int | None = None,
     error_class: str | None = None,
     next_retry_at: int | None = None,
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
 ) -> CommitResult:
     identity = _validate_repository_identity(repo_key)
     if outcome in (REPOSITORY_ACCESSIBLE, REPOSITORY_ARCHIVED):
@@ -800,11 +805,13 @@ def record_repository_attempt(
                 stale=True,
                 publication_token=_current_publication_token(conn),
             )
+        effective_policy, _ = resolve_effective_policy(conn, policy, persist=False)
+        remember_effective_policy(conn, effective_policy)
         revision, publication_token = _next_state(
             conn, now_ms, advance_publication=True
         )
         if next_retry_at is None and outcome in TRANSIENT_PROVIDER_OUTCOMES:
-            next_retry_at = now_ms + policy.transient_retry_ms
+            next_retry_at = now_ms + effective_policy.transient_retry_ms
 
         if existing is None:
             last_outcome = outcome
@@ -985,7 +992,7 @@ def commit_repository_outcome(
     declaration_id: int | None = None,
     association_id: int | None = None,
     source_version: str = "github_repo_v1",
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
 ) -> CommitResult:
     identity = _validate_repository_identity(repo_key)
     name = outcome.outcome
@@ -1030,6 +1037,9 @@ def commit_repository_outcome(
             )
 
     with _atomic(conn):
+        effective_policy, _ = resolve_effective_policy(
+            conn, policy, persist=False
+        )
         if fetch_token is not None:
             token = _resolve_fetch_token(conn, fetch_token, now_ms)
             conflict = _replay_conflict(
@@ -1053,7 +1063,7 @@ def commit_repository_outcome(
                     fetch_token=fetch_token,
                     retry_after_ms=outcome.retry_after_ms,
                     error_class=outcome.reason,
-                    policy=policy,
+                    policy=effective_policy,
                 )
             if name in TRANSIENT_PROVIDER_OUTCOMES:
                 token = _resolve_fetch_token(conn, fetch_token, now_ms)
@@ -1065,7 +1075,7 @@ def commit_repository_outcome(
                     fetch_token=token,
                     retry_after_ms=outcome.retry_after_ms,
                     error_class=outcome.reason,
-                    policy=policy,
+                    policy=effective_policy,
                 )
                 if not requested_matches or provider_result.stale:
                     return _attach_provider_details(
@@ -1073,7 +1083,7 @@ def commit_repository_outcome(
                     )
                 effective_retry_at = provider_wait_until(
                     conn, GITHUB_SOURCE, now_ms=now_ms
-                ) or (now_ms + policy.transient_retry_ms)
+                ) or (now_ms + effective_policy.transient_retry_ms)
                 result = record_repository_attempt(
                     conn,
                     repo_key=identity.key,
@@ -1084,7 +1094,7 @@ def commit_repository_outcome(
                     association_id=association_id,
                     error_class=outcome.reason,
                     next_retry_at=effective_retry_at,
-                    policy=policy,
+                    policy=effective_policy,
                 )
                 return _attach_provider_details(conn, result, GITHUB_SOURCE)
             raise ValueError(f"Unsupported repository source outcome: {name!r}")
@@ -1111,7 +1121,7 @@ def commit_repository_outcome(
                 association_id=association_id,
                 source=GITHUB_SOURCE,
                 source_version=source_version,
-                policy=policy,
+                policy=effective_policy,
             )
         if name == REPOSITORY_REDIRECT_ALLOWED:
             return CommitResult(
@@ -1137,7 +1147,7 @@ def commit_repository_outcome(
                     fetch_token=token,
                     retry_after_ms=outcome.retry_after_ms,
                     error_class=outcome.reason,
-                    policy=policy,
+                    policy=effective_policy,
                 )
                 if provider_result.stale:
                     return _attach_provider_details(
@@ -1145,7 +1155,7 @@ def commit_repository_outcome(
                     )
                 effective_retry_at = provider_wait_until(
                     conn, GITHUB_SOURCE, now_ms=now_ms
-                ) or (now_ms + policy.transient_retry_ms)
+                ) or (now_ms + effective_policy.transient_retry_ms)
                 result = record_repository_attempt(
                     conn,
                     repo_key=identity.key,
@@ -1156,7 +1166,7 @@ def commit_repository_outcome(
                     association_id=association_id,
                     error_class=outcome.reason,
                     next_retry_at=effective_retry_at,
-                    policy=policy,
+                    policy=effective_policy,
                 )
                 return _attach_provider_details(conn, result, GITHUB_SOURCE)
             return record_repository_attempt(
@@ -1169,7 +1179,7 @@ def commit_repository_outcome(
                 association_id=association_id,
                 error_class=outcome.reason,
                 next_retry_at=None,
-                policy=policy,
+                policy=effective_policy,
             )
         raise ValueError(f"Unsupported repository source outcome: {name!r}")
 
@@ -1476,12 +1486,14 @@ def project_paper_evidence(
     arxiv_id: str,
     version: int,
     now_ms: int,
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
     provider: str = SEMANTIC_SCHOLAR_SOURCE,
 ) -> dict[str, Any]:
     """Build one deterministic locale-neutral evidence snapshot for a paper version."""
     from quality.snapshot import project_paper_evidence_snapshot
 
+    if policy is None:
+        policy = resolve_effective_policy(conn, None, persist=False)[0]
     return project_paper_evidence_snapshot(
         conn,
         arxiv_id=arxiv_id,
@@ -1497,12 +1509,14 @@ def project_paper_evidence_snapshot(
     arxiv_id: str,
     version: int,
     now_ms: int,
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
     provider: str = SEMANTIC_SCHOLAR_SOURCE,
 ) -> dict[str, Any]:
     """Deterministic one-snapshot evidence API shared by callers and projections."""
     from quality.snapshot import project_paper_evidence_snapshot as _project
 
+    if policy is None:
+        policy = resolve_effective_policy(conn, None, persist=False)[0]
     return _project(
         conn,
         arxiv_id=arxiv_id,

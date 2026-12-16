@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -193,6 +194,25 @@ def _decode_preserved_row_identity(
     ]
     return _decode_identity_fields(raw_id, supplied)
 
+def _reject_preserved_json_constant(token: str) -> None:
+    raise ValueError(f"Non-standard JSON constant {token!r} is forbidden")
+
+
+def _parse_preserved_json_int(literal: str) -> Any:
+    digits = literal[1:] if literal.startswith("-") else literal
+    if len(digits) > 64:
+        return literal
+    return int(literal)
+
+
+def _parse_preserved_json_line(raw_line: str) -> Any:
+    return json.loads(
+        raw_line,
+        parse_constant=_reject_preserved_json_constant,
+        parse_int=_parse_preserved_json_int,
+    )
+
+
 def _parse_preserved_rows(
     locale: str,
     path: Path,
@@ -202,7 +222,7 @@ def _parse_preserved_rows(
         return rows
     for line_no, raw_line in iter_jsonl_file_lines(path):
         try:
-            item = parse_json_strict(raw_line)
+            item = _parse_preserved_json_line(raw_line)
         except Exception:
             continue
         if not isinstance(item, dict):
@@ -265,7 +285,7 @@ def project_date_evidence(
     data_dir: str | os.PathLike[str] | None = None,
     now_ms: int | None = None,
     as_of_ms: int | None = None,
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
     provider: str = SEMANTIC_SCHOLAR_SOURCE,
 ) -> dict[str, Any]:
     """Build one locale-neutral evidence payload for a date from one read snapshot.
@@ -283,6 +303,10 @@ def project_date_evidence(
     if preserved_files is None and preserved_paths is not None:
         preserved_files = preserved_paths
     effective_now = _validate_now_ms(now_ms if now_ms is not None else as_of_ms)
+    if policy is None:
+        from quality.publication_state import resolve_effective_policy
+
+        policy = resolve_effective_policy(conn, None, persist=False)[0]
     context = (
         selection_context
         if selection_context is not None

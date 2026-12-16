@@ -45,14 +45,21 @@ from quality.projection import (
     resolve_member_evidence,
 )
 from quality.publication_state import (
+    has_due_freshness_events,
+    load_fanout_membership,
     mark_dates_dirty,
+    merge_active_membership,
     process_due_freshness_transitions,
     promote_staged_membership,
+    reconcile_freshness_events,
     recover_staged_membership,
-    register_staged_membership,
+    replace_staged_membership,
+    resolve_effective_policy,
 )
 from publisher.render import (
     evidence_filename_for_date,
+    legacy_manifest_membership,
+    membership_covers_rows,
     merge_membership_sources,
     parse_evidence_filename,
     render_date_publication,
@@ -711,6 +718,40 @@ def _cleanup_temp_files(temp_files: list[tuple[str, Path, Path]]) -> None:
             pass
 
 
+_MAX_PUBLICATION_COVERAGE_RETRIES = 4
+
+
+def _bootstrap_publication_state(
+    c: sqlite3.Connection,
+    *,
+    preserved_zh: list[str],
+    preserved_en: list[str],
+    data_dir: Path,
+    as_of_ms: int,
+    policy: FreshnessPolicy | None,
+) -> FreshnessPolicy:
+    with write_tx(c):
+        recovered_dates = recover_staged_membership(c)
+        if recovered_dates:
+            mark_dates_dirty(c, recovered_dates, as_of_ms)
+        legacy_membership = legacy_manifest_membership(
+            preserved_zh, preserved_en, data_dir
+        )
+        if legacy_membership:
+            merge_active_membership(c, legacy_membership)
+        effective_policy, _changed = resolve_effective_policy(
+            c, policy, persist=True
+        )
+        reconcile_freshness_events(
+            c, now_ms=as_of_ms, policy=effective_policy
+        )
+        batches = 0
+        while has_due_freshness_events(c, as_of_ms) and batches < 1000:
+            process_due_freshness_transitions(c, as_of_ms)
+            batches += 1
+    return effective_policy
+
+
 def rebuild_all_from_db(
     conn: sqlite3.Connection | None = None,
     *,
@@ -722,7 +763,7 @@ def rebuild_all_from_db(
     current_profile: str | None = None,
     legacy_profiles: list[str] | None = None,
     now_ms: int | None = None,
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
 ) -> RebuildReport:
     """Rebuild all managed summary and evidence files from one guarded snapshot."""
     (
@@ -744,7 +785,9 @@ def rebuild_all_from_db(
 
     def _run_with_lock() -> RebuildReport:
         file_list_path = _prepare_public_dirs(resolved_data_dir, resolved_assets_dir)
-        preserved_zh, _ = _read_existing_manifest(file_list_path, resolved_data_dir)
+        preserved_zh, preserved_en = _read_existing_manifest(
+            file_list_path, resolved_data_dir
+        )
         preserved_map = _preserved_by_date(preserved_zh, resolved_data_dir)
 
         owns_conn = conn is None
@@ -759,74 +802,108 @@ def rebuild_all_from_db(
         as_of_ms = int(now_ms if now_ms is not None else time.time() * 1000)
 
         try:
-            with write_tx(c):
-                recovered_dates = recover_staged_membership(c)
-                if recovered_dates:
-                    mark_dates_dirty(c, recovered_dates, as_of_ms)
-                process_due_freshness_transitions(c, as_of_ms)
-
-            with read_tx(c):
-                preliminary_rows = list(
-                    select_displayed_records(c, selection_context)
-                )
-            render_dates = sorted(
-                {
-                    str(row["paper_date"])
-                    for row in preliminary_rows
-                }
-                | set(preserved_map.keys())
+            effective_policy = _bootstrap_publication_state(
+                c,
+                preserved_zh=preserved_zh,
+                preserved_en=preserved_en,
+                data_dir=resolved_data_dir,
+                as_of_ms=as_of_ms,
+                policy=policy,
             )
-            staged: dict[str, Any] = {}
-            for pdate in render_dates:
-                date_rows = [
-                    row
-                    for row in preliminary_rows
-                    if str(row["paper_date"]) == pdate
-                ]
-                date_paths = [
-                    resolved_data_dir / name
-                    for name in preserved_map.get(pdate, ())
-                ]
-                staged[pdate] = merge_membership_sources(
-                    date_rows, date_paths
-                )
-            if staged:
-                with write_tx(c):
-                    register_staged_membership(c, staged)
-
-            with read_tx(c):
-                observed_dirty = _read_dirty_tokens(c)
-                rows_by_date: dict[str, list[dict[str, Any]]] = {}
-                for row in select_displayed_records(c, selection_context):
-                    rows_by_date.setdefault(
-                        str(row["paper_date"]), []
-                    ).append(dict(row))
-                snapshot_dates = sorted(
-                    set(rows_by_date.keys()) | set(preserved_map.keys())
-                )
-                for pdate in snapshot_dates:
+            candidate_dates: list[str] | None = None
+            candidate_rows_by_date: dict[str, list[dict[str, Any]]] | None = None
+            for attempt in range(_MAX_PUBLICATION_COVERAGE_RETRIES):
+                if candidate_dates is None or candidate_rows_by_date is None:
+                    with read_tx(c):
+                        preliminary_rows = [
+                            dict(row)
+                            for row in select_displayed_records(
+                                c, selection_context
+                            )
+                        ]
+                    candidate_rows_by_date = {}
+                    for row in preliminary_rows:
+                        candidate_rows_by_date.setdefault(
+                            str(row["paper_date"]), []
+                        ).append(row)
+                    candidate_dates = sorted(
+                        set(candidate_rows_by_date.keys())
+                        | set(preserved_map.keys())
+                    )
+                staged: dict[str, Any] = {}
+                for pdate in candidate_dates:
                     date_paths = [
                         resolved_data_dir / name
                         for name in preserved_map.get(pdate, ())
                     ]
-                    rendered = render_date_publication(
-                        c,
-                        paper_date=pdate,
-                        selection_context=selection_context,
-                        preserved_paths=date_paths,
-                        as_of_ms=as_of_ms,
-                        policy=policy,
-                        rows=rows_by_date.get(pdate, []),
-                        formatter=format_jsonl_record,
+                    staged[pdate] = merge_membership_sources(
+                        candidate_rows_by_date.get(pdate, []), date_paths
                     )
-                    rendered_memberships[pdate] = rendered.membership
-                    _stage_rendered_date(
-                        rendered,
-                        resolved_data_dir=resolved_data_dir,
-                        summary_temp_files=summary_temp_files,
-                        evidence_temp_files=evidence_temp_files,
-                        report=report,
+                with write_tx(c):
+                    replace_staged_membership(c, staged)
+                retry_data: tuple[
+                    list[str], dict[str, list[dict[str, Any]]]
+                ] | None = None
+                with read_tx(c):
+                    snapshot_rows_by_date: dict[str, list[dict[str, Any]]] = {}
+                    for row in select_displayed_records(c, selection_context):
+                        snapshot_rows_by_date.setdefault(
+                            str(row["paper_date"]), []
+                        ).append(dict(row))
+                    snapshot_dates = sorted(
+                        set(snapshot_rows_by_date.keys())
+                        | set(preserved_map.keys())
                     )
+                    membership, _has_state = load_fanout_membership(c)
+                    covered = True
+                    for pdate in snapshot_dates:
+                        date_paths = [
+                            resolved_data_dir / name
+                            for name in preserved_map.get(pdate, ())
+                        ]
+                        if not membership_covers_rows(
+                            membership,
+                            paper_date=pdate,
+                            rows=snapshot_rows_by_date.get(pdate, []),
+                            preserved_paths=date_paths,
+                        ):
+                            covered = False
+                            break
+                    if not covered:
+                        retry_data = (snapshot_dates, snapshot_rows_by_date)
+                    else:
+                        observed_dirty = _read_dirty_tokens(c)
+                        for pdate in snapshot_dates:
+                            date_paths = [
+                                resolved_data_dir / name
+                                for name in preserved_map.get(pdate, ())
+                            ]
+                            rendered = render_date_publication(
+                                c,
+                                paper_date=pdate,
+                                selection_context=selection_context,
+                                preserved_paths=date_paths,
+                                as_of_ms=as_of_ms,
+                                policy=effective_policy,
+                                rows=snapshot_rows_by_date.get(pdate, []),
+                                formatter=format_jsonl_record,
+                            )
+                            rendered_memberships[pdate] = rendered.membership
+                            _stage_rendered_date(
+                                rendered,
+                                resolved_data_dir=resolved_data_dir,
+                                summary_temp_files=summary_temp_files,
+                                evidence_temp_files=evidence_temp_files,
+                                report=report,
+                            )
+                if retry_data is not None:
+                    candidate_dates, candidate_rows_by_date = retry_data
+                    if attempt == _MAX_PUBLICATION_COVERAGE_RETRIES - 1:
+                        raise PublisherError(
+                            "publication membership coverage did not converge"
+                        )
+                    continue
+                break
 
             written_names = {
                 target_path.name
@@ -899,7 +976,7 @@ def drain_dirty_from_db(
     current_profile: str | None = None,
     legacy_profiles: list[str] | None = None,
     now_ms: int | None = None,
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
 ) -> RebuildReport:
     """Publish dirty dates incrementally through the shared guarded renderer."""
     (
@@ -957,77 +1034,129 @@ def drain_dirty_from_db(
                     policy=policy,
                 )
 
-            with write_tx(c):
-                recovered_dates = recover_staged_membership(c)
-                if recovered_dates:
-                    mark_dates_dirty(c, recovered_dates, as_of_ms)
-                process_due_freshness_transitions(c, as_of_ms)
+            file_list_path = resolved_assets_dir / "file-list.txt"
+            _ensure_valid_public_destination(file_list_path)
+            if file_list_path.exists():
+                pinned_zh, pinned_en = _read_existing_manifest(
+                    file_list_path, resolved_data_dir
+                )
+            else:
+                pinned_zh, pinned_en = [], []
+            preserved_map = _preserved_by_date(pinned_zh, resolved_data_dir)
+            report.chinese_preserved = list(pinned_zh)
+            effective_policy = _bootstrap_publication_state(
+                c,
+                preserved_zh=pinned_zh,
+                preserved_en=pinned_en,
+                data_dir=resolved_data_dir,
+                as_of_ms=as_of_ms,
+                policy=policy,
+            )
             with read_tx(c):
                 planned_dirty = _read_dirty_tokens(c)
             if not planned_dirty:
                 return report
-
             file_list_path = _prepare_public_dirs(
                 resolved_data_dir, resolved_assets_dir
             )
-            preserved_zh, preserved_en = _read_existing_manifest(
-                file_list_path, resolved_data_dir
-            )
-            preserved_map = _preserved_by_date(preserved_zh, resolved_data_dir)
-            report.chinese_preserved = list(preserved_zh)
-            planned_dates = [pdate for pdate, _ in planned_dirty]
 
-            staged: dict[str, Any] = {}
-            for pdate in planned_dates:
-                ensure_managed_english_filename(
-                    f"{pdate}_AI_enhanced_English.jsonl"
-                )
-                with read_tx(c):
-                    date_rows = select_displayed_records(
-                        c, selection_context, paper_date=pdate
-                    )
-                date_paths = [
-                    resolved_data_dir / name
-                    for name in preserved_map.get(pdate, ())
-                ]
-                staged[pdate] = merge_membership_sources(
-                    date_rows, date_paths
-                )
-            with write_tx(c):
-                register_staged_membership(c, staged)
-
-            with read_tx(c):
-                observed_dirty = _read_dirty_tokens(c)
-                dirty_dates = [pdate for pdate, _ in observed_dirty]
-                for pdate in dirty_dates:
-                    ensure_managed_english_filename(
-                        f"{pdate}_AI_enhanced_English.jsonl"
-                    )
-                    date_rows = select_displayed_records(
-                        c, selection_context, paper_date=pdate
-                    )
+            candidate_dates = [pdate for pdate, _ in planned_dirty]
+            candidate_rows_by_date: dict[str, list[dict[str, Any]]] | None = None
+            for attempt in range(_MAX_PUBLICATION_COVERAGE_RETRIES):
+                if candidate_rows_by_date is None:
+                    candidate_rows_by_date = {}
+                    with read_tx(c):
+                        for pdate in candidate_dates:
+                            ensure_managed_english_filename(
+                                f"{pdate}_AI_enhanced_English.jsonl"
+                            )
+                            candidate_rows_by_date[pdate] = [
+                                dict(row)
+                                for row in select_displayed_records(
+                                    c,
+                                    selection_context,
+                                    paper_date=pdate,
+                                )
+                            ]
+                staged: dict[str, Any] = {}
+                for pdate in candidate_dates:
                     date_paths = [
                         resolved_data_dir / name
                         for name in preserved_map.get(pdate, ())
                     ]
-                    rendered = render_date_publication(
-                        c,
-                        paper_date=pdate,
-                        selection_context=selection_context,
-                        preserved_paths=date_paths,
-                        as_of_ms=as_of_ms,
-                        policy=policy,
-                        rows=date_rows,
-                        formatter=format_jsonl_record,
+                    staged[pdate] = merge_membership_sources(
+                        candidate_rows_by_date.get(pdate, []), date_paths
                     )
-                    rendered_memberships[pdate] = rendered.membership
-                    _stage_rendered_date(
-                        rendered,
-                        resolved_data_dir=resolved_data_dir,
-                        summary_temp_files=summary_temp_files,
-                        evidence_temp_files=evidence_temp_files,
-                        report=report,
-                    )
+                with write_tx(c):
+                    replace_staged_membership(c, staged)
+                retry_data: tuple[
+                    list[str], dict[str, list[dict[str, Any]]]
+                ] | None = None
+                with read_tx(c):
+                    observed_dirty = _read_dirty_tokens(c)
+                    dirty_dates = [pdate for pdate, _ in observed_dirty]
+                    snapshot_rows_by_date: dict[str, list[dict[str, Any]]] = {}
+                    for pdate in dirty_dates:
+                        ensure_managed_english_filename(
+                            f"{pdate}_AI_enhanced_English.jsonl"
+                        )
+                        snapshot_rows_by_date[pdate] = [
+                            dict(row)
+                            for row in select_displayed_records(
+                                c,
+                                selection_context,
+                                paper_date=pdate,
+                            )
+                        ]
+                    membership, _has_state = load_fanout_membership(c)
+                    covered = True
+                    for pdate in dirty_dates:
+                        date_paths = [
+                            resolved_data_dir / name
+                            for name in preserved_map.get(pdate, ())
+                        ]
+                        if not membership_covers_rows(
+                            membership,
+                            paper_date=pdate,
+                            rows=snapshot_rows_by_date.get(pdate, []),
+                            preserved_paths=date_paths,
+                        ):
+                            covered = False
+                            break
+                    if not covered:
+                        retry_data = (dirty_dates, snapshot_rows_by_date)
+                    else:
+                        for pdate in dirty_dates:
+                            date_paths = [
+                                resolved_data_dir / name
+                                for name in preserved_map.get(pdate, ())
+                            ]
+                            rendered = render_date_publication(
+                                c,
+                                paper_date=pdate,
+                                selection_context=selection_context,
+                                preserved_paths=date_paths,
+                                as_of_ms=as_of_ms,
+                                policy=effective_policy,
+                                rows=snapshot_rows_by_date.get(pdate, []),
+                                formatter=format_jsonl_record,
+                            )
+                            rendered_memberships[pdate] = rendered.membership
+                            _stage_rendered_date(
+                                rendered,
+                                resolved_data_dir=resolved_data_dir,
+                                summary_temp_files=summary_temp_files,
+                                evidence_temp_files=evidence_temp_files,
+                                report=report,
+                            )
+                if retry_data is not None:
+                    candidate_dates, candidate_rows_by_date = retry_data
+                    if attempt == _MAX_PUBLICATION_COVERAGE_RETRIES - 1:
+                        raise PublisherError(
+                            "publication membership coverage did not converge"
+                        )
+                    continue
+                break
 
             if not observed_dirty:
                 _cleanup_temp_files(summary_temp_files)
@@ -1058,10 +1187,10 @@ def drain_dirty_from_db(
                 if ename not in written_evidence_names:
                     prune_paths.append(resolved_data_dir / ename)
             unaffected_en = {
-                name for name in preserved_en if name not in dirty_filenames
+                name for name in pinned_en if name not in dirty_filenames
             }
             manifest_entries = sorted(
-                set(preserved_zh) | unaffected_en | written_names
+                set(pinned_zh) | unaffected_en | written_names
             )
 
             _commit_staged_publish(
@@ -1092,7 +1221,6 @@ def drain_dirty_from_db(
 
     with file_lock("publish", store_dir=resolved_store_dir):
         return _run_with_lock()
-
 
 def main(argv: list[str] | None = None) -> int:
     import argparse

@@ -39,13 +39,18 @@ from quality.models import (
     MAX_ARXIV_SUMMARY_LENGTH,
     MAX_ARXIV_TITLE_LENGTH,
 )
+from quality.arxiv_metadata import (
+    ArxivMetadataPreparationError,
+    prepare_arxiv_metadata_observation,
+    prepared_observation_from_json,
+    prepared_observation_to_json,
+)
 from quality.outcomes import (
-    parse_github_declarations_from_fields,
     parse_provider_arxiv_id,
 )
 from quality.storage import (
     allocate_fetch_token,
-    record_arxiv_metadata_observation,
+    persist_prepared_arxiv_metadata_observation,
 )
 from storage.config import (
     ConfigError,
@@ -497,14 +502,14 @@ def _ensure_staging_evidence_table(c: sqlite3.Connection) -> None:
     )
 
 
-def _ensure_staged_declarations_table(c: sqlite3.Connection) -> None:
+def _ensure_staged_prepared_table(c: sqlite3.Connection) -> None:
     c.execute(
-        """CREATE TEMP TABLE IF NOT EXISTS _staging_declarations (
+        """CREATE TEMP TABLE IF NOT EXISTS _staging_prepared (
                run_id TEXT NOT NULL,
                category TEXT NOT NULL,
                arxiv_id TEXT NOT NULL,
                version INTEGER NOT NULL,
-               declarations_json TEXT NOT NULL,
+               prepared_json TEXT NOT NULL,
                PRIMARY KEY (run_id, category, arxiv_id, version)
            )"""
     )
@@ -1212,7 +1217,7 @@ def _process_one_paper_group(
     report: ProducerReport,
     max_attempts: int = 3,
     run_id: str | None = None,
-    use_preparsed_declarations: bool = False,
+    use_prepared_sidecar: bool = False,
 ) -> None:
     existing_paper = c.execute(
         """SELECT arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
@@ -1397,42 +1402,56 @@ def _process_one_paper_group(
                 or evidence["returned_id"] is None
             ):
                 continue
-            payload = {
-                "comments": evidence["comments"],
-                "journal_ref": evidence["journal_ref"],
-                "doi": evidence["doi"],
-                "evidence_title": evidence["evidence_title"],
-                "evidence_summary": evidence["evidence_summary"],
-                "returned_id": evidence["returned_id"],
-            }
             received_at_ms = int(evidence["received_at_ms"])
             fetch_token = int(evidence["fetch_token"])
-            declarations = None
-            if use_preparsed_declarations:
-                decl_row = c.execute(
-                    """SELECT declarations_json FROM _staging_declarations
+            if use_prepared_sidecar:
+                prepared_row = c.execute(
+                    """SELECT prepared_json FROM _staging_prepared
                        WHERE run_id=? AND category=? AND arxiv_id=? AND version=?""",
                     (run_id, winner_category, arxiv_id, ver),
                 ).fetchone()
-                declarations = (
-                    parse_json_strict(decl_row["declarations_json"])
-                    if decl_row is not None
-                    else []
+                if prepared_row is None:
+                    continue
+                try:
+                    prepared = prepared_observation_from_json(
+                        prepared_row["prepared_json"]
+                    )
+                except ArxivMetadataPreparationError:
+                    continue
+                if (
+                    prepared.arxiv_id != arxiv_id
+                    or prepared.version != ver
+                    or prepared.comments != evidence["comments"]
+                    or prepared.journal_ref != evidence["journal_ref"]
+                    or prepared.doi != evidence["doi"]
+                    or prepared.summary != evidence["evidence_summary"]
+                    or prepared.title != evidence["evidence_title"]
+                    or prepared.returned_id != evidence["returned_id"]
+                ):
+                    continue
+                persist_prepared_arxiv_metadata_observation(
+                    c,
+                    prepared,
+                    now_ms=received_at_ms,
+                    fetch_token=fetch_token,
                 )
-            record_arxiv_metadata_observation(
-                c,
-                arxiv_id=arxiv_id,
-                version=ver,
-                now_ms=received_at_ms,
-                comments=payload["comments"],
-                journal_ref=payload["journal_ref"],
-                doi=payload["doi"],
-                summary=payload["evidence_summary"],
-                title=payload["evidence_title"],
-                returned_id=payload["returned_id"],
-                fetch_token=fetch_token,
-                preparsed_declarations=declarations,
-            )
+            else:
+                prepared = prepare_arxiv_metadata_observation(
+                    arxiv_id=arxiv_id,
+                    version=ver,
+                    comments=evidence["comments"],
+                    journal_ref=evidence["journal_ref"],
+                    doi=evidence["doi"],
+                    summary=evidence["evidence_summary"],
+                    title=evidence["evidence_title"],
+                    returned_id=evidence["returned_id"],
+                )
+                persist_prepared_arxiv_metadata_observation(
+                    c,
+                    prepared,
+                    now_ms=received_at_ms,
+                    fetch_token=fetch_token,
+                )
 
     if should_enqueue_latest and final_latest_ver not in conflicted_versions:
         has_res = c.execute(
@@ -1500,37 +1519,40 @@ def _apply_staged_ingest(
         raise ProducerError(msg)
 
     _ensure_staging_evidence_table(c)
-    _ensure_staged_declarations_table(c)
-    c.execute("DELETE FROM _staging_declarations WHERE run_id=?", (run_id,))
+    _ensure_staged_prepared_table(c)
+    c.execute("DELETE FROM _staging_prepared WHERE run_id=?", (run_id,))
     for ev_row in c.execute(
         """SELECT category, arxiv_id, version, comments, journal_ref, doi,
-                  evidence_title, evidence_summary
+                  evidence_title, evidence_summary, returned_id, evidence_valid
            FROM _staging_evidence
            WHERE run_id=?""",
         (run_id,),
     ):
-        parsed = parse_github_declarations_from_fields(
-            ev_row["evidence_title"],
-            ev_row["evidence_summary"],
-            ev_row["comments"],
-            ev_row["journal_ref"],
-            ev_row["doi"],
-        )
+        if not int(ev_row["evidence_valid"]) or ev_row["returned_id"] is None:
+            continue
+        try:
+            prepared = prepare_arxiv_metadata_observation(
+                arxiv_id=str(ev_row["arxiv_id"]),
+                version=int(ev_row["version"]),
+                comments=ev_row["comments"],
+                journal_ref=ev_row["journal_ref"],
+                doi=ev_row["doi"],
+                summary=ev_row["evidence_summary"],
+                title=ev_row["evidence_title"],
+                returned_id=ev_row["returned_id"],
+            )
+        except ArxivMetadataPreparationError:
+            continue
         c.execute(
-            """INSERT INTO _staging_declarations (
-                   run_id, category, arxiv_id, version, declarations_json
+            """INSERT INTO _staging_prepared (
+                   run_id, category, arxiv_id, version, prepared_json
                ) VALUES (?,?,?,?,?)""",
             (
                 run_id,
                 str(ev_row["category"]),
                 str(ev_row["arxiv_id"]),
                 int(ev_row["version"]),
-                dumps_json_strict(
-                    [
-                        [declaration.key, declaration.canonical_url]
-                        for declaration in parsed
-                    ]
-                ),
+                prepared_observation_to_json(prepared),
             ),
         )
     with write_tx(c):
@@ -1557,7 +1579,7 @@ def _apply_staged_ingest(
                     _process_one_paper_group(
                         c, current_id, current_ver_map, current_profile, now_ms, report,
                         max_attempts=max_attempts, run_id=run_id,
-                        use_preparsed_declarations=True,
+                        use_prepared_sidecar=True,
                     )
                     current_ver_map = {}
                 current_id = row_id
@@ -1567,7 +1589,7 @@ def _apply_staged_ingest(
                 _process_one_paper_group(
                     c, current_id, current_ver_map, current_profile, now_ms, report,
                     max_attempts=max_attempts, run_id=run_id,
-                    use_preparsed_declarations=True,
+                    use_prepared_sidecar=True,
                 )
         finally:
             cur_stage.close()
@@ -1591,7 +1613,7 @@ def _apply_staged_ingest(
 
         c.execute("DELETE FROM staging_papers WHERE run_id = ?", (run_id,))
         c.execute("DELETE FROM _staging_evidence WHERE run_id = ?", (run_id,))
-        c.execute("DELETE FROM _staging_declarations WHERE run_id = ?", (run_id,))
+        c.execute("DELETE FROM _staging_prepared WHERE run_id = ?", (run_id,))
         c.execute(
             "UPDATE producer_runs SET finished_at = ?, status = 'committed' WHERE run_id = ?",
             (now_ms, run_id),

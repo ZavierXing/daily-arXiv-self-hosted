@@ -12,7 +12,7 @@ import publisher.publisher as publisher_module
 from publisher.publisher import drain_dirty_from_db, rebuild_all_from_db
 from publisher.render import evidence_filename_for_date
 from publisher.selection import resolve_selection_context, select_displayed_records
-from quality.eligibility import FreshnessPolicy
+from quality.eligibility import DEFAULT_FRESHNESS_POLICY, FreshnessPolicy
 from quality.models import (
     ARXIV_SOURCE,
     GITHUB_SOURCE,
@@ -339,6 +339,7 @@ def test_task7a_atomic_dirty_fanout_stale_rejection_and_freshness(
             returned_arxiv_id=aid_a,
             now_ms=NOW + 200,
             fetch_token=token_cit,
+            policy=DEFAULT_FRESHNESS_POLICY,
         )
         assert obs.accepted is True
         assert obs.publication_token == pub_before + 1
@@ -379,6 +380,7 @@ def test_task7a_atomic_dirty_fanout_stale_rejection_and_freshness(
             comments="No repository now",
             returned_id=f"{aid_a}v1",
             fetch_token=_bump_fetch(c, NOW + 300),
+            policy=DEFAULT_FRESHNESS_POLICY,
         )
         assert meta_v1.accepted is True
         assert _dirty_rows(c) == [(DATE2, NOW + 300)]
@@ -407,13 +409,21 @@ def test_task7a_atomic_dirty_fanout_stale_rejection_and_freshness(
             returned_arxiv_id=aid_c,
             now_ms=NOW + 500,
             fetch_token=_bump_fetch(c, NOW + 500),
+            policy=DEFAULT_FRESHNESS_POLICY,
         )
         assert cit_c.accepted is True
         assert _dirty_rows(c) == [(DATE3, NOW + 500)]
         _clear_dirty(c)
 
         # Shared repository fanout reaches all live association dates.
-        decl, assoc = _declare_repo(c, aid_r, 1, "Org/Shared", NOW + 11)
+        decl, assoc = _declare_repo(
+            c,
+            aid_r,
+            1,
+            "Org/Shared",
+            NOW + 11,
+            policy=DEFAULT_FRESHNESS_POLICY,
+        )
         repo_obs = record_repository_observation(
             c,
             repo_key="Org/Shared",
@@ -424,6 +434,7 @@ def test_task7a_atomic_dirty_fanout_stale_rejection_and_freshness(
             fetch_token=_bump_fetch(c, NOW + 600),
             declaration_id=decl,
             association_id=assoc,
+            policy=DEFAULT_FRESHNESS_POLICY,
         )
         assert repo_obs.accepted is True
         assert _dirty_rows(c) == [(DATE, NOW + 600), (DATE2, NOW + 600)]
@@ -831,7 +842,7 @@ def test_task7b_staged_preserved_membership_fanout_and_recovery(
         assert interrupted["hit"] is True
         active_mid = load_membership_map(c, MEMBERSHIP_ACTIVE_KEY)
         staged_mid = load_membership_map(c, MEMBERSHIP_STAGED_KEY)
-        assert active_mid is not None and set(active_mid) == {DATE}
+        assert active_mid is not None and set(active_mid) == {DATE, DATE2}
         assert staged_mid is not None and DATE2 in staged_mid
         assert staged_mid[DATE2]["papers"][preserved_id]["preserved_versions"] == [1]
 

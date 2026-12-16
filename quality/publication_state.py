@@ -1,4 +1,4 @@
-"""Guarded dirty-date, membership, and freshness-transition state in v5 metadata."""
+"""Guarded dirty-date, membership, freshness events, and effective policy state."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from quality.eligibility import (
 )
 from quality.models import (
     ARXIV_SOURCE,
+    REPOSITORY_INACCESSIBLE,
     SEMANTIC_SCHOLAR_SOURCE,
 )
 from quality.storage_core import _next_state
@@ -22,8 +23,22 @@ PUBLICATION_STATE_VERSION = 1
 MEMBERSHIP_ACTIVE_KEY = "quality_publication_membership_v1"
 MEMBERSHIP_STAGED_KEY = "quality_publication_staged_membership_v1"
 FRESHNESS_EVENTS_KEY = "quality_freshness_events_v1"
+FRESHNESS_SUBJECT_PREFIX = "quality_freshness_event_v1:subject:"
+FRESHNESS_DUE_PREFIX = "quality_freshness_due_v1:"
+FRESHNESS_POLICY_KEY = "quality_freshness_policy_v1"
+MAX_DUE_EVENTS_PER_SWEEP = 1000
 _MAX_MEMBERSHIP_DATES = 100_000
 _MAX_EVENT_COUNT = 1_000_000
+
+_POLICY_FIELDS = (
+    "arxiv_metadata_freshness_ms",
+    "citation_freshness_ms",
+    "repository_freshness_ms",
+    "not_indexed_ttl_ms",
+    "transient_retry_ms",
+    "auth_pause_ms",
+    "rate_limit_pause_ms",
+)
 
 
 class PublicationStateError(ValueError):
@@ -66,6 +81,71 @@ def _save_json_object(
            ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
         (key, dumps_json_strict(dict(value))),
     )
+
+
+def _policy_to_dict(policy: FreshnessPolicy) -> dict[str, Any]:
+    out: dict[str, Any] = {"version": PUBLICATION_STATE_VERSION}
+    for field_name in _POLICY_FIELDS:
+        out[field_name] = int(getattr(policy, field_name))
+    return out
+
+
+def _policy_from_dict(raw: Any) -> FreshnessPolicy:
+    if not isinstance(raw, Mapping):
+        raise PublicationStateError("invalid freshness policy object")
+    expected = {"version", *_POLICY_FIELDS}
+    if set(raw.keys()) != expected:
+        raise PublicationStateError("invalid freshness policy shape")
+    if raw.get("version") != PUBLICATION_STATE_VERSION:
+        raise PublicationStateError("unsupported freshness policy version")
+    values: dict[str, int] = {}
+    for field_name in _POLICY_FIELDS:
+        value = raw[field_name]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value <= 0
+            or value > 10**18
+        ):
+            raise PublicationStateError("invalid freshness policy value")
+        values[field_name] = int(value)
+    return FreshnessPolicy(**values)
+
+
+def load_effective_policy(conn: sqlite3.Connection) -> FreshnessPolicy | None:
+    raw = _load_json_object(conn, FRESHNESS_POLICY_KEY)
+    if raw is None:
+        return None
+    return _policy_from_dict(raw)
+
+
+def resolve_effective_policy(
+    conn: sqlite3.Connection,
+    requested: FreshnessPolicy | None = None,
+    *,
+    persist: bool = False,
+) -> tuple[FreshnessPolicy, bool]:
+    """Return the root's effective policy and whether it differs from persisted state."""
+    stored = load_effective_policy(conn)
+    if requested is None:
+        chosen = stored if stored is not None else DEFAULT_FRESHNESS_POLICY
+        changed = stored is None
+    else:
+        chosen = requested
+        changed = stored != requested
+    if persist and changed:
+        _save_json_object(conn, FRESHNESS_POLICY_KEY, _policy_to_dict(chosen))
+    return chosen, changed
+
+
+def remember_effective_policy(
+    conn: sqlite3.Connection, policy: FreshnessPolicy
+) -> bool:
+    stored = load_effective_policy(conn)
+    if stored == policy:
+        return False
+    _save_json_object(conn, FRESHNESS_POLICY_KEY, _policy_to_dict(policy))
+    return True
 
 
 def _dedupe_versions(values: Iterable[Any]) -> list[int]:
@@ -173,6 +253,37 @@ def load_fanout_membership(
                 dates.get(date_str), entry
             )
     return dates, True
+
+
+@_transactional_write
+def merge_active_membership(
+    conn: sqlite3.Connection,
+    memberships: Mapping[str, Any],
+) -> list[str]:
+    """Merge legacy or observed memberships into the active map without dropping dates."""
+    active = load_membership_map(conn, MEMBERSHIP_ACTIVE_KEY) or {}
+    changed: list[str] = []
+    for date_str, entry in sorted(memberships.items()):
+        normalized = normalize_membership(entry)
+        merged = merge_membership_entries(active.get(date_str), normalized)
+        if active.get(date_str) != merged:
+            active[date_str] = merged
+            changed.append(str(date_str))
+    if changed:
+        save_membership_map(conn, active, MEMBERSHIP_ACTIVE_KEY)
+    return changed
+
+
+@_transactional_write
+def replace_staged_membership(
+    conn: sqlite3.Connection,
+    memberships: Mapping[str, Any],
+) -> None:
+    normalized = _normalize_membership_map(memberships)
+    current = load_membership_map(conn, MEMBERSHIP_STAGED_KEY)
+    if current == normalized:
+        return
+    save_membership_map(conn, normalized, MEMBERSHIP_STAGED_KEY)
 
 
 @_transactional_write
@@ -398,6 +509,125 @@ def _event_key(
     raise PublicationStateError(f"unsupported freshness source: {source!r}")
 
 
+def _subject_row_key(event_key: str) -> str:
+    return FRESHNESS_SUBJECT_PREFIX + event_key
+
+
+def _due_row_key(due_at_ms: int, event_key: str) -> str:
+    return f"{FRESHNESS_DUE_PREFIX}{int(due_at_ms):020d}:{event_key}"
+
+
+def _normalize_event_record(event: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        source = str(event["source"])
+        due_at_ms = int(event["due_at_ms"])
+        revision = int(event["revision"])
+    except Exception as exc:
+        raise PublicationStateError("invalid freshness event") from exc
+    arxiv_id = event.get("arxiv_id")
+    version = event.get("version")
+    repo_key = event.get("repo_key")
+    provider = event.get("provider")
+    if arxiv_id is not None and not isinstance(arxiv_id, str):
+        raise PublicationStateError("invalid freshness event arxiv_id")
+    if version is not None:
+        if isinstance(version, bool) or not isinstance(version, int):
+            raise PublicationStateError("invalid freshness event version")
+    if repo_key is not None and not isinstance(repo_key, str):
+        raise PublicationStateError("invalid freshness event repo_key")
+    if provider is not None and not isinstance(provider, str):
+        raise PublicationStateError("invalid freshness event provider")
+    if due_at_ms < 0 or revision < 0:
+        raise PublicationStateError("invalid freshness event deadline")
+    key = _event_key(
+        source=source,
+        arxiv_id=arxiv_id,
+        version=version,
+        repo_key=repo_key,
+        provider=provider,
+    )
+    return {
+        "event_key": key,
+        "source": source,
+        "arxiv_id": arxiv_id,
+        "version": int(version) if version is not None else None,
+        "repo_key": repo_key,
+        "provider": provider,
+        "revision": revision,
+        "due_at_ms": due_at_ms,
+    }
+
+
+def _write_subject_event(
+    conn: sqlite3.Connection, event: Mapping[str, Any]
+) -> tuple[bool, dict[str, Any] | None]:
+    normalized = _normalize_event_record(event)
+    event_key = normalized.pop("event_key")
+    row_key = _subject_row_key(event_key)
+    old = _load_json_object(conn, row_key)
+    old_due: int | None = None
+    old_normalized: dict[str, Any] | None = None
+    if old is not None:
+        old_normalized = _normalize_event_record(old)
+        old_due = int(old_normalized["due_at_ms"])
+        if int(normalized["revision"]) < int(old_normalized["revision"]):
+            return False, old_normalized
+        old_payload = {
+            key: value
+            for key, value in old_normalized.items()
+            if key != "event_key"
+        }
+        if old_payload == normalized:
+            return False, old_normalized
+    subject_changed = old_normalized is None or {
+        key: value for key, value in old_normalized.items() if key != "event_key"
+    } != normalized
+    if subject_changed:
+        _save_json_object(conn, row_key, normalized)
+    if old_due is not None and old_due != int(normalized["due_at_ms"]):
+        conn.execute(
+            "DELETE FROM schema_meta WHERE key=?",
+            (_due_row_key(old_due, event_key),),
+        )
+    conn.execute(
+        """INSERT OR IGNORE INTO schema_meta(key, value) VALUES (?, ?)""",
+        (_due_row_key(int(normalized["due_at_ms"]), event_key), "1"),
+    )
+    return (subject_changed or old_due != int(normalized["due_at_ms"])), old_normalized
+
+
+def _migrate_legacy_freshness_events(conn: sqlite3.Connection) -> None:
+    row = conn.execute(
+        "SELECT value FROM schema_meta WHERE key=?", (FRESHNESS_EVENTS_KEY,)
+    ).fetchone()
+    if row is None:
+        return
+    try:
+        payload = parse_json_strict(str(row["value"]))
+    except Exception as exc:
+        raise PublicationStateError("invalid freshness events shape") from exc
+    if not isinstance(payload, dict):
+        raise PublicationStateError("invalid freshness events shape")
+    if set(payload.keys()) == {"version", "events"}:
+        if payload.get("version") != PUBLICATION_STATE_VERSION or not isinstance(
+            payload.get("events"), Mapping
+        ):
+            raise PublicationStateError("invalid freshness events shape")
+        events = payload["events"]
+    elif "version" not in payload and "events" not in payload:
+        events = payload
+    else:
+        raise PublicationStateError("invalid freshness events shape")
+    for key, event in sorted(events.items()):
+        if not isinstance(event, Mapping):
+            raise PublicationStateError("invalid freshness event")
+        normalized = _normalize_event_record(event)
+        if normalized["event_key"] != str(key):
+            normalized["event_key"] = str(key)
+        _write_subject_event(conn, normalized)
+    conn.execute("DELETE FROM schema_meta WHERE key=?", (FRESHNESS_EVENTS_KEY,))
+
+
 @_transactional_write
 def upsert_freshness_event(
     conn: sqlite3.Connection,
@@ -410,26 +640,8 @@ def upsert_freshness_event(
     revision: int,
     due_at_ms: int,
 ) -> None:
-    loaded = _load_json_object(conn, FRESHNESS_EVENTS_KEY)
-    if loaded is None or loaded == {}:
-        event_map: dict[str, Any] = {}
-    elif set(loaded.keys()) == {"version", "events"}:
-        raw_events = loaded.get("events")
-        if not isinstance(raw_events, Mapping):
-            raise PublicationStateError("invalid freshness events map")
-        event_map = dict(raw_events)
-    elif "version" not in loaded and "events" not in loaded:
-        event_map = dict(loaded)
-    else:
-        raise PublicationStateError("invalid freshness events shape")
-    key = _event_key(
-        source=source,
-        arxiv_id=arxiv_id,
-        version=version,
-        repo_key=repo_key,
-        provider=provider,
-    )
-    event_map[key] = {
+    _migrate_legacy_freshness_events(conn)
+    event = {
         "source": source,
         "arxiv_id": arxiv_id,
         "version": int(version) if version is not None else None,
@@ -438,13 +650,7 @@ def upsert_freshness_event(
         "revision": int(revision),
         "due_at_ms": int(due_at_ms),
     }
-    if len(event_map) > _MAX_EVENT_COUNT:
-        raise PublicationStateError("freshness event map exceeds bound")
-    _save_json_object(
-        conn,
-        FRESHNESS_EVENTS_KEY,
-        {"version": PUBLICATION_STATE_VERSION, "events": event_map},
-    )
+    _write_subject_event(conn, event)
 
 
 @_transactional_write
@@ -457,28 +663,24 @@ def remove_freshness_event(
     repo_key: str | None = None,
     provider: str | None = None,
 ) -> None:
-    payload = _load_json_object(conn, FRESHNESS_EVENTS_KEY)
-    if payload is None:
-        return
-    if set(payload.keys()) != {"version", "events"} or not isinstance(
-        payload.get("events"), Mapping
-    ):
-        raise PublicationStateError("invalid freshness events shape")
-    event_map = dict(payload["events"])
-    key = _event_key(
+    _migrate_legacy_freshness_events(conn)
+    event_key = _event_key(
         source=source,
         arxiv_id=arxiv_id,
         version=version,
         repo_key=repo_key,
         provider=provider,
     )
-    if key in event_map:
-        event_map.pop(key, None)
-        _save_json_object(
-            conn,
-            FRESHNESS_EVENTS_KEY,
-            {"version": PUBLICATION_STATE_VERSION, "events": event_map},
-        )
+    row_key = _subject_row_key(event_key)
+    old = _load_json_object(conn, row_key)
+    if old is None:
+        return
+    normalized = _normalize_event_record(old)
+    conn.execute("DELETE FROM schema_meta WHERE key=?", (row_key,))
+    conn.execute(
+        "DELETE FROM schema_meta WHERE key=?",
+        (_due_row_key(int(normalized["due_at_ms"]), event_key),),
+    )
 
 
 def _latest_observation_revision(
@@ -514,91 +716,339 @@ def _event_affected_dates(
     conn: sqlite3.Connection, source: str, event: Mapping[str, Any]
 ) -> list[str]:
     if source == "citation":
-        dates, _has_state = membership_dates_for_paper(
-            conn, str(event.get("arxiv_id"))
-        )
+        arxiv_id = str(event.get("arxiv_id"))
+        dates, has_state = membership_dates_for_paper(conn, arxiv_id)
+        if not has_state:
+            paper_date = _paper_date(conn, arxiv_id)
+            return [paper_date] if paper_date is not None else []
         return dates
     if source in ("arxiv_metadata", "declaration"):
-        dates, _has_state = membership_dates_for_version(
-            conn, str(event.get("arxiv_id")), int(event.get("version"))
+        arxiv_id = str(event.get("arxiv_id"))
+        dates, has_state = membership_dates_for_version(
+            conn, arxiv_id, int(event.get("version"))
         )
+        if not has_state:
+            paper_date = _paper_date(conn, arxiv_id)
+            return [paper_date] if paper_date is not None else []
         return dates
     if source == "repository":
-        dates, _has_state = membership_dates_for_repository(
-            conn, str(event.get("repo_key"))
-        )
+        repo_key = str(event.get("repo_key"))
+        dates, has_state = membership_dates_for_repository(conn, repo_key)
+        if not has_state:
+            fallback: set[str] = set()
+            for base, _ver in live_repository_associations(conn, repo_key):
+                paper_date = _paper_date(conn, base)
+                if paper_date is not None:
+                    fallback.add(paper_date)
+            return sorted(fallback)
         return dates
     return []
 
 
 @_transactional_write
-def process_due_freshness_transitions(
-    conn: sqlite3.Connection, now_ms: int
+def reconcile_freshness_events(
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int,
+    policy: FreshnessPolicy | None = None,
 ) -> list[str]:
-    """Advance due revision-bound transitions and dirty their affected dates."""
-    payload = _load_json_object(conn, FRESHNESS_EVENTS_KEY)
-    if payload is None:
-        return []
-    if set(payload.keys()) != {"version", "events"} or not isinstance(
-        payload.get("events"), Mapping
+    """Reconcile per-subject events with retained observations and effective policy."""
+    _migrate_legacy_freshness_events(conn)
+    effective, _changed = resolve_effective_policy(conn, policy, persist=True)
+    desired: dict[str, dict[str, Any]] = {}
+
+    citation_rows = conn.execute(
+        """SELECT o.arxiv_id, o.provider, o.observed_at, o.revision
+           FROM quality_citation_observations o
+           WHERE NOT EXISTS (
+               SELECT 1 FROM quality_citation_observations n
+               WHERE n.arxiv_id=o.arxiv_id AND n.provider=o.provider
+                 AND (n.fetch_token > o.fetch_token
+                      OR (n.fetch_token=o.fetch_token
+                          AND n.observation_id > o.observation_id))
+           )"""
+    ).fetchall()
+    for row in citation_rows:
+        event = {
+            "source": "citation",
+            "arxiv_id": str(row["arxiv_id"]),
+            "version": None,
+            "repo_key": None,
+            "provider": str(row["provider"]),
+            "revision": int(row["revision"]),
+            "due_at_ms": int(row["observed_at"])
+            + effective.citation_freshness_ms,
+        }
+        key = _event_key(
+            source="citation",
+            arxiv_id=event["arxiv_id"],
+            version=None,
+            repo_key=None,
+            provider=event["provider"],
+        )
+        desired[key] = event
+
+    arxiv_rows = conn.execute(
+        """SELECT o.arxiv_id, o.version, o.observed_at, o.revision
+           FROM quality_arxiv_metadata_observations o
+           WHERE o.source=?
+             AND NOT EXISTS (
+               SELECT 1 FROM quality_arxiv_metadata_observations n
+               WHERE n.source=o.source AND n.arxiv_id=o.arxiv_id
+                 AND n.version=o.version
+                 AND (n.fetch_token > o.fetch_token
+                      OR (n.fetch_token=o.fetch_token
+                          AND n.observation_id > o.observation_id))
+             )""",
+        (ARXIV_SOURCE,),
+    ).fetchall()
+    for row in arxiv_rows:
+        base = str(row["arxiv_id"])
+        version = int(row["version"])
+        due_at = int(row["observed_at"]) + effective.arxiv_metadata_freshness_ms
+        event = {
+            "source": "arxiv_metadata",
+            "arxiv_id": base,
+            "version": version,
+            "repo_key": None,
+            "provider": None,
+            "revision": int(row["revision"]),
+            "due_at_ms": due_at,
+        }
+        desired[
+            _event_key(
+                source="arxiv_metadata",
+                arxiv_id=base,
+                version=version,
+                repo_key=None,
+                provider=None,
+            )
+        ] = event
+        active_repo = conn.execute(
+            """SELECT 1 FROM quality_repository_associations
+               WHERE arxiv_id=? AND version=? AND ended_at IS NULL LIMIT 1""",
+            (base, version),
+        ).fetchone()
+        if active_repo is not None:
+            desired[
+                _event_key(
+                    source="declaration",
+                    arxiv_id=base,
+                    version=version,
+                    repo_key=None,
+                    provider=None,
+                )
+            ] = {**event, "source": "declaration"}
+
+    repo_rows = conn.execute(
+        """SELECT o.repo_key, o.observed_at, o.fetch_token, o.revision
+           FROM quality_repository_observations o
+           WHERE NOT EXISTS (
+               SELECT 1 FROM quality_repository_observations n
+               WHERE n.repo_key=o.repo_key
+                 AND (n.fetch_token > o.fetch_token
+                      OR (n.fetch_token=o.fetch_token
+                          AND n.observation_id > o.observation_id))
+           )"""
+    ).fetchall()
+    for row in repo_rows:
+        repo_key = str(row["repo_key"])
+        attempt = conn.execute(
+            """SELECT last_outcome, last_fetch_token, definitive_outcome,
+                      definitive_fetch_token
+               FROM quality_repository_attempts WHERE repo_key=?""",
+            (repo_key,),
+        ).fetchone()
+        blocked = False
+        if attempt is not None:
+            obs_token = int(row["fetch_token"])
+            definitive_token = attempt["definitive_fetch_token"]
+            if (
+                attempt["definitive_outcome"] == REPOSITORY_INACCESSIBLE
+                and definitive_token is not None
+                and int(definitive_token) > obs_token
+            ):
+                blocked = True
+            elif (
+                attempt["definitive_outcome"] is None
+                and attempt["last_outcome"] == REPOSITORY_INACCESSIBLE
+                and int(attempt["last_fetch_token"]) > obs_token
+            ):
+                blocked = True
+        if blocked:
+            continue
+        desired[
+            _event_key(
+                source="repository",
+                arxiv_id=None,
+                version=None,
+                repo_key=repo_key,
+                provider=None,
+            )
+        ] = {
+            "source": "repository",
+            "arxiv_id": None,
+            "version": None,
+            "repo_key": repo_key,
+            "provider": None,
+            "revision": int(row["revision"]),
+            "due_at_ms": int(row["observed_at"])
+            + effective.repository_freshness_ms,
+        }
+
+    existing_rows = conn.execute(
+        """SELECT key FROM schema_meta
+           WHERE substr(key,1,?)=? ORDER BY key ASC""",
+        (len(FRESHNESS_SUBJECT_PREFIX), FRESHNESS_SUBJECT_PREFIX),
+    ).fetchall()
+    existing_keys = {
+        str(row["key"])[len(FRESHNESS_SUBJECT_PREFIX) :]
+        for row in existing_rows
+    }
+    dirty_dates: set[str] = set()
+    changed = False
+    for event_key in sorted(desired.keys()):
+        event = desired[event_key]
+        was_changed, _old = _write_subject_event(conn, event)
+        if was_changed:
+            changed = True
+            dirty_dates.update(
+                _event_affected_dates(conn, str(event["source"]), event)
+            )
+    for event_key in sorted(existing_keys - set(desired.keys())):
+        row_key = _subject_row_key(event_key)
+        old = _load_json_object(conn, row_key)
+        if old is None:
+            continue
+        old_normalized = _normalize_event_record(old)
+        conn.execute("DELETE FROM schema_meta WHERE key=?", (row_key,))
+        conn.execute(
+            "DELETE FROM schema_meta WHERE key=?",
+            (_due_row_key(int(old_normalized["due_at_ms"]), event_key),),
+        )
+        changed = True
+        dirty_dates.update(
+            _event_affected_dates(
+                conn, str(old_normalized["source"]), old_normalized
+            )
+        )
+    marked = mark_dates_dirty(conn, dirty_dates, now_ms) if dirty_dates else []
+    if marked:
+        _next_state(conn, now_ms, advance_publication=True)
+    return marked if changed else []
+
+
+def has_due_freshness_events(
+    conn: sqlite3.Connection, now_ms: int
+) -> bool:
+    upper = f"{FRESHNESS_DUE_PREFIX}{int(now_ms):020d}~"
+    row = conn.execute(
+        """SELECT 1 FROM schema_meta
+           WHERE key >= ? AND key < ? LIMIT 1""",
+        (FRESHNESS_DUE_PREFIX, upper),
+    ).fetchone()
+    return row is not None
+
+
+@_transactional_write
+def process_due_freshness_transitions(
+    conn: sqlite3.Connection,
+    now_ms: int,
+    *,
+    limit: int = MAX_DUE_EVENTS_PER_SWEEP,
+) -> list[str]:
+    """Consume one bounded batch of due revision-bound freshness transitions."""
+    _migrate_legacy_freshness_events(conn)
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or limit < 1
+        or limit > MAX_DUE_EVENTS_PER_SWEEP
     ):
-        raise PublicationStateError("invalid freshness events shape")
-    events = dict(payload["events"])
-    if not events:
+        raise PublicationStateError("invalid freshness sweep limit")
+    upper = f"{FRESHNESS_DUE_PREFIX}{int(now_ms):020d}~"
+    due_rows = conn.execute(
+        """SELECT key FROM schema_meta
+           WHERE key >= ? AND key < ?
+           ORDER BY key ASC LIMIT ?""",
+        (FRESHNESS_DUE_PREFIX, upper, int(limit)),
+    ).fetchall()
+    if not due_rows:
         return []
-    remaining: dict[str, Any] = {}
     dirty_dates: set[str] = set()
     matched_due = False
-    for key in sorted(events.keys()):
-        event = events[key]
-        if not isinstance(event, Mapping):
-            raise PublicationStateError("invalid freshness event")
-        try:
-            due_at_ms = int(event["due_at_ms"])
-            revision = int(event["revision"])
-            source = str(event["source"])
-        except Exception as exc:
-            raise PublicationStateError("invalid freshness event") from exc
-        if due_at_ms > int(now_ms):
-            remaining[key] = dict(event)
+    for row in due_rows:
+        due_key = str(row["key"])
+        rest = due_key[len(FRESHNESS_DUE_PREFIX) :]
+        if len(rest) < 22 or rest[20] != ":":
+            conn.execute("DELETE FROM schema_meta WHERE key=?", (due_key,))
             continue
-        latest_revision = _latest_observation_revision(conn, source, event)
-        if latest_revision == revision:
+        try:
+            due_at_ms = int(rest[:20])
+        except ValueError:
+            conn.execute("DELETE FROM schema_meta WHERE key=?", (due_key,))
+            continue
+        event_key = rest[21:]
+        subject_key = _subject_row_key(event_key)
+        event = _load_json_object(conn, subject_key)
+        if event is None:
+            conn.execute("DELETE FROM schema_meta WHERE key=?", (due_key,))
+            continue
+        normalized = _normalize_event_record(event)
+        if int(normalized["due_at_ms"]) != due_at_ms:
+            conn.execute("DELETE FROM schema_meta WHERE key=?", (due_key,))
+            continue
+        conn.execute("DELETE FROM schema_meta WHERE key=?", (due_key,))
+        conn.execute("DELETE FROM schema_meta WHERE key=?", (subject_key,))
+        if due_at_ms > int(now_ms):
+            continue
+        latest_revision = _latest_observation_revision(
+            conn, str(normalized["source"]), normalized
+        )
+        if latest_revision == int(normalized["revision"]):
             matched_due = True
             dirty_dates.update(
-                _event_affected_dates(conn, source, event)
+                _event_affected_dates(
+                    conn, str(normalized["source"]), normalized
+                )
             )
     if matched_due:
         _next_state(conn, now_ms, advance_publication=True)
     marked = mark_dates_dirty(conn, dirty_dates, now_ms) if dirty_dates else []
-    _save_json_object(
-        conn,
-        FRESHNESS_EVENTS_KEY,
-        {"version": PUBLICATION_STATE_VERSION, "events": remaining},
-    )
     return marked
 
 
 __all__ = [
+    "FRESHNESS_DUE_PREFIX",
     "FRESHNESS_EVENTS_KEY",
+    "FRESHNESS_POLICY_KEY",
+    "FRESHNESS_SUBJECT_PREFIX",
+    "MAX_DUE_EVENTS_PER_SWEEP",
     "MEMBERSHIP_ACTIVE_KEY",
     "MEMBERSHIP_STAGED_KEY",
     "PUBLICATION_STATE_VERSION",
     "PublicationStateError",
+    "load_effective_policy",
     "load_fanout_membership",
     "load_membership_map",
     "mark_dates_dirty",
     "membership_dates_for_paper",
     "membership_dates_for_repository",
     "membership_dates_for_version",
+    "has_due_freshness_events",
+    "merge_active_membership",
     "merge_membership_entries",
     "normalize_membership",
     "process_due_freshness_transitions",
     "promote_staged_membership",
+    "reconcile_freshness_events",
     "recover_staged_membership",
     "record_evidence_dirty",
     "register_staged_membership",
+    "remember_effective_policy",
     "remove_freshness_event",
+    "replace_staged_membership",
+    "resolve_effective_policy",
     "save_membership_map",
     "upsert_freshness_event",
 ]

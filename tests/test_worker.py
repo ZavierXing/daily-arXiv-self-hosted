@@ -52,6 +52,7 @@ from quality.worker import (
     WORK_STATUS_TERMINAL,
     WorkerError,
     WorkerFetchResult,
+    WorkerSettlement,
     WorkerStateError,
     create_successor_worker_run,
     initialize_worker_run,
@@ -359,7 +360,7 @@ def test_citation_worker_commits_evidence_and_outcome_atomically_and_restarts_sk
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 20, outcome="accepted_count", citation_count=0, returned_arxiv_id=ctx.item.arxiv_id),),
                 fetch_token=token,
                 received_at_ms=NOW + 20,
             )
@@ -421,9 +422,23 @@ def test_citation_worker_commits_evidence_and_outcome_atomically_and_restarts_sk
 
 def test_commit_failure_rolls_back_evidence_then_retries(
     isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     c = _init_store(isolated_env)
     try:
+        import quality.worker_settlement as worker_module
+        original_record = worker_module.record_citation_observation
+        failure_count = {"n": 0}
+
+        def flaky_record(*args: Any, **kwargs: Any) -> Any:
+            failure_count["n"] += 1
+            if failure_count["n"] == 1:
+                raise RuntimeError("simulated settle failure")
+            return original_record(*args, **kwargs)
+
+        monkeypatch.setattr(
+            worker_module, "record_citation_observation", flaky_record
+        )
         context = _context()
         aid = "2612.91102"
         _seed_versioned_paper(c, aid, now_ms=NOW)
@@ -466,7 +481,7 @@ def test_commit_failure_rolls_back_evidence_then_retries(
                     )
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock_box[0], outcome="accepted_count", citation_count=7, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=clock_box[0],
             )
@@ -593,7 +608,7 @@ def test_provider_pauses_and_failed_work_release_without_blocking_other_sources(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_TERMINAL,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock_box[0], outcome="accepted_count", citation_count=1, returned_arxiv_id=ctx.item.arxiv_id),),
                 fetch_token=token,
                 received_at_ms=clock_box[0],
             )
@@ -677,10 +692,20 @@ def test_handler_reported_provider_pause_records_shared_provider_wait(
         def handler(ctx: Any) -> WorkerFetchResult:
             calls["n"] += 1
             assert ctx.consume_send() is True
+            token = ctx.fetch_token
+            assert token is not None
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_PROVIDER_PAUSED,
                 provider_outcome=PROVIDER_RATE_LIMITED,
                 retry_after_ms=3000,
+                settlements=(
+                    WorkerSettlement(
+                        fetch_token=token,
+                        received_at_ms=clock_box[0],
+                        outcome=PROVIDER_RATE_LIMITED,
+                        retry_after_ms=3000,
+                    ),
+                ),
             )
 
         first = run_quality_worker(
@@ -766,7 +791,7 @@ def test_durable_per_run_provider_budgets_charge_each_send_and_stop_work(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock_box[0], outcome="accepted_count", citation_count=0, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=clock_box[0],
             )
@@ -847,7 +872,7 @@ def test_durable_per_run_provider_budgets_charge_each_send_and_stop_work(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock_box[0], outcome="accepted_count", citation_count=2, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=clock_box[0],
             )
@@ -930,7 +955,7 @@ def test_arxiv_precedes_repository_and_declaration_removal_prevents_commit(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock_box[0], outcome="observed", comments="Code: https://github.com/Org/Worker"),),
                 fetch_token=token,
                 received_at_ms=clock_box[0],
             )
@@ -968,9 +993,7 @@ def test_arxiv_precedes_repository_and_declaration_removal_prevents_commit(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
-                fetch_token=ctx.fetch_token,
-                received_at_ms=clock_box[0],
+                settlements=(),
             )
 
         handlers = {
@@ -1069,7 +1092,7 @@ def test_competing_workers_single_lease_and_expired_lease_recovery_discards_stal
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 15, outcome="accepted_count", citation_count=7, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=NOW + 15,
             )
@@ -1123,7 +1146,7 @@ def test_competing_workers_single_lease_and_expired_lease_recovery_discards_stal
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock_box[0], outcome="accepted_count", citation_count=42, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=clock_box[0],
             )
@@ -1233,7 +1256,7 @@ def test_interrupted_lease_is_recovered_on_restart(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock_box[0], outcome="accepted_count", citation_count=5, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=clock_box[0],
             )
@@ -1313,7 +1336,7 @@ def test_claim_and_settlement_revalidate_subject_and_retention_deletion(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 20, outcome="accepted_count", citation_count=3, returned_arxiv_id=aid_b),),
                 fetch_token=token,
                 received_at_ms=NOW + 20,
             )
@@ -1449,7 +1472,7 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 10, outcome="accepted_count", citation_count=count, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=NOW + 10,
             )
@@ -1477,9 +1500,17 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
-                fetch_token=token,
-                received_at_ms=NOW + 10,
+                settlements=(
+                    WorkerSettlement(
+                        fetch_token=token,
+                        received_at_ms=NOW + 10,
+                        outcome="observed",
+                        comments=(
+                            "Accepted at MLSys 2026. "
+                            "Code: https://github.com/Org/DisplayedOld"
+                        ),
+                    ),
+                ),
             )
 
         def repository_handler(ctx: Any) -> WorkerFetchResult:
@@ -1507,7 +1538,7 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 10, outcome="accessible", stars=11, forks=2, pushed_at="2026-12-01T12:00:00Z"),),
                 fetch_token=token,
                 received_at_ms=NOW + 10,
             )

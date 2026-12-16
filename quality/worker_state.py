@@ -250,6 +250,11 @@ class WorkerSendGrant:
     repo_key: str | None
     admitted_at_ms: int
     lease_expires_at_ms: int
+    dispatched_at_ms: int | None = None
+
+    @property
+    def dispatched(self) -> bool:
+        return self.dispatched_at_ms is not None
 
 
 @dataclass(frozen=True)
@@ -354,11 +359,36 @@ class WorkerRunState:
 
 
 @dataclass(frozen=True)
+class WorkerSettlement:
+    fetch_token: int
+    received_at_ms: int
+    outcome: str
+    citation_count: int | None = None
+    returned_arxiv_id: str | None = None
+    comments: str | None = None
+    journal_ref: str | None = None
+    doi: str | None = None
+    summary: str | None = None
+    title: str | None = None
+    source_version: str | None = None
+    archived: bool | None = None
+    stars: int | None = None
+    forks: int | None = None
+    pushed_at: str | None = None
+    canonical_url: str | None = None
+    error_class: str | None = None
+    next_retry_at: int | None = None
+    no_record_until: int | None = None
+    retry_after_ms: int | None = None
+
+
+@dataclass(frozen=True)
 class WorkerFetchResult:
     outcome: str
     commit: Callable[[sqlite3.Connection], Any] | None = field(
         default=None, repr=False, compare=False
     )
+    settlements: tuple[WorkerSettlement, ...] = ()
     provider_outcome: str | None = None
     retry_after_ms: int | None = None
     next_retry_at: int | None = None
@@ -378,6 +408,9 @@ class WorkerContext:
     item: WorkerWorkItem
     _conn: sqlite3.Connection = field(repr=False, compare=False)
     _clock: Callable[[], int] = field(repr=False, compare=False)
+    _policy: FreshnessPolicy = field(
+        repr=False, compare=False, default=DEFAULT_FRESHNESS_POLICY
+    )
     _send_state: dict[str, Any] = field(
         default_factory=dict, repr=False, compare=False
     )
@@ -412,13 +445,81 @@ class WorkerContext:
     def current_time_ms(self) -> int:
         return int(self._clock())
 
-    def consume_send(self, provider: str | None = None) -> bool:
+    def _operation_deadline_mono(
+        self, operation_deadline_mono: float | None
+    ) -> float:
+        import time
+
+        now_clock = int(self._clock())
+        lease_deadline = self.item.lease_expires_at_ms
+        if lease_deadline is None:
+            lease_deadline = now_clock
+        remaining_ms = int(lease_deadline) - now_clock
+        if remaining_ms <= 0:
+            return time.monotonic()
+        deadline = time.monotonic() + remaining_ms / 1000.0
+        if operation_deadline_mono is not None:
+            if isinstance(operation_deadline_mono, bool):
+                return time.monotonic()
+            try:
+                requested = float(operation_deadline_mono)
+            except (TypeError, ValueError):
+                return time.monotonic()
+            if requested != requested or requested <= 0:
+                return time.monotonic()
+            deadline = min(deadline, requested)
+        return deadline
+
+    @property
+    def dispatch_deadline_mono(self) -> float:
+        return self._operation_deadline_mono(None)
+
+    def remaining_dispatch_ms(self) -> int:
+        import time
+
+        remaining = self.dispatch_deadline_mono - time.monotonic()
+        return max(0, int(remaining * 1000.0))
+
+    def consume_send(
+        self,
+        provider: str | None = None,
+        *,
+        binding: tuple[int, str] | list[Any] | None = None,
+        association_id: int | None = None,
+        repo_key: str | None = None,
+        operation_deadline_mono: float | None = None,
+    ) -> bool:
         from quality.worker import (
             _consume_worker_send,
+            _mark_worker_send_dispatched,
             _revoke_worker_send,
         )
 
         chosen = self.item.provider if provider is None else provider
+        requested_binding: tuple[int, str] | None = None
+        if binding is not None:
+            if (
+                not isinstance(binding, (tuple, list))
+                or len(binding) != 2
+                or isinstance(binding[0], bool)
+                or not isinstance(binding[0], int)
+                or not isinstance(binding[1], str)
+            ):
+                raise WorkerError("binding must be an (association_id, repo_key) pair")
+            requested_binding = (int(binding[0]), str(binding[1]))
+        elif association_id is not None or repo_key is not None:
+            if (
+                association_id is None
+                or repo_key is None
+                or isinstance(association_id, bool)
+                or not isinstance(association_id, int)
+                or not isinstance(repo_key, str)
+            ):
+                raise WorkerError(
+                    "association_id and repo_key must be provided together"
+                )
+            requested_binding = (int(association_id), str(repo_key))
+        deadline_mono = self._operation_deadline_mono(operation_deadline_mono)
         grant = _consume_worker_send(
             self._conn,
             run_id=self.run_id,
@@ -427,11 +528,15 @@ class WorkerContext:
             lease_token=self.lease_token,
             provider=chosen,
             clock=self._clock,
+            lease_expires_at_ms=self.item.lease_expires_at_ms,
+            policy=self._policy,
+            requested_binding=requested_binding,
+            deadline_mono=deadline_mono,
         )
         if grant is None:
             return False
         post_ms = int(self._clock())
-        if post_ms >= int(grant.lease_expires_at_ms):
+        if post_ms >= int(grant.lease_expires_at_ms) or time.monotonic() >= deadline_mono:
             _revoke_worker_send(
                 self._conn,
                 run_id=self.run_id,
@@ -442,12 +547,33 @@ class WorkerContext:
                 now_ms=post_ms,
             )
             return False
-        self._send_state["fetch_token"] = int(grant.token)
-        self._send_state["admitted_at_ms"] = int(grant.admitted_at_ms)
-        self._send_state.setdefault("send_tokens", []).append(int(grant.token))
-        self._send_state.setdefault("grants", []).append(grant)
+        dispatched = _mark_worker_send_dispatched(
+            self._conn,
+            run_id=self.run_id,
+            work_id=self.item.work_id,
+            owner_id=self.owner_id,
+            lease_token=self.lease_token,
+            token=grant.token,
+            clock=self._clock,
+            lease_expires_at_ms=grant.lease_expires_at_ms,
+            deadline_mono=deadline_mono,
+        )
+        if dispatched is None:
+            _revoke_worker_send(
+                self._conn,
+                run_id=self.run_id,
+                work_id=self.item.work_id,
+                owner_id=self.owner_id,
+                lease_token=self.lease_token,
+                token=grant.token,
+                now_ms=int(self._clock()),
+            )
+            return False
+        self._send_state["fetch_token"] = int(dispatched.token)
+        self._send_state["admitted_at_ms"] = int(dispatched.admitted_at_ms)
+        self._send_state.setdefault("send_tokens", []).append(int(dispatched.token))
+        self._send_state.setdefault("grants", []).append(dispatched)
         return True
-
 
 @dataclass(frozen=True)
 class WorkerRunResult:
@@ -653,6 +779,7 @@ def _work_to_dict(item: WorkerWorkItem) -> dict[str, Any]:
                 "repo_key": grant.repo_key,
                 "admitted_at_ms": grant.admitted_at_ms,
                 "lease_expires_at_ms": grant.lease_expires_at_ms,
+                "dispatched_at_ms": grant.dispatched_at_ms,
             }
             for grant in item.send_grants
         ],
@@ -902,6 +1029,7 @@ def _parse_work(
         "repo_key",
         "admitted_at_ms",
         "lease_expires_at_ms",
+        "dispatched_at_ms",
     }
     send_grants: list[WorkerSendGrant] = []
     binding_set = set(bindings)
@@ -951,6 +1079,14 @@ def _parse_work(
         )
         if expires <= admitted:
             raise WorkerStateError("corrupt worker grant deadline")
+        dispatched_raw = grant_raw["dispatched_at_ms"]
+        dispatched_at_ms: int | None = None
+        if dispatched_raw is not None:
+            dispatched_at_ms = _validate_int(
+                dispatched_raw, "grant dispatched_at_ms", minimum=0
+            )
+            if dispatched_at_ms < admitted or dispatched_at_ms >= expires:
+                raise WorkerStateError("corrupt worker grant dispatch time")
         send_grants.append(
             WorkerSendGrant(
                 token=token,
@@ -962,6 +1098,7 @@ def _parse_work(
                 repo_key=grant_binding[1] if grant_binding else None,
                 admitted_at_ms=admitted,
                 lease_expires_at_ms=expires,
+                dispatched_at_ms=dispatched_at_ms,
             )
         )
     created_at_ms = _validate_int(raw["created_at_ms"], "created_at_ms", minimum=0)
@@ -1525,7 +1662,52 @@ def create_successor_worker_run(
         expected_items = _work_items_from_target_set(
             previous.target_set, run_id, now
         )
-        previous_by_id = {item.work_id: item for item in previous.items}
+        previous_budgets = dict(previous.budgets)
+        previous_refunds: dict[str, int] = {}
+        cleaned_previous_items: dict[str, WorkerWorkItem] = {}
+        for prev_item in previous.items:
+            undispatched = [
+                grant
+                for grant in prev_item.send_grants
+                if grant.dispatched_at_ms is None
+            ]
+            if not undispatched:
+                cleaned_previous_items[prev_item.work_id] = prev_item
+                continue
+            removed_tokens = {grant.token for grant in undispatched}
+            cleaned = replace(
+                prev_item,
+                send_tokens=tuple(
+                    token
+                    for token in prev_item.send_tokens
+                    if token not in removed_tokens
+                ),
+                send_grants=tuple(
+                    grant
+                    for grant in prev_item.send_grants
+                    if grant.token not in removed_tokens
+                ),
+                updated_at_ms=now,
+            )
+            cleaned_previous_items[prev_item.work_id] = cleaned
+            previous_refunds[prev_item.provider] = (
+                previous_refunds.get(prev_item.provider, 0) + len(undispatched)
+            )
+        for provider, refund_count in sorted(previous_refunds.items()):
+            budget = previous_budgets[provider]
+            previous_budgets[provider] = replace(
+                budget,
+                used=max(0, int(budget.used) - refund_count),
+                updated_at_ms=now,
+            )
+            _write_budget_for_run(
+                conn, previous_run_id, previous_budgets[provider]
+            )
+        previous_by_id = cleaned_previous_items
+        for prev_item in previous.items:
+            cleaned = cleaned_previous_items[prev_item.work_id]
+            if cleaned != prev_item:
+                _write_work(conn, cleaned)
         new_items: list[WorkerWorkItem] = []
         for expected_item in expected_items:
             prev = previous_by_id.get(expected_item.work_id)

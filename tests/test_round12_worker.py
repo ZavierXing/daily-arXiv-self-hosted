@@ -14,6 +14,7 @@ import quality.worker as worker_module
 from quality.eligibility import DAY_MS, FreshnessPolicy
 from quality.models import (
     ARXIV_SOURCE,
+    CommitResult,
     GITHUB_SOURCE,
     REPOSITORY_INACCESSIBLE,
     SEMANTIC_SCHOLAR_SOURCE,
@@ -41,6 +42,7 @@ from quality.worker import (
     WORK_STATUS_TERMINAL,
     WorkerError,
     WorkerFetchResult,
+    WorkerSettlement,
     create_successor_worker_run,
     initialize_worker_run,
     inspect_worker_run,
@@ -150,7 +152,7 @@ def test_task5b_wrong_target_retry_rolls_back_and_keeps_token_unchanged(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_RETRYABLE,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accepted_count", citation_count=9, returned_arxiv_id=aid_b),),
                 fetch_token=token,
                 received_at_ms=clock[0],
                 retry_after_ms=250,
@@ -184,15 +186,14 @@ def test_task5b_wrong_target_retry_rolls_back_and_keeps_token_unchanged(
     ("variant", "expected_error"),
     [
         ("missing_commit", "commit_missing"),
-        ("missing_receipt", "commit_receipt_mismatch"),
-        ("stored_timestamp_mismatch", "commit_receipt_mismatch"),
-        ("reported_receipt_after_lease", "commit_receipt_mismatch"),
-        ("stored_receipt_after_lease", "commit_receipt_mismatch"),
+        ("receipt_before_admission", "commit_receipt_mismatch"),
+        ("receipt_after_lease", "commit_receipt_mismatch"),
         ("rejected_commit", "commit_rejected"),
     ],
 )
 def test_task5b_receipt_and_accepted_commit_validation(
     isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
     variant: str,
     expected_error: str,
 ) -> None:
@@ -203,7 +204,7 @@ def test_task5b_receipt_and_accepted_commit_validation(
         _seed_versioned_paper(c, aid, version=1, now_ms=NOW)
         create_target_set(c, context, targets=[aid])
         clock = [NOW + 10]
-        lease_ms = 50 if "after_lease" in variant else 1000
+        lease_ms = 50 if variant == "receipt_after_lease" else 1000
         initialize_worker_run(
             c,
             run_id=f"receipt_{variant}",
@@ -212,40 +213,43 @@ def test_task5b_receipt_and_accepted_commit_validation(
             retry_delay_ms=500,
             budgets={SEMANTIC_SCHOLAR_SOURCE: 5},
         )
+        if variant == "rejected_commit":
+            def rejecting_record(*args: Any, **kwargs: Any) -> Any:
+                return CommitResult(
+                    accepted=False,
+                    outcome="stale_ignored",
+                    stale=True,
+                    publication_token=0,
+                )
+
+            import quality.worker_settlement as settlement_module
+
+            monkeypatch.setattr(
+                settlement_module, "record_citation_observation", rejecting_record
+            )
 
         def handler(ctx: Any) -> WorkerFetchResult:
             assert ctx.consume_send() is True
             token = ctx.fetch_token
             assert token is not None
             if variant == "missing_commit":
-                return WorkerFetchResult(
-                    outcome=WORK_OUTCOME_ACCEPTED,
-                    fetch_token=token,
-                    received_at_ms=clock[0],
-                )
-            stored_now = clock[0] + (1 if variant == "stored_timestamp_mismatch" else 0)
-            if variant == "stored_receipt_after_lease":
-                stored_now = clock[0] + 50
-            reported_receipt = clock[0]
-            if variant == "missing_receipt":
-                reported_receipt = None
-            elif variant == "reported_receipt_after_lease":
-                reported_receipt = clock[0] + 50
-
-            def commit(conn: Any) -> Any:
-                result = _cite_observation(conn, aid, 4, token, stored_now)
-                if variant == "rejected_commit":
-                    from dataclasses import replace
-
-                    return replace(result, accepted=False, outcome="stale_ignored")
-                return result
-
+                return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED)
+            receipt = clock[0]
+            if variant == "receipt_before_admission":
+                receipt = clock[0] - 1
+            elif variant == "receipt_after_lease":
+                receipt = clock[0] + 60
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
-                fetch_token=token,
-                received_at_ms=reported_receipt,
-                error_class="bad_receipt",
+                settlements=(
+                    WorkerSettlement(
+                        fetch_token=token,
+                        received_at_ms=receipt,
+                        outcome="accepted_count",
+                        citation_count=4,
+                        returned_arxiv_id=aid,
+                    ),
+                ),
             )
 
         result = run_quality_worker(
@@ -265,7 +269,6 @@ def test_task5b_receipt_and_accepted_commit_validation(
         assert result.state.budgets[SEMANTIC_SCHOLAR_SOURCE].used == 1
     finally:
         c.close()
-
 
 def test_task5b_partial_completion_without_write_is_rejected(
     isolated_env: dict[str, Path],
@@ -365,7 +368,7 @@ def test_task5b_single_token_accepted_multi_repo_is_rejected(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accessible", stars=3, forks=1),),
                 fetch_token=token,
                 received_at_ms=clock[0],
             )
@@ -456,9 +459,22 @@ def test_task5b_two_repository_tokens_commit_distinct_bindings(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
-                fetch_token=second_token,
-                received_at_ms=clock[0],
+                settlements=(
+                    WorkerSettlement(
+                        fetch_token=first_token,
+                        received_at_ms=clock[0],
+                        outcome="accessible",
+                        stars=3,
+                        forks=1,
+                    ),
+                    WorkerSettlement(
+                        fetch_token=second_token,
+                        received_at_ms=clock[0],
+                        outcome="accessible",
+                        stars=4,
+                        forks=2,
+                    ),
+                ),
             )
 
         handlers = _terminal_handlers()
@@ -568,7 +584,7 @@ def test_task5b_commit_crossing_lease_revokes_before_dispatch_and_recovers(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accepted_count", citation_count=6, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=clock[0],
             )
@@ -625,7 +641,7 @@ def test_task5b_slow_inflight_response_is_discarded_and_recoverable(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 10, outcome="accepted_count", citation_count=9, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=NOW + 10,
             )
@@ -659,7 +675,7 @@ def test_task5b_slow_inflight_response_is_discarded_and_recoverable(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accepted_count", citation_count=2, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=clock[0],
             )
@@ -719,7 +735,7 @@ def test_task5b_competing_successors_retire_predecessor_and_forward_work(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accepted_count", citation_count=3, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=clock[0],
             )
@@ -845,7 +861,7 @@ def test_task5b_competing_successors_retire_predecessor_and_forward_work(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accepted_count", citation_count=8, returned_arxiv_id=aid),),
                 fetch_token=token,
                 received_at_ms=clock[0],
             )
@@ -964,7 +980,7 @@ def test_task5b_repository_readiness_per_binding_backoff_and_due_sends(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_RETRYABLE,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accessible", stars=11, forks=1),),
                 fetch_token=token,
                 received_at_ms=clock[0],
                 retry_after_ms=0,
@@ -1222,7 +1238,7 @@ def test_task5b_ready_repository_binding_sends_while_other_backs_off(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_RETRYABLE,
-                commit=commit,
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accessible", stars=7, forks=1),),
                 fetch_token=token,
                 received_at_ms=clock[0],
                 retry_after_ms=0,
@@ -1282,22 +1298,17 @@ def test_task5b_completed_binding_rejects_non_definitive_attempt_write(
             association_id, repo_key = grant.association_id, grant.repo_key
             assert association_id is not None and repo_key is not None
 
-            def commit(conn: Any) -> Any:
-                return record_repository_attempt(
-                    conn,
-                    repo_key=repo_key,
-                    outcome="timeout",
-                    now_ms=clock[0],
-                    fetch_token=token,
-                    association_id=association_id,
-                    next_retry_at=clock[0] + 500,
-                )
-
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_RETRYABLE,
-                commit=commit,
-                fetch_token=token,
-                received_at_ms=clock[0],
+                settlements=(
+                    WorkerSettlement(
+                        fetch_token=token,
+                        received_at_ms=clock[0],
+                        outcome="timeout",
+                        error_class="timeout",
+                        next_retry_at=clock[0] + 500,
+                    ),
+                ),
                 retry_after_ms=500,
                 error_class="partial_bindings",
                 completed_bindings=((association_id, repo_key),),

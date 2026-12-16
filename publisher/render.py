@@ -92,11 +92,7 @@ def membership_from_evidence(evidence: Mapping[str, Any]) -> dict[str, Any]:
                 if isinstance(version, int) and not isinstance(version, bool):
                     displayed.add(int(version))
             elif descriptor.get("source") == "preserved_snapshot":
-                if (
-                    isinstance(version, int)
-                    and not isinstance(version, bool)
-                    and descriptor.get("version_unavailable_reason") is None
-                ):
+                if isinstance(version, int) and not isinstance(version, bool):
                     preserved.add(int(version))
         if any_member:
             papers[str(base)] = {
@@ -104,6 +100,96 @@ def membership_from_evidence(evidence: Mapping[str, Any]) -> dict[str, Any]:
                 "preserved_versions": sorted(preserved),
             }
     return {"papers": papers}
+
+
+
+def legacy_manifest_membership(
+    preserved_zh: list[str],
+    preserved_en: list[str],
+    data_dir: Path,
+) -> dict[str, Any]:
+    """Build candidate membership for every summary listed in the legacy manifest."""
+    dates: dict[str, dict[str, dict[str, set[int]]]] = {}
+
+    def add_row(date_str: str, row: Mapping[str, Any], *, displayed: bool) -> None:
+        base = str(row["arxiv_id"])
+        papers = dates.setdefault(date_str, {})
+        entry = papers.setdefault(
+            base, {"displayed_versions": set(), "preserved_versions": set()}
+        )
+        explicit = row.get("explicit_version")
+        if (
+            isinstance(explicit, int)
+            and not isinstance(explicit, bool)
+            and row.get("version_conflict_reason") is None
+        ):
+            if displayed:
+                entry["displayed_versions"].add(int(explicit))
+            else:
+                entry["preserved_versions"].add(int(explicit))
+
+    for name in preserved_zh:
+        path = Path(data_dir) / name
+        date_str = path.name[:10]
+        if not is_valid_date_str(date_str):
+            continue
+        for row in _parse_preserved_rows("Chinese", path):
+            add_row(date_str, row, displayed=False)
+    for name in preserved_en:
+        path = Path(data_dir) / name
+        date_str = path.name[:10]
+        if not is_valid_date_str(date_str):
+            continue
+        for row in _parse_preserved_rows("English", path):
+            add_row(date_str, row, displayed=True)
+    out: dict[str, Any] = {}
+    for date_str, papers in dates.items():
+        out[date_str] = {
+            "papers": {
+                base: {
+                    "displayed_versions": sorted(entry["displayed_versions"]),
+                    "preserved_versions": sorted(entry["preserved_versions"]),
+                }
+                for base, entry in papers.items()
+            }
+        }
+    return out
+
+
+def membership_covers_rows(
+    membership: Mapping[str, Any],
+    *,
+    paper_date: str,
+    rows: list[Mapping[str, Any]],
+    preserved_paths: list[Path],
+) -> bool:
+    """Check every selected row version and preserved explicit version is indexed."""
+    entry = membership.get(paper_date)
+    if entry is None:
+        if rows or preserved_paths:
+            return False
+        return True
+    papers = entry.get("papers", {})
+    for row in rows:
+        base = str(row["arxiv_id"])
+        version = int(row["version"])
+        paper = papers.get(base)
+        if paper is None or version not in paper.get("displayed_versions", ()):
+            return False
+    for path in preserved_paths:
+        for preserved in _parse_preserved_rows("Chinese", path):
+            base = str(preserved["arxiv_id"])
+            paper = papers.get(base)
+            if paper is None:
+                return False
+            explicit = preserved.get("explicit_version")
+            if (
+                explicit is not None
+                and preserved.get("version_conflict_reason") is None
+                and int(explicit) not in paper.get("preserved_versions", ())
+            ):
+                return False
+    return True
 
 
 @dataclass(frozen=True)

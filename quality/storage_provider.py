@@ -6,6 +6,15 @@ import sqlite3
 from dataclasses import replace
 from typing import Any
 
+from quality.arxiv_metadata import (
+    ArxivMetadataPreparationError,
+    PreparedArxivObservation,
+    _METADATA_TEXT_LIMITS,
+    _validate_metadata_text,
+    prepare_arxiv_metadata_observation,
+    prepared_observation_from_json,
+    prepared_observation_to_json,
+)
 from quality.eligibility import (
     DEFAULT_FRESHNESS_POLICY,
     FreshnessPolicy,
@@ -52,7 +61,9 @@ from quality.outcomes import (
 )
 from quality.publication_state import (
     record_evidence_dirty,
+    remember_effective_policy,
     remove_freshness_event,
+    resolve_effective_policy,
     upsert_freshness_event,
 )
 from quality.storage_core import (
@@ -69,33 +80,6 @@ from quality.storage_core import (
     _validate_version,
 )
 
-_METADATA_TEXT_LIMITS: dict[str, int] = {
-    "title": MAX_ARXIV_TITLE_LENGTH,
-    "summary": MAX_ARXIV_SUMMARY_LENGTH,
-    "comments": MAX_ARXIV_COMMENTS_LENGTH,
-    "journal_ref": MAX_ARXIV_JOURNAL_REF_LENGTH,
-    "doi": MAX_ARXIV_DOI_LENGTH,
-}
-
-
-def _validate_metadata_text(
-    value: Any, *, field_name: str
-) -> tuple[str | None, str | None]:
-    if value is None:
-        return None, None
-    if not isinstance(value, str):
-        return None, "invalid_text_type"
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError:
-        return None, "invalid_text_encoding"
-    if "\x00" in value:
-        return None, "invalid_text_control"
-    limit = _METADATA_TEXT_LIMITS[field_name]
-    if len(value) > limit:
-        return None, "text_too_long"
-    stripped = value.strip()
-    return stripped or None, None
 _PROVIDER_MAX_WAIT_MS = 365 * 24 * 60 * 60 * 1000
 
 
@@ -596,15 +580,18 @@ def record_provider_failure(
     fetch_token: int | None = None,
     retry_after_ms: int | None = None,
     error_class: str | None = None,
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
 ) -> CommitResult:
     if provider not in KNOWN_PROVIDERS:
         raise ValueError(f"Unknown provider: {provider!r}")
     if not isinstance(outcome, str) or not outcome:
         raise ValueError("outcome must be a non-empty string")
     with _atomic(conn):
+        effective_policy, _ = resolve_effective_policy(
+            conn, policy, persist=False
+        )
         token = _resolve_fetch_token(conn, fetch_token, now_ms)
-        return _record_provider_failure_locked(
+        result = _record_provider_failure_locked(
             conn,
             provider=provider,
             outcome=outcome,
@@ -612,8 +599,11 @@ def record_provider_failure(
             fetch_token=token,
             retry_after_ms=retry_after_ms,
             error_class=error_class,
-            policy=policy,
+            policy=effective_policy,
         )
+        if not result.stale and not result.duplicate:
+            remember_effective_policy(conn, effective_policy)
+        return result
 
 
 def get_provider_state(
@@ -656,6 +646,26 @@ def provider_wait_until(
     return max(candidates) if candidates else None
 
 
+def _normalize_declaration_input(raw_declarations: Any) -> tuple[tuple[str, str], ...]:
+    declarations: list[tuple[str, str]] = []
+    try:
+        iterator = tuple(raw_declarations)
+    except TypeError as exc:
+        raise ValueError("preparsed declarations must be iterable") from exc
+    for declaration in iterator:
+        if isinstance(declaration, (tuple, list)) and len(declaration) == 2:
+            declarations.append((str(declaration[0]), str(declaration[1])))
+        elif isinstance(declaration, dict):
+            declarations.append(
+                (str(declaration["key"]), str(declaration["canonical_url"]))
+            )
+        else:
+            declarations.append(
+                (str(declaration.key), str(declaration.canonical_url))
+            )
+    return tuple(sorted(declarations))
+
+
 def record_arxiv_metadata_observation(
     conn: sqlite3.Connection,
     *,
@@ -672,7 +682,7 @@ def record_arxiv_metadata_observation(
     fetch_token: int | None = None,
     source: str = ARXIV_SOURCE,
     source_version: str = "arxiv_metadata_v1",
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
     preparsed_declarations: Any = None,
 ) -> CommitResult:
     base = _validate_base_arxiv_id(arxiv_id)
@@ -681,111 +691,71 @@ def record_arxiv_metadata_observation(
         return CommitResult(accepted=False, outcome="no_arxiv_version")
     if source != ARXIV_SOURCE:
         raise ValueError(f"arXiv metadata observation source must be {ARXIV_SOURCE!r}")
-    cleaned_values: dict[str, str | None] = {}
-    for field_name, value in (
-        ("comments", comments),
-        ("journal_ref", journal_ref),
-        ("doi", doi),
-        ("summary", summary),
-        ("title", title),
-    ):
-        cleaned, error = _validate_metadata_text(value, field_name=field_name)
-        if error is not None:
+    try:
+        prepared = prepare_arxiv_metadata_observation(
+            arxiv_id=base,
+            version=ver,
+            comments=comments,
+            journal_ref=journal_ref,
+            doi=doi,
+            summary=summary,
+            title=title,
+            returned_id=returned_id,
+            returned_version=returned_version,
+            source_version=source_version,
+        )
+    except ArxivMetadataPreparationError as exc:
+        details: dict[str, Any] = {"reason": exc.reason}
+        if exc.field is not None:
+            details["field"] = exc.field
+        return CommitResult(
+            accepted=False,
+            outcome=exc.outcome,
+            publication_token=_current_publication_token(conn),
+            details=details,
+        )
+    if preparsed_declarations is not None:
+        supplied = _normalize_declaration_input(preparsed_declarations)
+        if supplied != prepared.declarations:
             return CommitResult(
                 accepted=False,
                 outcome="invalid_input",
                 publication_token=_current_publication_token(conn),
-                details={"reason": error, "field": field_name},
+                details={"reason": "declaration_mismatch"},
             )
-        cleaned_values[field_name] = cleaned
-    cleaned_comments = cleaned_values["comments"]
-    cleaned_journal = cleaned_values["journal_ref"]
-    cleaned_doi = cleaned_values["doi"]
-    cleaned_summary = cleaned_values["summary"]
-    cleaned_title = cleaned_values["title"]
-    if (
-        not isinstance(source_version, str)
-        or not source_version.strip()
-        or len(source_version) > 128
-    ):
-        return CommitResult(
-            accepted=False,
-            outcome="invalid_input",
-            publication_token=_current_publication_token(conn),
-            details={"reason": "invalid_source_version"},
-        )
+    return persist_prepared_arxiv_metadata_observation(
+        conn,
+        prepared,
+        now_ms=now_ms,
+        fetch_token=fetch_token,
+        policy=policy,
+    )
 
-    if returned_id is None:
-        return CommitResult(
-            accepted=False,
-            outcome="identity_mismatch",
-            details={"reason": "missing_returned_id"},
-        )
-    parsed_returned = parse_provider_arxiv_id(returned_id)
-    if parsed_returned is None:
-        return CommitResult(
-            accepted=False,
-            outcome="identity_mismatch",
-            details={"reason": "invalid_returned_id"},
-        )
-    returned_base, returned_ver, has_returned_version = parsed_returned
-    if returned_base != base:
-        return CommitResult(
-            accepted=False,
-            outcome="identity_mismatch",
-            details={"reason": "returned_base_mismatch"},
-        )
-    explicit_version: int | None = returned_ver if has_returned_version else None
-    if returned_version is not None:
-        if isinstance(returned_version, bool) or not isinstance(returned_version, int):
-            return CommitResult(
-                accepted=False,
-                outcome="identity_mismatch",
-                details={"reason": "invalid_returned_version"},
-            )
-        if explicit_version is not None and returned_version != explicit_version:
-            return CommitResult(
-                accepted=False,
-                outcome="identity_mismatch",
-                details={"reason": "returned_version_mismatch"},
-            )
-        explicit_version = returned_version
-    if explicit_version is None:
-        return CommitResult(
-            accepted=False,
-            outcome="identity_mismatch",
-            details={"reason": "unversioned_returned_id"},
-        )
-    if explicit_version != ver:
-        return CommitResult(
-            accepted=False,
-            outcome="identity_mismatch",
-            details={"reason": "returned_version_mismatch"},
-        )
 
-    if preparsed_declarations is None:
-        raw_declarations = parse_github_declarations_from_fields(
-            cleaned_title,
-            cleaned_summary,
-            cleaned_comments,
-            cleaned_journal,
-            cleaned_doi,
+def persist_prepared_arxiv_metadata_observation(
+    conn: sqlite3.Connection,
+    prepared: PreparedArxivObservation,
+    *,
+    now_ms: int,
+    fetch_token: int | None = None,
+    policy: FreshnessPolicy | None = None,
+) -> CommitResult:
+    """Persist one already-validated exact-version metadata preparation."""
+    if not isinstance(prepared, PreparedArxivObservation):
+        raise ValueError("prepared metadata observation is required")
+    try:
+        prepared = prepared_observation_from_json(
+            prepared_observation_to_json(prepared)
         )
-    else:
-        raw_declarations = tuple(preparsed_declarations)
-    declarations: list[tuple[str, str]] = []
-    for declaration in raw_declarations:
-        if isinstance(declaration, (tuple, list)) and len(declaration) == 2:
-            declarations.append((str(declaration[0]), str(declaration[1])))
-        elif isinstance(declaration, dict):
-            declarations.append(
-                (str(declaration["key"]), str(declaration["canonical_url"]))
-            )
-        else:
-            declarations.append(
-                (str(declaration.key), str(declaration.canonical_url))
-            )
-
+    except ArxivMetadataPreparationError as exc:
+        raise ValueError("invalid prepared metadata observation") from exc
+    base = prepared.arxiv_id
+    ver = prepared.version
+    cleaned_comments = prepared.comments
+    cleaned_journal = prepared.journal_ref
+    cleaned_doi = prepared.doi
+    source_version = prepared.source_version
+    declarations = list(prepared.declarations)
     with _atomic(conn):
         exists = conn.execute(
             """SELECT 1 FROM paper_versions WHERE arxiv_id=? AND version=?""",
@@ -849,6 +819,8 @@ def record_arxiv_metadata_observation(
                 stale=True,
                 publication_token=_current_publication_token(conn),
             )
+        effective_policy, _ = resolve_effective_policy(conn, policy, persist=False)
+        remember_effective_policy(conn, effective_policy)
         revision, publication_token = _next_state(
             conn, now_ms, advance_publication=True
         )
@@ -894,7 +866,10 @@ def record_arxiv_metadata_observation(
                WHERE arxiv_id=? AND version=? AND ended_at IS NULL""",
             (base, ver),
         ).fetchall()
-        active_by_key = {row["repo_key"]: int(row["association_id"]) for row in active_associations}
+        active_by_key = {
+            row["repo_key"]: int(row["association_id"])
+            for row in active_associations
+        }
         declaration_keys = {repo_key for repo_key, _url in declarations}
         for row in active_associations:
             if row["repo_key"] not in declaration_keys:
@@ -902,7 +877,12 @@ def record_arxiv_metadata_observation(
                     """UPDATE quality_repository_associations
                        SET ended_at=?, ended_observation_id=?, ended_revision=?
                        WHERE association_id=?""",
-                    (int(now_ms), observation_id, revision, int(row["association_id"])),
+                    (
+                        int(now_ms),
+                        observation_id,
+                        revision,
+                        int(row["association_id"]),
+                    ),
                 )
         new_associations: list[tuple[int, str]] = []
         for repo_key, canonical_url in declarations:
@@ -931,13 +911,9 @@ def record_arxiv_metadata_observation(
                         revision,
                     ),
                 )
-                new_associations.append(
-                    (int(cur_assoc.lastrowid), repo_key)
-                )
+                new_associations.append((int(cur_assoc.lastrowid), repo_key))
         for assoc_id, repo_key in new_associations:
-            _link_reused_evidence_to_association(
-                conn, assoc_id, repo_key, now_ms
-            )
+            _link_reused_evidence_to_association(conn, assoc_id, repo_key, now_ms)
         existing_attempt = conn.execute(
             """SELECT last_fetch_token FROM quality_arxiv_metadata_attempts
                WHERE arxiv_id=? AND version=?""",
@@ -968,7 +944,7 @@ def record_arxiv_metadata_observation(
             version=ver,
             now_ms=now_ms,
         )
-        due_at_ms = int(now_ms) + policy.arxiv_metadata_freshness_ms
+        due_at_ms = int(now_ms) + effective_policy.arxiv_metadata_freshness_ms
         upsert_freshness_event(
             conn,
             source="arxiv_metadata",
@@ -1010,7 +986,6 @@ def record_arxiv_metadata_observation(
             publication_token=publication_token,
         )
 
-
 def record_arxiv_metadata_attempt(
     conn: sqlite3.Connection,
     *,
@@ -1022,7 +997,7 @@ def record_arxiv_metadata_attempt(
     error_class: str | None = None,
     next_retry_at: int | None = None,
     retry_after_ms: int | None = None,
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
 ) -> CommitResult:
     base = _validate_base_arxiv_id(arxiv_id)
     ver = _validate_version(version)
@@ -1034,6 +1009,9 @@ def record_arxiv_metadata_attempt(
         raise ValueError(f"Unsupported arXiv metadata attempt outcome: {outcome!r}")
     error_class = sanitize_outcome_reason(outcome, error_class)
     with _atomic(conn):
+        effective_policy, _ = resolve_effective_policy(
+            conn, policy, persist=False
+        )
         token = _resolve_fetch_token(conn, fetch_token, now_ms)
         details: dict[str, Any] | None = None
         provider_wait: int | None = None
@@ -1050,14 +1028,14 @@ def record_arxiv_metadata_attempt(
                 fetch_token=token,
                 retry_after_ms=retry_after_ms,
                 error_class=error_class,
-                policy=policy,
+                policy=effective_policy,
             )
             details = provider_res.details
             provider_wait = provider_wait_until(conn, ARXIV_SOURCE, now_ms=now_ms)
             if next_retry_at is None:
                 next_retry_at = provider_wait
         if next_retry_at is None and outcome in TRANSIENT_PROVIDER_OUTCOMES:
-            next_retry_at = now_ms + policy.transient_retry_ms
+            next_retry_at = now_ms + effective_policy.transient_retry_ms
 
         exists = conn.execute(
             "SELECT 1 FROM paper_versions WHERE arxiv_id=? AND version=?",
@@ -1102,6 +1080,7 @@ def record_arxiv_metadata_attempt(
                 publication_token=_current_publication_token(conn),
                 details=details,
             )
+        remember_effective_policy(conn, effective_policy)
         revision, publication_token = _next_state(
             conn, now_ms, advance_publication=True
         )
@@ -1154,7 +1133,7 @@ def record_citation_observation(
     fetch_token: int | None = None,
     provider: str = SEMANTIC_SCHOLAR_SOURCE,
     source_version: str = "semantic_scholar_graph_v1",
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
 ) -> CommitResult:
     base = _validate_base_arxiv_id(arxiv_id)
     if provider != SEMANTIC_SCHOLAR_SOURCE:
@@ -1287,6 +1266,8 @@ def record_citation_observation(
                 stale=True,
                 publication_token=_current_publication_token(conn),
             )
+        effective_policy, _ = resolve_effective_policy(conn, policy, persist=False)
+        remember_effective_policy(conn, effective_policy)
         revision, publication_token = _next_state(
             conn, now_ms, advance_publication=True
         )
@@ -1355,7 +1336,7 @@ def record_citation_observation(
             arxiv_id=base,
             provider=provider,
             revision=revision,
-            due_at_ms=int(now_ms) + policy.citation_freshness_ms,
+            due_at_ms=int(now_ms) + effective_policy.citation_freshness_ms,
         )
         return CommitResult(
             accepted=True,
@@ -1377,7 +1358,7 @@ def _write_citation_attempt_locked(
     error_class: str | None,
     next_retry_at: int | None,
     no_record_until: int | None,
-    policy: FreshnessPolicy,
+    policy: FreshnessPolicy | None,
     check_consumption: bool,
 ) -> CommitResult:
     error_class = sanitize_outcome_reason(outcome, error_class)
@@ -1475,13 +1456,15 @@ def _write_citation_attempt_locked(
                 stale=True,
                 publication_token=_current_publication_token(conn),
             )
+        effective_policy, _ = resolve_effective_policy(conn, policy, persist=False)
+        remember_effective_policy(conn, effective_policy)
         revision, publication_token = _next_state(
             conn, now_ms, advance_publication=True
         )
         if next_retry_at is None and outcome in TRANSIENT_PROVIDER_OUTCOMES:
-            next_retry_at = now_ms + policy.transient_retry_ms
+            next_retry_at = now_ms + effective_policy.transient_retry_ms
         if outcome == CITATION_NOT_INDEXED and no_record_until is None:
-            no_record_until = now_ms + policy.not_indexed_ttl_ms
+            no_record_until = now_ms + effective_policy.not_indexed_ttl_ms
         terminal_error = _insert_citation_terminal_outcome_locked(
             conn,
             provider=provider,
@@ -1544,7 +1527,7 @@ def record_citation_attempt(
     error_class: str | None = None,
     next_retry_at: int | None = None,
     no_record_until: int | None = None,
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
 ) -> CommitResult:
     base = _validate_base_arxiv_id(arxiv_id)
     if provider != SEMANTIC_SCHOLAR_SOURCE:
@@ -1621,7 +1604,7 @@ def commit_citation_outcome(
     fetch_token: int | None = None,
     provider: str = SEMANTIC_SCHOLAR_SOURCE,
     source_version: str = "semantic_scholar_graph_v1",
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
 ) -> CommitResult:
     base = _validate_base_arxiv_id(arxiv_id)
     name = outcome.outcome
@@ -1661,6 +1644,9 @@ def commit_citation_outcome(
             )
 
     with _atomic(conn):
+        effective_policy, _ = resolve_effective_policy(
+            conn, policy, persist=False
+        )
         if fetch_token is not None:
             token = _resolve_fetch_token(conn, fetch_token, now_ms)
             expected = "matched_count" if name == CITATION_ACCEPTED else name
@@ -1685,16 +1671,16 @@ def commit_citation_outcome(
                 fetch_token=fetch_token,
                 provider=provider,
                 source_version=source_version,
-                policy=policy,
+                policy=effective_policy,
             )
         if name in CITATION_ATTEMPT_NON_ACCEPTED:
             next_retry_at = None
             no_record_until = None
             if name == CITATION_NOT_INDEXED:
-                no_record_until = now_ms + policy.not_indexed_ttl_ms
+                no_record_until = now_ms + effective_policy.not_indexed_ttl_ms
                 next_retry_at = no_record_until
             else:
-                next_retry_at = now_ms + policy.transient_retry_ms
+                next_retry_at = now_ms + effective_policy.transient_retry_ms
             return record_citation_attempt(
                 conn,
                 arxiv_id=base,
@@ -1705,7 +1691,7 @@ def commit_citation_outcome(
                 error_class=outcome.reason,
                 next_retry_at=next_retry_at,
                 no_record_until=no_record_until,
-                policy=policy,
+                policy=effective_policy,
             )
         if name in (PROVIDER_AUTH_FAILURE, PROVIDER_RATE_LIMITED):
             return record_provider_failure(
@@ -1716,7 +1702,7 @@ def commit_citation_outcome(
                 fetch_token=fetch_token,
                 retry_after_ms=outcome.retry_after_ms,
                 error_class=outcome.reason,
-                policy=policy,
+                policy=effective_policy,
             )
         if name in TRANSIENT_PROVIDER_OUTCOMES:
             token = _resolve_fetch_token(conn, fetch_token, now_ms)
@@ -1737,13 +1723,13 @@ def commit_citation_outcome(
                 fetch_token=token,
                 retry_after_ms=outcome.retry_after_ms,
                 error_class=outcome.reason,
-                policy=policy,
+                policy=effective_policy,
             )
             if not requested_matches or provider_result.stale:
                 return _attach_provider_details(conn, provider_result, provider)
             effective_retry_at = provider_wait_until(
                 conn, provider, now_ms=now_ms
-            ) or (now_ms + policy.transient_retry_ms)
+            ) or (now_ms + effective_policy.transient_retry_ms)
             result = _write_citation_attempt_locked(
                 conn,
                 base=base,
@@ -1754,7 +1740,7 @@ def commit_citation_outcome(
                 error_class=outcome.reason,
                 next_retry_at=effective_retry_at,
                 no_record_until=None,
-                policy=policy,
+                policy=effective_policy,
                 check_consumption=False,
             )
             return _attach_provider_details(conn, result, provider)

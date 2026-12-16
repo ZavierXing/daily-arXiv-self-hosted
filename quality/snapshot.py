@@ -285,8 +285,7 @@ def _project_paper_evidence_in_snapshot(
     future_deadlines = [
         int(entry["next_freshness_deadline"])
         for entry in repositories
-        if entry.get("current") is True
-        and entry.get("next_freshness_deadline") is not None
+        if entry.get("next_freshness_deadline") is not None
         and int(entry["next_freshness_deadline"]) > int(now_ms)
     ]
     repo_status["next_freshness_deadline"] = (
@@ -320,10 +319,14 @@ def project_paper_evidence_snapshot(
     arxiv_id: str,
     version: int,
     now_ms: int,
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    policy: FreshnessPolicy | None = None,
     provider: str = SEMANTIC_SCHOLAR_SOURCE,
 ) -> dict[str, Any]:
     """Evaluate one paper/version from one stored read snapshot and rule version."""
+    if policy is None:
+        from quality.publication_state import resolve_effective_policy
+
+        policy = resolve_effective_policy(conn, None, persist=False)[0]
     with _read_snapshot(conn):
         return _project_paper_evidence_in_snapshot(
             conn,

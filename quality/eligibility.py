@@ -724,18 +724,19 @@ def evaluate_recorded_publication(
     if latest.identity_provenance != "verified_exact":
         base["unavailable_reason"] = "unverified_version_provenance"
         return _finalize_evaluation(base, now_ms=now_ms)
+
+    if not has_recorded_publication_information(
+        latest.comments, latest.journal_ref, latest.doi
+    ):
+        base["comments"] = latest.comments
+        base["unavailable_reason"] = "no_recorded_publication_info"
+        return _finalize_evaluation(base, now_ms=now_ms)
     if not is_fresh(latest.observed_at, policy.arxiv_metadata_freshness_ms, now_ms):
         base["state"] = STATE_STALE
         base["unavailable_reason"] = "freshness_expired"
         return _finalize_evaluation(base, now_ms=now_ms)
 
     base["comments"] = latest.comments
-    if not has_recorded_publication_information(
-        latest.comments, latest.journal_ref, latest.doi
-    ):
-        base["unavailable_reason"] = "no_recorded_publication_info"
-        return _finalize_evaluation(base, now_ms=now_ms)
-
     base["state"] = STATE_CURRENT
     base["current"] = True
     base["journal_ref"] = latest.journal_ref
@@ -899,6 +900,9 @@ def evaluate_repository(
     ]
     latest_obs = ordered[0] if ordered else None
     repo_key = declaration.repo_key if declaration is not None else None
+    declaration_deadline = freshness_deadline(
+        metadata_observed_at, policy.arxiv_metadata_freshness_ms
+    )
     result: dict[str, Any] = {
         "scope": "version",
         "facts_scope": "repository",
@@ -922,9 +926,7 @@ def evaluate_repository(
         "observed_at": None,
         "freshness_deadline": None,
         "declaration_observed_at": metadata_observed_at,
-        "declaration_freshness_deadline": freshness_deadline(
-            metadata_observed_at, policy.arxiv_metadata_freshness_ms
-        ),
+        "declaration_freshness_deadline": declaration_deadline,
         "latest_attempt": _attempt_dict(latest_attempt),
         "definitive": _definitive_dict(latest_attempt),
         "history": history,
@@ -968,49 +970,63 @@ def evaluate_repository(
         result["accessible"] = False
         return finish()
 
-    metadata_fresh = is_fresh(
+    declaration_fresh = is_fresh(
         metadata_observed_at, policy.arxiv_metadata_freshness_ms, now_ms
     )
-    if not metadata_fresh:
-        if latest_obs is not None:
+    if latest_obs is not None:
+        deadline = freshness_deadline(
+            latest_obs.observed_at, policy.repository_freshness_ms
+        )
+        result["observed_at"] = int(latest_obs.observed_at)
+        result["freshness_deadline"] = deadline
+        if latest_obs.fact_provenance != "verified_exact":
+            result["state"] = STATE_UNAVAILABLE
+            result["unavailable_reason"] = "unverified_repository_facts"
+            return finish()
+        observation_fresh = is_fresh(
+            latest_obs.observed_at, policy.repository_freshness_ms, now_ms
+        )
+        if not observation_fresh or not declaration_fresh:
             result["state"] = STATE_STALE
-            result["observed_at"] = int(latest_obs.observed_at)
-            result["freshness_deadline"] = freshness_deadline(
-                latest_obs.observed_at, policy.repository_freshness_ms
-            )
+            if (
+                deadline is not None
+                and declaration_deadline is not None
+                and int(declaration_deadline) < int(deadline)
+            ):
+                result["unavailable_reason"] = "declaration_freshness_expired"
+            elif deadline is not None and not observation_fresh:
+                result["unavailable_reason"] = "freshness_expired"
+            else:
+                result["unavailable_reason"] = "declaration_freshness_expired"
+            return finish()
+        result["state"] = STATE_CURRENT
+        result["current"] = True
+        result["accessible"] = True
+        result["archived"] = bool(latest_obs.archived)
+        result["stars"] = latest_obs.stars
+        result["forks"] = latest_obs.forks
+        result["pushed_at"] = latest_obs.pushed_at
+        return finish()
+
+    if not declaration_fresh:
         result["unavailable_reason"] = "declaration_freshness_expired"
         return finish()
-
-    if latest_obs is None:
-        if latest_attempt is None:
-            result["unavailable_reason"] = "never_checked"
-        elif latest_attempt.last_outcome in (REPOSITORY_ACCESSIBLE, REPOSITORY_ARCHIVED):
-            result["unavailable_reason"] = "observation_missing"
-        else:
-            result["unavailable_reason"] = latest_attempt.last_outcome
-        return finish()
-
-    deadline = freshness_deadline(latest_obs.observed_at, policy.repository_freshness_ms)
-    result["observed_at"] = int(latest_obs.observed_at)
-    result["freshness_deadline"] = deadline
-    if latest_obs.fact_provenance != "verified_exact":
-        result["state"] = STATE_UNAVAILABLE
-        result["unavailable_reason"] = "unverified_repository_facts"
-        return finish()
-    if not is_fresh(latest_obs.observed_at, policy.repository_freshness_ms, now_ms):
-        result["state"] = STATE_STALE
-        result["unavailable_reason"] = "freshness_expired"
-        return finish()
-
-    result["state"] = STATE_CURRENT
-    result["current"] = True
-    result["accessible"] = True
-    result["archived"] = bool(latest_obs.archived)
-    result["stars"] = latest_obs.stars
-    result["forks"] = latest_obs.forks
-    result["pushed_at"] = latest_obs.pushed_at
-    return finish()
-
+    if latest_attempt is None:
+        result["unavailable_reason"] = "never_checked"
+    elif latest_attempt.last_outcome in (
+        REPOSITORY_ACCESSIBLE,
+        REPOSITORY_ARCHIVED,
+    ):
+        result["unavailable_reason"] = "observation_missing"
+    else:
+        result["unavailable_reason"] = latest_attempt.last_outcome
+    next_deadline = (
+        int(declaration_deadline)
+        if declaration_deadline is not None
+        and int(declaration_deadline) > int(now_ms)
+        else None
+    )
+    return finish(next_deadline=next_deadline)
 
 def provider_pause_outcome(
     outcome: str, *, retry_after_ms: int | None, policy: FreshnessPolicy
