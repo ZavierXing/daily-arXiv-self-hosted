@@ -12,8 +12,7 @@ from quality.arxiv_metadata import (
     _METADATA_TEXT_LIMITS,
     _validate_metadata_text,
     prepare_arxiv_metadata_observation,
-    prepared_observation_from_json,
-    prepared_observation_to_json,
+    verify_prepared_observation,
 )
 from quality.eligibility import (
     DEFAULT_FRESHNESS_POLICY,
@@ -744,9 +743,7 @@ def persist_prepared_arxiv_metadata_observation(
     if not isinstance(prepared, PreparedArxivObservation):
         raise ValueError("prepared metadata observation is required")
     try:
-        prepared = prepared_observation_from_json(
-            prepared_observation_to_json(prepared)
-        )
+        prepared = verify_prepared_observation(prepared)
     except ArxivMetadataPreparationError as exc:
         raise ValueError("invalid prepared metadata observation") from exc
     base = prepared.arxiv_id

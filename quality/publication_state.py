@@ -26,6 +26,7 @@ FRESHNESS_EVENTS_KEY = "quality_freshness_events_v1"
 FRESHNESS_SUBJECT_PREFIX = "quality_freshness_event_v1:subject:"
 FRESHNESS_DUE_PREFIX = "quality_freshness_due_v1:"
 FRESHNESS_POLICY_KEY = "quality_freshness_policy_v1"
+FRESHNESS_RECONCILED_KEY = "quality_freshness_reconciled_v1"
 MAX_DUE_EVENTS_PER_SWEEP = 1000
 _MAX_MEMBERSHIP_DATES = 100_000
 _MAX_EVENT_COUNT = 1_000_000
@@ -125,7 +126,27 @@ def resolve_effective_policy(
     *,
     persist: bool = False,
 ) -> tuple[FreshnessPolicy, bool]:
-    """Return the root's effective policy and whether it differs from persisted state."""
+    """Return the root's established effective policy without overwriting it.
+
+    The publisher owns policy changes through ``configure_publication_policy``
+    under publication coordination. Every other writer may establish the root
+    once when it is absent, but a requested/default policy never replaces an
+    already persisted root policy.
+    """
+    stored = load_effective_policy(conn)
+    if stored is not None:
+        return stored, False
+    chosen = requested if requested is not None else DEFAULT_FRESHNESS_POLICY
+    if persist:
+        _save_json_object(conn, FRESHNESS_POLICY_KEY, _policy_to_dict(chosen))
+    return chosen, True
+
+
+def configure_publication_policy(
+    conn: sqlite3.Connection,
+    requested: FreshnessPolicy | None = None,
+) -> tuple[FreshnessPolicy, bool]:
+    """Authoritatively establish or reconcile the publication root policy."""
     stored = load_effective_policy(conn)
     if requested is None:
         chosen = stored if stored is not None else DEFAULT_FRESHNESS_POLICY
@@ -133,7 +154,7 @@ def resolve_effective_policy(
     else:
         chosen = requested
         changed = stored != requested
-    if persist and changed:
+    if changed:
         _save_json_object(conn, FRESHNESS_POLICY_KEY, _policy_to_dict(chosen))
     return chosen, changed
 
@@ -144,8 +165,29 @@ def remember_effective_policy(
     stored = load_effective_policy(conn)
     if stored == policy:
         return False
+    if stored is not None:
+        return False
+    if policy == DEFAULT_FRESHNESS_POLICY:
+        return False
     _save_json_object(conn, FRESHNESS_POLICY_KEY, _policy_to_dict(policy))
     return True
+
+
+def freshness_reconciliation_complete(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM schema_meta WHERE key=?", (FRESHNESS_RECONCILED_KEY,)
+    ).fetchone()
+    return row is not None
+
+
+def mark_freshness_reconciled(
+    conn: sqlite3.Connection, policy: FreshnessPolicy
+) -> None:
+    _save_json_object(
+        conn,
+        FRESHNESS_RECONCILED_KEY,
+        {"version": PUBLICATION_STATE_VERSION, "policy": _policy_to_dict(policy)},
+    )
 
 
 def _dedupe_versions(values: Iterable[Any]) -> list[int]:
@@ -415,6 +457,72 @@ def membership_dates_for_version(
     return sorted(dates), has_state
 
 
+def dates_with_retained_evidence(
+    conn: sqlite3.Connection, dates: Iterable[str]
+) -> list[str]:
+    """Return dates whose membership already has retained quality evidence."""
+    membership, _has_state = load_fanout_membership(conn)
+    result: list[str] = []
+    for date_str in sorted(set(dates)):
+        entry = membership.get(date_str) or {}
+        papers = entry.get("papers", {}) if isinstance(entry, Mapping) else {}
+        found = False
+        for base, paper in papers.items():
+            if conn.execute(
+                "SELECT 1 FROM quality_citation_observations WHERE arxiv_id=? LIMIT 1",
+                (base,),
+            ).fetchone() is not None or conn.execute(
+                "SELECT 1 FROM quality_citation_attempts WHERE arxiv_id=? LIMIT 1",
+                (base,),
+            ).fetchone() is not None:
+                found = True
+                break
+            versions = sorted(
+                {
+                    int(v)
+                    for key in ("displayed_versions", "preserved_versions")
+                    for v in (paper.get(key) or ())
+                }
+            )
+            for version in versions:
+                if conn.execute(
+                    """SELECT 1 FROM quality_arxiv_metadata_observations
+                       WHERE arxiv_id=? AND version=? LIMIT 1""",
+                    (base, version),
+                ).fetchone() is not None or conn.execute(
+                    """SELECT 1 FROM quality_arxiv_metadata_attempts
+                       WHERE arxiv_id=? AND version=? LIMIT 1""",
+                    (base, version),
+                ).fetchone() is not None:
+                    found = True
+                    break
+                associations = conn.execute(
+                    """SELECT repo_key FROM quality_repository_associations
+                       WHERE arxiv_id=? AND version=? AND ended_at IS NULL""",
+                    (base, version),
+                ).fetchall()
+                for assoc in associations:
+                    repo_key = str(assoc["repo_key"])
+                    if conn.execute(
+                        """SELECT 1 FROM quality_repository_observations
+                           WHERE repo_key=? LIMIT 1""",
+                        (repo_key,),
+                    ).fetchone() is not None or conn.execute(
+                        """SELECT 1 FROM quality_repository_attempts
+                           WHERE repo_key=? LIMIT 1""",
+                        (repo_key,),
+                    ).fetchone() is not None:
+                        found = True
+                        break
+                if found:
+                    break
+            if found:
+                break
+        if found:
+            result.append(str(date_str))
+    return result
+
+
 def live_repository_associations(
     conn: sqlite3.Connection, repo_key: str
 ) -> list[tuple[str, int]]:
@@ -539,6 +647,12 @@ def _normalize_event_record(event: Mapping[str, Any]) -> dict[str, Any]:
         raise PublicationStateError("invalid freshness event provider")
     if due_at_ms < 0 or revision < 0:
         raise PublicationStateError("invalid freshness event deadline")
+    consumed_due = event.get("consumed_due_at_ms")
+    if consumed_due is not None:
+        if isinstance(consumed_due, bool) or not isinstance(consumed_due, int):
+            raise PublicationStateError("invalid consumed freshness deadline")
+        if consumed_due < 0:
+            raise PublicationStateError("invalid consumed freshness deadline")
     key = _event_key(
         source=source,
         arxiv_id=arxiv_id,
@@ -555,6 +669,13 @@ def _normalize_event_record(event: Mapping[str, Any]) -> dict[str, Any]:
         "provider": provider,
         "revision": revision,
         "due_at_ms": due_at_ms,
+        "consumed_due_at_ms": consumed_due,
+    }
+
+
+def _event_payload(event: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: value for key, value in event.items() if key != "event_key"
     }
 
 
@@ -572,28 +693,41 @@ def _write_subject_event(
         old_due = int(old_normalized["due_at_ms"])
         if int(normalized["revision"]) < int(old_normalized["revision"]):
             return False, old_normalized
-        old_payload = {
-            key: value
-            for key, value in old_normalized.items()
-            if key != "event_key"
-        }
+        if (
+            int(normalized["revision"]) == int(old_normalized["revision"])
+            and old_due == int(normalized["due_at_ms"])
+            and old_normalized.get("consumed_due_at_ms") is not None
+            and normalized.get("consumed_due_at_ms") is None
+        ):
+            normalized["consumed_due_at_ms"] = old_normalized["consumed_due_at_ms"]
+        old_payload = _event_payload(old_normalized)
         if old_payload == normalized:
             return False, old_normalized
-    subject_changed = old_normalized is None or {
-        key: value for key, value in old_normalized.items() if key != "event_key"
-    } != normalized
+        if int(normalized["revision"]) == int(old_normalized["revision"]):
+            # Same revision and deadline with only another field changed is not
+            # a new observation; keep monotonic consumed state stable.
+            if (
+                old_due == int(normalized["due_at_ms"])
+                and normalized["source"] == old_normalized["source"]
+            ):
+                return False, old_normalized
+    subject_changed = old_normalized is None or _event_payload(
+        old_normalized
+    ) != normalized
     if subject_changed:
         _save_json_object(conn, row_key, normalized)
-    if old_due is not None and old_due != int(normalized["due_at_ms"]):
+    due_changed = old_due != int(normalized["due_at_ms"])
+    if old_due is not None and (due_changed or old_normalized.get("consumed_due_at_ms") is None):
         conn.execute(
             "DELETE FROM schema_meta WHERE key=?",
             (_due_row_key(old_due, event_key),),
         )
-    conn.execute(
-        """INSERT OR IGNORE INTO schema_meta(key, value) VALUES (?, ?)""",
-        (_due_row_key(int(normalized["due_at_ms"]), event_key), "1"),
-    )
-    return (subject_changed or old_due != int(normalized["due_at_ms"])), old_normalized
+    if normalized.get("consumed_due_at_ms") is None:
+        conn.execute(
+            """INSERT OR IGNORE INTO schema_meta(key, value) VALUES (?, ?)""",
+            (_due_row_key(int(normalized["due_at_ms"]), event_key), "1"),
+        )
+    return (subject_changed or due_changed), old_normalized
 
 
 def _migrate_legacy_freshness_events(conn: sqlite3.Connection) -> None:
@@ -998,10 +1132,12 @@ def process_due_freshness_transitions(
         if int(normalized["due_at_ms"]) != due_at_ms:
             conn.execute("DELETE FROM schema_meta WHERE key=?", (due_key,))
             continue
-        conn.execute("DELETE FROM schema_meta WHERE key=?", (due_key,))
-        conn.execute("DELETE FROM schema_meta WHERE key=?", (subject_key,))
         if due_at_ms > int(now_ms):
             continue
+        conn.execute("DELETE FROM schema_meta WHERE key=?", (due_key,))
+        consumed_event = _event_payload(normalized)
+        consumed_event["consumed_due_at_ms"] = due_at_ms
+        _save_json_object(conn, subject_key, consumed_event)
         latest_revision = _latest_observation_revision(
             conn, str(normalized["source"]), normalized
         )
@@ -1022,16 +1158,21 @@ __all__ = [
     "FRESHNESS_DUE_PREFIX",
     "FRESHNESS_EVENTS_KEY",
     "FRESHNESS_POLICY_KEY",
+    "FRESHNESS_RECONCILED_KEY",
     "FRESHNESS_SUBJECT_PREFIX",
     "MAX_DUE_EVENTS_PER_SWEEP",
     "MEMBERSHIP_ACTIVE_KEY",
     "MEMBERSHIP_STAGED_KEY",
     "PUBLICATION_STATE_VERSION",
     "PublicationStateError",
+    "configure_publication_policy",
+    "dates_with_retained_evidence",
+    "freshness_reconciliation_complete",
     "load_effective_policy",
     "load_fanout_membership",
     "load_membership_map",
     "mark_dates_dirty",
+    "mark_freshness_reconciled",
     "membership_dates_for_paper",
     "membership_dates_for_repository",
     "membership_dates_for_version",

@@ -368,7 +368,7 @@ def test_task5b_single_token_accepted_multi_repo_is_rejected(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accessible", stars=3, forks=1),),
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accessible", returned_repo=repo_key, stars=3, forks=1),),
                 fetch_token=token,
                 received_at_ms=clock[0],
             )
@@ -464,6 +464,7 @@ def test_task5b_two_repository_tokens_commit_distinct_bindings(
                         fetch_token=first_token,
                         received_at_ms=clock[0],
                         outcome="accessible",
+                        returned_repo=first_binding[1],
                         stars=3,
                         forks=1,
                     ),
@@ -471,6 +472,7 @@ def test_task5b_two_repository_tokens_commit_distinct_bindings(
                         fetch_token=second_token,
                         received_at_ms=clock[0],
                         outcome="accessible",
+                        returned_repo=second_binding[1],
                         stars=4,
                         forks=2,
                     ),
@@ -980,7 +982,7 @@ def test_task5b_repository_readiness_per_binding_backoff_and_due_sends(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_RETRYABLE,
-                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accessible", stars=11, forks=1),),
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accessible", returned_repo=grant.repo_key, stars=11, forks=1),),
                 fetch_token=token,
                 received_at_ms=clock[0],
                 retry_after_ms=0,
@@ -1238,7 +1240,7 @@ def test_task5b_ready_repository_binding_sends_while_other_backs_off(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_RETRYABLE,
-                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accessible", stars=7, forks=1),),
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock[0], outcome="accessible", returned_repo=grant.repo_key, stars=7, forks=1),),
                 fetch_token=token,
                 received_at_ms=clock[0],
                 retry_after_ms=0,

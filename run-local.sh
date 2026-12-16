@@ -81,6 +81,10 @@ log "步骤4: 转 Markdown..."
 
 # ---- 5. 更新文件列表(前端据此发现可用日期)--------------------------------
 log "步骤5: 更新文件列表..."
+if [ -f assets/file-list.txt ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if isinstance(d, dict) and d.get("schema_version") == 1 and "dates" in d else 1)' assets/file-list.txt 2>/dev/null; then
+  log "❌ assets/file-list.txt 是活动的 digest 清单，拒绝用明文列表覆盖"
+  exit 2
+fi
 ls data/*_AI_enhanced_*.jsonl 2>/dev/null | sed 's|data/||' > assets/file-list.txt
 log "文件列表: $(wc -l < assets/file-list.txt) 个增强文件"
 

@@ -8,6 +8,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,9 +46,13 @@ from quality.projection import (
     resolve_member_evidence,
 )
 from quality.publication_state import (
+    configure_publication_policy,
+    dates_with_retained_evidence,
+    freshness_reconciliation_complete,
     has_due_freshness_events,
     load_fanout_membership,
     mark_dates_dirty,
+    mark_freshness_reconciled,
     merge_active_membership,
     process_due_freshness_transitions,
     promote_staged_membership,
@@ -55,6 +60,17 @@ from quality.publication_state import (
     recover_staged_membership,
     replace_staged_membership,
     resolve_effective_policy,
+)
+from publisher.delivery import (
+    ActiveManifest,
+    DeliveryError,
+    build_digest_manifest,
+    detect_active_manifest,
+    digest_manifest_bytes,
+    install_object,
+    read_object_bytes,
+    sync_objects_dir,
+    update_unreferenced_objects,
 )
 from publisher.render import (
     evidence_filename_for_date,
@@ -84,6 +100,7 @@ _MANAGED_EN_LINE_RE = re.compile(
 )
 _REQUIRED_CORE_AI_KEYS = ("tldr", "motivation", "method", "result", "conclusion")
 _TOP_LEVEL_META_KEYS = {"topic", "relevance_reason", "deep", "trend_tags", "legacy_relevance_exact"}
+SUMMARY_PROVENANCE_KEY = "quality_manifest_summary_provenance_v1"
 
 
 _APPENDIX_C_BASE_SQL = build_appendix_c_sql(pushdown_date=False)
@@ -471,6 +488,264 @@ def _read_preserved_chinese_entries(file_list_path: Path, data_dir: Path) -> lis
     return preserved_zh
 
 
+def _managed_summary_info(name: str) -> tuple[str, str] | None:
+    match_zh = _MANAGED_ZH_RE.match(name)
+    if match_zh is not None and is_valid_date_str(match_zh.group("date")):
+        return match_zh.group("date"), "Chinese"
+    match_en = _MANAGED_EN_LINE_RE.match(name)
+    if match_en is not None and is_valid_date_str(match_en.group("date")):
+        return match_en.group("date"), "English"
+    return None
+
+
+def _summary_provenance_exists(c: sqlite3.Connection) -> bool:
+    return (
+        c.execute(
+            "SELECT 1 FROM schema_meta WHERE key=?", (SUMMARY_PROVENANCE_KEY,)
+        ).fetchone()
+        is not None
+    )
+
+
+def _load_summary_provenance(c: sqlite3.Connection) -> dict[str, dict[str, str]]:
+    row = c.execute(
+        "SELECT value FROM schema_meta WHERE key=?", (SUMMARY_PROVENANCE_KEY,)
+    ).fetchone()
+    if row is None:
+        return {}
+    try:
+        payload = parse_json_strict(str(row["value"]))
+    except Exception as exc:
+        raise PublisherError("corrupt summary provenance metadata") from exc
+    if (
+        not isinstance(payload, dict)
+        or set(payload.keys()) != {"version", "dates"}
+        or payload.get("version") != 1
+        or not isinstance(payload.get("dates"), dict)
+    ):
+        raise PublisherError("corrupt summary provenance metadata")
+    out: dict[str, dict[str, str]] = {}
+    for date_str, entry in payload["dates"].items():
+        if not isinstance(date_str, str) or not is_valid_date_str(date_str):
+            raise PublisherError("corrupt summary provenance metadata")
+        if not isinstance(entry, dict):
+            raise PublisherError("corrupt summary provenance metadata")
+        normalized: dict[str, str] = {}
+        for locale, provenance in entry.items():
+            if locale not in ("English", "Chinese") or provenance not in (
+                "db_published",
+                "preserved_snapshot",
+            ):
+                raise PublisherError("corrupt summary provenance metadata")
+            normalized[str(locale)] = str(provenance)
+        if normalized:
+            out[date_str] = normalized
+    return out
+
+
+def _save_summary_provenance(
+    c: sqlite3.Connection, provenance: Mapping[str, Mapping[str, str]]
+) -> None:
+    payload = {
+        "version": 1,
+        "dates": {
+            date_str: dict(sorted(entry.items()))
+            for date_str, entry in sorted(provenance.items())
+        },
+    }
+    c.execute(
+        """INSERT INTO schema_meta(key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+        (SUMMARY_PROVENANCE_KEY, dumps_json_strict(payload)),
+    )
+
+
+def _save_summary_provenance_if_changed(
+    c: sqlite3.Connection,
+    manifest_entries: Iterable[str],
+    written_names: set[str],
+) -> None:
+    existing = _load_summary_provenance(c)
+    next_provenance: dict[str, dict[str, str]] = {}
+    for name in manifest_entries:
+        info = _managed_summary_info(name)
+        if info is None:
+            continue
+        date_str, locale = info
+        entry = next_provenance.setdefault(date_str, {})
+        if locale == "Chinese":
+            entry["Chinese"] = "preserved_snapshot"
+        else:
+            if name in written_names:
+                entry["English"] = "db_published"
+            else:
+                prior = existing.get(date_str, {}).get("English")
+                entry["English"] = (
+                    prior
+                    if prior in ("db_published", "preserved_snapshot")
+                    else "preserved_snapshot"
+                )
+    if next_provenance != existing:
+        _save_summary_provenance(c, next_provenance)
+
+
+@dataclass
+class CapturedManifestState:
+    active: ActiveManifest
+    preserved_zh: list[str]
+    preserved_en: list[str]
+    preserved_en_snapshots: list[str]
+    preserved_paths_by_date: dict[str, list[Path]]
+    bootstrap_data_dir: Path
+    provenance: dict[str, dict[str, str]]
+    temp_context: tempfile.TemporaryDirectory[str] | None = None
+
+    def cleanup(self) -> None:
+        if self.temp_context is not None:
+            try:
+                self.temp_context.cleanup()
+            except OSError:
+                pass
+            self.temp_context = None
+
+
+def _resolve_active_manifest(file_list_path: Path) -> ActiveManifest:
+    _ensure_valid_public_destination(file_list_path)
+    try:
+        return detect_active_manifest(file_list_path)
+    except DeliveryError as exc:
+        raise PublisherError(str(exc)) from exc
+
+
+def _capture_manifest_state(
+    c: sqlite3.Connection,
+    file_list_path: Path,
+    data_dir: Path,
+    selection_context: SelectionContext,
+    active: ActiveManifest,
+) -> CapturedManifestState:
+    """Capture manifest entries, provenance, and preserved bytes under publish lock."""
+    if active.format == "digest":
+        manifest = active.digest or {"schema_version": 1, "dates": {}}
+        temp_context = tempfile.TemporaryDirectory(prefix="arxiv-preserved-")
+        temp_dir = Path(temp_context.name)
+        all_zh: list[str] = []
+        all_en: list[str] = []
+        preserved_en_snapshots: list[str] = []
+        provenance: dict[str, dict[str, str]] = {}
+        preserved_paths: dict[str, list[Path]] = {}
+        for date_str, entry in sorted(manifest["dates"].items()):
+            locale_map: dict[str, str] = {}
+            for locale, summary in sorted(entry["summaries"].items()):
+                name = f"{date_str}_AI_enhanced_{locale}.jsonl"
+                if locale == "Chinese":
+                    all_zh.append(name)
+                elif locale == "English":
+                    all_en.append(name)
+                prov = str(summary["provenance"])
+                locale_map[locale] = prov
+                try:
+                    payload = read_object_bytes(data_dir, str(summary["digest"]))
+                except DeliveryError as exc:
+                    temp_context.cleanup()
+                    raise PublisherError(str(exc)) from exc
+                target = temp_dir / name
+                target.write_bytes(payload)
+                if prov == "preserved_snapshot":
+                    preserved_paths.setdefault(date_str, []).append(target)
+                    if locale == "English":
+                        preserved_en_snapshots.append(name)
+            provenance[date_str] = locale_map
+        for paths in preserved_paths.values():
+            paths.sort(key=lambda p: p.name)
+        return CapturedManifestState(
+            active=active,
+            preserved_zh=all_zh,
+            preserved_en=all_en,
+            preserved_en_snapshots=preserved_en_snapshots,
+            preserved_paths_by_date=preserved_paths,
+            bootstrap_data_dir=temp_dir,
+            provenance=provenance,
+            temp_context=temp_context,
+        )
+    preserved_zh, preserved_en = _read_existing_manifest(file_list_path, data_dir)
+    provenance_initialized = _summary_provenance_exists(c)
+    stored = _load_summary_provenance(c)
+    dates: dict[str, set[str]] = {}
+    for name in [*preserved_zh, *preserved_en]:
+        info = _managed_summary_info(name)
+        if info is not None:
+            dates.setdefault(info[0], set()).add(info[1])
+    selected_dates: set[str] = set()
+    with read_tx(c):
+        for date_str in sorted(dates):
+            if select_displayed_records(
+                c, selection_context, paper_date=date_str
+            ):
+                selected_dates.add(date_str)
+    updated: dict[str, dict[str, str]] = {}
+    for date_str in sorted(dates):
+        locales = dates[date_str]
+        entry: dict[str, str] = {}
+        if "Chinese" in locales:
+            entry["Chinese"] = "preserved_snapshot"
+        if "English" in locales:
+            prior = stored.get(date_str, {}).get("English")
+            if date_str in selected_dates:
+                entry["English"] = "db_published"
+            elif prior == "db_published":
+                entry["English"] = "db_published"
+            elif prior == "preserved_snapshot":
+                entry["English"] = "preserved_snapshot"
+            elif provenance_initialized:
+                entry["English"] = "db_published"
+            else:
+                entry["English"] = "preserved_snapshot"
+        if entry:
+            updated[date_str] = entry
+    if not provenance_initialized and not updated:
+        with write_tx(c):
+            _save_summary_provenance(c, {})
+    if updated != stored:
+        with write_tx(c):
+            _save_summary_provenance(c, updated)
+    preserved_en_snapshots = [
+        name
+        for name in preserved_en
+        if updated.get(name[:10], {}).get("English") == "preserved_snapshot"
+    ]
+    return CapturedManifestState(
+        active=active,
+        preserved_zh=preserved_zh,
+        preserved_en=preserved_en,
+        preserved_en_snapshots=preserved_en_snapshots,
+        preserved_paths_by_date=_preserved_paths_by_date(
+            preserved_zh, preserved_en_snapshots, data_dir
+        ),
+        bootstrap_data_dir=data_dir,
+        provenance=updated,
+    )
+
+
+def _preserved_paths_by_date(
+    preserved_zh: Iterable[str],
+    preserved_en_snapshots: Iterable[str],
+    data_dir: Path,
+) -> dict[str, list[Path]]:
+    result: dict[str, list[Path]] = {}
+    for name in [*preserved_zh, *preserved_en_snapshots]:
+        info = _managed_summary_info(str(name))
+        if info is None:
+            continue
+        date_str, _locale = info
+        path = data_dir / Path(str(name)).name
+        if path.is_file():
+            result.setdefault(date_str, []).append(path)
+    for paths in result.values():
+        paths.sort(key=lambda p: p.name)
+    return result
+
+
 def _write_temp_bytes(
     parent_dir: Path,
     prefix: str,
@@ -511,23 +786,7 @@ def _write_temp_bytes(
     )
 
 
-def _preserved_by_date(
-    preserved_zh: list[str], data_dir: Path
-) -> dict[str, list[str]]:
-    result: dict[str, list[str]] = {}
-    for name in preserved_zh:
-        match = _MANAGED_ZH_RE.match(name)
-        if match is None:
-            continue
-        date_str = match.group("date")
-        if not is_valid_date_str(date_str):
-            continue
-        path = data_dir / match.group("name")
-        if path.is_file():
-            result.setdefault(date_str, []).append(match.group("name"))
-    for names in result.values():
-        names.sort()
-    return result
+
 
 
 def _read_dirty_tokens(c: sqlite3.Connection) -> list[tuple[str, int]]:
@@ -568,6 +827,103 @@ def _stage_rendered_date(
         evidence_temp_files.append((pdate, tmp_path, target_path))
 
 
+def _commit_digest_publish(
+    c: sqlite3.Connection,
+    *,
+    resolved_data_dir: Path,
+    file_list_path: Path,
+    temp_files: list[tuple[str, Path, Path]],
+    evidence_files: list[tuple[str, Path, Path]],
+    active_manifest: ActiveManifest | None,
+    affected_dates: Iterable[str],
+    replace_digest_all: bool,
+    observed_dirty: list[tuple[str, int]],
+    clear_rebuild_pending: bool,
+    report: RebuildReport,
+    rendered_memberships: Mapping[str, Any] | None,
+    replace_membership: bool,
+    as_of_ms: int | None,
+) -> None:
+    """Install immutable objects, then replace and sync the digest manifest."""
+    tmp_manifest: Path | None = None
+    all_temp_paths = [tmp_path for _, tmp_path, _ in temp_files] + [
+        tmp_path for _, tmp_path, _ in evidence_files
+    ]
+    try:
+        rendered_summaries: dict[str, str] = {}
+        rendered_evidence: dict[str, str] = {}
+        for pdate, tmp_path, _target_path in temp_files:
+            payload = tmp_path.read_bytes()
+            rendered_summaries[pdate] = install_object(
+                resolved_data_dir, payload
+            )
+        for pdate, tmp_path, _target_path in evidence_files:
+            payload = tmp_path.read_bytes()
+            rendered_evidence[pdate] = install_object(
+                resolved_data_dir, payload
+            )
+        sync_objects_dir(resolved_data_dir)
+        active_digest = active_manifest.digest if active_manifest else None
+        new_manifest = build_digest_manifest(
+            active_digest,
+            affected_dates=affected_dates,
+            rendered_summaries=rendered_summaries,
+            rendered_evidence=rendered_evidence,
+            replace_all=replace_digest_all,
+        )
+        manifest_payload = digest_manifest_bytes(new_manifest)
+        tmp_manifest = _write_temp_bytes(
+            file_list_path.parent,
+            ".tmp-file-list-",
+            ".json",
+            manifest_payload,
+        )
+        _ensure_valid_public_destination(file_list_path)
+        _atomic_replace_text(tmp_manifest, file_list_path)
+        tmp_manifest = None
+        report.dates_written.extend(sorted(set(str(d) for d in affected_dates)))
+        report.evidence_written.extend(
+            target_path.name for _, _, target_path in evidence_files
+        )
+        with write_tx(c):
+            for pdate, obs_ts in observed_dirty:
+                c.execute(
+                    "DELETE FROM publisher_dirty_dates WHERE paper_date=? AND updated_at=?",
+                    (pdate, obs_ts),
+                )
+            if clear_rebuild_pending:
+                c.execute(
+                    "DELETE FROM schema_meta WHERE key IN ('publisher_rebuild_pending', 'publisher_rebuild_pending_dates')"
+                )
+            if rendered_memberships is not None:
+                promote_staged_membership(
+                    c,
+                    rendered_memberships,
+                    replace_all=replace_membership,
+                )
+            update_unreferenced_objects(
+                c,
+                old_manifest=active_digest,
+                new_manifest=new_manifest,
+                now_ms=int(
+                    as_of_ms if as_of_ms is not None else time.time() * 1000
+                ),
+            )
+    finally:
+        if tmp_manifest is not None:
+            try:
+                if tmp_manifest.exists():
+                    tmp_manifest.unlink()
+            except OSError:
+                pass
+        for tmp_path in all_temp_paths:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def _commit_staged_publish(
     c: sqlite3.Connection,
     *,
@@ -582,9 +938,32 @@ def _commit_staged_publish(
     report: RebuildReport,
     rendered_memberships: Mapping[str, Any] | None = None,
     replace_membership: bool = False,
+    manifest_format: str = "plaintext",
+    active_manifest: ActiveManifest | None = None,
+    affected_dates: Iterable[str] = (),
+    replace_digest_all: bool = False,
+    as_of_ms: int | None = None,
 ) -> None:
     """Stage manifest, atomically swap files -> manifest -> prune -> guarded cleanup."""
     evidence_files = list(evidence_temp_files or [])
+    if manifest_format == "digest":
+        _commit_digest_publish(
+            c,
+            resolved_data_dir=resolved_data_dir,
+            file_list_path=file_list_path,
+            temp_files=temp_files,
+            evidence_files=evidence_files,
+            active_manifest=active_manifest,
+            affected_dates=affected_dates,
+            replace_digest_all=replace_digest_all,
+            observed_dirty=observed_dirty,
+            clear_rebuild_pending=clear_rebuild_pending,
+            report=report,
+            rendered_memberships=rendered_memberships,
+            replace_membership=replace_membership,
+            as_of_ms=as_of_ms,
+        )
+        return
     tmp_manifest: Path | None = None
     all_temp_paths = [tmp_path for _, tmp_path, _ in temp_files] + [
         tmp_path for _, tmp_path, _ in evidence_files
@@ -646,6 +1025,11 @@ def _commit_staged_publish(
                     rendered_memberships,
                     replace_all=replace_membership,
                 )
+            _save_summary_provenance_if_changed(
+                c,
+                manifest_entries,
+                {target_path.name for _, _, target_path in temp_files},
+            )
     finally:
         if tmp_manifest is not None:
             try:
@@ -726,6 +1110,7 @@ def _bootstrap_publication_state(
     *,
     preserved_zh: list[str],
     preserved_en: list[str],
+    preserved_en_snapshot_names: set[str] | None = None,
     data_dir: Path,
     as_of_ms: int,
     policy: FreshnessPolicy | None,
@@ -735,20 +1120,29 @@ def _bootstrap_publication_state(
         if recovered_dates:
             mark_dates_dirty(c, recovered_dates, as_of_ms)
         legacy_membership = legacy_manifest_membership(
-            preserved_zh, preserved_en, data_dir
+            preserved_zh,
+            preserved_en,
+            data_dir,
+            preserved_en_snapshot_names=preserved_en_snapshot_names,
         )
         if legacy_membership:
-            merge_active_membership(c, legacy_membership)
-        effective_policy, _changed = resolve_effective_policy(
-            c, policy, persist=True
+            newly_indexed = merge_active_membership(c, legacy_membership)
+            if newly_indexed:
+                evidence_dates = dates_with_retained_evidence(c, newly_indexed)
+                if evidence_dates:
+                    mark_dates_dirty(c, evidence_dates, as_of_ms)
+        effective_policy, policy_changed = configure_publication_policy(c, policy)
+        needs_reconcile = (
+            policy_changed or not freshness_reconciliation_complete(c)
         )
-        reconcile_freshness_events(
-            c, now_ms=as_of_ms, policy=effective_policy
-        )
-        batches = 0
-        while has_due_freshness_events(c, as_of_ms) and batches < 1000:
-            process_due_freshness_transitions(c, as_of_ms)
-            batches += 1
+    if needs_reconcile:
+        with write_tx(c):
+            reconcile_freshness_events(c, now_ms=as_of_ms)
+            mark_freshness_reconciled(c, effective_policy)
+    batches = 0
+    while has_due_freshness_events(c, as_of_ms) and batches < 100_000:
+        process_due_freshness_transitions(c, as_of_ms)
+        batches += 1
     return effective_policy
 
 
@@ -785,11 +1179,6 @@ def rebuild_all_from_db(
 
     def _run_with_lock() -> RebuildReport:
         file_list_path = _prepare_public_dirs(resolved_data_dir, resolved_assets_dir)
-        preserved_zh, preserved_en = _read_existing_manifest(
-            file_list_path, resolved_data_dir
-        )
-        preserved_map = _preserved_by_date(preserved_zh, resolved_data_dir)
-
         owns_conn = conn is None
         c = conn if conn is not None else db_conn(
             db_path=resolved_db_path, store_dir=resolved_store_dir
@@ -800,13 +1189,27 @@ def rebuild_all_from_db(
         observed_dirty: list[tuple[str, int]] = []
         rendered_memberships: dict[str, Any] = {}
         as_of_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        captured: CapturedManifestState | None = None
 
         try:
+            active_manifest = _resolve_active_manifest(file_list_path)
+            captured = _capture_manifest_state(
+                c,
+                file_list_path,
+                resolved_data_dir,
+                selection_context,
+                active_manifest,
+            )
+            preserved_zh = captured.preserved_zh
+            preserved_en = captured.preserved_en
+            preserved_en_snapshots = captured.preserved_en_snapshots
+            preserved_map = captured.preserved_paths_by_date
             effective_policy = _bootstrap_publication_state(
                 c,
                 preserved_zh=preserved_zh,
                 preserved_en=preserved_en,
-                data_dir=resolved_data_dir,
+                preserved_en_snapshot_names=set(preserved_en_snapshots),
+                data_dir=captured.bootstrap_data_dir,
                 as_of_ms=as_of_ms,
                 policy=policy,
             )
@@ -832,10 +1235,7 @@ def rebuild_all_from_db(
                     )
                 staged: dict[str, Any] = {}
                 for pdate in candidate_dates:
-                    date_paths = [
-                        resolved_data_dir / name
-                        for name in preserved_map.get(pdate, ())
-                    ]
+                    date_paths = list(preserved_map.get(pdate, ()))
                     staged[pdate] = merge_membership_sources(
                         candidate_rows_by_date.get(pdate, []), date_paths
                     )
@@ -857,10 +1257,7 @@ def rebuild_all_from_db(
                     membership, _has_state = load_fanout_membership(c)
                     covered = True
                     for pdate in snapshot_dates:
-                        date_paths = [
-                            resolved_data_dir / name
-                            for name in preserved_map.get(pdate, ())
-                        ]
+                        date_paths = list(preserved_map.get(pdate, ()))
                         if not membership_covers_rows(
                             membership,
                             paper_date=pdate,
@@ -874,10 +1271,7 @@ def rebuild_all_from_db(
                     else:
                         observed_dirty = _read_dirty_tokens(c)
                         for pdate in snapshot_dates:
-                            date_paths = [
-                                resolved_data_dir / name
-                                for name in preserved_map.get(pdate, ())
-                            ]
+                            date_paths = list(preserved_map.get(pdate, ()))
                             rendered = render_date_publication(
                                 c,
                                 paper_date=pdate,
@@ -914,27 +1308,32 @@ def rebuild_all_from_db(
                 for _, _, target_path in evidence_temp_files
             }
             report.chinese_preserved = list(preserved_zh)
-            manifest_entries = sorted(set(preserved_zh) | written_names)
-            prune_paths = [
-                entry
-                for entry in sorted(
-                    resolved_data_dir.iterdir(), key=lambda p: p.name
-                )
-                if (
-                    entry.is_file()
-                    and (
-                        (
-                            parse_managed_english_filename(entry.name)
-                            is not None
-                            and entry.name not in written_names
-                        )
-                        or (
-                            parse_evidence_filename(entry.name) is not None
-                            and entry.name not in written_evidence_names
+            preserved_kept_names = set(preserved_zh) | set(preserved_en_snapshots)
+            manifest_entries = sorted(preserved_kept_names | written_names)
+            if captured.active.format == "digest":
+                prune_paths: list[Path] = []
+            else:
+                prune_paths = [
+                    entry
+                    for entry in sorted(
+                        resolved_data_dir.iterdir(), key=lambda p: p.name
+                    )
+                    if (
+                        entry.is_file()
+                        and (
+                            (
+                                parse_managed_english_filename(entry.name)
+                                is not None
+                                and entry.name not in written_names
+                                and entry.name not in preserved_kept_names
+                            )
+                            or (
+                                parse_evidence_filename(entry.name) is not None
+                                and entry.name not in written_evidence_names
+                            )
                         )
                     )
-                )
-            ]
+                ]
             _commit_staged_publish(
                 c,
                 resolved_data_dir=resolved_data_dir,
@@ -948,6 +1347,11 @@ def rebuild_all_from_db(
                 report=report,
                 rendered_memberships=rendered_memberships,
                 replace_membership=True,
+                manifest_format=captured.active.format,
+                active_manifest=captured.active,
+                affected_dates=snapshot_dates,
+                replace_digest_all=True,
+                as_of_ms=as_of_ms,
             )
             return report
         except BaseException:
@@ -955,6 +1359,8 @@ def rebuild_all_from_db(
             _cleanup_temp_files(evidence_temp_files)
             raise
         finally:
+            if captured is not None:
+                captured.cleanup()
             if owns_conn:
                 c.close()
 
@@ -1007,6 +1413,7 @@ def drain_dirty_from_db(
         observed_dirty: list[tuple[str, int]] = []
         rendered_memberships: dict[str, Any] = {}
         as_of_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        captured: CapturedManifestState | None = None
 
         try:
             needs_full_rebuild = False
@@ -1036,19 +1443,25 @@ def drain_dirty_from_db(
 
             file_list_path = resolved_assets_dir / "file-list.txt"
             _ensure_valid_public_destination(file_list_path)
-            if file_list_path.exists():
-                pinned_zh, pinned_en = _read_existing_manifest(
-                    file_list_path, resolved_data_dir
-                )
-            else:
-                pinned_zh, pinned_en = [], []
-            preserved_map = _preserved_by_date(pinned_zh, resolved_data_dir)
+            active_manifest = _resolve_active_manifest(file_list_path)
+            captured = _capture_manifest_state(
+                c,
+                file_list_path,
+                resolved_data_dir,
+                selection_context,
+                active_manifest,
+            )
+            pinned_zh = captured.preserved_zh
+            pinned_en = captured.preserved_en
+            pinned_en_snapshots = captured.preserved_en_snapshots
+            preserved_map = captured.preserved_paths_by_date
             report.chinese_preserved = list(pinned_zh)
             effective_policy = _bootstrap_publication_state(
                 c,
                 preserved_zh=pinned_zh,
                 preserved_en=pinned_en,
-                data_dir=resolved_data_dir,
+                preserved_en_snapshot_names=set(pinned_en_snapshots),
+                data_dir=captured.bootstrap_data_dir,
                 as_of_ms=as_of_ms,
                 policy=policy,
             )
@@ -1080,10 +1493,7 @@ def drain_dirty_from_db(
                             ]
                 staged: dict[str, Any] = {}
                 for pdate in candidate_dates:
-                    date_paths = [
-                        resolved_data_dir / name
-                        for name in preserved_map.get(pdate, ())
-                    ]
+                    date_paths = list(preserved_map.get(pdate, ()))
                     staged[pdate] = merge_membership_sources(
                         candidate_rows_by_date.get(pdate, []), date_paths
                     )
@@ -1111,10 +1521,7 @@ def drain_dirty_from_db(
                     membership, _has_state = load_fanout_membership(c)
                     covered = True
                     for pdate in dirty_dates:
-                        date_paths = [
-                            resolved_data_dir / name
-                            for name in preserved_map.get(pdate, ())
-                        ]
+                        date_paths = list(preserved_map.get(pdate, ()))
                         if not membership_covers_rows(
                             membership,
                             paper_date=pdate,
@@ -1127,10 +1534,7 @@ def drain_dirty_from_db(
                         retry_data = (dirty_dates, snapshot_rows_by_date)
                     else:
                         for pdate in dirty_dates:
-                            date_paths = [
-                                resolved_data_dir / name
-                                for name in preserved_map.get(pdate, ())
-                            ]
+                            date_paths = list(preserved_map.get(pdate, ()))
                             rendered = render_date_publication(
                                 c,
                                 paper_date=pdate,
@@ -1177,20 +1581,25 @@ def drain_dirty_from_db(
                 )
                 for pdate, _ in observed_dirty
             }
-            prune_paths: list[Path] = [
-                resolved_data_dir / fname
-                for fname in sorted(dirty_filenames)
-                if fname not in written_names
-            ]
-            for pdate, _ in observed_dirty:
-                ename = evidence_filename_for_date(pdate)
-                if ename not in written_evidence_names:
-                    prune_paths.append(resolved_data_dir / ename)
+            preserved_kept_names = set(pinned_zh) | set(pinned_en_snapshots)
+            if captured.active.format == "digest":
+                prune_paths: list[Path] = []
+            else:
+                prune_paths = [
+                    resolved_data_dir / fname
+                    for fname in sorted(dirty_filenames)
+                    if fname not in written_names
+                    and fname not in preserved_kept_names
+                ]
+                for pdate, _ in observed_dirty:
+                    ename = evidence_filename_for_date(pdate)
+                    if ename not in written_evidence_names:
+                        prune_paths.append(resolved_data_dir / ename)
             unaffected_en = {
                 name for name in pinned_en if name not in dirty_filenames
             }
             manifest_entries = sorted(
-                set(pinned_zh) | unaffected_en | written_names
+                preserved_kept_names | unaffected_en | written_names
             )
 
             _commit_staged_publish(
@@ -1206,6 +1615,11 @@ def drain_dirty_from_db(
                 report=report,
                 rendered_memberships=rendered_memberships,
                 replace_membership=False,
+                manifest_format=captured.active.format,
+                active_manifest=captured.active,
+                affected_dates=[pdate for pdate, _ in observed_dirty],
+                replace_digest_all=False,
+                as_of_ms=as_of_ms,
             )
             return report
         except BaseException:
@@ -1213,6 +1627,8 @@ def drain_dirty_from_db(
             _cleanup_temp_files(evidence_temp_files)
             raise
         finally:
+            if captured is not None:
+                captured.cleanup()
             if owns_conn:
                 c.close()
 

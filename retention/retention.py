@@ -29,6 +29,7 @@ from consumer.queue import (
 )
 from consumer.scheduler import reconcile_consumer_schedule
 from producer.producer import DEFAULT_STAGING_TTL_HOURS, _parse_pos_int
+from publisher.delivery import DeliveryError, prune_unreferenced_objects
 from publisher.publisher import rebuild_all_from_db, validate_existing_managed_jsonl
 from quality.storage import prune_unreferenced_repository_evidence
 from storage.config import (
@@ -36,6 +37,7 @@ from storage.config import (
     get_assets_dir,
     get_data_dir,
     get_db_path,
+    get_object_grace_ms,
     get_store_dir,
 )
 from storage.db import (
@@ -692,6 +694,7 @@ def run_retention(
     retention_days: int | None = None,
     staging_ttl_hours: int | None = None,
     current_profile: str | None = None,
+    object_grace_ms: int | None = None,
     run_cmd: Callable[..., Any] = subprocess.run,
     now_ms_fn: Callable[[], int] = _default_now_ms,
 ) -> tuple[int, dict[str, Any]]:
@@ -700,6 +703,16 @@ def run_retention(
     resolved_db_path = get_db_path(db_path=db_path, store_dir=resolved_store_dir)
     resolved_data_dir = get_data_dir(data_dir)
     resolved_assets_dir = get_assets_dir(assets_dir)
+    if object_grace_ms is not None:
+        if (
+            isinstance(object_grace_ms, bool)
+            or not isinstance(object_grace_ms, int)
+            or object_grace_ms < 0
+        ):
+            raise ValueError("object_grace_ms must be a non-negative integer")
+        eff_object_grace_ms = int(object_grace_ms)
+    else:
+        eff_object_grace_ms = get_object_grace_ms()
 
     eff_dry_run = (
         bool(dry_run)
@@ -978,6 +991,7 @@ def run_retention(
                                 data_dir=resolved_data_dir,
                                 assets_dir=resolved_assets_dir,
                                 assume_locked=True,
+                                now_ms=now_ms,
                             )
                         except Exception as exc:
                             err_msg = f"Publisher rebuild failed after retention commit: {exc}"
@@ -1016,6 +1030,17 @@ def run_retention(
                         now_ms=now_ms,
                         retention_days=eff_retention_days,
                     )
+                    try:
+                        prune_unreferenced_objects(
+                            c,
+                            data_dir=resolved_data_dir,
+                            file_list_path=resolved_assets_dir / "file-list.txt",
+                            now_ms=now_ms,
+                            grace_ms=eff_object_grace_ms,
+                        )
+                    except DeliveryError as exc:
+                        logger.error("Publication object pruning failed: %s", exc)
+                        raise
         except LockAcquisitionError as exc:
             logger.info("Retention skipped because business lock is busy: %s", exc)
             result: dict[str, Any] = {

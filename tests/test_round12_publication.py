@@ -12,7 +12,7 @@ import publisher.publisher as publisher_module
 from publisher.publisher import drain_dirty_from_db, rebuild_all_from_db
 from publisher.render import evidence_filename_for_date
 from publisher.selection import resolve_selection_context, select_displayed_records
-from quality.eligibility import DEFAULT_FRESHNESS_POLICY, FreshnessPolicy
+from quality.eligibility import DAY_MS, DEFAULT_FRESHNESS_POLICY, FreshnessPolicy
 from quality.models import (
     ARXIV_SOURCE,
     GITHUB_SOURCE,
@@ -304,8 +304,8 @@ def test_task7a_atomic_dirty_fanout_stale_rejection_and_freshness(
         context = _context()
         fast_policy = FreshnessPolicy(
             arxiv_metadata_freshness_ms=1000,
-            citation_freshness_ms=1000,
-            repository_freshness_ms=1000,
+            citation_freshness_ms=10 * DAY_MS,
+            repository_freshness_ms=10 * DAY_MS,
             not_indexed_ttl_ms=10_000,
         )
         rebuild_all_from_db(
@@ -463,8 +463,9 @@ def test_task7a_atomic_dirty_fanout_stale_rejection_and_freshness(
         attempt_count_before = c.execute(
             "SELECT COUNT(*) FROM quality_arxiv_metadata_attempts"
         ).fetchone()[0]
-        assert process_due_freshness_transitions(c, NOW + 1400) == []
-        assert _dirty_rows(c) == []
+        assert process_due_freshness_transitions(c, NOW + 1400) == [DATE2]
+        assert _dirty_rows(c) == [(DATE2, NOW + 1400)]
+        _clear_dirty(c)
         # The old event due at NOW+1400 was replaced by NOW+1700.
         marked = process_due_freshness_transitions(c, NOW + 1700)
         assert marked == [DATE]

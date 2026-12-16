@@ -251,10 +251,15 @@ class WorkerSendGrant:
     admitted_at_ms: int
     lease_expires_at_ms: int
     dispatched_at_ms: int | None = None
+    started_at_ms: int | None = None
 
     @property
     def dispatched(self) -> bool:
         return self.dispatched_at_ms is not None
+
+    @property
+    def started(self) -> bool:
+        return self.started_at_ms is not None
 
 
 @dataclass(frozen=True)
@@ -365,6 +370,8 @@ class WorkerSettlement:
     outcome: str
     citation_count: int | None = None
     returned_arxiv_id: str | None = None
+    returned_version: int | None = None
+    returned_repo: str | None = None
     comments: str | None = None
     journal_ref: str | None = None
     doi: str | None = None
@@ -491,7 +498,9 @@ class WorkerContext:
     ) -> bool:
         from quality.worker import (
             _consume_worker_send,
+            _dispatch_grant_allowed,
             _mark_worker_send_dispatched,
+            _mark_worker_send_started,
             _revoke_worker_send,
         )
 
@@ -554,8 +563,10 @@ class WorkerContext:
             owner_id=self.owner_id,
             lease_token=self.lease_token,
             token=grant.token,
+            provider=chosen,
             clock=self._clock,
             lease_expires_at_ms=grant.lease_expires_at_ms,
+            policy=self._policy,
             deadline_mono=deadline_mono,
         )
         if dispatched is None:
@@ -569,10 +580,72 @@ class WorkerContext:
                 now_ms=int(self._clock()),
             )
             return False
-        self._send_state["fetch_token"] = int(dispatched.token)
-        self._send_state["admitted_at_ms"] = int(dispatched.admitted_at_ms)
-        self._send_state.setdefault("send_tokens", []).append(int(dispatched.token))
-        self._send_state.setdefault("grants", []).append(dispatched)
+        post_ms = int(self._clock())
+        if post_ms >= int(dispatched.lease_expires_at_ms) or time.monotonic() >= deadline_mono:
+            _revoke_worker_send(
+                self._conn,
+                run_id=self.run_id,
+                work_id=self.item.work_id,
+                owner_id=self.owner_id,
+                lease_token=self.lease_token,
+                token=dispatched.token,
+                now_ms=post_ms,
+            )
+            return False
+        if not _dispatch_grant_allowed(
+            self._conn,
+            run_id=self.run_id,
+            work_id=self.item.work_id,
+            owner_id=self.owner_id,
+            lease_token=self.lease_token,
+            provider=chosen,
+            grant=dispatched,
+            now_ms=post_ms,
+            policy=self._policy,
+        ):
+            _revoke_worker_send(
+                self._conn,
+                run_id=self.run_id,
+                work_id=self.item.work_id,
+                owner_id=self.owner_id,
+                lease_token=self.lease_token,
+                token=dispatched.token,
+                now_ms=post_ms,
+            )
+            return False
+        started = _mark_worker_send_started(
+            self._conn,
+            run_id=self.run_id,
+            work_id=self.item.work_id,
+            owner_id=self.owner_id,
+            lease_token=self.lease_token,
+            token=dispatched.token,
+            provider=chosen,
+            clock=self._clock,
+            lease_expires_at_ms=dispatched.lease_expires_at_ms,
+            policy=self._policy,
+            deadline_mono=deadline_mono,
+        )
+        if started is None:
+            _revoke_worker_send(
+                self._conn,
+                run_id=self.run_id,
+                work_id=self.item.work_id,
+                owner_id=self.owner_id,
+                lease_token=self.lease_token,
+                token=dispatched.token,
+                now_ms=int(self._clock()),
+            )
+            return False
+        final_ms = int(self._clock())
+        if final_ms >= int(started.lease_expires_at_ms) or time.monotonic() >= deadline_mono:
+            # The send was started and remains charged, but its I/O is cancelled
+            # by the expired deadline before the handler can issue requests.
+            return False
+        self._send_state["fetch_token"] = int(started.token)
+        self._send_state["admitted_at_ms"] = int(started.admitted_at_ms)
+        self._send_state.setdefault("send_tokens", []).append(int(started.token))
+        self._send_state.setdefault("grants", []).append(started)
         return True
 
 @dataclass(frozen=True)
@@ -780,6 +853,7 @@ def _work_to_dict(item: WorkerWorkItem) -> dict[str, Any]:
                 "admitted_at_ms": grant.admitted_at_ms,
                 "lease_expires_at_ms": grant.lease_expires_at_ms,
                 "dispatched_at_ms": grant.dispatched_at_ms,
+                "started_at_ms": grant.started_at_ms,
             }
             for grant in item.send_grants
         ],
@@ -1030,6 +1104,7 @@ def _parse_work(
         "admitted_at_ms",
         "lease_expires_at_ms",
         "dispatched_at_ms",
+        "started_at_ms",
     }
     send_grants: list[WorkerSendGrant] = []
     binding_set = set(bindings)
@@ -1087,6 +1162,18 @@ def _parse_work(
             )
             if dispatched_at_ms < admitted or dispatched_at_ms >= expires:
                 raise WorkerStateError("corrupt worker grant dispatch time")
+        started_raw = grant_raw["started_at_ms"]
+        started_at_ms: int | None = None
+        if started_raw is not None:
+            started_at_ms = _validate_int(
+                started_raw, "grant started_at_ms", minimum=0
+            )
+            if (
+                dispatched_at_ms is None
+                or started_at_ms < dispatched_at_ms
+                or started_at_ms >= expires
+            ):
+                raise WorkerStateError("corrupt worker grant start time")
         send_grants.append(
             WorkerSendGrant(
                 token=token,
@@ -1099,6 +1186,7 @@ def _parse_work(
                 admitted_at_ms=admitted,
                 lease_expires_at_ms=expires,
                 dispatched_at_ms=dispatched_at_ms,
+                started_at_ms=started_at_ms,
             )
         )
     created_at_ms = _validate_int(raw["created_at_ms"], "created_at_ms", minimum=0)
@@ -1669,7 +1757,7 @@ def create_successor_worker_run(
             undispatched = [
                 grant
                 for grant in prev_item.send_grants
-                if grant.dispatched_at_ms is None
+                if grant.started_at_ms is None
             ]
             if not undispatched:
                 cleaned_previous_items[prev_item.work_id] = prev_item

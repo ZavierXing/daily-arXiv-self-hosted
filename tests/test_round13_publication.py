@@ -847,13 +847,29 @@ def test_task7a_freshness_events_are_per_subject_and_sweep_is_bounded(
             "SELECT COUNT(*) FROM schema_meta WHERE substr(key,1,?)=?",
             (len(FRESHNESS_SUBJECT_PREFIX), FRESHNESS_SUBJECT_PREFIX),
         ).fetchone()[0]
-        assert remaining_subjects == len(aids) - 2
-        # Second sweep consumes the rest.
+        assert remaining_subjects == len(aids)
+        consumed_rows = c.execute(
+            """SELECT value FROM schema_meta
+               WHERE substr(key,1,?)=?""",
+            (len(FRESHNESS_SUBJECT_PREFIX), FRESHNESS_SUBJECT_PREFIX),
+        ).fetchall()
+        consumed_count = sum(
+            1
+            for row in consumed_rows
+            if json.loads(str(row["value"])).get("consumed_due_at_ms")
+            is not None
+        )
+        assert consumed_count == 2
+        # Second sweep consumes the rest while keeping per-subject consumed state.
         assert process_due_freshness_transitions(c, NOW + 2000, limit=10) == [DATE]
         assert c.execute(
             "SELECT COUNT(*) FROM schema_meta WHERE substr(key,1,?)=?",
             (len(FRESHNESS_DUE_PREFIX), FRESHNESS_DUE_PREFIX),
         ).fetchone()[0] == 0
+        assert c.execute(
+            "SELECT COUNT(*) FROM schema_meta WHERE substr(key,1,?)=?",
+            (len(FRESHNESS_SUBJECT_PREFIX), FRESHNESS_SUBJECT_PREFIX),
+        ).fetchone()[0] == len(aids)
     finally:
         c.close()
 

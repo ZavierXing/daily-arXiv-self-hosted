@@ -42,7 +42,7 @@ from quality.models import (
 from quality.arxiv_metadata import (
     ArxivMetadataPreparationError,
     prepare_arxiv_metadata_observation,
-    prepared_observation_from_json,
+    prepared_observation_from_handoff_json,
     prepared_observation_to_json,
 )
 from quality.outcomes import (
@@ -1406,14 +1406,17 @@ def _process_one_paper_group(
             fetch_token = int(evidence["fetch_token"])
             if use_prepared_sidecar:
                 prepared_row = c.execute(
-                    """SELECT prepared_json FROM _staging_prepared
-                       WHERE run_id=? AND category=? AND arxiv_id=? AND version=?""",
-                    (run_id, winner_category, arxiv_id, ver),
+                    """SELECT category, prepared_json FROM _staging_prepared
+                       WHERE run_id=? AND arxiv_id=? AND version=?""",
+                    (run_id, arxiv_id, ver),
                 ).fetchone()
-                if prepared_row is None:
+                if (
+                    prepared_row is None
+                    or str(prepared_row["category"]) != winner_category
+                ):
                     continue
                 try:
-                    prepared = prepared_observation_from_json(
+                    prepared = prepared_observation_from_handoff_json(
                         prepared_row["prepared_json"]
                     )
                 except ArxivMetadataPreparationError:
@@ -1521,40 +1524,95 @@ def _apply_staged_ingest(
     _ensure_staging_evidence_table(c)
     _ensure_staged_prepared_table(c)
     c.execute("DELETE FROM _staging_prepared WHERE run_id=?", (run_id,))
-    for ev_row in c.execute(
-        """SELECT category, arxiv_id, version, comments, journal_ref, doi,
-                  evidence_title, evidence_summary, returned_id, evidence_valid
-           FROM _staging_evidence
-           WHERE run_id=?""",
-        (run_id,),
-    ):
-        if not int(ev_row["evidence_valid"]) or ev_row["returned_id"] is None:
-            continue
-        try:
-            prepared = prepare_arxiv_metadata_observation(
-                arxiv_id=str(ev_row["arxiv_id"]),
-                version=int(ev_row["version"]),
-                comments=ev_row["comments"],
-                journal_ref=ev_row["journal_ref"],
-                doi=ev_row["doi"],
-                summary=ev_row["evidence_summary"],
-                title=ev_row["evidence_title"],
-                returned_id=ev_row["returned_id"],
-            )
-        except ArxivMetadataPreparationError:
-            continue
-        c.execute(
-            """INSERT INTO _staging_prepared (
-                   run_id, category, arxiv_id, version, prepared_json
-               ) VALUES (?,?,?,?,?)""",
-            (
-                run_id,
-                str(ev_row["category"]),
-                str(ev_row["arxiv_id"]),
-                int(ev_row["version"]),
-                prepared_observation_to_json(prepared),
-            ),
+    # Prepare each winning exact-version observation once before the merge write
+    # transaction, including declaration derivation. The prepared fields and
+    # declaration tuple are handed to the merge through a connection-local temp row.
+    winner_cursor = c.cursor()
+    try:
+        winner_cursor.execute(
+            """SELECT s.arxiv_id, s.version, s.category
+               FROM staging_papers s
+               WHERE s.run_id=?
+                 AND NOT EXISTS (
+                     SELECT 1 FROM staging_papers t
+                     WHERE t.run_id=s.run_id
+                       AND t.arxiv_id=s.arxiv_id
+                       AND t.version=s.version
+                       AND (
+                           t.arxiv_updated_at > s.arxiv_updated_at
+                           OR (
+                               t.arxiv_updated_at = s.arxiv_updated_at
+                               AND COALESCE(t.primary_fetched_at, t.source_fetched_at)
+                                   > COALESCE(s.primary_fetched_at, s.source_fetched_at)
+                           )
+                           OR (
+                               t.arxiv_updated_at = s.arxiv_updated_at
+                               AND COALESCE(t.primary_fetched_at, t.source_fetched_at)
+                                   = COALESCE(s.primary_fetched_at, s.source_fetched_at)
+                               AND t.category < s.category
+                           )
+                       )
+                 )
+                 AND EXISTS (
+                     SELECT 1 FROM _staging_evidence e
+                     WHERE e.run_id=s.run_id AND e.category=s.category
+                       AND e.arxiv_id=s.arxiv_id AND e.version=s.version
+                       AND e.evidence_valid=1 AND e.returned_id IS NOT NULL
+                 )
+               ORDER BY s.arxiv_id ASC, s.version ASC""",
+            (run_id,),
         )
+        while True:
+            winner_rows = winner_cursor.fetchmany(200)
+            if not winner_rows:
+                break
+            for winner in winner_rows:
+                ev_row = c.execute(
+                    """SELECT category, arxiv_id, version, comments, journal_ref, doi,
+                              evidence_title, evidence_summary, returned_id,
+                              evidence_valid
+                       FROM _staging_evidence
+                       WHERE run_id=? AND category=? AND arxiv_id=? AND version=?""",
+                    (
+                        run_id,
+                        str(winner["category"]),
+                        str(winner["arxiv_id"]),
+                        int(winner["version"]),
+                    ),
+                ).fetchone()
+                if (
+                    ev_row is None
+                    or not int(ev_row["evidence_valid"])
+                    or ev_row["returned_id"] is None
+                ):
+                    continue
+                try:
+                    prepared = prepare_arxiv_metadata_observation(
+                        arxiv_id=str(ev_row["arxiv_id"]),
+                        version=int(ev_row["version"]),
+                        comments=ev_row["comments"],
+                        journal_ref=ev_row["journal_ref"],
+                        doi=ev_row["doi"],
+                        summary=ev_row["evidence_summary"],
+                        title=ev_row["evidence_title"],
+                        returned_id=ev_row["returned_id"],
+                    )
+                except ArxivMetadataPreparationError:
+                    continue
+                c.execute(
+                    """INSERT INTO _staging_prepared (
+                           run_id, category, arxiv_id, version, prepared_json
+                       ) VALUES (?,?,?,?,?)""",
+                    (
+                        run_id,
+                        str(winner["category"]),
+                        str(ev_row["arxiv_id"]),
+                        int(ev_row["version"]),
+                        prepared_observation_to_json(prepared),
+                    ),
+                )
+    finally:
+        winner_cursor.close()
     with write_tx(c):
         c.execute("CREATE TEMP TABLE IF NOT EXISTS _run_dirty_dates (paper_date TEXT PRIMARY KEY)")
         c.execute("DELETE FROM _run_dirty_dates")

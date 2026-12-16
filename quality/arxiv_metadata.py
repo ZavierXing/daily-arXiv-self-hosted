@@ -110,7 +110,10 @@ def _validate_metadata_text(
     return stripped or None
 
 
-def _fingerprint_payload(fields: Mapping[str, Any]) -> str:
+def _fingerprint_payload(
+    fields: Mapping[str, Any],
+    declarations: tuple[tuple[str, str], ...] = (),
+) -> str:
     payload = {
         "arxiv_id": fields["arxiv_id"],
         "version": fields["version"],
@@ -121,6 +124,7 @@ def _fingerprint_payload(fields: Mapping[str, Any]) -> str:
         "title": fields["title"],
         "returned_id": fields["returned_id"],
         "source_version": fields["source_version"],
+        "declarations": [[key, url] for key, url in declarations],
     }
     return hashlib.sha256(
         dumps_json_strict(payload).encode("utf-8")
@@ -244,7 +248,7 @@ def prepare_arxiv_metadata_observation(
     return PreparedArxivObservation(
         **fields,
         declarations=declarations,
-        fingerprint=_fingerprint_payload(fields),
+        fingerprint=_fingerprint_payload(fields, declarations),
     )
 
 
@@ -283,18 +287,19 @@ def prepared_observation_from_json(raw: Any) -> PreparedArxivObservation:
         raise ArxivMetadataPreparationError(
             outcome="invalid_input", reason="invalid_prepared_declarations"
         )
-    declarations: list[tuple[str, str]] = []
-    for pair in raw_declarations:
-        if (
-            not isinstance(pair, list)
-            or len(pair) != 2
-            or not all(isinstance(part, str) for part in pair)
-        ):
-            raise ArxivMetadataPreparationError(
-                outcome="invalid_input", reason="invalid_prepared_declarations"
-            )
-        declarations.append((pair[0], pair[1]))
-    if payload["fingerprint"] != _fingerprint_payload(payload):
+    declarations = _parse_prepared_declarations(raw_declarations)
+    fields = {
+        "arxiv_id": payload["arxiv_id"],
+        "version": payload["version"],
+        "comments": payload["comments"],
+        "journal_ref": payload["journal_ref"],
+        "doi": payload["doi"],
+        "summary": payload["summary"],
+        "title": payload["title"],
+        "returned_id": payload["returned_id"],
+        "source_version": payload["source_version"],
+    }
+    if payload["fingerprint"] != _fingerprint_payload(fields, declarations):
         raise ArxivMetadataPreparationError(
             outcome="invalid_input", reason="prepared_fingerprint_mismatch"
         )
@@ -315,7 +320,7 @@ def prepared_observation_from_json(raw: Any) -> PreparedArxivObservation:
             outcome="invalid_input", reason="invalid_prepared_metadata"
         ) from exc
     if (
-        tuple(sorted(declarations)) != recomputed.declarations
+        declarations != recomputed.declarations
         or recomputed.fingerprint != payload["fingerprint"]
     ):
         raise ArxivMetadataPreparationError(
@@ -324,10 +329,157 @@ def prepared_observation_from_json(raw: Any) -> PreparedArxivObservation:
     return recomputed
 
 
+def _parse_prepared_declarations(
+    raw_declarations: Any,
+) -> tuple[tuple[str, str], ...]:
+    if not isinstance(raw_declarations, list):
+        raise ArxivMetadataPreparationError(
+            outcome="invalid_input", reason="invalid_prepared_declarations"
+        )
+    declarations: list[tuple[str, str]] = []
+    for pair in raw_declarations:
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or not all(isinstance(part, str) for part in pair)
+        ):
+            raise ArxivMetadataPreparationError(
+                outcome="invalid_input", reason="invalid_prepared_declarations"
+            )
+        declarations.append((pair[0], pair[1]))
+    normalized = tuple(sorted(declarations))
+    if len(set(normalized)) != len(normalized) or normalized != tuple(declarations):
+        raise ArxivMetadataPreparationError(
+            outcome="invalid_input", reason="invalid_prepared_declarations"
+        )
+    return normalized
+
+
+def prepared_observation_from_handoff_json(raw: Any) -> PreparedArxivObservation:
+    """Decode a connection-local prepared handoff without re-deriving declarations."""
+    try:
+        payload = parse_json_strict(raw) if isinstance(raw, str) else raw
+    except Exception as exc:
+        raise ArxivMetadataPreparationError(
+            outcome="invalid_input", reason="invalid_prepared_json"
+        ) from exc
+    if not isinstance(payload, Mapping) or set(payload.keys()) != _PREPARED_FIELDS:
+        raise ArxivMetadataPreparationError(
+            outcome="invalid_input", reason="invalid_prepared_shape"
+        )
+    declarations = _parse_prepared_declarations(payload["declarations"])
+    try:
+        cleaned_comments = _validate_metadata_text(
+            payload["comments"], field_name="comments"
+        )
+        cleaned_journal = _validate_metadata_text(
+            payload["journal_ref"], field_name="journal_ref"
+        )
+        cleaned_doi = _validate_metadata_text(payload["doi"], field_name="doi")
+        cleaned_summary = _validate_metadata_text(
+            payload["summary"], field_name="summary"
+        )
+        cleaned_title = _validate_metadata_text(
+            payload["title"], field_name="title"
+        )
+    except ArxivMetadataPreparationError as exc:
+        raise ArxivMetadataPreparationError(
+            outcome="invalid_input", reason="invalid_prepared_metadata"
+        ) from exc
+    raw_arxiv = payload["arxiv_id"]
+    version = payload["version"]
+    if not isinstance(raw_arxiv, str):
+        raise ArxivMetadataPreparationError(
+            outcome="invalid_input", reason="invalid_arxiv_id"
+        )
+    base = strict_normalize_arxiv_id(raw_arxiv.strip())
+    if base is None:
+        raise ArxivMetadataPreparationError(
+            outcome="invalid_input", reason="invalid_arxiv_id"
+        )
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version <= 0
+        or version > SQLITE_MAX_INT
+    ):
+        raise ArxivMetadataPreparationError(
+            outcome="no_arxiv_version", reason="no_arxiv_version"
+        )
+    source_version = payload["source_version"]
+    if (
+        not isinstance(source_version, str)
+        or not source_version.strip()
+        or len(source_version) > _MAX_SOURCE_VERSION_LENGTH
+    ):
+        raise ArxivMetadataPreparationError(
+            outcome="invalid_input", reason="invalid_source_version"
+        )
+    returned_id = payload["returned_id"]
+    if not isinstance(returned_id, str) or returned_id != f"{base}v{version}":
+        raise ArxivMetadataPreparationError(
+            outcome="identity_mismatch", reason="invalid_returned_id"
+        )
+    fields = {
+        "arxiv_id": base,
+        "version": int(version),
+        "comments": cleaned_comments,
+        "journal_ref": cleaned_journal,
+        "doi": cleaned_doi,
+        "summary": cleaned_summary,
+        "title": cleaned_title,
+        "returned_id": returned_id,
+        "source_version": source_version,
+    }
+    if payload["fingerprint"] != _fingerprint_payload(fields, declarations):
+        raise ArxivMetadataPreparationError(
+            outcome="invalid_input", reason="prepared_fingerprint_mismatch"
+        )
+    return PreparedArxivObservation(
+        **fields,
+        declarations=declarations,
+        fingerprint=str(payload["fingerprint"]),
+    )
+
+
+def verify_prepared_observation(
+    prepared: PreparedArxivObservation,
+) -> PreparedArxivObservation:
+    """Verify an in-memory prepared observation without re-entering the parser."""
+    if not isinstance(prepared, PreparedArxivObservation):
+        raise ArxivMetadataPreparationError(
+            outcome="invalid_input", reason="invalid_prepared_shape"
+        )
+    declarations = tuple(prepared.declarations)
+    normalized = tuple(sorted(declarations))
+    if len(set(normalized)) != len(normalized) or normalized != declarations:
+        raise ArxivMetadataPreparationError(
+            outcome="invalid_input", reason="invalid_prepared_declarations"
+        )
+    payload = {
+        "arxiv_id": prepared.arxiv_id,
+        "version": prepared.version,
+        "comments": prepared.comments,
+        "journal_ref": prepared.journal_ref,
+        "doi": prepared.doi,
+        "summary": prepared.summary,
+        "title": prepared.title,
+        "returned_id": prepared.returned_id,
+        "source_version": prepared.source_version,
+    }
+    if prepared.fingerprint != _fingerprint_payload(payload, declarations):
+        raise ArxivMetadataPreparationError(
+            outcome="invalid_input", reason="prepared_fingerprint_mismatch"
+        )
+    return prepared
+
+
 __all__ = [
     "ArxivMetadataPreparationError",
     "PreparedArxivObservation",
     "prepare_arxiv_metadata_observation",
+    "prepared_observation_from_handoff_json",
     "prepared_observation_from_json",
     "prepared_observation_to_json",
+    "verify_prepared_observation",
 ]

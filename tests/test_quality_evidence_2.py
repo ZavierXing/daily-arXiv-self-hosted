@@ -780,7 +780,7 @@ def test_provider_service_waits_independent_of_target_order_and_deletion(
         policy = FreshnessPolicy(
             auth_pause_ms=60_000,
             rate_limit_pause_ms=30_000,
-            transient_retry_ms=10_000,
+            transient_retry_ms=120_000,
         )
 
         # Lower-token 503 completes after a higher-token accepted citation count.
@@ -875,7 +875,7 @@ def test_provider_service_waits_independent_of_target_order_and_deletion(
         gh_low = allocate_fetch_token(c, NOW + 32)
         gh_high = allocate_fetch_token(c, NOW + 33)
         assert gh_low < gh_high
-        long_wait_policy = FreshnessPolicy(transient_retry_ms=120_000)
+        long_wait_policy = policy
         # Higher-token server error commits first.
         first_gh = commit_repository_outcome(
             c,
@@ -1276,6 +1276,9 @@ def test_provider_input_bounds_parser_to_commit_and_other_sources_continue(
     c = _validated_store(isolated_env)
     try:
         policy = FreshnessPolicy(rate_limit_pause_ms=15_000, transient_retry_ms=5_000)
+        from quality.publication_state import configure_publication_policy
+
+        configure_publication_policy(c, policy)
         for idx in range(1, 5):
             _seed_paper(c, f"2612.9940{idx}")
         _record_meta(

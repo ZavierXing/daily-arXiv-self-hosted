@@ -955,7 +955,7 @@ def test_arxiv_precedes_repository_and_declaration_removal_prevents_commit(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock_box[0], outcome="observed", comments="Code: https://github.com/Org/Worker"),),
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=clock_box[0], outcome="observed", returned_arxiv_id=f"{aid}v1", comments="Code: https://github.com/Org/Worker"),),
                 fetch_token=token,
                 received_at_ms=clock_box[0],
             )
@@ -1505,6 +1505,7 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
                         fetch_token=token,
                         received_at_ms=NOW + 10,
                         outcome="observed",
+                        returned_arxiv_id=f"{old_id}v1",
                         comments=(
                             "Accepted at MLSys 2026. "
                             "Code: https://github.com/Org/DisplayedOld"
@@ -1538,7 +1539,7 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 10, outcome="accessible", stars=11, forks=2, pushed_at="2026-12-01T12:00:00Z"),),
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 10, outcome="accessible", returned_repo=repo_key, stars=11, forks=2, pushed_at="2026-12-01T12:00:00Z"),),
                 fetch_token=token,
                 received_at_ms=NOW + 10,
             )

@@ -13,6 +13,7 @@ from quality.models import (
     ARXIV_ATTEMPT_OUTCOMES,
     CITATION_ACCEPTED,
     CITATION_ATTEMPT_OUTCOMES,
+    CITATION_NOT_INDEXED,
     PROVIDER_AUTH_FAILURE,
     PROVIDER_MALFORMED,
     PROVIDER_NETWORK_ERROR,
@@ -45,6 +46,7 @@ from quality.worker_state import (
     WORK_OUTCOMES,
     WORK_OUTCOME_ACCEPTED,
     WORK_OUTCOME_FAILED,
+    WORK_OUTCOME_NO_RECORD,
     WORK_OUTCOME_PROVIDER_PAUSED,
     WORK_STATUS_TERMINAL,
     PROVIDER_FAILURE_OUTCOMES,
@@ -154,11 +156,15 @@ def _normalize_result(result: Any, retry_delay_ms: int) -> WorkerFetchResult:
         return value
 
     def opt_int(
-        value: Any, name: str, *, maximum: int = SQLITE_MAX_INT
+        value: Any,
+        name: str,
+        *,
+        minimum: int = 0,
+        maximum: int = SQLITE_MAX_INT,
     ) -> int | None:
         if value is None:
             return None
-        return _validate_int(value, name, minimum=0, maximum=maximum)
+        return _validate_int(value, name, minimum=minimum, maximum=maximum)
 
     for raw in raw_settlements:
         if not isinstance(raw, WorkerSettlement):
@@ -197,6 +203,17 @@ def _normalize_result(result: Any, retry_delay_ms: int) -> WorkerFetchResult:
                     ),
                     returned_arxiv_id=opt_str(
                         raw.returned_arxiv_id, "settlement returned_arxiv_id", max_length=2048
+                    ),
+                    returned_version=opt_int(
+                        getattr(raw, "returned_version", None),
+                        "settlement returned_version",
+                        minimum=1,
+                        maximum=SQLITE_MAX_INT,
+                    ),
+                    returned_repo=opt_str(
+                        getattr(raw, "returned_repo", None),
+                        "settlement returned_repo",
+                        max_length=2048,
                     ),
                     comments=opt_str(raw.comments, "settlement comments"),
                     journal_ref=opt_str(raw.journal_ref, "settlement journal_ref"),
@@ -245,6 +262,34 @@ def _normalize_result(result: Any, retry_delay_ms: int) -> WorkerFetchResult:
     )
 
 
+def _settlement_returned_identity(
+    item: WorkerWorkItem,
+    settlement: WorkerSettlement,
+    *,
+    require_version: bool,
+) -> tuple[str, int, bool]:
+    returned = settlement.returned_arxiv_id
+    if returned is None:
+        raise _SettlementCommitFailed("commit_mismatch")
+    parsed = parse_provider_arxiv_id(returned)
+    if parsed is None:
+        raise _SettlementCommitFailed("commit_mismatch")
+    base, version, has_version = parsed
+    if base != item.arxiv_id:
+        raise _SettlementCommitFailed("commit_mismatch")
+    if settlement.returned_version is not None:
+        if has_version and settlement.returned_version != version:
+            raise _SettlementCommitFailed("commit_mismatch")
+        version = int(settlement.returned_version)
+        has_version = True
+    if require_version:
+        if not has_version or version < 1:
+            raise _SettlementCommitFailed("commit_mismatch")
+        if item.target_version is None or version != item.target_version:
+            raise _SettlementCommitFailed("commit_mismatch")
+    return base, version, has_version
+
+
 def _prepared_for_settlement(
     item: WorkerWorkItem, grant: WorkerSendGrant, settlement: WorkerSettlement
 ) -> PreparedArxivObservation | None:
@@ -252,6 +297,9 @@ def _prepared_for_settlement(
         return None
     if item.target_version is None:
         raise _SettlementCommitFailed("commit_mismatch")
+    base, version, _has_version = _settlement_returned_identity(
+        item, settlement, require_version=True
+    )
     try:
         return prepare_arxiv_metadata_observation(
             arxiv_id=item.arxiv_id,
@@ -261,11 +309,37 @@ def _prepared_for_settlement(
             doi=settlement.doi,
             summary=settlement.summary,
             title=settlement.title,
-            returned_id=f"{item.arxiv_id}v{item.target_version}",
+            returned_id=f"{base}v{version}",
+            returned_version=version,
             source_version=settlement.source_version or "arxiv_metadata_v1",
         )
     except ArxivMetadataPreparationError as exc:
         raise _SettlementCommitFailed("commit_mismatch") from exc
+
+
+def _settlement_repository_identity(
+    item: WorkerWorkItem,
+    grant: WorkerSendGrant,
+    settlement: WorkerSettlement,
+) -> str:
+    if grant.repo_key is None or grant.association_id is None:
+        raise _SettlementCommitFailed("commit_mismatch")
+    candidates: list[str] = []
+    if settlement.returned_repo is not None:
+        candidates.append(settlement.returned_repo)
+    if settlement.canonical_url is not None:
+        candidates.append(settlement.canonical_url)
+    if not candidates:
+        raise _SettlementCommitFailed("commit_mismatch")
+    resolved_url: str | None = None
+    for candidate in candidates:
+        identity = canonical_repository_from_identity(candidate)
+        if identity is None or identity.key != grant.repo_key:
+            raise _SettlementCommitFailed("commit_mismatch")
+        resolved_url = identity.canonical_url
+    if resolved_url is None:
+        raise _SettlementCommitFailed("commit_mismatch")
+    return resolved_url
 
 
 def _settlement_is_success(
@@ -314,7 +388,11 @@ def _validate_settlements(
             raise _SettlementCommitFailed("commit_token_mismatch")
         receipt = settlement.received_at_ms
         if (
-            receipt < grant.admitted_at_ms
+            grant.dispatched_at_ms is None
+            or grant.started_at_ms is None
+            or receipt < grant.admitted_at_ms
+            or receipt < grant.dispatched_at_ms
+            or receipt < grant.started_at_ms
             or receipt >= grant.lease_expires_at_ms
             or receipt > now_ms
         ):
@@ -324,20 +402,18 @@ def _validate_settlements(
             if outcome in (CITATION_ACCEPTED, "matched_count"):
                 if settlement.citation_count is None:
                     raise _SettlementCommitFailed("commit_mismatch")
-                returned = (
-                    settlement.returned_arxiv_id
-                    if settlement.returned_arxiv_id is not None
-                    else item.arxiv_id
+                _settlement_returned_identity(
+                    item, settlement, require_version=False
                 )
-                parsed = parse_provider_arxiv_id(returned)
-                if parsed is None or parsed[0] != item.arxiv_id:
-                    raise _SettlementCommitFailed("commit_mismatch")
             elif outcome not in CITATION_ATTEMPT_OUTCOMES and outcome not in PROVIDER_FAILURE_OUTCOMES:
                 raise _SettlementCommitFailed("commit_mismatch")
         elif item.source == SOURCE_ARXIV:
             if outcome == "observed":
                 if item.target_version is None:
                     raise _SettlementCommitFailed("commit_mismatch")
+                _settlement_returned_identity(
+                    item, settlement, require_version=True
+                )
             elif outcome not in ARXIV_ATTEMPT_OUTCOMES and outcome not in PROVIDER_FAILURE_OUTCOMES:
                 raise _SettlementCommitFailed("commit_mismatch")
         else:
@@ -349,6 +425,8 @@ def _validate_settlements(
                 and outcome not in PROVIDER_FAILURE_OUTCOMES
             ):
                 raise _SettlementCommitFailed("commit_mismatch")
+            if outcome in (REPOSITORY_ACCESSIBLE, REPOSITORY_ARCHIVED):
+                _settlement_repository_identity(item, grant, settlement)
         prepared = _prepared_for_settlement(item, grant, settlement)
         validated.append((grant, settlement, prepared))
         if _settlement_is_success(item, grant, settlement):
@@ -361,10 +439,15 @@ def _validate_settlements(
             definitive_bindings.add(
                 (int(grant.association_id), str(grant.repo_key))
             )
-    if (
-        normalized.outcome == WORK_OUTCOME_PROVIDER_PAUSED
-        and normalized.provider_outcome is not None
-    ):
+    if normalized.outcome == WORK_OUTCOME_NO_RECORD:
+        if item.source != SOURCE_CITATION or not any(
+            settlement.outcome == CITATION_NOT_INDEXED
+            for _grant, settlement, _prepared in validated
+        ):
+            raise _SettlementCommitFailed("commit_missing")
+    if normalized.outcome == WORK_OUTCOME_PROVIDER_PAUSED:
+        if normalized.provider_outcome not in PROVIDER_FAILURE_OUTCOMES:
+            raise _SettlementCommitFailed("commit_mismatch")
         if not any(
             settlement.outcome == normalized.provider_outcome
             for _grant, settlement, _prepared in validated
@@ -444,15 +527,19 @@ def _persist_settlements(
             continue
         if item.source == SOURCE_CITATION:
             if outcome in (CITATION_ACCEPTED, "matched_count"):
+                returned_base, _ver, _has = _settlement_returned_identity(
+                    item, settlement, require_version=False
+                )
                 result = record_citation_observation(
                     conn,
                     arxiv_id=item.arxiv_id,
                     citation_count=int(settlement.citation_count or 0),
-                    returned_arxiv_id=settlement.returned_arxiv_id or item.arxiv_id,
+                    returned_arxiv_id=returned_base,
                     now_ms=settlement.received_at_ms,
                     fetch_token=grant.token,
                     provider=item.provider,
-                    source_version="semantic_scholar_graph_v1",
+                    source_version=settlement.source_version
+                    or "semantic_scholar_graph_v1",
                     policy=policy,
                 )
                 if not result.accepted:
@@ -541,6 +628,9 @@ def _persist_settlements(
                     if settlement.archived is not None
                     else outcome == REPOSITORY_ARCHIVED
                 )
+                canonical_url = _settlement_repository_identity(
+                    item, grant, settlement
+                )
                 result = record_repository_observation(
                     conn,
                     repo_key=grant.repo_key,
@@ -549,7 +639,7 @@ def _persist_settlements(
                     stars=settlement.stars,
                     forks=settlement.forks,
                     pushed_at=settlement.pushed_at,
-                    canonical_url=settlement.canonical_url,
+                    canonical_url=canonical_url,
                     fetch_token=grant.token,
                     association_id=grant.association_id,
                     source_version=settlement.source_version or "github_repo_v1",
@@ -586,3 +676,22 @@ def _persist_settlements(
                     raise _SettlementCommitFailed("commit_rejected")
             else:
                 raise _SettlementCommitFailed("commit_mismatch")
+    if normalized.outcome == WORK_OUTCOME_NO_RECORD:
+        matching = [
+            grant.token
+            for grant, settlement, _prepared in validated
+            if settlement.outcome == CITATION_NOT_INDEXED
+        ]
+        confirmed = False
+        for token in matching:
+            row = conn.execute(
+                """SELECT 1 FROM quality_citation_attempts
+                   WHERE arxiv_id=? AND provider=? AND last_fetch_token=?
+                     AND last_outcome=?""",
+                (item.arxiv_id, item.provider, int(token), CITATION_NOT_INDEXED),
+            ).fetchone()
+            if row is not None:
+                confirmed = True
+                break
+        if not confirmed:
+            raise _SettlementCommitFailed("commit_mismatch")

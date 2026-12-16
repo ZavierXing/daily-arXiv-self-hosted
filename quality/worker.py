@@ -358,7 +358,7 @@ def _refund_undispatched_grants(
     now_ms: int,
 ) -> tuple[WorkerWorkItem, bool]:
     undispatched = [
-        grant for grant in item.send_grants if grant.dispatched_at_ms is None
+        grant for grant in item.send_grants if grant.started_at_ms is None
     ]
     if not undispatched:
         return item, False
@@ -830,6 +830,7 @@ def _consume_worker_send(
                 admitted_at_ms=int(now_ms),
                 lease_expires_at_ms=int(item.lease_expires_at_ms),
                 dispatched_at_ms=None,
+                started_at_ms=None,
             )
             updated_item = replace(
                 item,
@@ -924,16 +925,23 @@ def _dispatch_grant_allowed(
         return False
     if provider != item.provider:
         return False
+    if (
+        grant.lease_token != lease_token
+        or grant.provider != provider
+        or grant.arxiv_id != item.arxiv_id
+    ):
+        return False
+    if item.source == SOURCE_CITATION:
+        if grant.version is not None:
+            return False
+    elif grant.version != item.target_version:
+        return False
     if _subject_error(conn, item) is not None:
         return False
     if grant.token not in item.send_tokens:
         return False
     if item.source == SOURCE_REPOSITORY:
-        if (
-            grant.association_id is None
-            or grant.repo_key is None
-            or grant.lease_token != lease_token
-        ):
+        if grant.association_id is None or grant.repo_key is None:
             return False
         binding = (grant.association_id, grant.repo_key)
         current = set(
@@ -948,6 +956,8 @@ def _dispatch_grant_allowed(
         )
         if states.get(binding, ("", None))[0] != "ready":
             return False
+    elif grant.association_id is not None or grant.repo_key is not None:
+        return False
     if provider_wait_until(conn, provider, now_ms) is not None:
         return False
     return True
@@ -961,8 +971,10 @@ def _mark_worker_send_dispatched(
     owner_id: str,
     lease_token: int,
     token: int,
+    provider: str,
     clock: Callable[[], int],
     lease_expires_at_ms: int | None,
+    policy: FreshnessPolicy,
     deadline_mono: float,
 ) -> WorkerSendGrant | None:
     if lease_expires_at_ms is None or deadline_mono <= time.monotonic():
@@ -997,6 +1009,18 @@ def _mark_worker_send_dispatched(
             )
             if grant is None or grant.dispatched_at_ms is not None:
                 return None
+            if not _dispatch_grant_allowed(
+                conn,
+                run_id=run_id,
+                work_id=work_id,
+                owner_id=owner_id,
+                lease_token=lease_token,
+                provider=provider,
+                grant=grant,
+                now_ms=now_ms,
+                policy=policy,
+            ):
+                return None
             dispatched = replace(grant, dispatched_at_ms=int(now_ms))
             updated_item = replace(
                 item,
@@ -1016,6 +1040,92 @@ def _mark_worker_send_dispatched(
                 replace(state, items=new_items, updated_at_ms=now_ms),
             )
             result_box[0] = dispatched
+    except sqlite3.OperationalError:
+        return None
+    return result_box[0]
+
+
+def _mark_worker_send_started(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    work_id: str,
+    owner_id: str,
+    lease_token: int,
+    token: int,
+    provider: str,
+    clock: Callable[[], int],
+    lease_expires_at_ms: int | None,
+    policy: FreshnessPolicy,
+    deadline_mono: float,
+) -> WorkerSendGrant | None:
+    if lease_expires_at_ms is None or deadline_mono <= time.monotonic():
+        return None
+    result_box: list[WorkerSendGrant | None] = [None]
+    try:
+        with write_tx(conn, deadline_mono=deadline_mono):
+            now_ms = clock()
+            state = _load_run_state(conn, run_id)
+            if state.retired or state.successor_run_id is not None:
+                return None
+            item = next(
+                (entry for entry in state.items if entry.work_id == work_id), None
+            )
+            if (
+                item is None
+                or item.status != WORK_STATUS_LEASED
+                or item.lease_token != lease_token
+                or item.lease_owner != owner_id
+                or item.lease_expires_at_ms is None
+                or now_ms >= item.lease_expires_at_ms
+            ):
+                return None
+            grant = next(
+                (
+                    entry
+                    for entry in item.send_grants
+                    if entry.token == int(token)
+                    and entry.lease_token == lease_token
+                ),
+                None,
+            )
+            if (
+                grant is None
+                or grant.dispatched_at_ms is None
+                or grant.started_at_ms is not None
+            ):
+                return None
+            if not _dispatch_grant_allowed(
+                conn,
+                run_id=run_id,
+                work_id=work_id,
+                owner_id=owner_id,
+                lease_token=lease_token,
+                provider=provider,
+                grant=grant,
+                now_ms=now_ms,
+                policy=policy,
+            ):
+                return None
+            started = replace(grant, started_at_ms=int(now_ms))
+            updated_item = replace(
+                item,
+                send_grants=tuple(
+                    started if entry.token == int(token) else entry
+                    for entry in item.send_grants
+                ),
+                updated_at_ms=now_ms,
+            )
+            _write_work(conn, updated_item)
+            new_items = tuple(
+                updated_item if entry.work_id == work_id else entry
+                for entry in state.items
+            )
+            _write_meta(
+                conn,
+                replace(state, items=new_items, updated_at_ms=now_ms),
+            )
+            result_box[0] = started
     except sqlite3.OperationalError:
         return None
     return result_box[0]
@@ -1050,7 +1160,7 @@ def _revoke_worker_send(
             target_grant = next(
                 (g for g in item.send_grants if g.token == int(token)), None
             )
-            if target_grant is None or target_grant.dispatched_at_ms is not None:
+            if target_grant is None or target_grant.started_at_ms is not None:
                 return False
             remaining_tokens = tuple(t for t in item.send_tokens if t != int(token))
             remaining_grants = tuple(
@@ -1450,6 +1560,58 @@ def _mark_commit_failed(
         return "settled", updated
 
 
+_HANDLER_TIMEOUT = object()
+
+
+def _run_handler_with_deadline(
+    ctx: WorkerContext, handler: WorkerSourceHandler
+) -> WorkerFetchResult:
+    """Invoke a handler under the same monotonic deadline as its send leases."""
+    import threading
+
+    deadline = ctx.dispatch_deadline_mono
+    result_box: dict[str, Any] = {}
+    error_box: dict[str, BaseException] = {}
+    done = threading.Event()
+
+    def invoke() -> None:
+        try:
+            result_box["result"] = handler(ctx)
+        except BaseException as exc:  # transport/child errors are isolated below
+            error_box["error"] = exc
+        finally:
+            done.set()
+
+    thread = threading.Thread(
+        target=invoke,
+        name=f"quality-worker-{ctx.item.work_id}",
+        daemon=True,
+    )
+    thread.start()
+    remaining = max(0.0, deadline - time.monotonic())
+    if not done.wait(timeout=remaining):
+        return WorkerFetchResult(
+            outcome=WORK_OUTCOME_RETRYABLE,
+            error_class="deadline_exceeded",
+            retry_after_ms=DEFAULT_RETRY_DELAY_MS,
+        )
+    if "error" in error_box:
+        error = error_box["error"]
+        if not isinstance(error, Exception):
+            raise error
+        return WorkerFetchResult(
+            outcome=WORK_OUTCOME_FAILED,
+            error_class="handler_error",
+        )
+    return result_box.get(
+        "result",
+        WorkerFetchResult(
+            outcome=WORK_OUTCOME_FAILED,
+            error_class="handler_error",
+        ),
+    )
+
+
 def run_quality_worker(
     conn: sqlite3.Connection,
     *,
@@ -1485,10 +1647,12 @@ def run_quality_worker(
     if conn.in_transaction:
         raise WorkerError("worker connection must not have an open transaction")
     _load_run_state(conn, run_id)
-    if policy is None:
-        from quality.publication_state import resolve_effective_policy
+    from quality.publication_state import resolve_effective_policy
 
-        policy = resolve_effective_policy(conn, None, persist=False)[0]
+    effective_policy, _changed = resolve_effective_policy(
+        conn, policy, persist=False
+    )
+    policy = effective_policy
     claimed_count = 0
     settled_count = 0
     discarded_count = 0
@@ -1524,13 +1688,7 @@ def run_quality_worker(
                     error_class="handler_missing",
                 )
             else:
-                try:
-                    result = handler(ctx)
-                except Exception:
-                    result = WorkerFetchResult(
-                        outcome=WORK_OUTCOME_FAILED,
-                        error_class="handler_error",
-                    )
+                result = _run_handler_with_deadline(ctx, handler)
         if conn.in_transaction:
             raise WorkerError("worker handler left an open transaction")
         status, _item = _settle_claim(

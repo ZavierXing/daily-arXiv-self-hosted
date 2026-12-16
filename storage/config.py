@@ -26,6 +26,25 @@ DEFAULT_JOB_LEASE_SECONDS = 2400
 DEFAULT_LEASE_HEARTBEAT_SECONDS = 300
 DEFAULT_HEARTBEAT_SAFETY_MARGIN_SECONDS = 600
 DEFAULT_MAX_JOB_ATTEMPTS = 3
+DEFAULT_OBJECT_GRACE_MS = 7 * 24 * 60 * 60 * 1000
+
+
+def get_object_grace_ms(environ: dict[str, str] | None = None) -> int:
+    env = os.environ if environ is None else environ
+    raw = env.get("PUBLISH_OBJECT_GRACE_MS", "").strip()
+    if not raw:
+        return DEFAULT_OBJECT_GRACE_MS
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigError(
+            f"PUBLISH_OBJECT_GRACE_MS must be a non-negative integer, got {raw!r}"
+        ) from exc
+    if value < 0:
+        raise ConfigError(
+            f"PUBLISH_OBJECT_GRACE_MS must be a non-negative integer, got {raw!r}"
+        )
+    return value
 
 
 def get_repo_root() -> Path:

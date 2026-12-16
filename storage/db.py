@@ -105,7 +105,12 @@ def conn(
     eff_busy_ms = max(1, int(eff_busy_ms))
     eff_timeout = min(float(timeout), max(0.001, eff_busy_ms / 1000.0))
 
-    c = sqlite3.connect(str(path), timeout=eff_timeout, isolation_level=None)
+    c = sqlite3.connect(
+        str(path),
+        timeout=eff_timeout,
+        isolation_level=None,
+        check_same_thread=False,
+    )
     try:
         configure_connection(c, busy_timeout_ms=eff_busy_ms, foreign_keys=True)
         has_meta = c.execute(

@@ -36,10 +36,18 @@ def parse_evidence_filename(filename: str) -> str | None:
     return match.group("date")
 
 
+def _preserved_locale(path: Path) -> str:
+    name = Path(path).name
+    if name.endswith("_AI_enhanced_English.jsonl"):
+        return "English"
+    return "Chinese"
+
+
 def preserved_membership_from_paths(paths: list[Path]) -> dict[str, Any]:
     papers: dict[str, dict[str, list[int]]] = {}
     for path in paths:
-        for row in _parse_preserved_rows("Chinese", path):
+        locale = _preserved_locale(path)
+        for row in _parse_preserved_rows(locale, path):
             base = str(row["arxiv_id"])
             entry = papers.setdefault(
                 base, {"displayed_versions": [], "preserved_versions": []}
@@ -107,9 +115,12 @@ def legacy_manifest_membership(
     preserved_zh: list[str],
     preserved_en: list[str],
     data_dir: Path,
+    *,
+    preserved_en_snapshot_names: set[str] | None = None,
 ) -> dict[str, Any]:
     """Build candidate membership for every summary listed in the legacy manifest."""
     dates: dict[str, dict[str, dict[str, set[int]]]] = {}
+    snapshot_en = preserved_en_snapshot_names or set()
 
     def add_row(date_str: str, row: Mapping[str, Any], *, displayed: bool) -> None:
         base = str(row["arxiv_id"])
@@ -141,7 +152,11 @@ def legacy_manifest_membership(
         if not is_valid_date_str(date_str):
             continue
         for row in _parse_preserved_rows("English", path):
-            add_row(date_str, row, displayed=True)
+            add_row(
+                date_str,
+                row,
+                displayed=name not in snapshot_en,
+            )
     out: dict[str, Any] = {}
     for date_str, papers in dates.items():
         out[date_str] = {
@@ -177,7 +192,7 @@ def membership_covers_rows(
         if paper is None or version not in paper.get("displayed_versions", ()):
             return False
     for path in preserved_paths:
-        for preserved in _parse_preserved_rows("Chinese", path):
+        for preserved in _parse_preserved_rows(_preserved_locale(path), path):
             base = str(preserved["arxiv_id"])
             paper = papers.get(base)
             if paper is None:

@@ -730,6 +730,9 @@ def test_malformed_reset_and_pushed_at_inputs_do_not_abort_collection(
     c = _validated_store(isolated_env)
     try:
         policy = FreshnessPolicy(rate_limit_pause_ms=7_000, transient_retry_ms=3_000)
+        from quality.publication_state import configure_publication_policy
+
+        configure_publication_policy(c, policy)
         _seed_paper(c, "2612.99911")
         _seed_paper(c, "2612.99912")
         _record_meta(

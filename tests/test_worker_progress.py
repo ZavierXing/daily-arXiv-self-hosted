@@ -830,6 +830,7 @@ def test_repository_runs_with_existing_verified_declaration_when_arxiv_is_paused
                 fetch_token=token,
                 received_at_ms=clock_box[0],
                 outcome="accessible",
+                returned_repo=repo_key,
                 stars=5,
                 forks=1,
                 pushed_at="2026-12-01T12:00:00Z",
@@ -974,7 +975,7 @@ def test_worker_reports_missing_target_dispositions_and_source_counts(
 
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
-                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 10, outcome="observed", comments="No repository link"),),
+                settlements=(WorkerSettlement(fetch_token=token, received_at_ms=NOW + 10, outcome="observed", returned_arxiv_id=f"{aid}v1", comments="No repository link"),),
                 fetch_token=token,
                 received_at_ms=NOW + 10,
             )

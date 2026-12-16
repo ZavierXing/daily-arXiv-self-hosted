@@ -524,6 +524,7 @@ def test_task5b_mixed_readiness_second_send_rejected_then_recovers(
                     fetch_token=token,
                     received_at_ms=clock[0],
                     outcome=REPOSITORY_ACCESSIBLE,
+                    returned_repo="org/two",
                     archived=False,
                     stars=2,
                 )
@@ -572,6 +573,7 @@ def test_task5b_mixed_readiness_second_send_rejected_then_recovers(
                     fetch_token=token,
                     received_at_ms=clock[0],
                     outcome=REPOSITORY_ACCESSIBLE,
+                    returned_repo="org/one",
                     archived=False,
                     stars=5,
                 )
@@ -651,6 +653,7 @@ def test_task5b_redirect_hop_reuses_explicit_association_binding(
                         fetch_token=hop_token,
                         received_at_ms=clock[0],
                         outcome=REPOSITORY_ACCESSIBLE,
+                        returned_repo=binding[1],
                         archived=False,
                         stars=6,
                     ),
@@ -658,6 +661,7 @@ def test_task5b_redirect_hop_reuses_explicit_association_binding(
                         fetch_token=other_token,
                         received_at_ms=clock[0],
                         outcome=REPOSITORY_ACCESSIBLE,
+                        returned_repo=other_binding[1],
                         archived=False,
                         stars=7,
                     ),
