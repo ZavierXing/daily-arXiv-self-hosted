@@ -7340,11 +7340,15 @@ def test_question_and_non_paper_comments_never_project_publication_claims(
         "Accepted for inclusion in the 2026 planning packet.",
         "Accepted at our HR department.",
         "Accepted by our science department.",
+        "Accepted at the conference registration desk.",
+        "Accepted by the program committee for our employee orientation.",
+        "Published as a paper exercise.",
     )
     true_comments = (
         "Accepted at MLSys 2026.",
         "Our paper was accepted at MLSys 2026.",
         "Accepted by the program committee.",
+        "Accepted by the program committee of MLSys 2026.",
         "Accepted for publication in a special issue.",
         "Accepted for inclusion in the proceedings of ExampleConf 2026.",
     )

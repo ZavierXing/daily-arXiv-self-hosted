@@ -1723,6 +1723,80 @@ def _resolve_repository_binding(
     return int(row["association_id"]) if row is not None else None
 
 
+def resolve_repository_declaration_binding(
+    conn: sqlite3.Connection, declaration_id: int
+) -> tuple[CanonicalRepository, int] | None:
+    """Resolve an open verified exact-version declaration for GitHub acquisition."""
+    if isinstance(declaration_id, bool) or not isinstance(declaration_id, int):
+        return None
+    if declaration_id <= 0:
+        return None
+    row = conn.execute(
+        """SELECT d.repo_key, d.declared_url, d.declaration_provenance,
+                  o.source, o.identity_provenance
+           FROM quality_repository_declarations d
+           JOIN quality_arxiv_metadata_observations o
+             ON o.observation_id = d.observation_id
+            AND o.arxiv_id = d.arxiv_id
+            AND o.version = d.version
+           WHERE d.declaration_id = ?""",
+        (int(declaration_id),),
+    ).fetchone()
+    if row is None:
+        return None
+    if (
+        row["declaration_provenance"] != "verified_exact"
+        or row["source"] != ARXIV_SOURCE
+        or row["identity_provenance"] != "verified_exact"
+    ):
+        return None
+    identity = canonical_repository_from_identity(row["declared_url"])
+    if identity is None or identity.key != row["repo_key"]:
+        identity = canonical_repository_from_identity(row["repo_key"])
+    if identity is None:
+        return None
+    association_id = _resolve_repository_binding(
+        conn, identity.key, declaration_id=int(declaration_id)
+    )
+    if association_id is None:
+        return None
+    return identity, association_id
+
+
+def find_open_repository_declaration(
+    conn: sqlite3.Connection, repo_key: str
+) -> tuple[CanonicalRepository, int, int] | None:
+    """Return the unique open verified declaration binding for a repo key."""
+    identity = canonical_repository_from_identity(repo_key)
+    if identity is None:
+        return None
+    rows = conn.execute(
+        """SELECT d.declaration_id
+           FROM quality_repository_declarations d
+           JOIN quality_arxiv_metadata_observations o
+             ON o.observation_id = d.observation_id
+            AND o.arxiv_id = d.arxiv_id
+            AND o.version = d.version
+           WHERE d.repo_key = ?
+             AND d.declaration_provenance = 'verified_exact'
+             AND o.source = 'arxiv'
+             AND o.identity_provenance = 'verified_exact'
+           ORDER BY d.declaration_id ASC""",
+        (identity.key,),
+    ).fetchall()
+    valid: list[tuple[CanonicalRepository, int, int]] = []
+    for row in rows:
+        declaration_id = int(row["declaration_id"])
+        resolved = resolve_repository_declaration_binding(conn, declaration_id)
+        if resolved is None:
+            continue
+        resolved_identity, association_id = resolved
+        valid.append((resolved_identity, declaration_id, association_id))
+    if len(valid) != 1:
+        return None
+    return valid[0]
+
+
 def _check_repository_declaration(
     conn: sqlite3.Connection,
     repo_key: str,

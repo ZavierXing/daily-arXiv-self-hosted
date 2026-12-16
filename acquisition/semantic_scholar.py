@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import http.client
-import json
+import http.client  # exposed for offline sender fixtures/monkeypatching
 import os
 import socket
-from dataclasses import dataclass, field, replace
+import time  # noqa: F401 - exposed for monotonic monkeypatching in fixtures
+from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
 from quality.eligibility import DEFAULT_FRESHNESS_POLICY, FreshnessPolicy
@@ -31,6 +31,15 @@ from quality.storage import (
 from storage.db import write_tx
 
 from acquisition.budget import ProviderBudget
+from acquisition.transport import (
+    HttpRequest,
+    HttpResponse,
+    Transport,
+    bounded_response_headers,
+    https_transport,
+    response_text_prefix,
+    response_wire_size,
+)
 
 SEMANTIC_SCHOLAR_HOST = "api.semanticscholar.org"
 SEMANTIC_SCHOLAR_PORT = 443
@@ -97,71 +106,22 @@ class SemanticScholarConfig:
         )
 
 
-@dataclass(frozen=True)
-class HttpRequest:
-    method: str
-    scheme: str
-    host: str
-    port: int
-    path: str
-    headers: Mapping[str, str] = field(default_factory=dict)
-
-    @property
-    def url(self) -> str:
-        default_port = (self.scheme == "https" and self.port == 443) or (
-            self.scheme == "http" and self.port == 80
-        )
-        authority = self.host if default_port else f"{self.host}:{self.port}"
-        return f"{self.scheme}://{authority}{self.path}"
-
-
-@dataclass(frozen=True)
-class HttpResponse:
-    status: int | None
-    headers: Mapping[str, Any] = field(default_factory=dict)
-    body: Any = b""
-    text: str | None = None
-    error_class: str | None = None
-
-
-Transport = Callable[[HttpRequest, int], HttpResponse | ProviderResponse]
-
-
 def default_https_transport(
-    request: HttpRequest, timeout_ms: int
+    request: HttpRequest,
+    timeout_ms: int,
+    *,
+    max_response_bytes: int | None = None,
+    monotonic: Callable[[], float] | None = None,
 ) -> HttpResponse:
-    """Bounded stdlib HTTPS send for the fixed Semantic Scholar destination."""
-    if (
-        request.method != "GET"
-        or request.scheme != "https"
-        or request.host != SEMANTIC_SCHOLAR_HOST
-        or request.port != SEMANTIC_SCHOLAR_PORT
-    ):
-        return HttpResponse(status=None, error_class="network_error")
-    connection = http.client.HTTPSConnection(
-        request.host,
-        request.port,
-        timeout=max(1, int(timeout_ms)) / 1000.0,
+    """Bounded stdlib HTTPS send restricted to the Semantic Scholar API host."""
+    return https_transport(
+        request,
+        timeout_ms,
+        allowed_host=SEMANTIC_SCHOLAR_HOST,
+        allowed_port=SEMANTIC_SCHOLAR_PORT,
+        max_response_bytes=max_response_bytes,
+        monotonic=monotonic,
     )
-    try:
-        connection.request(
-            request.method,
-            request.path,
-            headers=dict(request.headers),
-        )
-        response = connection.getresponse()
-        body = response.read(MAX_PROVIDER_RESPONSE_BYTES + 1)
-        headers = {key: value for key, value in response.getheaders()}
-        return HttpResponse(status=int(response.status), headers=headers, body=body)
-    except (TimeoutError, socket.timeout):
-        return HttpResponse(status=None, error_class="timeout")
-    except Exception:
-        return HttpResponse(status=None, error_class="network_error")
-    finally:
-        try:
-            connection.close()
-        except Exception:
-            pass
 
 
 @dataclass(frozen=True)
@@ -173,6 +133,7 @@ class SemanticScholarFetchResult:
     source_outcome: SourceOutcome | None = None
     commit_result: CommitResult | None = None
     wait_until: int | None = None
+    received_at_ms: int | None = None
 
     @property
     def outcome(self) -> str | None:
@@ -181,34 +142,6 @@ class SemanticScholarFetchResult:
     @property
     def accepted(self) -> bool:
         return bool(self.commit_result is not None and self.commit_result.accepted)
-
-
-def _response_wire_size(response: HttpResponse) -> int | None:
-    if response.text is not None:
-        try:
-            return len(str(response.text).encode("utf-8", errors="strict"))
-        except UnicodeEncodeError:
-            return None
-    body = response.body
-    if isinstance(body, (bytes, bytearray)):
-        return len(body)
-    if isinstance(body, str):
-        try:
-            return len(body.encode("utf-8", errors="strict"))
-        except UnicodeEncodeError:
-            return None
-    if isinstance(body, (dict, list)):
-        try:
-            raw = json.dumps(
-                body,
-                ensure_ascii=False,
-                allow_nan=False,
-                separators=(",", ":"),
-            ).encode("utf-8", errors="strict")
-        except (TypeError, ValueError, UnicodeEncodeError):
-            return None
-        return len(raw)
-    return 0
 
 
 def _normalize_transport_result(
@@ -225,31 +158,43 @@ def _normalize_transport_result(
         )
     if not isinstance(raw, HttpResponse):
         return ProviderResponse(status=None, error_class="network_error"), None
+    headers = bounded_response_headers(raw.headers)
     if raw.error_class:
         return (
             ProviderResponse(
                 status=raw.status,
-                headers=raw.headers,
+                headers=headers,
                 error_class=raw.error_class,
             ),
             None,
         )
-    size = _response_wire_size(raw)
+    size = response_wire_size(raw)
     if size is None or size > max_response_bytes:
+        if raw.status == 200:
+            return (
+                None,
+                SourceOutcome(
+                    outcome=PROVIDER_MALFORMED,
+                    category="protocol_failure",
+                    reason="response_too_large",
+                    requested_arxiv_id=base,
+                    http_status=raw.status,
+                ),
+            )
+        # Preserve status and bounded headers for status-driven classifications;
+        # a bounded text prefix is needed only for diagnostics such as 403 quota.
         return (
-            None,
-            SourceOutcome(
-                outcome=PROVIDER_MALFORMED,
-                category="protocol_failure",
-                reason="response_too_large",
-                requested_arxiv_id=base,
-                http_status=raw.status,
+            ProviderResponse(
+                status=raw.status,
+                headers=headers,
+                text=response_text_prefix(raw, max_response_bytes),
             ),
+            None,
         )
     return (
         ProviderResponse(
             status=raw.status,
-            headers=raw.headers,
+            headers=headers,
             body=raw.body if raw.text is None else None,
             text=raw.text,
         ),
@@ -265,6 +210,7 @@ class SemanticScholarAdapter:
         config: SemanticScholarConfig | None = None,
         budget: ProviderBudget | None = None,
         policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+        clock: Callable[[], int] | None = None,
     ) -> None:
         self.config = config if config is not None else SemanticScholarConfig.from_env()
         self.transport: Transport = (
@@ -276,9 +222,17 @@ class SemanticScholarAdapter:
             else ProviderBudget(self.config.run_budget)
         )
         self.policy = policy
+        if clock is not None and not callable(clock):
+            raise ValueError("clock must be callable or None")
+        self.clock = clock
 
     def fetch(
-        self, conn: Any, arxiv_id: str, *, now_ms: int
+        self,
+        conn: Any,
+        arxiv_id: str,
+        *,
+        now_ms: int,
+        clock: Callable[[], int] | None = None,
     ) -> SemanticScholarFetchResult:
         base = strict_normalize_arxiv_id(arxiv_id)
         if base is None:
@@ -304,6 +258,9 @@ class SemanticScholarAdapter:
         headers: dict[str, str] = {}
         if self.config.api_key:
             headers[SEMANTIC_SCHOLAR_API_KEY_HEADER] = self.config.api_key
+        effective_limit = min(
+            self.config.max_response_bytes, MAX_PROVIDER_RESPONSE_BYTES
+        )
         request = HttpRequest(
             method="GET",
             scheme="https",
@@ -311,6 +268,7 @@ class SemanticScholarAdapter:
             port=SEMANTIC_SCHOLAR_PORT,
             path=path,
             headers=headers,
+            max_response_bytes=effective_limit,
         )
 
         with write_tx(conn):
@@ -342,20 +300,32 @@ class SemanticScholarAdapter:
         if conn.in_transaction:
             raise RuntimeError("write transaction remained open before provider request")
 
+        transport_error: str | None = None
+        raw_response: Any = None
         try:
             raw_response = self.transport(request, self.config.timeout_ms)
         except (TimeoutError, socket.timeout):
+            transport_error = "timeout"
+        except Exception:
+            transport_error = "network_error"
+
+        receipt_clock = clock if clock is not None else self.clock
+        received_at_ms = now_ms
+        if receipt_clock is not None:
+            sampled = receipt_clock()
+            if isinstance(sampled, bool) or not isinstance(sampled, int):
+                raise ValueError("clock must return integer milliseconds")
+            received_at_ms = sampled
+
+        if transport_error is not None:
             response: ProviderResponse | None = ProviderResponse(
-                status=None, error_class="timeout"
+                status=None, error_class=transport_error
             )
             source_outcome: SourceOutcome | None = None
-        except Exception:
-            response = ProviderResponse(status=None, error_class="network_error")
-            source_outcome = None
         else:
             response, source_outcome = _normalize_transport_result(
                 raw_response,
-                max_response_bytes=self.config.max_response_bytes,
+                max_response_bytes=effective_limit,
                 base=base,
             )
 
@@ -369,13 +339,13 @@ class SemanticScholarAdapter:
                 )
             else:
                 source_outcome = classify_semantic_scholar_response(
-                    response, base, now_ms=now_ms
+                    response, base, now_ms=received_at_ms
                 )
         commit_result = commit_citation_outcome(
             conn,
             arxiv_id=base,
             outcome=source_outcome,
-            now_ms=now_ms,
+            now_ms=received_at_ms,
             fetch_token=token,
             source_version=self.config.source_version,
             policy=self.policy,
@@ -387,6 +357,7 @@ class SemanticScholarAdapter:
             fetch_token=token,
             source_outcome=source_outcome,
             commit_result=commit_result,
+            received_at_ms=received_at_ms,
         )
 
 
@@ -399,11 +370,13 @@ def fetch_semantic_scholar_citation(
     config: SemanticScholarConfig | None = None,
     budget: ProviderBudget | None = None,
     policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    clock: Callable[[], int] | None = None,
 ) -> SemanticScholarFetchResult:
     adapter = SemanticScholarAdapter(
         transport=transport,
         config=config,
         budget=budget,
         policy=policy,
+        clock=clock,
     )
     return adapter.fetch(conn, arxiv_id, now_ms=now_ms)

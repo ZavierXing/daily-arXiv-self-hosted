@@ -87,33 +87,43 @@ _NON_PAPER_TARGET_RE = re.compile(
     r"github\s+issue"
     r")\b"
 )
+_PUBLICATION_ARTICLE_TYPES = (
+    r"(?:paper|article|journal\s+article|proceedings\s+(?:paper|article)|"
+    r"conference\s+(?:paper|article)|full\s+paper|short\s+paper|"
+    r"regular\s+paper|research\s+paper|technical\s+paper|workshop\s+paper|"
+    r"book\s+chapter|extended\s+abstract|special\s+issue)"
+)
 _PUBLICATION_AS_TARGET_RE = re.compile(
-    r"(?i)^(?:an?\s+|the\s+)?(?:paper|article|journal\s+article|"
-    r"proceedings\s+(?:paper|article)|conference\s+(?:paper|article)|"
-    r"full\s+paper|short\s+paper|regular\s+paper|research\s+paper|"
-    r"technical\s+paper|workshop\s+paper|book\s+chapter|extended\s+abstract|"
-    r"special\s+issue)\b"
+    rf"(?i)^(?:an?\s+|the\s+)?{_PUBLICATION_ARTICLE_TYPES}"
+    r"(?:\s+(?:in|at|of|for)\s+(?P<tail>.+))?$"
 )
 _PROGRAM_COMMITTEE_RE = re.compile(
-    r"(?i)^(?:the\s+)?program\s+committee(?:\s+(?:of|for)\s+.+)?$"
+    r"(?i)^(?:the\s+)?program\s+committee(?:\s+(?:of|for)\s+(?P<tail>.+))?$"
 )
-_STRUCTURED_PUBLICATION_RE = re.compile(
-    r"(?i)^(?:the\s+|a\s+|an\s+)?(?:"
-    r"journal|proceedings|proceeding|transactions|letters|magazine|review|"
-    r"special\s+issue|conference|workshop|symposium|conf"
-    r")\b(?:\s+.*)?$"
+_STRUCTURED_PUBLICATION_TYPE_RE = re.compile(
+    r"(?i)^(?:the\s+|a\s+|an\s+)?"
+    r"(?P<term>proceedings|proceeding|journal|transactions|letters|magazine|"
+    r"review|special\s+issue)(?:\s+(?P<rest>.+))?$"
+)
+_STRUCTURED_VENUE_TYPE_RE = re.compile(
+    r"(?i)^(?:the\s+|a\s+|an\s+)?"
+    r"(?P<term>conf|conference|workshop|symposium|meeting|summit|forum)"
+    r"(?:\s+(?P<rest>.+))?$"
 )
 _VENUE_PHRASE_RE = re.compile(
     r"(?i)^(?:the\s+)?"
     r"(?:(?:[0-9]{1,3}(?:st|nd|rd|th)|(?:19|20)[0-9]{2})\s+)?"
     r"(?:(?:international|annual|joint|ieee|acm)\s+)*"
-    r"(?:conference|workshop|symposium|meeting|summit|forum)\b(?:\s+.*)?$"
+    r"(?P<term>conference|workshop|symposium|meeting|summit|forum)"
+    r"(?:\s+(?P<rest>.+))?$"
 )
 _IEEE_ACM_PUBLICATION_RE = re.compile(
-    r"(?i)^(?:the\s+)?(?:ieee|acm)"
-    r"(?:\s+(?:transactions|journal|letters|proceedings|conference|symposium|"
-    r"workshop|magazine|reviews?|communications|sig[a-z0-9]*)"
-    r"\b(?:\s+.*)?)?$"
+    r"(?i)^(?:the\s+)?(?P<org>ieee|acm)(?:\s+(?P<rest>.+))?$"
+)
+_IEEE_ACM_TYPE_RE = re.compile(
+    r"(?i)^(?P<type>transactions|journal|letters|proceedings|conference|"
+    r"symposium|workshop|magazine|reviews?|communications|sig[a-z0-9]*)"
+    r"(?:\s+(?P<rest>.+))?$"
 )
 _PUBLISHER_RE = re.compile(
     r"(?i)^(?:the\s+)?(?:"
@@ -222,24 +232,93 @@ _KNOWN_VENUE_RE = re.compile(
     rf"(?i)^(?:{_KNOWN_VENUE_PATTERN})(?:\s+(?:19|20)[0-9]{{2}})?$"
 )
 _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+_BLOCKED_TARGET_FIRST_TOKENS = frozenset(
+    {
+        "our",
+        "the",
+        "a",
+        "an",
+        "this",
+        "these",
+        "that",
+        "those",
+        "my",
+        "your",
+        "their",
+        "his",
+        "her",
+        "its",
+        "we",
+        "i",
+        "internal",
+        "some",
+        "any",
+    }
+)
+_MODIFIER_YEAR_RE = re.compile(r"(?i)^(?:[0-9]{1,3}(?:st|nd|rd|th)|(?:19|20)[0-9]{2})\s+")
 
 
 def _normalize_target_text(cleaned: str) -> str:
     return " ".join(cleaned.split())
 
 
-def _is_publication_target(cleaned: str) -> bool:
+def _is_supported_title(tail: str, *, depth: int = 1) -> bool:
+    candidate = _normalize_target_text(tail).strip(".,:;!? ")
+    if not candidate or _NON_PAPER_TARGET_RE.search(candidate):
+        return False
+    if depth <= 3 and _is_publication_target_impl(candidate, depth=depth):
+        return True
+    first_token = candidate.split()[0]
+    if first_token.lower() in _BLOCKED_TARGET_FIRST_TOKENS:
+        return False
+    return bool(re.match(r"\A[A-Z]", first_token))
+
+
+def _structured_type_target(match: re.Match[str], *, venue_type: bool, depth: int) -> bool:
+    rest = match.groupdict().get("rest")
+    if not rest:
+        return True
+    remainder = _MODIFIER_YEAR_RE.sub("", rest, count=1).strip()
+    if not remainder:
+        return venue_type
+    preposition = re.match(r"(?i)^(?:on|in|of|for)\s+(?P<tail>.+)$", remainder)
+    if preposition is not None:
+        return _is_supported_title(preposition.group("tail"), depth=depth + 1)
+    if venue_type:
+        return False
+    return _is_supported_title(remainder, depth=depth + 1)
+
+
+def _is_publication_target_impl(cleaned: str, *, depth: int = 0) -> bool:
     target = _normalize_target_text(cleaned).strip(".,:;!? ")
     if not target or _NON_PAPER_TARGET_RE.search(target):
         return False
-    if _PROGRAM_COMMITTEE_RE.match(target):
-        return True
-    if _STRUCTURED_PUBLICATION_RE.match(target):
-        return True
-    if _VENUE_PHRASE_RE.match(target):
-        return True
-    if _IEEE_ACM_PUBLICATION_RE.match(target):
-        return True
+    if depth > 3:
+        return False
+    committee = _PROGRAM_COMMITTEE_RE.match(target)
+    if committee is not None:
+        tail = committee.groupdict().get("tail")
+        if tail is None:
+            return True
+        return _is_publication_target_impl(tail.strip(), depth=depth + 1)
+    structured = _STRUCTURED_PUBLICATION_TYPE_RE.match(target)
+    if structured is not None:
+        return _structured_type_target(structured, venue_type=False, depth=depth)
+    structured_venue = _STRUCTURED_VENUE_TYPE_RE.match(target)
+    if structured_venue is not None:
+        return _structured_type_target(structured_venue, venue_type=True, depth=depth)
+    venue_phrase = _VENUE_PHRASE_RE.match(target)
+    if venue_phrase is not None:
+        return _structured_type_target(venue_phrase, venue_type=True, depth=depth)
+    ieee = _IEEE_ACM_PUBLICATION_RE.match(target)
+    if ieee is not None:
+        rest = ieee.groupdict().get("rest")
+        if not rest:
+            return True
+        type_match = _IEEE_ACM_TYPE_RE.match(rest.strip())
+        if type_match is None:
+            return False
+        return _structured_type_target(type_match, venue_type=True, depth=depth)
     if _PUBLISHER_RE.match(target):
         return True
     if _NAMED_JOURNAL_RE.match(target):
@@ -251,15 +330,32 @@ def _is_publication_target(cleaned: str) -> bool:
     return False
 
 
+def _is_publication_target(cleaned: str) -> bool:
+    return _is_publication_target_impl(cleaned, depth=0)
+
+
 def _is_publication_by_target(cleaned: str) -> bool:
     target = _normalize_target_text(cleaned).strip(".,:;!? ")
     if not target or _NON_PAPER_TARGET_RE.search(target):
         return False
-    if _PROGRAM_COMMITTEE_RE.match(target):
-        return True
+    if _PROGRAM_COMMITTEE_RE.match(target) is not None:
+        return _is_publication_target_impl(target, depth=0)
     return _is_publication_target(target) and bool(
         _PUBLICATION_BY_KEYWORD_RE.search(target)
     )
+
+
+def _is_publication_as_target(cleaned: str) -> bool:
+    target = _normalize_target_text(cleaned).strip(".,:;!? ")
+    if not target or _NON_PAPER_TARGET_RE.search(target):
+        return False
+    match = _PUBLICATION_AS_TARGET_RE.match(target)
+    if match is not None:
+        tail = match.groupdict().get("tail")
+        if tail is None:
+            return True
+        return _is_publication_target(tail.strip())
+    return _is_publication_target(target)
 
 
 def _for_publication_target_is_affirmative(cleaned: str) -> bool:
@@ -314,7 +410,7 @@ def _publication_target_is_affirmative(
     if normalized_prep == "for":
         return _for_publication_target_is_affirmative(cleaned)
     if normalized_prep == "as":
-        return _PUBLICATION_AS_TARGET_RE.match(cleaned) is not None
+        return _is_publication_as_target(cleaned)
     if normalized_prep == "by":
         return _is_publication_by_target(cleaned)
     return _is_publication_target(cleaned)

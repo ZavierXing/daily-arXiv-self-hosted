@@ -7,8 +7,11 @@ from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ProviderBudget": ("acquisition.budget", "ProviderBudget"),
-    "HttpRequest": ("acquisition.semantic_scholar", "HttpRequest"),
-    "HttpResponse": ("acquisition.semantic_scholar", "HttpResponse"),
+    "GitHubAdapter": ("acquisition.github", "GitHubAdapter"),
+    "GitHubConfig": ("acquisition.github", "GitHubConfig"),
+    "GitHubFetchResult": ("acquisition.github", "GitHubFetchResult"),
+    "HttpRequest": ("acquisition.transport", "HttpRequest"),
+    "HttpResponse": ("acquisition.transport", "HttpResponse"),
     "SemanticScholarAdapter": (
         "acquisition.semantic_scholar",
         "SemanticScholarAdapter",
@@ -21,9 +24,17 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "acquisition.semantic_scholar",
         "SemanticScholarFetchResult",
     ),
+    "default_github_https_transport": (
+        "acquisition.github",
+        "default_github_https_transport",
+    ),
     "default_https_transport": (
         "acquisition.semantic_scholar",
         "default_https_transport",
+    ),
+    "fetch_github_repository": (
+        "acquisition.github",
+        "fetch_github_repository",
     ),
     "fetch_semantic_scholar_citation": (
         "acquisition.semantic_scholar",
