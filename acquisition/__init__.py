@@ -7,6 +7,11 @@ from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ProviderBudget": ("acquisition.budget", "ProviderBudget"),
+    "ArxivAttemptConfig": ("acquisition.arxiv", "ArxivAttemptConfig"),
+    "ArxivAttemptError": ("acquisition.arxiv", "ArxivAttemptError"),
+    "ArxivAttemptRejected": ("acquisition.arxiv", "ArxivAttemptRejected"),
+    "ArxivAttemptSession": ("acquisition.arxiv", "ArxivAttemptSession"),
+    "ArxivAttemptTimeout": ("acquisition.arxiv", "ArxivAttemptTimeout"),
     "GitHubAdapter": ("acquisition.github", "GitHubAdapter"),
     "GitHubConfig": ("acquisition.github", "GitHubConfig"),
     "GitHubFetchResult": ("acquisition.github", "GitHubFetchResult"),
@@ -32,9 +37,25 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "acquisition.semantic_scholar",
         "default_https_transport",
     ),
+    "fetch_exact_arxiv_version": (
+        "acquisition.arxiv",
+        "fetch_exact_arxiv_version",
+    ),
+    "fetch_exact_arxiv_versions": (
+        "acquisition.arxiv",
+        "fetch_exact_arxiv_versions",
+    ),
     "fetch_github_repository": (
         "acquisition.github",
         "fetch_github_repository",
+    ),
+    "install_arxiv_attempt_session": (
+        "acquisition.arxiv",
+        "install_arxiv_attempt_session",
+    ),
+    "validate_arxiv_query_url": (
+        "acquisition.arxiv",
+        "validate_arxiv_query_url",
     ),
     "fetch_semantic_scholar_citation": (
         "acquisition.semantic_scholar",

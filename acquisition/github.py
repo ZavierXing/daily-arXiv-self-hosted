@@ -14,7 +14,11 @@ from quality.eligibility import DEFAULT_FRESHNESS_POLICY, FreshnessPolicy
 from quality.models import (
     GITHUB_SOURCE,
     MAX_PROVIDER_RESPONSE_BYTES,
+    PROVIDER_AUTH_FAILURE,
     PROVIDER_MALFORMED,
+    PROVIDER_NETWORK_ERROR,
+    PROVIDER_RATE_LIMITED,
+    PROVIDER_SERVER_ERROR,
     PROVIDER_TIMEOUT,
     REPOSITORY_REDIRECT_ALLOWED,
     REPOSITORY_REDIRECT_REJECTED,
@@ -54,6 +58,15 @@ DEFAULT_TIMEOUT_MS = 10_000
 DEFAULT_TOTAL_TIMEOUT_MS = 30_000
 DEFAULT_MAX_REDIRECTS = 3
 DEFAULT_RUN_BUDGET = 100
+_PROVIDER_WAIT_OUTCOMES = frozenset(
+    {
+        PROVIDER_AUTH_FAILURE,
+        PROVIDER_RATE_LIMITED,
+        PROVIDER_SERVER_ERROR,
+        PROVIDER_TIMEOUT,
+        PROVIDER_NETWORK_ERROR,
+    }
+)
 
 
 def _epoch_ms() -> int:
@@ -528,9 +541,9 @@ class GitHubAdapter:
                             sent_count=sent_count,
                             received_at_ms=last_received_at,
                         )
-                    wait_check_ms = min(int(now_ms), int(last_received_at))
+                    hop_now_ms = self._sample_receipt_time(clock)
                     wait_until = provider_wait_until(
-                        conn, GITHUB_SOURCE, wait_check_ms
+                        conn, GITHUB_SOURCE, hop_now_ms
                     )
                     if wait_until is not None:
                         return self._stopped_result(
@@ -573,6 +586,7 @@ class GitHubAdapter:
             except Exception:
                 transport_error = "network_error"
             sent_count += 1
+            received_within_deadline = self.monotonic() <= deadline
             last_received_at = self._sample_receipt_time(clock)
 
             if transport_error is not None:
@@ -601,7 +615,19 @@ class GitHubAdapter:
                     )
 
             if outcome.outcome != REPOSITORY_REDIRECT_ALLOWED:
-                if self.monotonic() >= deadline:
+                if (
+                    not received_within_deadline
+                    and outcome.outcome not in _PROVIDER_WAIT_OUTCOMES
+                ):
+                    return self._stopped_result(
+                        repo_key=identity.key,
+                        status="stopped_deadline",
+                        sent=True,
+                        fetch_token=token,
+                        sent_count=sent_count,
+                        received_at_ms=last_received_at,
+                    )
+                if outcome.accepted and self.monotonic() > deadline:
                     return self._stopped_result(
                         repo_key=identity.key,
                         status="stopped_deadline",

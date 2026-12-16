@@ -327,6 +327,8 @@ def _ieee_acm_target(match: re.Match[str], *, depth: int) -> bool:
     type_match = _IEEE_ACM_TYPE_RE.match(rest.strip())
     if type_match is None:
         return False
+    type_name = str(type_match.groupdict().get("type") or "").lower()
+    venue_type = type_name in ("conference", "symposium", "workshop")
     type_rest = type_match.groupdict().get("rest")
     if not type_rest:
         return True
@@ -334,6 +336,13 @@ def _ieee_acm_target(match: re.Match[str], *, depth: int) -> bool:
     if not remainder:
         return True
     preposition = re.match(r"(?i)^(?:on|in|of|for)\s+(?P<tail>.+)$", remainder)
+    if venue_type:
+        if preposition is None:
+            return False
+        tail = preposition.group("tail").strip()
+        if depth >= 3:
+            return False
+        return _is_venue_target_impl(tail, depth=depth + 1)
     if preposition is not None:
         tail = preposition.group("tail").strip()
         if depth <= 3 and _is_publication_target_impl(tail, depth=depth + 1):
@@ -392,12 +401,14 @@ def _is_publication_target(cleaned: str) -> bool:
     return _is_publication_target_impl(cleaned, depth=0)
 
 
-def _is_publication_by_target(cleaned: str) -> bool:
+def _is_publication_by_target(cleaned: str, *, allow_committee: bool = True) -> bool:
     target = _normalize_target_text(cleaned).strip(".,:;!? ")
     if not target or _NON_PAPER_TARGET_RE.search(target):
         return False
     committee = _PROGRAM_COMMITTEE_RE.match(target)
     if committee is not None:
+        if not allow_committee:
+            return False
         tail = committee.groupdict().get("tail")
         if tail is None:
             return True
@@ -459,7 +470,11 @@ def _iter_sentences(text: str) -> Iterable[str]:
 
 
 def _publication_target_is_affirmative(
-    prep: str | None, target: str | None, *, allow_bare: bool = False
+    prep: str | None,
+    target: str | None,
+    *,
+    allow_bare: bool = False,
+    allow_committee_by: bool = False,
 ) -> bool:
     if target is None:
         return allow_bare
@@ -474,7 +489,9 @@ def _publication_target_is_affirmative(
     if normalized_prep == "as":
         return _is_publication_as_target(cleaned)
     if normalized_prep == "by":
-        return _is_publication_by_target(cleaned)
+        return _is_publication_by_target(
+            cleaned, allow_committee=allow_committee_by
+        )
     return _is_publication_target(cleaned)
 
 
@@ -500,11 +517,11 @@ def comment_contains_publication_statement(comments: str | None) -> bool:
             continue
         if _SUBJECT_IN_PRESS_RE.match(clause):
             return True
-        for pattern, allow_bare in (
-            (_STANDALONE_ACCEPT_RE, False),
-            (_SUBJECT_ACCEPT_RE, True),
-            (_STANDALONE_PUBLICATION_RE, True),
-            (_SUBJECT_PUBLICATION_RE, False),
+        for pattern, allow_bare, allow_committee_by in (
+            (_STANDALONE_ACCEPT_RE, False, True),
+            (_SUBJECT_ACCEPT_RE, True, True),
+            (_STANDALONE_PUBLICATION_RE, True, False),
+            (_SUBJECT_PUBLICATION_RE, False, False),
         ):
             match = pattern.match(clause)
             if match is not None:
@@ -513,6 +530,7 @@ def comment_contains_publication_statement(comments: str | None) -> bool:
                     groups.get("prep"),
                     groups.get("target"),
                     allow_bare=allow_bare,
+                    allow_committee_by=allow_committee_by,
                 ):
                     return True
     return False

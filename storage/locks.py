@@ -116,12 +116,13 @@ _lock_state = threading.local()
 # schema_migration.lock and consumer-scheduler.lock never nest with business locks.
 # publish.lock and codex-account.lock never nest with each other.
 _ALLOWED_NESTING: dict[str, set[str]] = {
-    "producer": {"publish"},
+    "producer": {"publish", "arxiv-admission"},
     "consumer": {"codex-account", "publish"},
     "publish": set(),
     "codex-account": set(),
     "schema_migration": set(),
     "consumer-scheduler": set(),
+    "arxiv-admission": set(),
 }
 
 

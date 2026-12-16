@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import pickle
+import re
 import select
 import signal
 import socket
@@ -20,7 +21,12 @@ from quality.models import MAX_PROVIDER_RESPONSE_BYTES
 
 MAX_RESPONSE_HEADERS = 64
 MAX_HEADER_VALUE_LENGTH = 1024
-MAX_IPC_RESULT_BYTES = MAX_PROVIDER_RESPONSE_BYTES + 512 * 1024
+MAX_IPC_FRAME_BYTES = MAX_PROVIDER_RESPONSE_BYTES + 128 * 1024
+MAX_HTTP_FRAMING_BYTES = 64 * 1024
+MAX_CHUNK_SIZE_LINE_BYTES = 1024
+MAX_TRAILER_LINE_BYTES = 8192
+MAX_BODY_CHUNK_BYTES = 4096
+_HEX_CHUNK_SIZE_RE = re.compile(rb"\A[0-9A-Fa-f]+\Z")
 
 
 @dataclass(frozen=True)
@@ -127,16 +133,11 @@ def response_text_prefix(response: HttpResponse, limit: int) -> str:
     return str(body)[:bound]
 
 
-class _CappedSocketReader:
-    """Minimal file facade that never reads ahead from headers into the body."""
+class _HeaderSocketReader:
+    """Header file facade that consumes exactly one byte at a time (no body read-ahead)."""
 
-    def __init__(self, raw: Any, max_body_bytes: int) -> None:
+    def __init__(self, raw: Any) -> None:
         self._raw = raw
-        self._max_body_bytes = max(0, int(max_body_bytes))
-        self._body_consumed = 0
-
-    def _body_remaining(self) -> int:
-        return max(0, self._max_body_bytes - self._body_consumed)
 
     def readline(self, limit: int = -1) -> bytes:
         max_length = None if limit is None or int(limit) < 0 else int(limit)
@@ -150,39 +151,10 @@ class _CappedSocketReader:
                 break
         return bytes(chunks)
 
-    def read1(self, size: int = -1) -> bytes:
-        if size is None or int(size) < 0:
-            wanted = min(65536, self._body_remaining())
-        else:
-            wanted = min(int(size), self._body_remaining())
-        if wanted <= 0:
-            return b""
-        data = self._raw.read(wanted)
-        if not data:
-            return b""
-        if len(data) > wanted:
-            data = data[:wanted]
-        self._body_consumed += len(data)
-        return data
-
     def read(self, size: int = -1) -> bytes:
         if size is None or int(size) < 0:
-            wanted = self._body_remaining()
-        else:
-            wanted = min(int(size), self._body_remaining())
-        if wanted <= 0:
-            return b""
-        chunks: list[bytes] = []
-        total = 0
-        while total < wanted:
-            chunk = self._raw.read(wanted - total)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-        data = b"".join(chunks)
-        self._body_consumed += len(data)
-        return data
+            size = 1
+        return self._raw.read(int(size))
 
     def close(self) -> None:
         try:
@@ -191,15 +163,13 @@ class _CappedSocketReader:
             pass
 
 
-class _CappedHTTPResponse(http.client.HTTPResponse):
+class _HeaderHTTPResponse(http.client.HTTPResponse):
     def __init__(
         self,
         sock: Any,
         debuglevel: int = 0,
         method: str | None = None,
         url: str | None = None,
-        *,
-        response_limit: int,
     ) -> None:
         super().__init__(sock, debuglevel=debuglevel, method=method, url=url)
         buffered = self.fp
@@ -210,18 +180,19 @@ class _CappedHTTPResponse(http.client.HTTPResponse):
                 buffered.close()
             except Exception:
                 pass
-            self.fp = _CappedSocketReader(raw, response_limit)
+            self.fp = _HeaderSocketReader(raw)
         else:
-            self.fp = _CappedSocketReader(buffered, response_limit)
+            self.fp = _HeaderSocketReader(buffered)
 
 
-def _socket_for_connection(connection: Any, response: Any) -> Any:
-    sock = getattr(connection, "sock", None)
-    if sock is not None:
-        return sock
+def _raw_from_response(response: Any) -> Any:
     fp = getattr(response, "fp", None)
-    raw = getattr(fp, "raw", getattr(fp, "_raw", None))
-    return getattr(raw, "_sock", None)
+    raw = getattr(fp, "_raw", None)
+    return raw if raw is not None else fp
+
+
+def _socket_for_connection(connection: Any) -> Any:
+    return getattr(connection, "sock", None)
 
 
 def _set_socket_timeout(sock: Any, remaining_seconds: float) -> None:
@@ -233,58 +204,250 @@ def _set_socket_timeout(sock: Any, remaining_seconds: float) -> None:
         pass
 
 
-def _read_response_body(
-    connection: Any,
-    response: Any,
-    *,
-    cap: int,
+class _BodyStreamError(Exception):
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.kind = kind
+
+
+def _read_raw_chunk(
+    raw: Any,
+    sock: Any,
+    amount: int,
     deadline: float,
-    allow_partial: bool,
+) -> bytes:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _BodyStreamError("timeout")
+    _set_socket_timeout(sock, remaining)
+    try:
+        data = raw.read(amount)
+    except (TimeoutError, socket.timeout):
+        raise _BodyStreamError("timeout")
+    except (OSError, ValueError):
+        raise _BodyStreamError("network_error")
+    if not data:
+        return b""
+    if not isinstance(data, (bytes, bytearray)):
+        data = bytes(str(data), "utf-8", errors="ignore")
+    return bytes(data)
+
+
+def _read_line_crlf(
+    raw: Any,
+    sock: Any,
+    *,
+    max_length: int,
+    deadline: float,
+    framing: list[int],
+) -> bytes:
+    chunks = bytearray()
+    while len(chunks) <= max_length:
+        byte = _read_raw_chunk(raw, sock, 1, deadline)
+        if not byte:
+            raise _BodyStreamError("network_error")
+        framing[0] += len(byte)
+        if framing[0] > MAX_HTTP_FRAMING_BYTES:
+            raise _BodyStreamError("network_error")
+        chunks.extend(byte)
+        if byte == b"\n":
+            if not chunks.endswith(b"\r\n"):
+                raise _BodyStreamError("network_error")
+            return bytes(chunks[:-2])
+    raise _BodyStreamError("network_error")
+
+
+def _read_exact_framing(
+    raw: Any,
+    sock: Any,
+    amount: int,
+    *,
+    deadline: float,
+    framing: list[int],
 ) -> bytes:
     chunks: list[bytes] = []
     total = 0
-    sock = _socket_for_connection(connection, response)
-    read1 = getattr(response, "read1", None)
-    reader = read1 if callable(read1) else response.read
-    while total < cap:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            if allow_partial:
-                return b"".join(chunks)
-            raise TimeoutError("response deadline exceeded")
-        _set_socket_timeout(sock, remaining)
-        amount = min(65536, cap - total)
-        try:
-            chunk = reader(amount)
-        except (TimeoutError, socket.timeout, OSError, http.client.IncompleteRead):
-            if allow_partial:
-                return b"".join(chunks)
-            raise
-        if not chunk:
-            break
-        if not isinstance(chunk, (bytes, bytearray)):
-            chunk = bytes(str(chunk), "utf-8", errors="ignore")
-        remaining_bytes = cap - total
-        if len(chunk) > remaining_bytes:
-            chunk = chunk[:remaining_bytes]
-        chunks.append(bytes(chunk))
-        total += len(chunk)
-        if time.monotonic() >= deadline:
-            if allow_partial:
-                return b"".join(chunks)
-            raise TimeoutError("response deadline exceeded")
-    if not allow_partial and total < cap:
-        length = getattr(response, "length", None)
-        if isinstance(length, int) and length > 0:
-            raise http.client.IncompleteRead(b"".join(chunks))
+    while total < amount:
+        data = _read_raw_chunk(raw, sock, amount - total, deadline)
+        if not data:
+            raise _BodyStreamError("network_error")
+        framing[0] += len(data)
+        if framing[0] > MAX_HTTP_FRAMING_BYTES:
+            raise _BodyStreamError("network_error")
+        chunks.append(data)
+        total += len(data)
     return b"".join(chunks)
+
+
+def _stream_entity_exact(
+    raw: Any,
+    sock: Any,
+    amount: int,
+    *,
+    deadline: float,
+    on_data: Callable[[bytes], None],
+) -> None:
+    remaining_amount = amount
+    while remaining_amount > 0:
+        piece = _read_raw_chunk(
+            raw, sock, min(MAX_BODY_CHUNK_BYTES, remaining_amount), deadline
+        )
+        if not piece:
+            raise _BodyStreamError("network_error")
+        if len(piece) > remaining_amount:
+            piece = piece[:remaining_amount]
+        remaining_amount -= len(piece)
+        on_data(piece)
+
+
+def _stream_entity_until_eof_or_cap(
+    raw: Any,
+    sock: Any,
+    cap: int,
+    *,
+    deadline: float,
+    on_data: Callable[[bytes], None],
+) -> None:
+    total = 0
+    while total < cap:
+        piece = _read_raw_chunk(raw, sock, min(MAX_BODY_CHUNK_BYTES, cap - total), deadline)
+        if not piece:
+            return
+        if len(piece) > cap - total:
+            piece = piece[: cap - total]
+        total += len(piece)
+        on_data(piece)
+
+
+def _stream_response_body(
+    response: Any,
+    *,
+    headers: Mapping[str, str],
+    cap: int,
+    deadline: float,
+    sock: Any,
+    allow_partial: bool,
+    on_data: Callable[[bytes], None],
+) -> None:
+    """Stream a complete (or bounded-partial for 403) decoded entity body."""
+    raw = _raw_from_response(response)
+    lower_headers = {str(k).lower(): str(v) for k, v in headers.items()}
+    transfer_encoding = lower_headers.get("transfer-encoding", "").strip().lower()
+    chunked = transfer_encoding == "chunked"
+    content_length: int | None = None
+    if not chunked:
+        raw_length = lower_headers.get("content-length")
+        if raw_length is not None and raw_length.strip():
+            if not raw_length.strip().isdigit():
+                if allow_partial:
+                    return
+                raise _BodyStreamError("network_error")
+            content_length = int(raw_length.strip())
+
+    try:
+        if chunked:
+            body_total = 0
+            framing = [0]
+            while True:
+                line = _read_line_crlf(
+                    raw,
+                    sock,
+                    max_length=MAX_CHUNK_SIZE_LINE_BYTES,
+                    deadline=deadline,
+                    framing=framing,
+                )
+                size_token = line.split(b";", 1)[0].strip()
+                if _HEX_CHUNK_SIZE_RE.fullmatch(size_token) is None:
+                    raise _BodyStreamError("network_error")
+                chunk_size = int(size_token, 16)
+                if chunk_size == 0:
+                    while True:
+                        trailer = _read_line_crlf(
+                            raw,
+                            sock,
+                            max_length=MAX_TRAILER_LINE_BYTES,
+                            deadline=deadline,
+                            framing=framing,
+                        )
+                        if trailer == b"":
+                            return
+                        if b":" not in trailer:
+                            raise _BodyStreamError("network_error")
+                remaining_cap = cap - body_total
+                if remaining_cap <= 0:
+                    return
+                if chunk_size >= remaining_cap:
+                    _stream_entity_exact(
+                        raw,
+                        sock,
+                        remaining_cap,
+                        deadline=deadline,
+                        on_data=on_data,
+                    )
+                    return
+                _stream_entity_exact(
+                    raw,
+                    sock,
+                    chunk_size,
+                    deadline=deadline,
+                    on_data=on_data,
+                )
+                body_total += chunk_size
+                delimiter = _read_exact_framing(
+                    raw, sock, 2, deadline=deadline, framing=framing
+                )
+                if delimiter != b"\r\n":
+                    raise _BodyStreamError("network_error")
+
+        if content_length is not None:
+            target = min(content_length, cap)
+            _stream_entity_exact(
+                raw,
+                sock,
+                target,
+                deadline=deadline,
+                on_data=on_data,
+            )
+            return
+
+        _stream_entity_until_eof_or_cap(
+            raw,
+            sock,
+            cap,
+            deadline=deadline,
+            on_data=on_data,
+        )
+    except _BodyStreamError:
+        if allow_partial:
+            return
+        raise
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except InterruptedError:
+            continue
+        if written <= 0:
+            raise OSError("short IPC write")
+        view = view[written:]
+
+
+def _child_send_frame(fd: int, frame: tuple[Any, ...]) -> None:
+    payload = pickle.dumps(frame, protocol=4)
+    if len(payload) > MAX_IPC_FRAME_BYTES:
+        payload = pickle.dumps(("error", "network_error"), protocol=4)
+    _write_all(fd, len(payload).to_bytes(4, "big") + payload)
 
 
 def _child_exchange(
     request: HttpRequest,
     timeout_seconds: float,
     effective_limit: int,
-) -> tuple[int | None, dict[str, str], bytes, str | None]:
+    write_fd: int,
+) -> None:
     connection = None
     response = None
     try:
@@ -293,9 +456,7 @@ def _child_exchange(
             request.port,
             timeout=max(0.001, timeout_seconds),
         )
-        connection.response_class = functools.partial(
-            _CappedHTTPResponse, response_limit=effective_limit + 1
-        )
+        connection.response_class = _HeaderHTTPResponse
         connection.connect()
         connection.request(
             request.method,
@@ -307,33 +468,35 @@ def _child_exchange(
         headers = bounded_response_headers(
             {key: value for key, value in response.getheaders()}
         )
-        if status == 200:
-            body = _read_response_body(
-                connection,
+        _child_send_frame(write_fd, ("headers", status, headers))
+        deadline = time.monotonic() + timeout_seconds
+        sock = _socket_for_connection(connection)
+        if status in (200, 403):
+            _stream_response_body(
                 response,
+                headers=headers,
                 cap=effective_limit + 1,
-                deadline=time.monotonic() + timeout_seconds,
-                allow_partial=False,
+                deadline=deadline,
+                sock=sock,
+                allow_partial=(status == 403),
+                on_data=lambda chunk: _child_send_frame(write_fd, ("body", chunk)),
             )
-            return status, headers, body, None
-        if status == 403:
-            margin = min(0.25, max(0.03, timeout_seconds * 0.1))
-            body = _read_response_body(
-                connection,
-                response,
-                cap=effective_limit + 1,
-                deadline=time.monotonic() + max(0.0, timeout_seconds - margin),
-                allow_partial=True,
-            )
-            return status, headers, body, None
-        # Status-only dispositions do not wait for a body that may stall.
-        return status, headers, b"", None
+        _child_send_frame(write_fd, ("end", None))
+    except _BodyStreamError as exc:
+        try:
+            _child_send_frame(write_fd, ("error", exc.kind))
+        except Exception:
+            pass
     except (TimeoutError, socket.timeout):
-        return None, {}, b"", "timeout"
-    except http.client.IncompleteRead:
-        return None, {}, b"", "network_error"
+        try:
+            _child_send_frame(write_fd, ("error", "timeout"))
+        except Exception:
+            pass
     except Exception:
-        return None, {}, b"", "network_error"
+        try:
+            _child_send_frame(write_fd, ("error", "network_error"))
+        except Exception:
+            pass
     finally:
         try:
             if response is not None:
@@ -371,28 +534,6 @@ def _close_inherited_store_descriptors(keep_fds: set[int]) -> None:
             os.close(fd)
         except OSError:
             pass
-
-
-def _write_all(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    while view:
-        try:
-            written = os.write(fd, view)
-        except InterruptedError:
-            continue
-        if written <= 0:
-            raise OSError("short IPC write")
-        view = view[written:]
-
-
-def _child_send_result(fd: int, result: tuple[Any, ...]) -> None:
-    try:
-        payload = pickle.dumps(result, protocol=4)
-    except Exception:
-        payload = pickle.dumps((None, {}, b"", "network_error"), protocol=4)
-    if len(payload) > MAX_IPC_RESULT_BYTES:
-        payload = pickle.dumps((None, {}, b"", "network_error"), protocol=4)
-    _write_all(fd, len(payload).to_bytes(4, "big") + payload)
 
 
 def _wait_readable(fd: int, timeout: float) -> bool:
@@ -487,8 +628,7 @@ def https_transport(
         try:
             os.close(read_fd)
             _close_inherited_store_descriptors({write_fd})
-            result = _child_exchange(request, timeout_seconds, effective_limit)
-            _child_send_result(write_fd, result)
+            _child_exchange(request, timeout_seconds, effective_limit, write_fd)
         except BaseException:
             pass
         finally:
@@ -501,13 +641,70 @@ def https_transport(
     os.close(write_fd)
     child_reaped = False
     try:
-        # Poll against both the real and injected monotonic clocks.
-        buffer_result: tuple[Any, ...] | None = None
+        payload_buffer = bytearray()
+        headers_frame: tuple[int | None, dict[str, str]] | None = None
+        body_parts: list[bytes] = []
+        body_total = 0
+        final_kind: str | None = None
+        final_error: str | None = None
         timed_out = False
         malformed = False
-        payload_buffer = bytearray()
-        expected: int | None = None
+
+        def drain_frames() -> bool:
+            nonlocal headers_frame, body_total, final_kind, final_error, malformed
+            while len(payload_buffer) >= 4:
+                frame_length = int.from_bytes(payload_buffer[:4], "big")
+                if frame_length <= 0 or frame_length > MAX_IPC_FRAME_BYTES:
+                    malformed = True
+                    return True
+                if len(payload_buffer) < 4 + frame_length:
+                    return False
+                payload = bytes(payload_buffer[4 : 4 + frame_length])
+                del payload_buffer[: 4 + frame_length]
+                try:
+                    frame = pickle.loads(payload)
+                except Exception:
+                    malformed = True
+                    return True
+                if not isinstance(frame, tuple) or not frame:
+                    malformed = True
+                    return True
+                kind = frame[0]
+                if kind == "headers" and len(frame) == 3:
+                    status, header_map = frame[1], frame[2]
+                    if status is not None and (
+                        isinstance(status, bool) or not isinstance(status, int)
+                    ):
+                        malformed = True
+                        return True
+                    headers_frame = (
+                        status,
+                        bounded_response_headers(header_map),
+                    )
+                elif kind == "body" and len(frame) == 2 and isinstance(
+                    frame[1], (bytes, bytearray)
+                ):
+                    chunk = bytes(frame[1])
+                    remaining_cap = effective_limit + 1 - body_total
+                    if remaining_cap > 0 and chunk:
+                        chunk = chunk[:remaining_cap]
+                        body_parts.append(chunk)
+                        body_total += len(chunk)
+                elif kind == "end" and len(frame) == 2:
+                    final_kind = "end"
+                    return True
+                elif kind == "error" and len(frame) == 2:
+                    final_kind = "error"
+                    final_error = str(frame[1])
+                    return True
+                else:
+                    malformed = True
+                    return True
+            return False
+
         while True:
+            if drain_frames():
+                break
             remaining_real = real_deadline - time.monotonic()
             remaining_logical = logical_deadline - mono()
             remaining = min(remaining_real, remaining_logical)
@@ -527,40 +724,35 @@ def https_transport(
                 malformed = True
                 break
             payload_buffer.extend(chunk)
-            if expected is None and len(payload_buffer) >= 4:
-                expected = int.from_bytes(payload_buffer[:4], "big")
-                if expected <= 0 or expected > MAX_IPC_RESULT_BYTES:
-                    malformed = True
-                    break
-            if expected is not None and len(payload_buffer) >= 4 + expected:
-                try:
-                    loaded = pickle.loads(bytes(payload_buffer[4 : 4 + expected]))
-                except Exception:
-                    malformed = True
-                    break
-                if isinstance(loaded, tuple) and len(loaded) == 4:
-                    buffer_result = loaded
-                else:
-                    malformed = True
-                break
-        if timed_out or malformed or buffer_result is None:
-            _terminate_and_reap(pid)
+
+        if final_kind is not None and not malformed:
+            reaped = _reap_until(
+                pid, min(real_deadline, time.monotonic() + 0.05)
+            )
+            if not reaped:
+                _terminate_and_reap(pid)
             child_reaped = True
-            if timed_out:
-                return HttpResponse(status=None, error_class="timeout")
-            return HttpResponse(status=None, error_class="network_error")
-        reaped = _reap_until(pid, min(real_deadline, time.monotonic() + 0.05))
-        if not reaped:
-            _terminate_and_reap(pid)
+            body = b"".join(body_parts)
+            if final_kind == "end":
+                if headers_frame is None:
+                    return HttpResponse(status=None, error_class="network_error")
+                status, headers = headers_frame
+                return HttpResponse(status=status, headers=headers, body=body)
+            if headers_frame is not None and headers_frame[0] != 200:
+                status, headers = headers_frame
+                return HttpResponse(status=status, headers=headers, body=body)
+            code = final_error if final_error in ("timeout", "network_error") else "network_error"
+            return HttpResponse(status=None, error_class=code)
+
+        _terminate_and_reap(pid)
         child_reaped = True
-        status, headers, body, error_class = buffer_result
-        if error_class:
-            return HttpResponse(status=None, error_class=str(error_class))
-        return HttpResponse(
-            status=status,
-            headers=bounded_response_headers(headers),
-            body=body,
-        )
+        body = b"".join(body_parts)
+        if headers_frame is not None and headers_frame[0] not in (None, 200):
+            status, headers = headers_frame
+            return HttpResponse(status=status, headers=headers, body=body)
+        if timed_out and not malformed:
+            return HttpResponse(status=None, error_class="timeout")
+        return HttpResponse(status=None, error_class="network_error")
     finally:
         try:
             os.close(read_fd)

@@ -7345,6 +7345,8 @@ def test_question_and_non_paper_comments_never_project_publication_claims(
         "Published as a paper exercise.",
         "Accepted at the conference for Employee Orientation.",
         "Published as the program committee.",
+        "Published by the program committee.",
+        "Accepted at the IEEE workshop for Employee Orientation.",
     )
     true_comments = (
         "Accepted at MLSys 2026.",
@@ -7383,7 +7385,7 @@ def test_question_and_non_paper_comments_never_project_publication_claims(
             assert ev["provenance"] == "arxiv_recorded_author_supplied"
 
         for idx, comments in enumerate(true_comments, start=1):
-            pid = f"2612.{90820 + idx:05d}"
+            pid = f"2612.{90920 + idx:05d}"
             _seed_paper(c, pid)
             result = _record_meta(
                 c,
