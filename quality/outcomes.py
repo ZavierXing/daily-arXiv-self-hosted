@@ -1082,7 +1082,6 @@ def _classify_github_impl(
             category="protocol_failure",
             reason="unapproved_redirect",
             canonical_repo=requested.key,
-            redirect_url=location,
             http_status=status,
         )
 

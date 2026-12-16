@@ -17,6 +17,18 @@ from typing import Any, Callable, Iterator
 
 import arxiv
 
+from quality.models import (
+    MAX_ARXIV_COMMENTS_LENGTH,
+    MAX_ARXIV_DOI_LENGTH,
+    MAX_ARXIV_JOURNAL_REF_LENGTH,
+    MAX_ARXIV_SUMMARY_LENGTH,
+    MAX_ARXIV_TITLE_LENGTH,
+)
+from quality.outcomes import parse_provider_arxiv_id
+from quality.storage import (
+    allocate_fetch_token,
+    record_arxiv_metadata_observation,
+)
 from storage.config import (
     ConfigError,
     get_analysis_profile,
@@ -254,6 +266,30 @@ def _format_arxiv_minute_bounds(start_dt: datetime, end_dt: datetime) -> tuple[s
     return start_min.strftime("%Y%m%d%H%M"), end_min.strftime("%Y%m%d%H%M")
 
 
+def _sanitize_optional_text(value: Any, limit: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if "\x00" in value:
+        return None
+    if len(value) > limit:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _validated_returned_id(raw: Any, arxiv_id: str, version: int) -> str:
+    parsed = parse_provider_arxiv_id(raw) if isinstance(raw, str) else None
+    if parsed is not None:
+        base, parsed_version, has_version = parsed
+        if base == arxiv_id and (not has_version or parsed_version == version):
+            return f"{arxiv_id}v{version}"
+    return f"{arxiv_id}v{version}"
+
+
 def _extract_result_record(result: Any) -> dict[str, Any]:
     raw_id = result.get_short_id() if callable(getattr(result, "get_short_id", None)) else getattr(result, "entry_id", "")
     base_id, version, has_explicit = parse_arxiv_id_version(str(raw_id))
@@ -300,6 +336,20 @@ def _extract_result_record(result: Any) -> dict[str, Any]:
         "primary_category": primary_cat,
         "categories": cats,
         "categories_json": dumps_json_strict(cats),
+        "comments": _sanitize_optional_text(
+            getattr(result, "comment", None), MAX_ARXIV_COMMENTS_LENGTH
+        ),
+        "journal_ref": _sanitize_optional_text(
+            getattr(result, "journal_ref", None), MAX_ARXIV_JOURNAL_REF_LENGTH
+        ),
+        "doi": _sanitize_optional_text(
+            getattr(result, "doi", None), MAX_ARXIV_DOI_LENGTH
+        ),
+        "evidence_title": _sanitize_optional_text(title, MAX_ARXIV_TITLE_LENGTH),
+        "evidence_summary": _sanitize_optional_text(summary, MAX_ARXIV_SUMMARY_LENGTH),
+        "returned_id": _validated_returned_id(
+            getattr(result, "entry_id", None), base_id, version
+        ),
     }
 
 
@@ -339,6 +389,93 @@ def _union_category_lists(
     return chosen_primary, ordered
 
 
+def _ensure_staging_evidence_table(c: sqlite3.Connection) -> None:
+    c.execute(
+        """CREATE TEMP TABLE IF NOT EXISTS _staging_evidence (
+               run_id TEXT NOT NULL,
+               category TEXT NOT NULL,
+               arxiv_id TEXT NOT NULL,
+               version INTEGER NOT NULL,
+               comments TEXT,
+               journal_ref TEXT,
+               doi TEXT,
+               evidence_title TEXT,
+               evidence_summary TEXT,
+               returned_id TEXT NOT NULL,
+               received_at_ms INTEGER NOT NULL,
+               fetch_token INTEGER NOT NULL,
+               PRIMARY KEY (run_id, category, arxiv_id, version)
+           )"""
+    )
+
+
+def _evidence_payload_from_item(
+    item: dict[str, Any], arxiv_id: str, version: int
+) -> dict[str, Any]:
+    raw_id = item.get("returned_id")
+    if raw_id is None:
+        raw_id = item.get("entry_id")
+    return {
+        "comments": _sanitize_optional_text(
+            item.get("comments"), MAX_ARXIV_COMMENTS_LENGTH
+        ),
+        "journal_ref": _sanitize_optional_text(
+            item.get("journal_ref"), MAX_ARXIV_JOURNAL_REF_LENGTH
+        ),
+        "doi": _sanitize_optional_text(item.get("doi"), MAX_ARXIV_DOI_LENGTH),
+        "evidence_title": _sanitize_optional_text(
+            item.get("evidence_title", item.get("title")), MAX_ARXIV_TITLE_LENGTH
+        ),
+        "evidence_summary": _sanitize_optional_text(
+            item.get("evidence_summary", item.get("summary")), MAX_ARXIV_SUMMARY_LENGTH
+        ),
+        "returned_id": _validated_returned_id(raw_id, arxiv_id, version),
+    }
+
+
+def _insert_staging_evidence(
+    c: sqlite3.Connection,
+    *,
+    run_id: str,
+    category: str,
+    arxiv_id: str,
+    version: int,
+    payload: dict[str, Any],
+    received_at_ms: int,
+    fetch_token: int,
+) -> None:
+    c.execute(
+        """INSERT INTO _staging_evidence (
+               run_id, category, arxiv_id, version, comments, journal_ref, doi,
+               evidence_title, evidence_summary, returned_id, received_at_ms,
+               fetch_token
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(run_id, category, arxiv_id, version) DO UPDATE SET
+               comments = excluded.comments,
+               journal_ref = excluded.journal_ref,
+               doi = excluded.doi,
+               evidence_title = excluded.evidence_title,
+               evidence_summary = excluded.evidence_summary,
+               returned_id = excluded.returned_id,
+               received_at_ms = excluded.received_at_ms,
+               fetch_token = excluded.fetch_token""",
+        (
+            run_id,
+            category,
+            arxiv_id,
+            version,
+            payload["comments"],
+            payload["journal_ref"],
+            payload["doi"],
+            payload["evidence_title"],
+            payload["evidence_summary"],
+            payload["returned_id"],
+            int(received_at_ms),
+            int(fetch_token),
+        ),
+    )
+
+
 def _flush_staging_batch(
     c: sqlite3.Connection,
     run_id: str,
@@ -352,11 +489,15 @@ def _flush_staging_batch(
     deduped: dict[tuple[str, int], dict[str, Any]] = {}
     for item in batch:
         k = (item["arxiv_id"], item["version"])
+        item_payload = _evidence_payload_from_item(item, k[0], k[1])
         prev = deduped.get(k)
         if prev is None:
-            deduped[k] = dict(item)
-            deduped[k]["fetched_ms"] = fetched_ms
-            deduped[k]["primary_fetched_at"] = fetched_ms
+            copied = dict(item)
+            copied["fetched_ms"] = fetched_ms
+            copied["primary_fetched_at"] = fetched_ms
+            copied["_evidence_payload"] = item_payload
+            copied["_received_at_ms"] = fetched_ms
+            deduped[k] = copied
             continue
         if prev["content_hash"] != item["content_hash"]:
             raise ProducerError(
@@ -382,9 +523,12 @@ def _flush_staging_batch(
         if inc_rank > prev_rank:
             prev["arxiv_updated_at"] = inc_rank[0]
             prev["primary_fetched_at"] = inc_rank[1]
+            prev["_evidence_payload"] = item_payload
+            prev["_received_at_ms"] = fetched_ms
         prev["fetched_ms"] = max(int(prev["fetched_ms"]), fetched_ms)
 
     inserted_or_updated = 0
+    _ensure_staging_evidence_table(c)
     with write_tx(c):
         for (arxiv_id, ver), item in deduped.items():
             existing = c.execute(
@@ -394,6 +538,10 @@ def _flush_staging_batch(
                    WHERE run_id=? AND category=? AND arxiv_id=? AND version=?""",
                 (run_id, category, arxiv_id, ver),
             ).fetchone()
+            payload = item.get("_evidence_payload") or _evidence_payload_from_item(
+                item, arxiv_id, ver
+            )
+            received_at_ms = int(item.get("_received_at_ms", fetched_ms))
             if existing is None:
                 c.execute(
                     """INSERT INTO staging_papers (
@@ -417,6 +565,17 @@ def _flush_staging_batch(
                         item["fetched_ms"],
                         item["primary_fetched_at"],
                     ),
+                )
+                token = allocate_fetch_token(c, received_at_ms)
+                _insert_staging_evidence(
+                    c,
+                    run_id=run_id,
+                    category=category,
+                    arxiv_id=arxiv_id,
+                    version=ver,
+                    payload=payload,
+                    received_at_ms=received_at_ms,
+                    fetch_token=token,
                 )
             else:
                 if existing["content_hash"] != item["content_hash"]:
@@ -443,7 +602,8 @@ def _flush_staging_batch(
                     inc_cats,
                     inc_rank,
                 )
-                win_upd_at, win_pri_fetched = inc_rank if inc_rank > ex_rank else ex_rank
+                won = inc_rank > ex_rank
+                win_upd_at, win_pri_fetched = inc_rank if won else ex_rank
                 c.execute(
                     """UPDATE staging_papers
                        SET arxiv_published_at = MIN(arxiv_published_at, ?),
@@ -466,6 +626,23 @@ def _flush_staging_batch(
                         ver,
                     ),
                 )
+                existing_evidence = c.execute(
+                    """SELECT 1 FROM _staging_evidence
+                       WHERE run_id=? AND category=? AND arxiv_id=? AND version=?""",
+                    (run_id, category, arxiv_id, ver),
+                ).fetchone()
+                if existing_evidence is None or won:
+                    token = allocate_fetch_token(c, received_at_ms)
+                    _insert_staging_evidence(
+                        c,
+                        run_id=run_id,
+                        category=category,
+                        arxiv_id=arxiv_id,
+                        version=ver,
+                        payload=payload,
+                        received_at_ms=received_at_ms,
+                        fetch_token=token,
+                    )
             inserted_or_updated += 1
     return inserted_or_updated
 
@@ -800,17 +977,25 @@ def _fetch_descending_update_fallback(
     )
 
 
-def _merge_paper_version_group(rows: list[sqlite3.Row]) -> dict[str, Any]:
-    """Merge staged category rows for one (arxiv_id, version) deterministically."""
-    # Sort descending by (arxiv_updated_at, winning_primary_fetched_at), ascending by category.
-    ordered_rows = sorted(
+def _ordered_version_rows(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
+    return sorted(
         rows,
         key=lambda r: (
             -int(r["arxiv_updated_at"]),
-            -int(r["primary_fetched_at"] if r["primary_fetched_at"] is not None else r["source_fetched_at"]),
+            -int(
+                r["primary_fetched_at"]
+                if r["primary_fetched_at"] is not None
+                else r["source_fetched_at"]
+            ),
             str(r["category"]),
         ),
     )
+
+
+def _merge_paper_version_group(rows: list[sqlite3.Row]) -> dict[str, Any]:
+    """Merge staged category rows for one (arxiv_id, version) deterministically."""
+    # Sort descending by (arxiv_updated_at, winning_primary_fetched_at), ascending by category.
+    ordered_rows = _ordered_version_rows(rows)
     winner = ordered_rows[0]
     chosen_primary = str(winner["primary_category"] or "").strip()
     seen_cats: set[str] = set()
@@ -856,6 +1041,7 @@ def _process_one_paper_group(
     now_ms: int,
     report: ProducerReport,
     max_attempts: int = 3,
+    run_id: str | None = None,
 ) -> None:
     existing_paper = c.execute(
         """SELECT arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
@@ -1012,6 +1198,62 @@ def _process_one_paper_group(
         if cur_pv.rowcount == 1:
             report.versions_inserted += 1
 
+    if run_id is not None:
+        _ensure_staging_evidence_table(c)
+        for ver, m in merged_by_ver.items():
+            if ver in conflicted_versions:
+                continue
+            exact = c.execute(
+                "SELECT content_hash FROM paper_versions WHERE arxiv_id=? AND version=?",
+                (arxiv_id, ver),
+            ).fetchone()
+            if exact is None or exact["content_hash"] != m["content_hash"]:
+                continue
+            ordered = _ordered_version_rows(ver_map[ver])
+            winner_category = str(ordered[0]["category"])
+            evidence = c.execute(
+                """SELECT comments, journal_ref, doi, evidence_title,
+                          evidence_summary, returned_id, received_at_ms, fetch_token
+                   FROM _staging_evidence
+                   WHERE run_id=? AND category=? AND arxiv_id=? AND version=?""",
+                (run_id, winner_category, arxiv_id, ver),
+            ).fetchone()
+            if evidence is None:
+                payload = _evidence_payload_from_item(
+                    {
+                        "title": m.get("title"),
+                        "summary": m.get("summary"),
+                    },
+                    arxiv_id,
+                    ver,
+                )
+                received_at_ms = now_ms
+                fetch_token = allocate_fetch_token(c, received_at_ms)
+            else:
+                payload = {
+                    "comments": evidence["comments"],
+                    "journal_ref": evidence["journal_ref"],
+                    "doi": evidence["doi"],
+                    "evidence_title": evidence["evidence_title"],
+                    "evidence_summary": evidence["evidence_summary"],
+                    "returned_id": evidence["returned_id"],
+                }
+                received_at_ms = int(evidence["received_at_ms"])
+                fetch_token = int(evidence["fetch_token"])
+            record_arxiv_metadata_observation(
+                c,
+                arxiv_id=arxiv_id,
+                version=ver,
+                now_ms=received_at_ms,
+                comments=payload["comments"],
+                journal_ref=payload["journal_ref"],
+                doi=payload["doi"],
+                summary=payload["evidence_summary"],
+                title=payload["evidence_title"],
+                returned_id=payload["returned_id"],
+                fetch_token=fetch_token,
+            )
+
     if should_enqueue_latest and final_latest_ver not in conflicted_versions:
         has_res = c.execute(
             """SELECT 1 FROM analysis_results
@@ -1077,6 +1319,7 @@ def _apply_staged_ingest(
         logger.error(msg)
         raise ProducerError(msg)
 
+    _ensure_staging_evidence_table(c)
     with write_tx(c):
         c.execute("CREATE TEMP TABLE IF NOT EXISTS _run_dirty_dates (paper_date TEXT PRIMARY KEY)")
         c.execute("DELETE FROM _run_dirty_dates")
@@ -1100,7 +1343,7 @@ def _apply_staged_ingest(
                 if current_id is not None and row_id != current_id:
                     _process_one_paper_group(
                         c, current_id, current_ver_map, current_profile, now_ms, report,
-                        max_attempts=max_attempts,
+                        max_attempts=max_attempts, run_id=run_id,
                     )
                     current_ver_map = {}
                 current_id = row_id
@@ -1109,7 +1352,7 @@ def _apply_staged_ingest(
             if current_id is not None and current_ver_map:
                 _process_one_paper_group(
                     c, current_id, current_ver_map, current_profile, now_ms, report,
-                    max_attempts=max_attempts,
+                    max_attempts=max_attempts, run_id=run_id,
                 )
         finally:
             cur_stage.close()
@@ -1132,6 +1375,7 @@ def _apply_staged_ingest(
             )
 
         c.execute("DELETE FROM staging_papers WHERE run_id = ?", (run_id,))
+        c.execute("DELETE FROM _staging_evidence WHERE run_id = ?", (run_id,))
         c.execute(
             "UPDATE producer_runs SET finished_at = ?, status = 'committed' WHERE run_id = ?",
             (now_ms, run_id),

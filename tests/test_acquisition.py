@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import http.client
 import json
+import mmap
 import socket
+import struct
 import sqlite3
 import threading
 import time
@@ -404,6 +406,7 @@ def test_semantic_scholar_timeout_byte_limit_budget_and_shared_wait(tmp_path: Pa
         transport=rate_transport,
         config=SemanticScholarConfig(),
         policy=policy,
+        clock=lambda: now,
     )
     rate_result = rate_adapter.fetch(c, "2612.70204", now_ms=now)
     assert rate_result.outcome == "rate_limited"
@@ -419,6 +422,7 @@ def test_semantic_scholar_timeout_byte_limit_budget_and_shared_wait(tmp_path: Pa
         transport=second_transport,
         config=SemanticScholarConfig(),
         policy=policy,
+        clock=lambda: now + 1000,
     )
     skipped = second_adapter.fetch(c, "2612.70204", now_ms=now + 1000)
     assert skipped.sent is False
@@ -654,6 +658,7 @@ def test_semantic_scholar_oversized_status_dispositions_preserve_headers(
             transport=transport,
             config=SemanticScholarConfig(max_response_bytes=64),
             policy=policy,
+            clock=lambda: NOW,
         )
         result = adapter.fetch(c, aid, now_ms=NOW)
         assert result.sent is True and result.status == "committed", label
@@ -997,6 +1002,7 @@ def test_github_response_disposition_matrix_and_provider_state(
             transport=transport,
             config=GitHubConfig(token=GITHUB_SECRET),
             policy=policy,
+            clock=lambda: NOW + 10,
         )
         result = adapter.fetch(c, full_name, now_ms=NOW + 10)
         assert result.sent is True and result.status == "committed", label
@@ -1180,26 +1186,24 @@ def test_github_redirects_visited_hop_budget_and_total_deadline(tmp_path: Path) 
         budget=small_budget,
         policy=policy,
     ).fetch(c, "Budget/Repo", declaration_id=decl, now_ms=NOW + 40)
-    assert budget_result.status == "skipped_budget"
+    assert budget_result.status == "stopped_budget"
     assert budget_result.sent is True and budget_result.sent_count == 1
     assert len(budget_calls) == 1
     assert small_budget.used == 1
     c.close()
 
-    # Total deadline expires between redirect hops.
+    # Total deadline expires before a redirect hop can be admitted.
     c, _ = _new_store(tmp_path, "gh_redirect_deadline", "2612.71206")
     decl, _ = _declare_repo(c, "2612.71206", "Slow/Repo", now_ms=NOW)
     deadline_calls = []
-    ticks = iter([0.0, 0.0, 2.0, 2.0, 2.0])
+    mono_now = [0.0]
 
     def fake_monotonic():
-        try:
-            return next(ticks)
-        except StopIteration:
-            return 2.0
+        return mono_now[0]
 
     def deadline_transport(request, timeout_ms):
         deadline_calls.append((request.path, timeout_ms))
+        mono_now[0] = 2.0
         return HttpResponse(
             status=302,
             headers={"Location": "https://api.github.com/repos/slow/repo"},
@@ -1211,11 +1215,11 @@ def test_github_redirects_visited_hop_budget_and_total_deadline(tmp_path: Path) 
         monotonic=fake_monotonic,
         policy=policy,
     ).fetch(c, "Slow/Repo", declaration_id=decl, now_ms=NOW + 50)
-    assert deadline_result.status == "committed"
-    assert deadline_result.outcome == "timeout"
+    assert deadline_result.status == "stopped_deadline"
+    assert deadline_result.sent is True
     assert deadline_result.sent_count == 1
     assert len(deadline_calls) == 1
-    assert get_provider_state(c, GITHUB_SOURCE).health == "degraded"
+    assert list_repository_observations(c, "slow/repo") == []
     c.close()
 
 
@@ -1429,3 +1433,695 @@ def test_github_public_default_sender_fixed_host_guard() -> None:
         100,
     )
     assert blocked_host.status is None and blocked_host.error_class == "network_error"
+
+
+def test_default_sender_deadline_covers_connect_steady_headers_and_chunk_framing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Slow connection/DNS setup is cancelled and reaped at the deadline.
+    class SlowConnectHTTPSConnection(http.client.HTTPConnection):
+        def __init__(self, host, port, timeout=None):
+            super().__init__(host, port, timeout=timeout)
+
+        def connect(self):
+            time.sleep(0.5)
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", SlowConnectHTTPSConnection)
+    slow_request = HttpRequest(
+        method="GET",
+        scheme="https",
+        host="api.semanticscholar.org",
+        port=443,
+        path=semantic_scholar_lookup_path("2612.72001"),
+        max_response_bytes=1024,
+    )
+    started = time.monotonic()
+    slow_response = default_https_transport(slow_request, 100)
+    elapsed = time.monotonic() - started
+    assert slow_response.status is None
+    assert slow_response.error_class == "timeout"
+    assert elapsed < 0.3
+
+    # A steady single header line cannot extend the total deadline.
+    def steady_header(sock: socket.socket) -> None:
+        sock.sendall(b"HTTP/1.1 200 OK\r\nX-Slow: ")
+        for _ in range(18):
+            sock.sendall(b"a")
+            time.sleep(0.03)
+        sock.sendall(b"\r\nContent-Length: 0\r\n\r\n")
+
+    header_thread = _socket_pair_https_server(monkeypatch, steady_header)
+    header_request = HttpRequest(
+        method="GET",
+        scheme="https",
+        host="api.semanticscholar.org",
+        port=443,
+        path=semantic_scholar_lookup_path("2612.72002"),
+        max_response_bytes=1024,
+    )
+    started = time.monotonic()
+    header_response = default_https_transport(header_request, 100)
+    elapsed = time.monotonic() - started
+    header_thread.join(timeout=1)
+    assert header_response.status is None
+    assert header_response.error_class == "timeout"
+    assert elapsed < 0.3
+
+    # A steadily fed chunk-size line is cancelled at the same deadline.
+    def steady_chunk_line(sock: socket.socket) -> None:
+        sock.sendall(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        for byte in b"1000\r\n":
+            sock.sendall(bytes([byte]))
+            time.sleep(0.04)
+
+    chunk_thread = _socket_pair_https_server(monkeypatch, steady_chunk_line)
+    chunk_request = HttpRequest(
+        method="GET",
+        scheme="https",
+        host="api.semanticscholar.org",
+        port=443,
+        path=semantic_scholar_lookup_path("2612.72003"),
+        max_response_bytes=1024,
+    )
+    started = time.monotonic()
+    chunk_response = default_https_transport(chunk_request, 100)
+    elapsed = time.monotonic() - started
+    chunk_thread.join(timeout=1)
+    assert chunk_response.status is None
+    assert chunk_response.error_class == "timeout"
+    assert elapsed < 0.3
+
+
+def test_default_sender_caps_body_consumption_including_header_readahead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client_sock, server_sock = socket.socketpair()
+    counter = mmap.mmap(-1, 8)
+    counter[0:8] = struct.pack("Q", 0)
+    real_makefile = client_sock.makefile
+
+    class RecordingRaw:
+        def __init__(self, raw):
+            self._raw = raw
+
+        def read(self, size=-1):
+            try:
+                data = self._raw.read(size)
+            except OSError:
+                return b""
+            if data:
+                previous = struct.unpack("Q", counter[0:8])[0]
+                counter[0:8] = struct.pack("Q", previous + len(data))
+            return data
+
+        def close(self):
+            try:
+                self._raw.close()
+            except Exception:
+                pass
+
+    class FakeBuffered:
+        def __init__(self, raw):
+            self._raw = raw
+
+        def detach(self):
+            return self._raw
+
+        def close(self):
+            pass
+
+    class ProxySocket:
+        def makefile(self, mode="rb", buffering=None):
+            return FakeBuffered(RecordingRaw(real_makefile("rb", buffering=0)))
+
+        def __getattr__(self, name):
+            return getattr(client_sock, name)
+
+    proxy_sock = ProxySocket()
+    header = b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n"
+
+    def serve() -> None:
+        try:
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = server_sock.recv(4096)
+                if not chunk:
+                    return
+                data += chunk
+            server_sock.sendall(header + b"x" * 4096)
+        except OSError:
+            pass
+        finally:
+            try:
+                server_sock.close()
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+
+    class PairProxyHTTPSConnection(http.client.HTTPConnection):
+        def __init__(self, host, port, timeout=None):
+            super().__init__(host, port, timeout=timeout)
+            self.sock = None
+
+        def connect(self):
+            self.sock = proxy_sock
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", PairProxyHTTPSConnection)
+    request = HttpRequest(
+        method="GET",
+        scheme="https",
+        host="api.semanticscholar.org",
+        port=443,
+        path=semantic_scholar_lookup_path("2612.72004"),
+        headers={"x-api-key": SECRET},
+        max_response_bytes=64,
+    )
+    response = default_https_transport(request, 500)
+    thread.join(timeout=1)
+    consumed = struct.unpack("Q", counter[0:8])[0]
+    assert response.status == 200
+    assert response.body == b"x" * 65
+    assert consumed == len(header) + 65
+    counter.close()
+
+
+def test_default_clock_wrappers_use_receipt_time_for_waits_and_observations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock_box = [NOW]
+    monkeypatch.setattr(time, "time", lambda: clock_box[0] / 1000.0)
+    policy = FreshnessPolicy(
+        transient_retry_ms=2000,
+        auth_pause_ms=120_000,
+        rate_limit_pause_ms=5000,
+    )
+
+    # Semantic Scholar wrapper success and delayed-429 pause without clock override.
+    c, env = _new_store(tmp_path, "default_clock_ss", "2612.72101")
+
+    def ss_success_transport(request, timeout_ms):
+        clock_box[0] = NOW + 130
+        return _ss_ok("2612.72101", 0)
+
+    success = fetch_semantic_scholar_citation(
+        c,
+        "2612.72101",
+        now_ms=NOW,
+        transport=ss_success_transport,
+        config=SemanticScholarConfig(),
+        policy=policy,
+    )
+    assert success.outcome == "accepted_count"
+    assert success.received_at_ms == NOW + 130
+    ss_obs = list_citation_observations(c, "2612.72101")
+    assert len(ss_obs) == 1 and ss_obs[0].observed_at == NOW + 130
+    assert ss_obs[0].fetch_token == success.fetch_token
+    c.close()
+
+    c, env = _new_store(tmp_path, "default_clock_ss_429", "2612.72102")
+    clock_box[0] = NOW
+
+    def ss_429_transport(request, timeout_ms):
+        clock_box[0] = NOW + 125
+        return HttpResponse(
+            status=429,
+            headers={"Retry-After": "1"},
+            body=b"{}",
+        )
+
+    delayed = fetch_semantic_scholar_citation(
+        c,
+        "2612.72102",
+        now_ms=NOW,
+        transport=ss_429_transport,
+        config=SemanticScholarConfig(),
+        policy=policy,
+    )
+    assert delayed.outcome == "rate_limited"
+    assert delayed.received_at_ms == NOW + 125
+    other = conn(db_path=env["db_path"], store_dir=env["store_dir"])
+    try:
+        state = get_provider_state(other, SEMANTIC_SCHOLAR_SOURCE)
+        assert state is not None and state.paused_until == NOW + 125 + 1000
+        assert get_citation_attempt(other, "2612.72102") is None
+        calls = []
+        paused = fetch_semantic_scholar_citation(
+            other,
+            "2612.72102",
+            now_ms=NOW + 1000,
+            transport=lambda request, timeout_ms: calls.append("send") or _ss_ok("2612.72102", 0),
+            config=SemanticScholarConfig(),
+            policy=policy,
+        )
+        assert paused.sent is False and paused.status == "skipped_provider_wait"
+        assert paused.wait_until == NOW + 1125
+        assert calls == []
+        assert get_citation_attempt(other, "2612.72102") is None
+        assert list_citation_observations(other, "2612.72102") == []
+    finally:
+        other.close()
+        c.close()
+
+    # GitHub wrapper success and delayed-429 pause without clock override.
+    c, env = _new_store(tmp_path, "default_clock_gh", "2612.72103")
+    decl, _ = _declare_repo(c, "2612.72103", "Clock/Repo", now_ms=NOW)
+    clock_box[0] = NOW
+
+    def gh_success_transport(request, timeout_ms):
+        clock_box[0] = NOW + 140
+        return _gh_response("Clock/Repo")
+
+    gh_success = fetch_github_repository(
+        c,
+        "Clock/Repo",
+        declaration_id=decl,
+        now_ms=NOW,
+        transport=gh_success_transport,
+        config=GitHubConfig(),
+        policy=policy,
+    )
+    assert gh_success.outcome == "accessible"
+    assert gh_success.received_at_ms == NOW + 140
+    gh_obs = list_repository_observations(c, "clock/repo")
+    assert len(gh_obs) == 1 and gh_obs[0].observed_at == NOW + 140
+    assert gh_obs[0].fetch_token == gh_success.fetch_token
+    c.close()
+
+    c, env = _new_store(tmp_path, "default_clock_gh_429", "2612.72104")
+    decl, _ = _declare_repo(c, "2612.72104", "Clock/Pause", now_ms=NOW)
+    clock_box[0] = NOW
+
+    def gh_429_transport(request, timeout_ms):
+        clock_box[0] = NOW + 125
+        return HttpResponse(
+            status=429,
+            headers={"Retry-After": "1"},
+            body=b"{}",
+        )
+
+    gh_delayed = fetch_github_repository(
+        c,
+        "Clock/Pause",
+        declaration_id=decl,
+        now_ms=NOW,
+        transport=gh_429_transport,
+        config=GitHubConfig(),
+        policy=policy,
+    )
+    assert gh_delayed.outcome == "rate_limited"
+    assert gh_delayed.received_at_ms == NOW + 125
+    other = conn(db_path=env["db_path"], store_dir=env["store_dir"])
+    try:
+        state = get_provider_state(other, GITHUB_SOURCE)
+        assert state is not None and state.paused_until == NOW + 125 + 1000
+        calls = []
+        paused = fetch_github_repository(
+            other,
+            "Clock/Pause",
+            declaration_id=decl,
+            now_ms=NOW + 1000,
+            transport=lambda request, timeout_ms: calls.append("send") or _gh_response("Clock/Pause"),
+            config=GitHubConfig(),
+            policy=policy,
+        )
+        assert paused.sent is False and paused.status == "skipped_provider_wait"
+        assert paused.wait_until == NOW + 1125
+        assert calls == []
+        assert get_repository_attempt(other, "clock/pause") is None
+        assert list_repository_observations(other, "clock/pause") == []
+    finally:
+        other.close()
+        c.close()
+
+
+def test_stalled_body_status_preserves_wait_headers_through_default_sender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock_box = [NOW + 125]
+    monkeypatch.setattr(time, "time", lambda: clock_box[0] / 1000.0)
+    policy = FreshnessPolicy(
+        transient_retry_ms=2000,
+        auth_pause_ms=120_000,
+        rate_limit_pause_ms=5000,
+    )
+
+    # Semantic Scholar 429 and 503 headers arrive while the body stalls.
+    c, env = _new_store(tmp_path, "stall_ss_429", "2612.72201")
+    stop = threading.Event()
+
+    def send_429_headers(sock: socket.socket) -> None:
+        sock.sendall(
+            b"HTTP/1.1 429 Too Many Requests\r\n"
+            b"Retry-After: 60\r\n"
+            b"Content-Length: 100\r\n\r\n"
+        )
+        stop.wait(0.5)
+
+    thread = _socket_pair_https_server(monkeypatch, send_429_headers)
+    result = fetch_semantic_scholar_citation(
+        c,
+        "2612.72201",
+        now_ms=NOW,
+        config=SemanticScholarConfig(timeout_ms=1000),
+        policy=policy,
+    )
+    stop.set()
+    thread.join(timeout=1)
+    assert result.outcome == "rate_limited"
+    assert result.received_at_ms == NOW + 125
+    other = conn(db_path=env["db_path"], store_dir=env["store_dir"])
+    try:
+        state = get_provider_state(other, SEMANTIC_SCHOLAR_SOURCE)
+        assert state is not None and state.health == "paused"
+        assert state.paused_until == NOW + 125 + 60_000
+        assert get_citation_attempt(other, "2612.72201") is None
+        assert list_citation_observations(other, "2612.72201") == []
+    finally:
+        other.close()
+        c.close()
+
+    c, env = _new_store(tmp_path, "stall_ss_503", "2612.72202")
+    stop = threading.Event()
+
+    def send_503_headers(sock: socket.socket) -> None:
+        sock.sendall(
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Retry-After: 30\r\n"
+            b"Content-Length: 100\r\n\r\n"
+        )
+        stop.wait(0.5)
+
+    thread = _socket_pair_https_server(monkeypatch, send_503_headers)
+    result = fetch_semantic_scholar_citation(
+        c,
+        "2612.72202",
+        now_ms=NOW,
+        config=SemanticScholarConfig(timeout_ms=1000),
+        policy=policy,
+    )
+    stop.set()
+    thread.join(timeout=1)
+    assert result.outcome == "server_error"
+    other = conn(db_path=env["db_path"], store_dir=env["store_dir"])
+    try:
+        state = get_provider_state(other, SEMANTIC_SCHOLAR_SOURCE)
+        assert state is not None and state.health == "degraded"
+        assert state.retry_at == NOW + 125 + 30_000
+    finally:
+        other.close()
+        c.close()
+
+    # GitHub 429 headers with a stalled body also keep the explicit wait.
+    c, env = _new_store(tmp_path, "stall_gh_429", "2612.72203")
+    decl, _ = _declare_repo(c, "2612.72203", "Stall/Repo", now_ms=NOW)
+    stop = threading.Event()
+
+    def send_gh_429_headers(sock: socket.socket) -> None:
+        sock.sendall(
+            b"HTTP/1.1 429 Too Many Requests\r\n"
+            b"Retry-After: 45\r\n"
+            b"Content-Length: 100\r\n\r\n"
+        )
+        stop.wait(0.5)
+
+    thread = _socket_pair_https_server(monkeypatch, send_gh_429_headers)
+    gh_result = fetch_github_repository(
+        c,
+        "Stall/Repo",
+        declaration_id=decl,
+        now_ms=NOW,
+        config=GitHubConfig(timeout_ms=1000, total_timeout_ms=2000),
+        policy=policy,
+    )
+    stop.set()
+    thread.join(timeout=1)
+    assert gh_result.outcome == "rate_limited"
+    other = conn(db_path=env["db_path"], store_dir=env["store_dir"])
+    try:
+        state = get_provider_state(other, GITHUB_SOURCE)
+        assert state is not None and state.health == "paused"
+        assert state.paused_until == NOW + 125 + 45_000
+        assert list_repository_observations(other, "stall/repo") == []
+    finally:
+        other.close()
+        c.close()
+
+
+def test_github_redirect_hop_readmission_checks_pause_and_association(
+    tmp_path: Path,
+) -> None:
+    policy = FreshnessPolicy(transient_retry_ms=2000, rate_limit_pause_ms=5000)
+
+    # Separate connection commits a 60-second provider pause between hops.
+    c, env = _new_store(tmp_path, "gh_hop_pause", "2612.72301")
+    decl, _ = _declare_repo(c, "2612.72301", "Hop/Pause", now_ms=NOW)
+    calls = []
+
+    def pause_between_hops(request, timeout_ms):
+        calls.append(request.path)
+        other = conn(db_path=env["db_path"], store_dir=env["store_dir"])
+        try:
+            record_provider_failure(
+                other,
+                provider=GITHUB_SOURCE,
+                outcome=PROVIDER_RATE_LIMITED,
+                now_ms=NOW + 1,
+                retry_after_ms=60_000,
+                policy=policy,
+            )
+        finally:
+            other.close()
+        return HttpResponse(
+            status=302,
+            headers={"Location": "https://api.github.com/repos/hop/pause"},
+        )
+
+    budget = ProviderBudget(limit=5)
+    result = GitHubAdapter(
+        transport=pause_between_hops,
+        config=GitHubConfig(total_timeout_ms=5000),
+        budget=budget,
+        policy=policy,
+        clock=lambda: NOW + 1,
+    ).fetch(c, "Hop/Pause", declaration_id=decl, now_ms=NOW + 1)
+    assert result.status == "stopped_provider_wait"
+    assert result.sent is True and result.sent_count == 1
+    assert result.fetch_token is not None
+    assert result.wait_until == NOW + 1 + 60_000
+    assert len(calls) == 1
+    assert budget.used == 1
+    assert get_repository_attempt(c, "hop/pause") is None
+    assert list_repository_observations(c, "hop/pause") == []
+    c.close()
+
+    # Separate connection removes the declaration between hops.
+    c, env = _new_store(tmp_path, "gh_hop_closed", "2612.72302")
+    decl, _ = _declare_repo(c, "2612.72302", "Hop/Closed", now_ms=NOW)
+    calls = []
+
+    def close_between_hops(request, timeout_ms):
+        calls.append(request.path)
+        other = conn(db_path=env["db_path"], store_dir=env["store_dir"])
+        try:
+            removed = record_arxiv_metadata_observation(
+                other,
+                arxiv_id="2612.72302",
+                version=1,
+                now_ms=NOW + 2,
+                comments="No repository link",
+                returned_id="2612.72302v1",
+                fetch_token=allocate_fetch_token(other, NOW + 1),
+            )
+            assert removed.accepted is True
+        finally:
+            other.close()
+        return HttpResponse(
+            status=302,
+            headers={"Location": "https://api.github.com/repos/hop/closed"},
+        )
+
+    budget = ProviderBudget(limit=5)
+    result = GitHubAdapter(
+        transport=close_between_hops,
+        config=GitHubConfig(total_timeout_ms=5000),
+        budget=budget,
+        policy=policy,
+        clock=lambda: NOW + 2,
+    ).fetch(c, "Hop/Closed", declaration_id=decl, now_ms=NOW + 2)
+    assert result.status == "stopped_declaration_missing"
+    assert result.sent is True and result.sent_count == 1
+    assert result.fetch_token is not None
+    assert len(calls) == 1
+    assert budget.used == 1
+    assert list_repository_observations(c, "hop/closed") == []
+    assert get_repository_attempt(c, "hop/closed") is None
+    c.close()
+
+
+def test_github_declaration_resolution_repeat_refresh_ambiguity_and_association_mismatch(
+    tmp_path: Path,
+) -> None:
+    policy = FreshnessPolicy(transient_retry_ms=2000)
+
+    # Repeated verified observations for the same version/repo share one association.
+    c, _ = _new_store(tmp_path, "gh_repeat_refresh", "2612.72401")
+    for idx, ts in enumerate((NOW + 1, NOW + 2), start=1):
+        recorded = record_arxiv_metadata_observation(
+            c,
+            arxiv_id="2612.72401",
+            version=1,
+            now_ms=ts,
+            comments="Code: https://github.com/Test/Repo",
+            returned_id="2612.72401v1",
+            fetch_token=allocate_fetch_token(c, ts),
+        )
+        assert recorded.accepted is True
+    calls = []
+    result = fetch_github_repository(
+        c,
+        "Test/Repo",
+        now_ms=NOW + 10,
+        transport=lambda request, timeout_ms: calls.append(request.path) or _gh_response("Test/Repo"),
+        config=GitHubConfig(),
+        policy=policy,
+        clock=lambda: NOW + 10,
+    )
+    assert result.status == "committed" and result.accepted is True
+    assert result.outcome == "accessible"
+    assert len(calls) == 1
+    assert len(list_repository_observations(c, "test/repo")) == 1
+    c.close()
+
+    # Fresh unambiguous declaration rejects a caller-supplied mismatched association ID.
+    c, _ = _new_store(tmp_path, "gh_bad_association", "2612.72402")
+    decl, assoc = _declare_repo(c, "2612.72402", "Test/Repo", now_ms=NOW)
+    calls = []
+    budget = ProviderBudget(limit=5)
+    adapter = GitHubAdapter(
+        transport=lambda request, timeout_ms: calls.append(request.path) or _gh_response("Test/Repo"),
+        config=GitHubConfig(),
+        budget=budget,
+        policy=policy,
+    )
+    mismatch = adapter.fetch(
+        c,
+        "Test/Repo",
+        association_id=assoc + 99,
+        now_ms=NOW + 10,
+    )
+    assert mismatch.status == "skipped_declaration_mismatch"
+    assert mismatch.sent is False and mismatch.fetch_token is None
+    assert calls == [] and budget.used == 0
+    c.close()
+
+    # Two distinct open associations make key-only lookup ambiguous.
+    c, _ = _new_store(tmp_path, "gh_ambiguous", "2612.72403")
+    _seed_paper(c, "2612.72404")
+    decl1, assoc1 = _declare_repo(c, "2612.72403", "Shared/Repo", now_ms=NOW)
+    decl2, assoc2 = _declare_repo(c, "2612.72404", "Shared/Repo", now_ms=NOW + 1)
+    assert assoc1 != assoc2
+    calls = []
+    budget = ProviderBudget(limit=5)
+    adapter = GitHubAdapter(
+        transport=lambda request, timeout_ms: calls.append(request.path) or _gh_response("Shared/Repo"),
+        config=GitHubConfig(),
+        budget=budget,
+        policy=policy,
+    )
+    ambiguous = adapter.fetch(c, "Shared/Repo", now_ms=NOW + 10)
+    assert ambiguous.status == "skipped_ambiguous_declaration"
+    assert ambiguous.sent is False and calls == [] and budget.used == 0
+    mismatch = adapter.fetch(
+        c,
+        "Shared/Repo",
+        association_id=assoc1 + 999,
+        now_ms=NOW + 11,
+    )
+    assert mismatch.status == "skipped_declaration_mismatch"
+    assert mismatch.sent is False and calls == [] and budget.used == 0
+    explicit = adapter.fetch(
+        c,
+        "Shared/Repo",
+        association_id=assoc1,
+        now_ms=NOW + 12,
+    )
+    assert explicit.status == "committed" and explicit.accepted is True
+    assert len(calls) == 1 and budget.used == 1
+    c.close()
+
+
+def test_github_rejected_redirect_redacts_echoed_credential(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG")
+    c, _ = _new_store(tmp_path, "gh_redirect_secret", "2612.72501")
+    decl, _ = _declare_repo(c, "2612.72501", "Safe/Repo", now_ms=NOW)
+    echoed_location = (
+        f"https://api.github.com/repos/Safe/Repo?access_token={GITHUB_SECRET}"
+    )
+
+    def transport(request, timeout_ms):
+        return HttpResponse(
+            status=302,
+            headers={"Location": echoed_location},
+        )
+
+    result = GitHubAdapter(
+        transport=transport,
+        config=GitHubConfig(token=GITHUB_SECRET),
+        policy=FreshnessPolicy(transient_retry_ms=2000),
+        clock=lambda: NOW,
+    ).fetch(c, "Safe/Repo", declaration_id=decl, now_ms=NOW)
+    assert result.status == "committed"
+    assert result.outcome == "redirect_rejected"
+    assert result.source_outcome is not None
+    assert result.source_outcome.reason == "unapproved_redirect"
+    assert result.source_outcome.http_status == 302
+    assert result.source_outcome.redirect_url is None
+    assert result.sent_count == 1
+    assert GITHUB_SECRET not in repr(result)
+    assert GITHUB_SECRET not in caplog.text
+    dump = "\n".join(tuple(c.iterdump()))
+    assert GITHUB_SECRET not in dump
+    assert get_repository_attempt(c, "safe/repo").last_outcome == "redirect_rejected"
+    c.close()
+
+
+def test_default_sender_403_stalled_body_retains_headers_and_bounded_diagnostic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stop = threading.Event()
+
+    def stalled_403(sock: socket.socket) -> None:
+        sock.sendall(
+            b"HTTP/1.1 403 Forbidden\r\n"
+            b"X-RateLimit-Remaining: 0\r\n"
+            b"Retry-After: 15\r\n"
+            b"Content-Length: 100\r\n\r\n"
+        )
+        stop.wait(0.5)
+
+    thread = _socket_pair_https_server(monkeypatch, stalled_403)
+    request = HttpRequest(
+        method="GET",
+        scheme="https",
+        host="api.semanticscholar.org",
+        port=443,
+        path=semantic_scholar_lookup_path("2612.72005"),
+        max_response_bytes=64,
+    )
+    started = time.monotonic()
+    response = default_https_transport(request, 150)
+    elapsed = time.monotonic() - started
+    stop.set()
+    thread.join(timeout=1)
+    assert response.status == 403
+    assert response.error_class is None
+    assert response.headers.get("X-RateLimit-Remaining") == "0"
+    assert response.headers.get("Retry-After") == "15"
+    assert response.body == b""
+    assert elapsed < 0.4

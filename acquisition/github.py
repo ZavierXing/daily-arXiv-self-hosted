@@ -31,7 +31,7 @@ from quality.storage import (
     CommitResult,
     allocate_fetch_token,
     commit_repository_outcome,
-    find_open_repository_declaration,
+    find_open_repository_declarations,
     provider_wait_until,
     resolve_repository_declaration_binding,
 )
@@ -54,6 +54,10 @@ DEFAULT_TIMEOUT_MS = 10_000
 DEFAULT_TOTAL_TIMEOUT_MS = 30_000
 DEFAULT_MAX_REDIRECTS = 3
 DEFAULT_RUN_BUDGET = 100
+
+
+def _epoch_ms() -> int:
+    return int(time.time() * 1000)
 
 
 @dataclass(frozen=True)
@@ -275,17 +279,14 @@ class GitHubAdapter:
             raise ValueError("clock must be callable or None")
         if monotonic is not None and not callable(monotonic):
             raise ValueError("monotonic must be callable or None")
-        self.clock = clock
+        self.clock = clock if clock is not None else _epoch_ms
         self.monotonic = monotonic if monotonic is not None else time.monotonic
 
     def _sample_receipt_time(
         self,
-        fallback_ms: int,
         clock: Callable[[], int] | None,
     ) -> int:
         receipt_clock = clock if clock is not None else self.clock
-        if receipt_clock is None:
-            return fallback_ms
         sampled = receipt_clock()
         if isinstance(sampled, bool) or not isinstance(sampled, int):
             raise ValueError("clock must return integer milliseconds")
@@ -299,6 +300,27 @@ class GitHubAdapter:
         if self.config.token:
             headers[GITHUB_AUTHORIZATION_HEADER] = f"Bearer {self.config.token}"
         return headers
+
+    def _stopped_result(
+        self,
+        *,
+        repo_key: str,
+        status: str,
+        sent: bool,
+        fetch_token: int | None,
+        sent_count: int,
+        received_at_ms: int,
+        wait_until: int | None = None,
+    ) -> GitHubFetchResult:
+        return GitHubFetchResult(
+            repo_key=repo_key,
+            status=status,
+            sent=sent,
+            fetch_token=fetch_token,
+            wait_until=wait_until,
+            sent_count=sent_count,
+            received_at_ms=received_at_ms,
+        )
 
     def fetch(
         self,
@@ -351,6 +373,19 @@ class GitHubAdapter:
                 sent=False,
             )
 
+        supplied_association: int | None = None
+        if association_id is not None:
+            if isinstance(association_id, bool) or not isinstance(association_id, int):
+                return GitHubFetchResult(
+                    repo_key=target_identity.key if target_identity else None,
+                    status="skipped_declaration_mismatch",
+                    sent=False,
+                )
+            supplied_association = int(association_id)
+
+        start_monotonic = self.monotonic()
+        deadline = start_monotonic + self.config.total_timeout_ms / 1000.0
+
         with write_tx(conn):
             if declaration_id is not None:
                 resolved = resolve_repository_declaration_binding(conn, declaration_id)
@@ -367,7 +402,10 @@ class GitHubAdapter:
                         status="skipped_declaration_mismatch",
                         sent=False,
                     )
-                if association_id is not None and int(association_id) != resolved_association:
+                if (
+                    supplied_association is not None
+                    and supplied_association != resolved_association
+                ):
                     return GitHubFetchResult(
                         repo_key=identity.key,
                         status="skipped_declaration_mismatch",
@@ -381,14 +419,41 @@ class GitHubAdapter:
                         status="invalid_repository",
                         sent=False,
                     )
-                found = find_open_repository_declaration(conn, target_identity.key)
-                if found is None:
+                bindings = find_open_repository_declarations(conn, target_identity.key)
+                if not bindings:
                     return GitHubFetchResult(
                         repo_key=target_identity.key,
                         status="skipped_missing_declaration",
                         sent=False,
                     )
-                identity, declaration_id, association_id = found
+                if supplied_association is not None:
+                    matching = [b for b in bindings if b[2] == supplied_association]
+                    if len(matching) != 1:
+                        return GitHubFetchResult(
+                            repo_key=target_identity.key,
+                            status="skipped_declaration_mismatch",
+                            sent=False,
+                        )
+                    identity, declaration_id, association_id = matching[0]
+                else:
+                    if len(bindings) > 1:
+                        return GitHubFetchResult(
+                            repo_key=target_identity.key,
+                            status="skipped_ambiguous_declaration",
+                            sent=False,
+                        )
+                    identity, declaration_id, association_id = bindings[0]
+            remaining_seconds = deadline - self.monotonic()
+            remaining_ms = int(remaining_seconds * 1000)
+            if remaining_seconds <= 0 or remaining_ms <= 0:
+                return self._stopped_result(
+                    repo_key=identity.key,
+                    status="stopped_deadline",
+                    sent=False,
+                    fetch_token=None,
+                    sent_count=0,
+                    received_at_ms=now_ms,
+                )
             wait_until = provider_wait_until(conn, GITHUB_SOURCE, now_ms)
             if wait_until is not None:
                 return GitHubFetchResult(
@@ -417,38 +482,83 @@ class GitHubAdapter:
         visited = {initial_url}
         redirects_followed = 0
         sent_count = 0
-        start_monotonic = self.monotonic()
-        deadline = start_monotonic + self.config.total_timeout_ms / 1000.0
         last_received_at = now_ms
         outcome: SourceOutcome | None = None
 
         while True:
-            remaining_seconds = deadline - self.monotonic()
-            remaining_ms = int(remaining_seconds * 1000)
-            if remaining_seconds <= 0 or remaining_ms <= 0:
-                outcome = SourceOutcome(
-                    outcome=PROVIDER_TIMEOUT,
-                    category="transient",
-                    reason=PROVIDER_TIMEOUT,
-                    canonical_repo=identity.key,
-                    requested_repo=identity.key,
-                )
-                break
-
-            if sent_count > 0:
-                if not self.budget.try_consume():
-                    return GitHubFetchResult(
+            if sent_count == 0:
+                remaining_seconds = deadline - self.monotonic()
+                remaining_ms = int(remaining_seconds * 1000)
+                if remaining_seconds <= 0 or remaining_ms <= 0:
+                    return self._stopped_result(
                         repo_key=identity.key,
-                        status="skipped_budget",
-                        sent=True,
+                        status="stopped_deadline",
+                        sent=False,
                         fetch_token=token,
                         sent_count=sent_count,
                         received_at_ms=last_received_at,
                     )
+                send_timeout_ms = max(1, min(self.config.timeout_ms, remaining_ms))
+            else:
+                with write_tx(conn):
+                    remaining_seconds = deadline - self.monotonic()
+                    remaining_ms = int(remaining_seconds * 1000)
+                    if remaining_seconds <= 0 or remaining_ms <= 0:
+                        return self._stopped_result(
+                            repo_key=identity.key,
+                            status="stopped_deadline",
+                            sent=True,
+                            fetch_token=token,
+                            sent_count=sent_count,
+                            received_at_ms=last_received_at,
+                        )
+                    resolved = resolve_repository_declaration_binding(
+                        conn, declaration_id
+                    )
+                    if (
+                        resolved is None
+                        or resolved[0].key != identity.key
+                        or resolved[1] != association_id
+                    ):
+                        return self._stopped_result(
+                            repo_key=identity.key,
+                            status="stopped_declaration_missing",
+                            sent=True,
+                            fetch_token=token,
+                            sent_count=sent_count,
+                            received_at_ms=last_received_at,
+                        )
+                    wait_check_ms = min(int(now_ms), int(last_received_at))
+                    wait_until = provider_wait_until(
+                        conn, GITHUB_SOURCE, wait_check_ms
+                    )
+                    if wait_until is not None:
+                        return self._stopped_result(
+                            repo_key=identity.key,
+                            status="stopped_provider_wait",
+                            sent=True,
+                            fetch_token=token,
+                            sent_count=sent_count,
+                            received_at_ms=last_received_at,
+                            wait_until=wait_until,
+                        )
+                    if not self.budget.try_consume():
+                        return self._stopped_result(
+                            repo_key=identity.key,
+                            status="stopped_budget",
+                            sent=True,
+                            fetch_token=token,
+                            sent_count=sent_count,
+                            received_at_ms=last_received_at,
+                        )
+                    send_timeout_ms = max(
+                        1, min(self.config.timeout_ms, remaining_ms)
+                    )
+                if conn.in_transaction:
+                    raise RuntimeError(
+                        "write transaction remained open before redirect request"
+                    )
 
-            send_timeout_ms = max(
-                1, min(self.config.timeout_ms, remaining_ms)
-            )
             request = _repository_request(
                 path=current_path,
                 headers=headers,
@@ -463,17 +573,7 @@ class GitHubAdapter:
             except Exception:
                 transport_error = "network_error"
             sent_count += 1
-            last_received_at = self._sample_receipt_time(now_ms, clock)
-
-            if self.monotonic() >= deadline:
-                outcome = SourceOutcome(
-                    outcome=PROVIDER_TIMEOUT,
-                    category="transient",
-                    reason=PROVIDER_TIMEOUT,
-                    canonical_repo=identity.key,
-                    requested_repo=identity.key,
-                )
-                break
+            last_received_at = self._sample_receipt_time(clock)
 
             if transport_error is not None:
                 response: ProviderResponse | None = ProviderResponse(
@@ -501,6 +601,15 @@ class GitHubAdapter:
                     )
 
             if outcome.outcome != REPOSITORY_REDIRECT_ALLOWED:
+                if self.monotonic() >= deadline:
+                    return self._stopped_result(
+                        repo_key=identity.key,
+                        status="stopped_deadline",
+                        sent=True,
+                        fetch_token=token,
+                        sent_count=sent_count,
+                        received_at_ms=last_received_at,
+                    )
                 break
 
             redirect_url = outcome.redirect_url
@@ -515,6 +624,7 @@ class GitHubAdapter:
                     accepted=False,
                     category="protocol_failure",
                     reason="unapproved_redirect",
+                    redirect_url=None,
                     requested_repo=identity.key,
                 )
                 break
@@ -528,6 +638,7 @@ class GitHubAdapter:
                     accepted=False,
                     category="protocol_failure",
                     reason="unapproved_redirect",
+                    redirect_url=None,
                     requested_repo=identity.key,
                 )
                 break
@@ -556,7 +667,6 @@ class GitHubAdapter:
             sent_count=sent_count,
             received_at_ms=last_received_at,
         )
-
 
 def fetch_github_repository(
     conn: Any,

@@ -262,31 +262,105 @@ def _normalize_target_text(cleaned: str) -> str:
     return " ".join(cleaned.split())
 
 
-def _is_supported_title(tail: str, *, depth: int = 1) -> bool:
+def _is_publication_name_tail(
+    tail: str, *, allow_blocked: bool = False
+) -> bool:
+    """Accept a bounded publication-name title, never an arbitrary venue tail."""
     candidate = _normalize_target_text(tail).strip(".,:;!? ")
     if not candidate or _NON_PAPER_TARGET_RE.search(candidate):
         return False
-    if depth <= 3 and _is_publication_target_impl(candidate, depth=depth):
-        return True
-    first_token = candidate.split()[0]
-    if first_token.lower() in _BLOCKED_TARGET_FIRST_TOKENS:
+    tokens = candidate.split()
+    if not tokens or len(tokens) > 8:
         return False
-    return bool(re.match(r"\A[A-Z]", first_token))
+    if not allow_blocked and tokens[0].lower() in _BLOCKED_TARGET_FIRST_TOKENS:
+        return False
+    connectors = frozenset({"of", "the", "on", "in", "for", "and", "&"})
+    meaningful = 0
+    for token in tokens:
+        lowered = token.lower()
+        if lowered in connectors:
+            continue
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9&./+'()-]*", token) is None:
+            return False
+        if not re.match(r"\A[A-Z0-9]", token):
+            return False
+        meaningful += 1
+    return meaningful > 0
 
 
-def _structured_type_target(match: re.Match[str], *, venue_type: bool, depth: int) -> bool:
+def _structured_venue_target(match: re.Match[str], *, depth: int) -> bool:
     rest = match.groupdict().get("rest")
     if not rest:
         return True
     remainder = _MODIFIER_YEAR_RE.sub("", rest, count=1).strip()
     if not remainder:
-        return venue_type
+        return True
+    preposition = re.match(r"(?i)^(?:on|in|of|for)\s+(?P<tail>.+)$", remainder)
+    if preposition is None:
+        return False
+    tail = preposition.group("tail").strip()
+    if depth >= 3:
+        return False
+    return _is_venue_target_impl(tail, depth=depth + 1)
+
+
+def _structured_publication_target(match: re.Match[str], *, depth: int) -> bool:
+    rest = match.groupdict().get("rest")
+    if not rest:
+        return True
+    remainder = _MODIFIER_YEAR_RE.sub("", rest, count=1).strip()
+    if not remainder:
+        return True
     preposition = re.match(r"(?i)^(?:on|in|of|for)\s+(?P<tail>.+)$", remainder)
     if preposition is not None:
-        return _is_supported_title(preposition.group("tail"), depth=depth + 1)
-    if venue_type:
+        tail = preposition.group("tail").strip()
+        if depth <= 3 and _is_publication_target_impl(tail, depth=depth + 1):
+            return True
+        return _is_publication_name_tail(tail)
+    return _is_publication_name_tail(remainder)
+
+
+def _ieee_acm_target(match: re.Match[str], *, depth: int) -> bool:
+    rest = match.groupdict().get("rest")
+    if not rest:
+        return True
+    type_match = _IEEE_ACM_TYPE_RE.match(rest.strip())
+    if type_match is None:
         return False
-    return _is_supported_title(remainder, depth=depth + 1)
+    type_rest = type_match.groupdict().get("rest")
+    if not type_rest:
+        return True
+    remainder = _MODIFIER_YEAR_RE.sub("", type_rest, count=1).strip()
+    if not remainder:
+        return True
+    preposition = re.match(r"(?i)^(?:on|in|of|for)\s+(?P<tail>.+)$", remainder)
+    if preposition is not None:
+        tail = preposition.group("tail").strip()
+        if depth <= 3 and _is_publication_target_impl(tail, depth=depth + 1):
+            return True
+        return _is_publication_name_tail(tail)
+    return _is_publication_name_tail(remainder)
+
+
+def _is_venue_target_impl(cleaned: str, *, depth: int = 0) -> bool:
+    target = _normalize_target_text(cleaned).strip(".,:;!? ")
+    if not target or _NON_PAPER_TARGET_RE.search(target):
+        return False
+    if _KNOWN_VENUE_RE.match(target):
+        return True
+    if _VENUE_SUFFIX_FULL_RE.match(target):
+        return True
+    structured_venue = _STRUCTURED_VENUE_TYPE_RE.match(target)
+    if structured_venue is not None:
+        return _structured_venue_target(structured_venue, depth=depth)
+    venue_phrase = _VENUE_PHRASE_RE.match(target)
+    if venue_phrase is not None:
+        return _structured_venue_target(venue_phrase, depth=depth)
+    return False
+
+
+def _is_venue_target(cleaned: str) -> bool:
+    return _is_venue_target_impl(cleaned, depth=0)
 
 
 def _is_publication_target_impl(cleaned: str, *, depth: int = 0) -> bool:
@@ -295,37 +369,21 @@ def _is_publication_target_impl(cleaned: str, *, depth: int = 0) -> bool:
         return False
     if depth > 3:
         return False
-    committee = _PROGRAM_COMMITTEE_RE.match(target)
-    if committee is not None:
-        tail = committee.groupdict().get("tail")
-        if tail is None:
-            return True
-        return _is_publication_target_impl(tail.strip(), depth=depth + 1)
+    # Program committees are affirmative only as the accepting body of a
+    # publication verb, never as the venue or published object itself.
+    if _PROGRAM_COMMITTEE_RE.match(target) is not None:
+        return False
     structured = _STRUCTURED_PUBLICATION_TYPE_RE.match(target)
     if structured is not None:
-        return _structured_type_target(structured, venue_type=False, depth=depth)
-    structured_venue = _STRUCTURED_VENUE_TYPE_RE.match(target)
-    if structured_venue is not None:
-        return _structured_type_target(structured_venue, venue_type=True, depth=depth)
-    venue_phrase = _VENUE_PHRASE_RE.match(target)
-    if venue_phrase is not None:
-        return _structured_type_target(venue_phrase, venue_type=True, depth=depth)
+        return _structured_publication_target(structured, depth=depth)
+    if _is_venue_target_impl(target, depth=depth):
+        return True
     ieee = _IEEE_ACM_PUBLICATION_RE.match(target)
     if ieee is not None:
-        rest = ieee.groupdict().get("rest")
-        if not rest:
-            return True
-        type_match = _IEEE_ACM_TYPE_RE.match(rest.strip())
-        if type_match is None:
-            return False
-        return _structured_type_target(type_match, venue_type=True, depth=depth)
+        return _ieee_acm_target(ieee, depth=depth)
     if _PUBLISHER_RE.match(target):
         return True
     if _NAMED_JOURNAL_RE.match(target):
-        return True
-    if _VENUE_SUFFIX_FULL_RE.match(target):
-        return True
-    if _KNOWN_VENUE_RE.match(target):
         return True
     return False
 
@@ -338,8 +396,12 @@ def _is_publication_by_target(cleaned: str) -> bool:
     target = _normalize_target_text(cleaned).strip(".,:;!? ")
     if not target or _NON_PAPER_TARGET_RE.search(target):
         return False
-    if _PROGRAM_COMMITTEE_RE.match(target) is not None:
-        return _is_publication_target_impl(target, depth=0)
+    committee = _PROGRAM_COMMITTEE_RE.match(target)
+    if committee is not None:
+        tail = committee.groupdict().get("tail")
+        if tail is None:
+            return True
+        return _is_publication_target_impl(tail.strip(), depth=0)
     return _is_publication_target(target) and bool(
         _PUBLICATION_BY_KEYWORD_RE.search(target)
     )
@@ -350,12 +412,12 @@ def _is_publication_as_target(cleaned: str) -> bool:
     if not target or _NON_PAPER_TARGET_RE.search(target):
         return False
     match = _PUBLICATION_AS_TARGET_RE.match(target)
-    if match is not None:
-        tail = match.groupdict().get("tail")
-        if tail is None:
-            return True
-        return _is_publication_target(tail.strip())
-    return _is_publication_target(target)
+    if match is None:
+        return False
+    tail = match.groupdict().get("tail")
+    if tail is None:
+        return True
+    return _is_publication_target(tail.strip())
 
 
 def _for_publication_target_is_affirmative(cleaned: str) -> bool:

@@ -7343,6 +7343,8 @@ def test_question_and_non_paper_comments_never_project_publication_claims(
         "Accepted at the conference registration desk.",
         "Accepted by the program committee for our employee orientation.",
         "Published as a paper exercise.",
+        "Accepted at the conference for Employee Orientation.",
+        "Published as the program committee.",
     )
     true_comments = (
         "Accepted at MLSys 2026.",

@@ -48,6 +48,10 @@ DEFAULT_TIMEOUT_MS = 10_000
 DEFAULT_RUN_BUDGET = 100
 
 
+def _epoch_ms() -> int:
+    return int(time.time() * 1000)
+
+
 @dataclass(frozen=True)
 class SemanticScholarConfig:
     api_key: str | None = field(default=None, repr=False)
@@ -224,7 +228,7 @@ class SemanticScholarAdapter:
         self.policy = policy
         if clock is not None and not callable(clock):
             raise ValueError("clock must be callable or None")
-        self.clock = clock
+        self.clock = clock if clock is not None else _epoch_ms
 
     def fetch(
         self,
@@ -310,12 +314,10 @@ class SemanticScholarAdapter:
             transport_error = "network_error"
 
         receipt_clock = clock if clock is not None else self.clock
-        received_at_ms = now_ms
-        if receipt_clock is not None:
-            sampled = receipt_clock()
-            if isinstance(sampled, bool) or not isinstance(sampled, int):
-                raise ValueError("clock must return integer milliseconds")
-            received_at_ms = sampled
+        sampled = receipt_clock()
+        if isinstance(sampled, bool) or not isinstance(sampled, int):
+            raise ValueError("clock must return integer milliseconds")
+        received_at_ms = sampled
 
         if transport_error is not None:
             response: ProviderResponse | None = ProviderResponse(
