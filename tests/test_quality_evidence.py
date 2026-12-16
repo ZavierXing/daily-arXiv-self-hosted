@@ -6393,6 +6393,69 @@ def test_schema_v5_released_v1_upgrade_and_fail_closed_markers(
     assert _db_state(unsupported_db) == before
     assert _db_state(unsupported_db)[1] == "delete"
 
+    # SQLite identifier matching resolves Schema_Meta case-insensitively before WAL.
+    case_store = tmp_path / "case_variant_unsupported_marker"
+    case_db = _create_released_v1_store(case_store, tmp_path, marker="99", seed=True)
+    raw = sqlite3.connect(str(case_db))
+    try:
+        raw.execute("ALTER TABLE schema_meta RENAME TO schema_meta_tmp")
+        raw.execute("ALTER TABLE schema_meta_tmp RENAME TO Schema_Meta")
+        raw.commit()
+        assert raw.execute(
+            "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+        ).fetchone()[0] == "99"
+    finally:
+        raw.close()
+    assert _db_state(case_db)[1] == "delete"
+    before = _db_state(case_db)
+    with pytest.raises(MigrationError, match="Unsupported or corrupt schema version"):
+        initialize_database(db_path=case_db, store_dir=case_store)
+    assert _db_state(case_db) == before
+    assert _db_state(case_db)[1] == "delete"
+
+    # A case-variant quality table is still quality evidence when the marker is missing.
+    case_quality_store = tmp_path / "case_variant_quality_table"
+    case_quality_db = case_quality_store / "store.sqlite3"
+    initialize_database(db_path=case_quality_db, store_dir=case_quality_store)
+    raw = sqlite3.connect(str(case_quality_db))
+    try:
+        raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        raw.execute("PRAGMA journal_mode=DELETE")
+        raw.execute("ALTER TABLE quality_state RENAME TO quality_state_tmp")
+        raw.execute("ALTER TABLE quality_state_tmp RENAME TO Quality_State")
+        raw.execute("DELETE FROM schema_meta WHERE key='target_schema_version'")
+        raw.commit()
+    finally:
+        raw.close()
+    before = _db_state(case_quality_db)
+    with pytest.raises(MigrationError, match="Missing schema version marker"):
+        initialize_database(db_path=case_quality_db, store_dir=case_quality_store)
+    assert _db_state(case_quality_db) == before
+
+    # A recognized marker with a case-variant metadata table still upgrades/validates.
+    case_positive_store = tmp_path / "case_variant_positive"
+    case_positive_db = _create_released_v1_store(
+        case_positive_store, tmp_path, marker="1", seed=True
+    )
+    raw = sqlite3.connect(str(case_positive_db))
+    try:
+        raw.execute("ALTER TABLE schema_meta RENAME TO schema_meta_tmp")
+        raw.execute("ALTER TABLE schema_meta_tmp RENAME TO Schema_Meta")
+        raw.commit()
+    finally:
+        raw.close()
+    initialize_database(db_path=case_positive_db, store_dir=case_positive_store)
+    c = conn(db_path=case_positive_db, store_dir=case_positive_store)
+    ref = _build_reference_db()
+    try:
+        assert c.execute(
+            "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+        ).fetchone()[0] == "5"
+        assert _validate_target_schema(c, ref) == []
+    finally:
+        ref.close()
+        c.close()
+
     # Duplicate markers fail closed and leave contents/mode untouched.
     duplicate_store = tmp_path / "duplicate_marker"
     duplicate_store.mkdir(parents=True)
@@ -7221,6 +7284,9 @@ def test_question_and_non_paper_comments_never_project_publication_claims(
         "Accepted at MLSys 2.0?",
         "Accepted as a GitHub pull request.",
         "Published in our GitHub repository.",
+        "Our work was accepted for funding.",
+        "Published as a press release.",
+        "Accepted at MLSys\n2026?",
     )
     for comments in false_comments:
         assert comments_contain_publication_statement(comments) is False, comments
@@ -7374,5 +7440,297 @@ def test_transport_error_codes_are_fixed_and_redact_synthetic_text(
         assert marker not in repr(get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE))
         assert marker not in repr(get_provider_state(c, GITHUB_SOURCE))
         assert marker not in caplog.text
+    finally:
+        c.close()
+
+
+def _bounded_json_payload(base: dict[str, Any], target_bytes: int) -> dict[str, Any]:
+    payload = dict(base)
+    payload["extra"] = ["a" * 16_000 for _ in range(16)]
+    payload["extra"].append("")
+    compact = json.dumps(
+        payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    ).encode("utf-8")
+    padding = target_bytes - len(compact)
+    assert 0 <= padding <= 16_000
+    payload["extra"][-1] = "p" * padding
+    assert len(
+        json.dumps(
+            payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ).encode("utf-8")
+    ) == target_bytes
+    return payload
+
+
+def test_provider_json_exact_limit_boundaries_and_in_limit_multibyte() -> None:
+    for target_bytes, expected_ok in (
+        (MAX_PROVIDER_RESPONSE_BYTES - 1, True),
+        (MAX_PROVIDER_RESPONSE_BYTES, True),
+        (MAX_PROVIDER_RESPONSE_BYTES + 1, False),
+    ):
+        payload = _bounded_json_payload(
+            {"externalIds": {"ArXiv": "2612.90603"}, "citationCount": 0},
+            target_bytes,
+        )
+        compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        for response in (
+            ProviderResponse(status=200, body=compact.encode("utf-8")),
+            ProviderResponse(status=200, body=compact),
+            ProviderResponse(status=200, text=compact),
+            ProviderResponse(status=200, body=payload),
+        ):
+            outcome = classify_semantic_scholar_response(response, "2612.90603")
+            if expected_ok:
+                assert outcome.outcome == CITATION_ACCEPTED, target_bytes
+                assert outcome.accepted is True and outcome.value == 0
+            else:
+                assert outcome.outcome == "malformed", target_bytes
+                assert outcome.reason == "invalid_json"
+                assert outcome.accepted is False
+
+    gh_base = {
+        "full_name": "Limit/Repo",
+        "private": False,
+        "visibility": "public",
+        "archived": True,
+        "stargazers_count": 1,
+        "forks_count": 0,
+        "pushed_at": "2026-12-01T12:00:00Z",
+    }
+    for target_bytes, expected_ok in (
+        (MAX_PROVIDER_RESPONSE_BYTES - 1, True),
+        (MAX_PROVIDER_RESPONSE_BYTES, True),
+        (MAX_PROVIDER_RESPONSE_BYTES + 1, False),
+    ):
+        payload = _bounded_json_payload(gh_base, target_bytes)
+        compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        for response in (
+            ProviderResponse(status=200, body=compact.encode("utf-8")),
+            ProviderResponse(status=200, body=compact),
+            ProviderResponse(status=200, text=compact),
+            ProviderResponse(status=200, body=payload),
+        ):
+            outcome = classify_github_repository_response(response, "Limit/Repo")
+            if expected_ok:
+                assert outcome.outcome == "archived", target_bytes
+                assert outcome.accepted is True
+                assert outcome.facts["archived"] is True
+            else:
+                assert outcome.outcome == "malformed", target_bytes
+                assert outcome.reason == "invalid_json"
+                assert outcome.accepted is False
+
+    # A single in-limit 6,000-character multibyte string is valid at ~18 KB UTF-8.
+    ss_multi = {
+        "externalIds": {"ArXiv": "2612.90604"},
+        "citationCount": 0,
+        "extra": "界" * 6_000,
+    }
+    gh_multi = dict(gh_base)
+    gh_multi["extra"] = "界" * 6_000
+    for payload, compact, kind in (
+        (
+            ss_multi,
+            json.dumps(ss_multi, ensure_ascii=False, separators=(",", ":")),
+            "s2",
+        ),
+        (
+            gh_multi,
+            json.dumps(gh_multi, ensure_ascii=False, separators=(",", ":")),
+            "gh",
+        ),
+    ):
+        assert len(compact.encode("utf-8")) > 18_000
+        responses = (
+            ProviderResponse(status=200, body=compact.encode("utf-8")),
+            ProviderResponse(status=200, body=compact),
+            ProviderResponse(status=200, text=compact),
+            ProviderResponse(status=200, body=payload),
+        )
+        for response in responses:
+            if kind == "s2":
+                outcome = classify_semantic_scholar_response(response, "2612.90604")
+                assert outcome.outcome == CITATION_ACCEPTED
+                assert outcome.value == 0
+            else:
+                outcome = classify_github_repository_response(response, "Limit/Repo")
+                assert outcome.outcome == "archived"
+                assert outcome.accepted is True
+
+
+def test_stale_citation_completion_records_ledger_and_blocks_conflict_replay(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        _seed_paper(c, "2612.90703")
+        _seed_paper(c, "2612.90704")
+        policy = FreshnessPolicy(
+            citation_freshness_ms=10_000_000,
+            transient_retry_ms=5_000,
+        )
+        token_a = allocate_fetch_token(c, NOW + 1)
+        token_b = allocate_fetch_token(c, NOW + 2)
+        assert token_a < token_b
+        first_b = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90703",
+            outcome=classify_semantic_scholar_response(
+                ProviderResponse(
+                    status=200,
+                    body={"externalIds": {"ArXiv": "2612.90703"}},
+                ),
+                "2612.90703",
+            ),
+            now_ms=NOW + 3,
+            fetch_token=token_b,
+            policy=policy,
+        )
+        assert first_b.accepted is True
+        assert get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE) is None
+        state_before_stale = c.execute(
+            "SELECT revision, publication_token FROM quality_state WHERE id=1"
+        ).fetchone()
+        attempt_before = get_citation_attempt(c, "2612.90703")
+
+        stale_not_indexed = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90703",
+            outcome=classify_semantic_scholar_response(
+                ProviderResponse(status=404, body={"error": "not found"}),
+                "2612.90703",
+            ),
+            now_ms=NOW + 4,
+            fetch_token=token_a,
+            policy=policy,
+        )
+        assert stale_not_indexed.accepted is False
+        assert stale_not_indexed.outcome == "stale_ignored"
+        assert stale_not_indexed.stale is True
+        assert tuple(
+            c.execute(
+                "SELECT revision, publication_token FROM quality_state WHERE id=1"
+            ).fetchone()
+        ) == tuple(state_before_stale)
+        assert get_citation_attempt(c, "2612.90703") == attempt_before
+        assert get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE) is None
+        receipt_a = c.execute(
+            """SELECT outcome, pause_until, retry_at FROM quality_provider_attempts
+               WHERE provider='semantic_scholar' AND fetch_token=?""",
+            (token_a,),
+        ).fetchone()
+        assert tuple(receipt_a) == ("not_indexed", None, None)
+
+        snapshot = _quality_state_snapshot(c)
+        replay_zero = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90703",
+            outcome=classify_semantic_scholar_response(
+                _ss_ok("2612.90703", 0), "2612.90703"
+            ),
+            now_ms=NOW + 5,
+            fetch_token=token_a,
+            policy=policy,
+        )
+        assert replay_zero.accepted is False
+        assert replay_zero.outcome == "conflicting_replay"
+        assert replay_zero.details["existing_outcome"] == "not_indexed"
+        assert _quality_state_snapshot(c) == snapshot
+        assert list_citation_observations(c, "2612.90703") == []
+        assert get_citation_attempt(c, "2612.90703").last_outcome == "matched_without_count"
+        assert get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE) is None
+
+        # Direct writers also reject consumed tokens before subject/provider effects.
+        direct_observed = record_citation_observation(
+            c,
+            arxiv_id="2612.90703",
+            citation_count=0,
+            returned_arxiv_id="2612.90703",
+            now_ms=NOW + 6,
+            fetch_token=token_a,
+        )
+        assert direct_observed.accepted is False
+        assert direct_observed.outcome == "conflicting_replay"
+        assert _quality_state_snapshot(c) == snapshot
+        direct_attempt = record_citation_attempt(
+            c,
+            arxiv_id="2612.90703",
+            outcome="not_indexed",
+            now_ms=NOW + 7,
+            fetch_token=token_a,
+        )
+        assert direct_attempt.accepted is False
+        assert direct_attempt.stale is True
+        assert _quality_state_snapshot(c) == snapshot
+
+        # Consumed count tokens cannot be reused on another subject after reopen/deletion.
+        count_token = allocate_fetch_token(c, NOW + 10)
+        first_count = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90703",
+            outcome=classify_semantic_scholar_response(
+                _ss_ok("2612.90703", 4), "2612.90703"
+            ),
+            now_ms=NOW + 11,
+            fetch_token=count_token,
+            policy=policy,
+        )
+        assert first_count.accepted is True
+        with write_tx(c):
+            c.execute("DELETE FROM paper_versions WHERE arxiv_id='2612.90703'")
+            c.execute("DELETE FROM papers WHERE arxiv_id='2612.90703'")
+        snapshot = _quality_state_snapshot(c)
+        stale_reuse = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90704",
+            outcome=classify_semantic_scholar_response(
+                _ss_ok("2612.90704", 0), "2612.90704"
+            ),
+            now_ms=NOW + 12,
+            fetch_token=count_token,
+            policy=policy,
+        )
+        assert stale_reuse.accepted is False
+        assert stale_reuse.outcome in ("stale_ignored", "duplicate")
+        assert _quality_state_snapshot(c) == snapshot
+        assert list_citation_observations(c, "2612.90704") == []
+        assert get_citation_attempt(c, "2612.90704") is None
+
+        # Reopen the database and try the same consumed token on the second paper.
+        c.close()
+        c = conn(
+            db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"]
+        )
+        snapshot = _quality_state_snapshot(c)
+        reopened_reuse = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90704",
+            outcome=classify_semantic_scholar_response(
+                _ss_ok("2612.90704", 0), "2612.90704"
+            ),
+            now_ms=NOW + 13,
+            fetch_token=count_token,
+            policy=policy,
+        )
+        assert reopened_reuse.accepted is False
+        assert reopened_reuse.outcome in ("stale_ignored", "duplicate")
+        assert _quality_state_snapshot(c) == snapshot
+        assert list_citation_observations(c, "2612.90704") == []
+
+        # A classified transient still records an operational provider retry.
+        transient_token = allocate_fetch_token(c, NOW + 20)
+        transient = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90704",
+            outcome=classify_semantic_scholar_response(
+                ProviderResponse(status=503, headers={"Retry-After": "30"}),
+                "2612.90704",
+            ),
+            now_ms=NOW + 21,
+            fetch_token=transient_token,
+            policy=policy,
+        )
+        assert transient.accepted is True
+        assert provider_wait_until(c, SEMANTIC_SCHOLAR_SOURCE) == NOW + 21 + 30_000
     finally:
         c.close()

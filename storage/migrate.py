@@ -36,15 +36,38 @@ _KNOWN_SCHEMA_VERSIONS = frozenset({"0", "1", "2", "3", "4", "5"})
 _QUALITY_TABLE_NAMES = frozenset(
     spec.name for spec in TARGET_TABLES if spec.name.startswith("quality_")
 )
+_ASCII_LOWER_TABLE = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
+)
+
+
+def _sqlite_name_key(name: str) -> str:
+    """SQLite folds ASCII letters in identifiers; match that resolution."""
+    return name.translate(_ASCII_LOWER_TABLE)
+
+
+def _find_existing_table(existing: set[str], reserved_name: str) -> str | None:
+    target_key = _sqlite_name_key(reserved_name)
+    matches = sorted(
+        name for name in existing if _sqlite_name_key(name) == target_key
+    )
+    return matches[0] if matches else None
+
+
+def _component_has_quality_tables(existing: set[str]) -> bool:
+    reserved = {_sqlite_name_key(name) for name in _QUALITY_TABLE_NAMES}
+    return any(_sqlite_name_key(name) in reserved for name in existing)
 
 
 def _validate_existing_schema_marker(
     c: sqlite3.Connection, existing: set[str]
-) -> str | None:
-    if "schema_meta" in existing:
+) -> tuple[str | None, str | None]:
+    metadata_table = _find_existing_table(existing, "schema_meta")
+    if metadata_table is not None:
         try:
             rows = c.execute(
-                "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+                f"SELECT value FROM {_quote_ident(metadata_table)} "
+                "WHERE key='target_schema_version'"
             ).fetchall()
         except sqlite3.Error as exc:
             raise MigrationError(
@@ -55,22 +78,22 @@ def _validate_existing_schema_marker(
                 "Corrupt schema metadata: duplicate target_schema_version markers"
             )
         if not rows:
-            if any(name in existing for name in _QUALITY_TABLE_NAMES):
+            if _component_has_quality_tables(existing):
                 raise MigrationError(
                     "Missing schema version marker on a database with quality tables"
                 )
-            return None
+            return None, metadata_table
         value = rows[0]["value"]
         if not isinstance(value, str) or value not in _KNOWN_SCHEMA_VERSIONS:
             raise MigrationError(
                 f"Unsupported or corrupt schema version: {value!r}"
             )
-        return value
-    if any(name in existing for name in _QUALITY_TABLE_NAMES):
+        return value, metadata_table
+    if _component_has_quality_tables(existing):
         raise MigrationError(
             "Missing schema metadata on a database with quality tables"
         )
-    return None
+    return None, None
 
 
 class _MigrationCursor(sqlite3.Cursor):
@@ -173,7 +196,8 @@ def _table_indexes(
 
 def _table_index_sqls(c: sqlite3.Connection, table: str) -> dict[str, str]:
     rows = c.execute(
-        "SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL",
+        "SELECT name, sql FROM sqlite_master WHERE type='index' "
+        "AND tbl_name=? COLLATE NOCASE AND sql IS NOT NULL",
         (table,),
     ).fetchall()
     return {r["name"]: _normalize_sql(r["sql"]) for r in rows}
@@ -195,9 +219,24 @@ def _table_fks(c: sqlite3.Connection, table: str) -> list[tuple[str, str, str, s
 
 def _table_sql(c: sqlite3.Connection, table: str) -> str:
     row = c.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        "SELECT name, sql FROM sqlite_master WHERE type='table' "
+        "AND name=? COLLATE NOCASE",
+        (table,),
     ).fetchone()
-    return _normalize_sql(row["sql"] if row else "")
+    if row is None:
+        return ""
+    raw_sql = row["sql"] or ""
+    actual_name = str(row["name"])
+    if actual_name != table and raw_sql:
+        pattern = re.compile(
+            r'(?is)\A(\s*CREATE\s+TABLE\s+)(?:"'
+            + re.escape(actual_name)
+            + r'"|'
+            + re.escape(actual_name)
+            + r')(?=\s*\()'
+        )
+        raw_sql = pattern.sub(lambda m: m.group(1) + f'"{table}"', raw_sql, count=1)
+    return _normalize_sql(raw_sql)
 
 
 def _build_reference_db() -> sqlite3.Connection:
@@ -255,7 +294,8 @@ def _existing_tables(c: sqlite3.Connection) -> set[str]:
 
 def _drop_table_indexes(c: sqlite3.Connection, table: str) -> None:
     rows = c.execute(
-        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=? AND sql IS NOT NULL",
+        "SELECT name FROM sqlite_master WHERE type='index' "
+        "AND tbl_name=? COLLATE NOCASE AND sql IS NOT NULL",
         (table,),
     ).fetchall()
     for r in rows:
@@ -373,7 +413,7 @@ def _plan_table_action(
     c: sqlite3.Connection, ref: sqlite3.Connection, spec: TableSpec, existing: set[str]
 ) -> str:
     name = spec.name
-    if name not in existing:
+    if _find_existing_table(existing, name) is None:
         return "CREATE"
 
     got_cols = _table_columns(c, name)
@@ -1017,7 +1057,9 @@ def _migrate_quality_evidence_data(
     c: sqlite3.Connection, previous_version: str | None
 ) -> None:
     existing = _existing_tables(c)
-    if not _QUALITY_MIGRATION_TABLES.issubset(existing):
+    existing_keys = {_sqlite_name_key(name) for name in existing}
+    required_keys = {_sqlite_name_key(name) for name in _QUALITY_MIGRATION_TABLES}
+    if not required_keys.issubset(existing_keys):
         return
     from quality.models import SQLITE_MAX_INT
     from quality.outcomes import (
@@ -1470,22 +1512,19 @@ def initialize_database(
             try:
                 c.row_factory = sqlite3.Row
                 existing = _existing_tables(c)
-                previous_version = _validate_existing_schema_marker(c, existing)
+                previous_version, metadata_table = _validate_existing_schema_marker(
+                    c, existing
+                )
                 c.execute("PRAGMA journal_mode=WAL")
                 configure_connection(c, busy_timeout_ms=15000, foreign_keys=True)
                 _enforce_private_permissions(resolved_store_dir, resolved_db_path)
-                ver_row = (
-                    c.execute(
-                        "SELECT value FROM schema_meta WHERE key='target_schema_version'"
-                    ).fetchone()
-                    if "schema_meta" in existing
-                    else None
-                )
-                if "schema_meta" in existing:
+                if metadata_table is not None:
                     if (
-                        ver_row
-                        and ver_row["value"] == TARGET_SCHEMA_VERSION
-                        and all(spec.name in existing for spec in TARGET_TABLES)
+                        previous_version == TARGET_SCHEMA_VERSION
+                        and all(
+                            _find_existing_table(existing, spec.name) is not None
+                            for spec in TARGET_TABLES
+                        )
                         and not _validate_target_schema(c, ref)
                         and not _needs_marks_normalization(c)
                         and not _needs_reviews_cleanup(c)

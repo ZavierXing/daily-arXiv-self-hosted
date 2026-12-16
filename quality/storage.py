@@ -293,6 +293,150 @@ def _provider_token_outcome(
     return str(row["outcome"]) if row is not None else None
 
 
+def _current_quality_revision(conn: sqlite3.Connection) -> int:
+    row = conn.execute(
+        "SELECT revision FROM quality_state WHERE id = 1"
+    ).fetchone()
+    return int(row["revision"]) if row is not None else 0
+
+
+def _citation_token_outcomes(
+    conn: sqlite3.Connection, provider: str, fetch_token: int
+) -> set[str]:
+    outcomes: set[str] = set()
+    receipt = _provider_token_outcome(conn, provider, fetch_token)
+    if receipt is not None:
+        outcomes.add(receipt)
+    observation = conn.execute(
+        """SELECT 1 FROM quality_citation_observations
+           WHERE provider=? AND fetch_token=? LIMIT 1""",
+        (provider, int(fetch_token)),
+    ).fetchone()
+    if observation is not None:
+        outcomes.add("matched_count")
+    attempts = conn.execute(
+        """SELECT DISTINCT last_outcome FROM quality_citation_attempts
+           WHERE provider=? AND last_fetch_token=?""",
+        (provider, int(fetch_token)),
+    ).fetchall()
+    for row in attempts:
+        outcomes.add(str(row["last_outcome"]))
+    return outcomes
+
+
+def _consumed_citation_result(
+    conn: sqlite3.Connection,
+    *,
+    provider: str,
+    fetch_token: int,
+    expected_outcome: str,
+    outcome_on_consumed_same: str = "stale_ignored",
+) -> CommitResult | None:
+    outcomes = _citation_token_outcomes(conn, provider, fetch_token)
+    if not outcomes:
+        return None
+    for existing in sorted(outcomes):
+        if existing != expected_outcome:
+            return CommitResult(
+                accepted=False,
+                outcome="conflicting_replay",
+                publication_token=_current_publication_token(conn),
+                stale=True,
+                details={
+                    "reason": "conflicting_result_for_token",
+                    "existing_outcome": existing,
+                    "conflicting_outcome": expected_outcome,
+                    "fetch_token": int(fetch_token),
+                },
+            )
+    if outcome_on_consumed_same == "duplicate":
+        return CommitResult(
+            accepted=False,
+            outcome="duplicate",
+            publication_token=_current_publication_token(conn),
+            duplicate=True,
+            details={
+                "reason": "token_consumed",
+                "existing_outcome": expected_outcome,
+                "fetch_token": int(fetch_token),
+            },
+        )
+    return CommitResult(
+        accepted=False,
+        outcome="stale_ignored",
+        publication_token=_current_publication_token(conn),
+        stale=True,
+        details={
+            "reason": "token_consumed",
+            "existing_outcome": expected_outcome,
+            "fetch_token": int(fetch_token),
+        },
+    )
+
+
+def _consumed_citation_observation_result(
+    conn: sqlite3.Connection,
+    *,
+    provider: str,
+    fetch_token: int,
+    arxiv_id: str,
+    returned_arxiv_id: str,
+    citation_count: int,
+    source_version: str,
+) -> CommitResult | None:
+    outcomes = _citation_token_outcomes(conn, provider, fetch_token)
+    if not outcomes:
+        return None
+    for existing in sorted(outcomes):
+        if existing != "matched_count":
+            return CommitResult(
+                accepted=False,
+                outcome="conflicting_replay",
+                publication_token=_current_publication_token(conn),
+                stale=True,
+                details={
+                    "reason": "conflicting_result_for_token",
+                    "existing_outcome": existing,
+                    "conflicting_outcome": "matched_count",
+                    "fetch_token": int(fetch_token),
+                },
+            )
+    observations = conn.execute(
+        """SELECT observation_id, revision, arxiv_id, returned_arxiv_id,
+                  citation_count, source_version
+           FROM quality_citation_observations
+           WHERE provider=? AND fetch_token=?
+           ORDER BY observation_id ASC""",
+        (provider, int(fetch_token)),
+    ).fetchall()
+    for row in observations:
+        if (
+            row["arxiv_id"] == arxiv_id
+            and row["returned_arxiv_id"] == returned_arxiv_id
+            and int(row["citation_count"]) == int(citation_count)
+            and row["source_version"] == source_version
+        ):
+            return CommitResult(
+                accepted=False,
+                outcome="duplicate",
+                observation_id=int(row["observation_id"]),
+                revision=int(row["revision"]),
+                publication_token=_current_publication_token(conn),
+                duplicate=True,
+            )
+    return CommitResult(
+        accepted=False,
+        outcome="stale_ignored",
+        publication_token=_current_publication_token(conn),
+        stale=True,
+        details={
+            "reason": "token_consumed",
+            "existing_outcome": "matched_count",
+            "fetch_token": int(fetch_token),
+        },
+    )
+
+
 def _insert_citation_terminal_outcome_locked(
     conn: sqlite3.Connection,
     *,
@@ -1114,6 +1258,20 @@ def record_citation_observation(
         raise ValueError("source_version must be a non-empty string")
 
     with _atomic(conn):
+        token: int | None = None
+        if fetch_token is not None:
+            token = _resolve_fetch_token(conn, fetch_token, now_ms)
+            consumed = _consumed_citation_observation_result(
+                conn,
+                provider=provider,
+                fetch_token=token,
+                arxiv_id=base,
+                returned_arxiv_id=returned_base,
+                citation_count=int(citation_count),
+                source_version=source_version,
+            )
+            if consumed is not None:
+                return consumed
         exists = conn.execute(
             "SELECT 1 FROM papers WHERE arxiv_id=?", (base,)
         ).fetchone()
@@ -1124,21 +1282,8 @@ def record_citation_observation(
                 subject_missing=True,
                 publication_token=_current_publication_token(conn),
             )
-        token = _resolve_fetch_token(conn, fetch_token, now_ms)
-        provider_outcome = _provider_token_outcome(conn, provider, token)
-        if provider_outcome is not None and provider_outcome != "matched_count":
-            return CommitResult(
-                accepted=False,
-                outcome="conflicting_replay",
-                publication_token=_current_publication_token(conn),
-                stale=True,
-                details={
-                    "reason": "conflicting_result_for_token",
-                    "existing_outcome": provider_outcome,
-                    "conflicting_outcome": "matched_count",
-                    "fetch_token": token,
-                },
-            )
+        if token is None:
+            token = _resolve_fetch_token(conn, fetch_token, now_ms)
         existing_attempt_token = conn.execute(
             """SELECT last_outcome, last_fetch_token, last_revision
                FROM quality_citation_attempts
@@ -1191,6 +1336,17 @@ def record_citation_observation(
                 publication_token=_current_publication_token(conn),
             )
         if token <= _latest_citation_observation_token(conn, base, provider):
+            terminal_error = _insert_citation_terminal_outcome_locked(
+                conn,
+                provider=provider,
+                fetch_token=token,
+                outcome="matched_count",
+                error_class=None,
+                now_ms=now_ms,
+                revision=_current_quality_revision(conn),
+            )
+            if terminal_error is not None:
+                return terminal_error
             return CommitResult(
                 accepted=False,
                 outcome="stale_ignored",
@@ -1274,6 +1430,7 @@ def record_citation_attempt(
     next_retry_at: int | None = None,
     no_record_until: int | None = None,
     policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    _skip_consumption_check: bool = False,
 ) -> CommitResult:
     base = _validate_base_arxiv_id(arxiv_id)
     if provider != SEMANTIC_SCHOLAR_SOURCE:
@@ -1286,6 +1443,18 @@ def record_citation_attempt(
         raise ValueError(f"Unsupported citation attempt outcome: {outcome!r}")
     error_class = sanitize_outcome_reason(outcome, error_class)
     with _atomic(conn):
+        token: int | None = None
+        if fetch_token is not None:
+            token = _resolve_fetch_token(conn, fetch_token, now_ms)
+            if not _skip_consumption_check:
+                consumed = _consumed_citation_result(
+                    conn,
+                    provider=provider,
+                    fetch_token=token,
+                    expected_outcome=outcome,
+                )
+                if consumed is not None:
+                    return consumed
         exists = conn.execute(
             "SELECT 1 FROM papers WHERE arxiv_id=?", (base,)
         ).fetchone()
@@ -1296,21 +1465,8 @@ def record_citation_attempt(
                 subject_missing=True,
                 publication_token=_current_publication_token(conn),
             )
-        token = _resolve_fetch_token(conn, fetch_token, now_ms)
-        provider_outcome = _provider_token_outcome(conn, provider, token)
-        if provider_outcome is not None and provider_outcome != outcome:
-            return CommitResult(
-                accepted=False,
-                outcome="conflicting_replay",
-                publication_token=_current_publication_token(conn),
-                stale=True,
-                details={
-                    "reason": "conflicting_result_for_token",
-                    "existing_outcome": provider_outcome,
-                    "conflicting_outcome": outcome,
-                    "fetch_token": token,
-                },
-            )
+        if token is None:
+            token = _resolve_fetch_token(conn, fetch_token, now_ms)
         existing_observation_token = conn.execute(
             """SELECT revision FROM quality_citation_observations
                WHERE arxiv_id=? AND provider=? AND fetch_token=?""",
@@ -1351,6 +1507,17 @@ def record_citation_attempt(
                 publication_token=_current_publication_token(conn),
             )
         if existing is not None and token < int(existing["last_fetch_token"]):
+            terminal_error = _insert_citation_terminal_outcome_locked(
+                conn,
+                provider=provider,
+                fetch_token=token,
+                outcome=outcome,
+                error_class=error_class,
+                now_ms=now_ms,
+                revision=_current_quality_revision(conn),
+            )
+            if terminal_error is not None:
+                return terminal_error
             return CommitResult(
                 accepted=False,
                 outcome="stale_ignored",
@@ -2195,29 +2362,9 @@ def _citation_recorded_token_outcomes(
     provider: str,
     fetch_token: int,
 ) -> set[str]:
-    outcomes: set[str] = set()
-    provider_row = conn.execute(
-        """SELECT outcome FROM quality_provider_attempts
-           WHERE provider=? AND fetch_token=?""",
-        (provider, int(fetch_token)),
-    ).fetchone()
-    if provider_row is not None:
-        outcomes.add(str(provider_row["outcome"]))
-    observation = conn.execute(
-        """SELECT 1 FROM quality_citation_observations
-           WHERE arxiv_id=? AND provider=? AND fetch_token=?""",
-        (arxiv_id, provider, int(fetch_token)),
-    ).fetchone()
-    if observation is not None:
-        outcomes.add("matched_count")
-    attempt = conn.execute(
-        """SELECT last_outcome FROM quality_citation_attempts
-           WHERE arxiv_id=? AND provider=? AND last_fetch_token=?""",
-        (arxiv_id, provider, int(fetch_token)),
-    ).fetchone()
-    if attempt is not None:
-        outcomes.add(str(attempt["last_outcome"]))
-    return outcomes
+    # Token consumption is provider-global: changing the subject or deleting the
+    # original target must not make an already consumed fetch token reusable.
+    return _citation_token_outcomes(conn, provider, int(fetch_token))
 
 
 def _repository_recorded_token_outcomes(
@@ -2361,6 +2508,15 @@ def commit_citation_outcome(
             )
         if name in TRANSIENT_PROVIDER_OUTCOMES:
             token = _resolve_fetch_token(conn, fetch_token, now_ms)
+            if fetch_token is not None:
+                consumed = _consumed_citation_result(
+                    conn,
+                    provider=provider,
+                    fetch_token=token,
+                    expected_outcome=name,
+                )
+                if consumed is not None:
+                    return _attach_provider_details(conn, consumed, provider)
             provider_result = _record_provider_failure_locked(
                 conn,
                 provider=provider,
@@ -2386,6 +2542,7 @@ def commit_citation_outcome(
                 error_class=outcome.reason,
                 next_retry_at=effective_retry_at,
                 policy=policy,
+                _skip_consumption_check=True,
             )
             return _attach_provider_details(conn, result, provider)
     raise ValueError(f"Unsupported citation source outcome: {name!r}")

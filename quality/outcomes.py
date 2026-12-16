@@ -440,9 +440,12 @@ def _captured_utf8_byte_len(value: str) -> int:
 
 
 def _validate_bounded_json_value(value: Any) -> None:
+    # Iterative structural validation with a conservative lower bound on compact
+    # JSON size. The lower bound never exceeds the actual encoding, so boundary
+    # payloads are decided by the exact compact UTF-8 size check afterward.
     stack: list[tuple[Any, int]] = [(value, 1)]
     node_count = 0
-    total_bytes = 2
+    lower_bound = 0
     while stack:
         current, depth = stack.pop()
         node_count += 1
@@ -453,49 +456,43 @@ def _validate_bounded_json_value(value: Any) -> None:
         if isinstance(current, dict):
             if len(current) > MAX_PROVIDER_JSON_COLLECTION_SIZE:
                 raise ValueError("JSON body object is too large")
-            total_bytes += 2 + len(current)
+            lower_bound += 2 + max(0, len(current) - 1)
             for key, item in current.items():
                 if not isinstance(key, str):
                     raise ValueError("JSON object key is not a string")
-                key_bytes = _captured_utf8_byte_len(key)
-                if (
-                    len(key) > MAX_PROVIDER_JSON_STRING_LENGTH
-                    or key_bytes > MAX_PROVIDER_JSON_STRING_LENGTH
-                ):
+                if len(key) > MAX_PROVIDER_JSON_STRING_LENGTH:
                     raise ValueError("JSON object key is too long")
-                total_bytes += key_bytes + 3
+                lower_bound += _captured_utf8_byte_len(key) + 3
                 stack.append((item, depth + 1))
         elif isinstance(current, (list, tuple)):
             if len(current) > MAX_PROVIDER_JSON_COLLECTION_SIZE:
                 raise ValueError("JSON body array is too large")
-            total_bytes += 2 + len(current) - 1
+            lower_bound += 2 + max(0, len(current) - 1)
             stack.extend((item, depth + 1) for item in current)
         elif isinstance(current, str):
-            encoded_bytes = _captured_utf8_byte_len(current)
-            if (
-                len(current) > MAX_PROVIDER_JSON_STRING_LENGTH
-                or encoded_bytes > MAX_PROVIDER_JSON_STRING_LENGTH
-            ):
+            if len(current) > MAX_PROVIDER_JSON_STRING_LENGTH:
                 raise ValueError("JSON string value is too long")
-            total_bytes += encoded_bytes + 2
+            lower_bound += _captured_utf8_byte_len(current) + 2
         elif isinstance(current, bool):
-            total_bytes += 5
+            lower_bound += 4
         elif isinstance(current, int):
             if abs(current) > MAX_PROVIDER_JSON_ABS_NUMBER:
                 raise ValueError("JSON number is out of range")
-            total_bytes += len(str(current)) + 1
+            lower_bound += 1
         elif isinstance(current, float):
             if not math.isfinite(current):
                 raise ValueError("JSON number is not finite")
             if abs(current) > MAX_PROVIDER_JSON_ABS_NUMBER:
                 raise ValueError("JSON number is out of range")
-            total_bytes += len(repr(current)) + 1
+            lower_bound += 1
         elif current is None:
-            total_bytes += 4
+            lower_bound += 4
         else:
             raise ValueError("JSON value has an unsupported type")
-        if total_bytes > MAX_PROVIDER_RESPONSE_BYTES:
+        if lower_bound > MAX_PROVIDER_RESPONSE_BYTES:
             raise ValueError("Response body exceeds the byte limit")
+    if lower_bound > MAX_PROVIDER_RESPONSE_BYTES:
+        raise ValueError("Response body exceeds the byte limit")
 
 
 def _validate_decoded_json_size(value: Any) -> None:

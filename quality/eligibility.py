@@ -33,7 +33,7 @@ DAY_MS = 24 * 60 * 60 * 1000
 HOUR_MS = 60 * 60 * 1000
 MINUTE_MS = 60 * 1000
 
-_BOUNDARY_RE = re.compile(r"(?:[.!?;]+(?=\s|$)|\n+)")
+_BOUNDARY_RE = re.compile(r"[.!?;]+(?=\s|$)")
 _PENDING_OR_NEGATED_RE = re.compile(
     r"(?i)(?:"
     r"\b(?:not|never|no\s+longer)\b[^.;!?]{0,30}\b(?:accepted|published|appears?|in\s+press)\b"
@@ -48,26 +48,28 @@ _PAPER_SUBJECT_PATTERN = (
 _VENUE_PREPOSITION = r"(?:in|at|by|as)"
 _ACCEPT_PREPOSITION = r"(?:at|to|by|for|in|into|as)"
 _STANDALONE_ACCEPT_RE = re.compile(
-    rf"(?i)^\s*accepted(?:\s+{_ACCEPT_PREPOSITION}\b\s*(?P<target>.+?))?\s*$"
+    rf"(?i)^\s*accepted(?:\s+(?P<prep>{_ACCEPT_PREPOSITION})\b\s*"
+    r"(?P<target>.+?))?\s*$"
 )
 _SUBJECT_ACCEPT_RE = re.compile(
     rf"(?i)^\s*{_PAPER_SUBJECT_PATTERN}\s+"
     r"(?:(?:has|have|was|is|were|got|will)\s+)?(?:been\s+)?"
     r"(?:recently\s+|now\s+|officially\s+)?accepted"
-    rf"(?:\s+(?:at|to|by|for|in|into|as)\b\s*(?P<target>.+?))?\s*$"
+    rf"(?:\s+(?P<prep>{_ACCEPT_PREPOSITION})\b\s*(?P<target>.+?))?\s*$"
 )
 _PUBLICATION_VERB = (
     r"(?:to\s+appear|will\s+appear|appears?|to\s+be\s+published|"
     r"published(?:\s+online)?)"
 )
 _STANDALONE_PUBLICATION_RE = re.compile(
-    rf"(?i)^\s*(?:{_PUBLICATION_VERB}\s+{_VENUE_PREPOSITION}\b\s*"
+    rf"(?i)^\s*(?:{_PUBLICATION_VERB}\s+(?P<prep>{_VENUE_PREPOSITION})\b\s*"
     r"(?P<target>.+?)|in\s+press)\s*$"
 )
 _SUBJECT_PUBLICATION_RE = re.compile(
     rf"(?i)^\s*{_PAPER_SUBJECT_PATTERN}\s+"
     r"(?:(?:has|have|was|is|were|will|will\s+be|to\s+be)\s+)?(?:been\s+)?"
-    rf"{_PUBLICATION_VERB}\s+{_VENUE_PREPOSITION}\b\s*(?P<target>.+?)\s*$"
+    rf"{_PUBLICATION_VERB}\s+(?P<prep>{_VENUE_PREPOSITION})\b\s*"
+    r"(?P<target>.+?)\s*$"
 )
 _SUBJECT_IN_PRESS_RE = re.compile(
     rf"(?i)^\s*{_PAPER_SUBJECT_PATTERN}\s+(?:is\s+|was\s+)?in\s+press\s*$"
@@ -76,11 +78,23 @@ _NON_PAPER_TARGET_RE = re.compile(
     r"(?i)\b(?:"
     r"github|github\.com|gitlab|bitbucket|repository|repositories|repo|"
     r"pull\s+request|pull-request|merge\s+request|commit|commits|branch|"
-    r"issue|issues|website|web\s+site|blog|dataset|datasets|data\s+set|"
-    r"codebase|code\s+base|source\s+code|package|library|readme|wiki|"
-    r"twitter|mastodon|profile|account|channel|server|service|api|toolkit|"
-    r"benchmark\s+suite"
+    r"issue|issues|website|web\s+site|blog|blog\s+post|dataset|datasets|"
+    r"data\s+set|codebase|code\s+base|source\s+code|package|library|readme|"
+    r"wiki|twitter|mastodon|profile|account|channel|server|service|api|"
+    r"toolkit|benchmark\s+suite|funding|grant|award|fellowship|scholarship|"
+    r"job|position|offer|admission|press\s+release|newsletter|social\s+media|"
+    r"email|mailing\s+list"
     r")\b"
+)
+_PUBLICATION_FOR_TARGET_RE = re.compile(
+    r"(?i)^(?:the\s+)?(?:publication|proceedings|journal|inclusion|"
+    r"special\s+issue|conference\s+proceedings|workshop\s+proceedings)\b"
+)
+_PUBLICATION_AS_TARGET_RE = re.compile(
+    r"(?i)^(?:an?\s+|the\s+)?(?:paper|article|journal\s+article|"
+    r"proceedings\s+(?:paper|article)|conference\s+(?:paper|article)|"
+    r"full\s+paper|short\s+paper|regular\s+paper|research\s+paper|"
+    r"technical\s+paper|workshop\s+paper|book\s+chapter|extended\s+abstract)\b"
 )
 
 
@@ -97,13 +111,22 @@ def _iter_sentences(text: str) -> Iterable[str]:
             yield segment
 
 
-def _publication_target_is_affirmative(target: str | None) -> bool:
+def _publication_target_is_affirmative(
+    prep: str | None, target: str | None, *, allow_bare: bool = False
+) -> bool:
     if target is None:
-        return True
+        return allow_bare
     cleaned = target.strip().strip(".,:;!? ")
     if not cleaned:
         return False
-    return _NON_PAPER_TARGET_RE.search(cleaned) is None
+    if _NON_PAPER_TARGET_RE.search(cleaned):
+        return False
+    normalized_prep = (prep or "").lower()
+    if normalized_prep == "for":
+        return _PUBLICATION_FOR_TARGET_RE.match(cleaned) is not None
+    if normalized_prep == "as":
+        return _PUBLICATION_AS_TARGET_RE.match(cleaned) is not None
+    return True
 
 
 def comment_contains_publication_statement(comments: str | None) -> bool:
@@ -112,7 +135,9 @@ def comment_contains_publication_statement(comments: str | None) -> bool:
     text = str(comments)
     if len(text) > MAX_ARXIV_COMMENTS_LENGTH:
         return False
-    for raw_clause in _iter_sentences(text):
+    # Layout line breaks inside a sentence are whitespace, not sentence boundaries.
+    normalized_text = re.sub(r"\r\n|\r|\n", " ", text)
+    for raw_clause in _iter_sentences(normalized_text):
         stripped = raw_clause.strip()
         if not stripped:
             continue
@@ -126,17 +151,21 @@ def comment_contains_publication_statement(comments: str | None) -> bool:
             continue
         if _SUBJECT_IN_PRESS_RE.match(clause):
             return True
-        for pattern in (
-            _STANDALONE_ACCEPT_RE,
-            _SUBJECT_ACCEPT_RE,
-            _STANDALONE_PUBLICATION_RE,
-            _SUBJECT_PUBLICATION_RE,
+        for pattern, allow_bare in (
+            (_STANDALONE_ACCEPT_RE, False),
+            (_SUBJECT_ACCEPT_RE, True),
+            (_STANDALONE_PUBLICATION_RE, True),
+            (_SUBJECT_PUBLICATION_RE, False),
         ):
             match = pattern.match(clause)
-            if match is not None and _publication_target_is_affirmative(
-                match.groupdict().get("target")
-            ):
-                return True
+            if match is not None:
+                groups = match.groupdict()
+                if _publication_target_is_affirmative(
+                    groups.get("prep"),
+                    groups.get("target"),
+                    allow_bare=allow_bare,
+                ):
+                    return True
     return False
 
 

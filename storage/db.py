@@ -109,7 +109,8 @@ def conn(
     try:
         configure_connection(c, busy_timeout_ms=eff_busy_ms, foreign_keys=True)
         has_meta = c.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'"
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='schema_meta' COLLATE NOCASE"
         ).fetchone()
         if not has_meta:
             raise DatabaseNotInitializedError(
