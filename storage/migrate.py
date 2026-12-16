@@ -59,10 +59,40 @@ def _component_has_quality_tables(existing: set[str]) -> bool:
     return any(_sqlite_name_key(name) in reserved for name in existing)
 
 
+def _find_reserved_metadata_object(
+    c: sqlite3.Connection,
+) -> tuple[str, str] | None:
+    rows = c.execute(
+        "SELECT type, name FROM sqlite_master WHERE type IN ('table','view')"
+    ).fetchall()
+    matches = sorted(
+        ((str(row["type"]), str(row["name"])) for row in rows
+         if _sqlite_name_key(str(row["name"])) == "schema_meta"),
+        key=lambda item: (item[0], item[1]),
+    )
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise MigrationError(
+            "Corrupt schema metadata: multiple reserved schema_meta objects"
+        )
+    return matches[0]
+
+
 def _validate_existing_schema_marker(
-    c: sqlite3.Connection, existing: set[str]
+    c: sqlite3.Connection,
+    existing: set[str],
+    metadata_table: str | None = None,
 ) -> tuple[str | None, str | None]:
-    metadata_table = _find_existing_table(existing, "schema_meta")
+    metadata_object = _find_reserved_metadata_object(c)
+    if metadata_object is not None:
+        object_type, object_name = metadata_object
+        if object_type != "table":
+            raise MigrationError(
+                "Corrupt schema metadata: reserved schema_meta name is a "
+                f"{object_type}, not a table"
+            )
+        metadata_table = object_name
     if metadata_table is not None:
         try:
             rows = c.execute(

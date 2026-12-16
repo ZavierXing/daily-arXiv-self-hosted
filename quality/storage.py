@@ -1276,6 +1276,18 @@ def record_citation_observation(
             "SELECT 1 FROM papers WHERE arxiv_id=?", (base,)
         ).fetchone()
         if exists is None:
+            if token is not None:
+                terminal_error = _insert_citation_terminal_outcome_locked(
+                    conn,
+                    provider=provider,
+                    fetch_token=token,
+                    outcome="matched_count",
+                    error_class=None,
+                    now_ms=now_ms,
+                    revision=_current_quality_revision(conn),
+                )
+                if terminal_error is not None:
+                    return terminal_error
             return CommitResult(
                 accepted=False,
                 outcome="subject_missing",
@@ -1418,35 +1430,26 @@ def record_citation_observation(
         )
 
 
-def record_citation_attempt(
+def _write_citation_attempt_locked(
     conn: sqlite3.Connection,
     *,
-    arxiv_id: str,
+    base: str,
     outcome: str,
     now_ms: int,
-    fetch_token: int | None = None,
-    provider: str = SEMANTIC_SCHOLAR_SOURCE,
-    error_class: str | None = None,
-    next_retry_at: int | None = None,
-    no_record_until: int | None = None,
-    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
-    _skip_consumption_check: bool = False,
+    fetch_token: int | None,
+    provider: str,
+    error_class: str | None,
+    next_retry_at: int | None,
+    no_record_until: int | None,
+    policy: FreshnessPolicy,
+    check_consumption: bool,
 ) -> CommitResult:
-    base = _validate_base_arxiv_id(arxiv_id)
-    if provider != SEMANTIC_SCHOLAR_SOURCE:
-        raise ValueError(f"Citation provider must be {SEMANTIC_SCHOLAR_SOURCE!r}")
-    if outcome == "matched_count":
-        raise ValueError(
-            "Accepted citation outcomes require an accepted citation observation"
-        )
-    if outcome not in CITATION_ATTEMPT_OUTCOMES:
-        raise ValueError(f"Unsupported citation attempt outcome: {outcome!r}")
     error_class = sanitize_outcome_reason(outcome, error_class)
     with _atomic(conn):
         token: int | None = None
         if fetch_token is not None:
             token = _resolve_fetch_token(conn, fetch_token, now_ms)
-            if not _skip_consumption_check:
+            if check_consumption:
                 consumed = _consumed_citation_result(
                     conn,
                     provider=provider,
@@ -1459,6 +1462,18 @@ def record_citation_attempt(
             "SELECT 1 FROM papers WHERE arxiv_id=?", (base,)
         ).fetchone()
         if exists is None:
+            if token is not None:
+                terminal_error = _insert_citation_terminal_outcome_locked(
+                    conn,
+                    provider=provider,
+                    fetch_token=token,
+                    outcome=outcome,
+                    error_class=error_class,
+                    now_ms=now_ms,
+                    revision=_current_quality_revision(conn),
+                )
+                if terminal_error is not None:
+                    return terminal_error
             return CommitResult(
                 accepted=False,
                 outcome="subject_missing",
@@ -1574,6 +1589,43 @@ def record_citation_attempt(
             revision=revision,
             publication_token=publication_token,
         )
+
+
+def record_citation_attempt(
+    conn: sqlite3.Connection,
+    *,
+    arxiv_id: str,
+    outcome: str,
+    now_ms: int,
+    fetch_token: int | None = None,
+    provider: str = SEMANTIC_SCHOLAR_SOURCE,
+    error_class: str | None = None,
+    next_retry_at: int | None = None,
+    no_record_until: int | None = None,
+    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+) -> CommitResult:
+    base = _validate_base_arxiv_id(arxiv_id)
+    if provider != SEMANTIC_SCHOLAR_SOURCE:
+        raise ValueError(f"Citation provider must be {SEMANTIC_SCHOLAR_SOURCE!r}")
+    if outcome == "matched_count":
+        raise ValueError(
+            "Accepted citation outcomes require an accepted citation observation"
+        )
+    if outcome not in CITATION_ATTEMPT_OUTCOMES:
+        raise ValueError(f"Unsupported citation attempt outcome: {outcome!r}")
+    return _write_citation_attempt_locked(
+        conn,
+        base=base,
+        outcome=outcome,
+        now_ms=now_ms,
+        fetch_token=fetch_token,
+        provider=provider,
+        error_class=error_class,
+        next_retry_at=next_retry_at,
+        no_record_until=no_record_until,
+        policy=policy,
+        check_consumption=True,
+    )
 
 
 def _validate_repository_identity(repo_key: str) -> CanonicalRepository:
@@ -2532,17 +2584,18 @@ def commit_citation_outcome(
             effective_retry_at = provider_wait_until(
                 conn, provider, now_ms=now_ms
             ) or (now_ms + policy.transient_retry_ms)
-            result = record_citation_attempt(
+            result = _write_citation_attempt_locked(
                 conn,
-                arxiv_id=base,
+                base=base,
                 outcome=name,
                 now_ms=now_ms,
                 fetch_token=token,
                 provider=provider,
                 error_class=outcome.reason,
                 next_retry_at=effective_retry_at,
+                no_record_until=None,
                 policy=policy,
-                _skip_consumption_check=True,
+                check_consumption=False,
             )
             return _attach_provider_details(conn, result, provider)
     raise ValueError(f"Unsupported citation source outcome: {name!r}")

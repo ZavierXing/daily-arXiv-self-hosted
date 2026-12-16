@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "dates": {
+    "2026-12-10": {
+      "summaries": {
+        "English": {
+          "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "provenance": "db_published"
+        },
+        "Chinese": {
+          "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "provenance": "preserved_snapshot"
+        }
+      },
+      "evidence_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+  }
+}

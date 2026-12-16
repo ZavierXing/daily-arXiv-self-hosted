@@ -495,10 +495,9 @@ def _validate_bounded_json_value(value: Any) -> None:
         raise ValueError("Response body exceeds the byte limit")
 
 
-def _validate_decoded_json_size(value: Any) -> None:
-    _validate_bounded_json_value(value)
+def _strict_compact_json_bytes(value: Any) -> bytes:
     try:
-        serialized = json.dumps(
+        return json.dumps(
             value,
             ensure_ascii=False,
             allow_nan=False,
@@ -506,8 +505,24 @@ def _validate_decoded_json_size(value: Any) -> None:
         ).encode("utf-8", errors="strict")
     except (TypeError, ValueError, UnicodeEncodeError) as exc:
         raise ValueError("JSON body cannot be encoded as strict UTF-8") from exc
-    if len(serialized) > MAX_PROVIDER_RESPONSE_BYTES:
+
+
+def _validate_decoded_json_size(value: Any) -> None:
+    _validate_bounded_json_value(value)
+    if len(_strict_compact_json_bytes(value)) > MAX_PROVIDER_RESPONSE_BYTES:
         raise ValueError("Response body exceeds the byte limit")
+
+
+def _validate_response_payload_for_classifier(
+    response: ProviderResponse, payload: dict[str, Any]
+) -> None:
+    # Wire text/bytes were already bounded by their exact wire byte length. Do not
+    # re-encode them to compare size because JSON literals such as 1e9 can expand
+    # under Python serialization; only validate strict structural/Unicode form.
+    if isinstance(response.body, dict):
+        _validate_decoded_json_size(payload)
+    else:
+        _strict_compact_json_bytes(payload)
 
 
 def _response_json_object(response: ProviderResponse) -> dict[str, Any]:
@@ -575,7 +590,7 @@ def _classify_semantic_scholar_impl(
     if status == 200:
         try:
             payload = _response_json_object(response)
-            _validate_decoded_json_size(payload)
+            _validate_response_payload_for_classifier(response, payload)
         except (
             ValueError,
             TypeError,
@@ -1068,7 +1083,7 @@ def _classify_github_impl(
                 http_status=status,
             )
         try:
-            _validate_decoded_json_size(payload)
+            _validate_response_payload_for_classifier(response, payload)
         except (ValueError, TypeError):
             reason = "invalid_json"
             if "pushed_at" in payload and not is_valid_provider_timestamp(

@@ -6,6 +6,11 @@ from importlib import import_module
 from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "ManifestError": ("publisher.manifest", "ManifestError"),
+    "parse_digest_manifest": ("publisher.manifest", "parse_digest_manifest"),
+    "validate_digest_manifest": ("publisher.manifest", "validate_digest_manifest"),
+    "manifest_object_relpath": ("publisher.manifest", "manifest_object_relpath"),
+    "manifest_object_path": ("publisher.manifest", "manifest_object_path"),
     "PublisherError": ("publisher.publisher", "PublisherError"),
     "RebuildReport": ("publisher.publisher", "RebuildReport"),
     "build_appendix_c_sql": ("publisher.publisher", "build_appendix_c_sql"),

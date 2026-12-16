@@ -27,6 +27,10 @@ from quality.models import (
     MAX_ARXIV_SUMMARY_LENGTH,
     MAX_ARXIV_TITLE_LENGTH,
     MAX_DECLARATION_TEXT_LENGTH,
+    MAX_MANIFEST_JSON_BYTES,
+    MAX_MANIFEST_JSON_COLLECTION_SIZE,
+    MAX_MANIFEST_JSON_DEPTH,
+    MAX_MANIFEST_JSON_STRING_LENGTH,
     MAX_PROVIDER_JSON_COLLECTION_SIZE,
     MAX_PROVIDER_JSON_STRING_LENGTH,
     MAX_PROVIDER_RESPONSE_BYTES,
@@ -6413,6 +6417,28 @@ def test_schema_v5_released_v1_upgrade_and_fail_closed_markers(
     assert _db_state(case_db) == before
     assert _db_state(case_db)[1] == "delete"
 
+    # A view at the reserved metadata name is corrupt and rejected before WAL.
+    view_store = tmp_path / "view_reserved_metadata"
+    view_db = _create_released_v1_store(view_store, tmp_path, marker="99", seed=True)
+    raw = sqlite3.connect(str(view_db))
+    try:
+        raw.execute("ALTER TABLE schema_meta RENAME TO original_schema_meta")
+        raw.execute(
+            "CREATE VIEW Schema_Meta AS SELECT key, value FROM original_schema_meta"
+        )
+        raw.commit()
+        assert raw.execute(
+            "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+        ).fetchone()[0] == "99"
+    finally:
+        raw.close()
+    assert _db_state(view_db)[1] == "delete"
+    before = _db_state(view_db)
+    with pytest.raises(MigrationError, match="reserved schema_meta name is a view"):
+        initialize_database(db_path=view_db, store_dir=view_store)
+    assert _db_state(view_db) == before
+    assert _db_state(view_db)[1] == "delete"
+
     # A case-variant quality table is still quality evidence when the marker is missing.
     case_quality_store = tmp_path / "case_variant_quality_table"
     case_quality_db = case_quality_store / "store.sqlite3"
@@ -7287,13 +7313,20 @@ def test_question_and_non_paper_comments_never_project_publication_claims(
         "Our work was accepted for funding.",
         "Published as a press release.",
         "Accepted at MLSys\n2026?",
+        "Accepted by our supervisor.",
+        "Published in our lab.",
+        "Accepted for inclusion in the internal reading list.",
+    )
+    true_comments = (
+        "Accepted at MLSys 2026.",
+        "Our paper was accepted at MLSys 2026.",
+        "Accepted by the program committee.",
+        "Accepted for publication in a special issue.",
+        "Accepted for inclusion in the proceedings of ExampleConf 2026.",
     )
     for comments in false_comments:
         assert comments_contain_publication_statement(comments) is False, comments
-    for comments in (
-        "Accepted at MLSys 2026.",
-        "Our paper was accepted at MLSys 2026.",
-    ):
+    for comments in true_comments:
         assert comments_contain_publication_statement(comments) is True, comments
 
     c = _validated_store(isolated_env)
@@ -7319,19 +7352,22 @@ def test_question_and_non_paper_comments_never_project_publication_claims(
             assert ev["comments"] == comments
             assert ev["provenance"] == "arxiv_recorded_author_supplied"
 
-        _seed_paper(c, "2612.90810")
-        _record_meta(
-            c,
-            arxiv_id="2612.90810",
-            version=1,
-            now_ms=NOW + 20,
-            comments="Accepted at MLSys 2026.",
-        )
-        positive = project_paper_evidence(
-            c, arxiv_id="2612.90810", version=1, now_ms=NOW + 21, policy=policy
-        )["recorded_publication"]
-        assert positive["current"] is True
-        assert positive["comments"] == "Accepted at MLSys 2026."
+        for idx, comments in enumerate(true_comments, start=1):
+            pid = f"2612.9081{idx}"
+            _seed_paper(c, pid)
+            result = _record_meta(
+                c,
+                arxiv_id=pid,
+                version=1,
+                now_ms=NOW + 20 + idx,
+                comments=comments,
+            )
+            assert result.accepted is True
+            positive = project_paper_evidence(
+                c, arxiv_id=pid, version=1, now_ms=NOW + 40, policy=policy
+            )["recorded_publication"]
+            assert positive["current"] is True
+            assert positive["comments"] == comments
     finally:
         c.close()
 
@@ -7734,3 +7770,329 @@ def test_stale_citation_completion_records_ledger_and_blocks_conflict_replay(
         assert provider_wait_until(c, SEMANTIC_SCHOLAR_SOURCE) == NOW + 21 + 30_000
     finally:
         c.close()
+
+
+def test_wire_json_exponent_literals_not_reencoded_for_size() -> None:
+    def build_wire(provider_kind: str, target_bytes: int) -> tuple[str, dict[str, Any]]:
+        numbers = ",".join(["1e9"] * 8)
+        strings = ",".join(['"' + "a" * 16_000 + '"' for _ in range(16)])
+        if provider_kind == "s2":
+            prefix = (
+                '{"externalIds":{"ArXiv":"2612.90605"},"citationCount":0,'
+                f'"numbers":[{numbers}],"extra":[{strings},'
+            )
+            suffix = "]}"
+        else:
+            prefix = (
+                '{"full_name":"Limit/Repo","private":false,"visibility":"public",'
+                '"archived":true,"stargazers_count":1,"forks_count":0,'
+                '"pushed_at":"2026-12-01T12:00:00Z",'
+                f'"numbers":[{numbers}],"extra":[{strings},'
+            )
+            suffix = "]}"
+        base = prefix + '"' + '"' + suffix
+        padding = target_bytes - len(base.encode("utf-8"))
+        assert 0 < padding <= MAX_PROVIDER_JSON_STRING_LENGTH
+        wire = prefix + '"' + "p" * padding + '"' + suffix
+        assert len(wire.encode("utf-8")) == target_bytes
+        return wire, json.loads(wire)
+
+    for provider_kind in ("s2", "gh"):
+        wire, decoded = build_wire(provider_kind, MAX_PROVIDER_RESPONSE_BYTES)
+        compact_decoded = json.dumps(
+            decoded, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        assert len(compact_decoded) > MAX_PROVIDER_RESPONSE_BYTES
+        for response in (
+            ProviderResponse(status=200, body=wire.encode("utf-8")),
+            ProviderResponse(status=200, body=wire),
+            ProviderResponse(status=200, text=wire),
+        ):
+            if provider_kind == "s2":
+                outcome = classify_semantic_scholar_response(response, "2612.90605")
+                assert outcome.outcome == CITATION_ACCEPTED
+                assert outcome.accepted is True and outcome.value == 0
+            else:
+                outcome = classify_github_repository_response(response, "Limit/Repo")
+                assert outcome.outcome == "archived"
+                assert outcome.accepted is True
+                assert outcome.facts["archived"] is True
+        decoded_response = ProviderResponse(status=200, body=decoded)
+        if provider_kind == "s2":
+            rejected = classify_semantic_scholar_response(
+                decoded_response, "2612.90605"
+            )
+        else:
+            rejected = classify_github_repository_response(
+                decoded_response, "Limit/Repo"
+            )
+        assert rejected.outcome == "malformed"
+        assert rejected.reason == "invalid_json"
+        assert rejected.accepted is False
+
+
+def test_citation_deletion_before_first_completion_records_receipt_and_blocks_replay(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        policy = FreshnessPolicy(
+            citation_freshness_ms=10_000_000,
+            transient_retry_ms=5_000,
+        )
+        _seed_paper(c, "2612.90705")
+        _seed_paper(c, "2612.90706")
+        with write_tx(c):
+            c.execute("DELETE FROM paper_versions WHERE arxiv_id='2612.90705'")
+            c.execute("DELETE FROM papers WHERE arxiv_id='2612.90705'")
+
+        def receipt(token: int) -> tuple[Any, ...] | None:
+            row = c.execute(
+                """SELECT outcome, pause_until, retry_at FROM quality_provider_attempts
+                   WHERE provider='semantic_scholar' AND fetch_token=?""",
+                (token,),
+            ).fetchone()
+            return tuple(row) if row is not None else None
+
+        def state_row() -> tuple[Any, ...]:
+            return tuple(
+                c.execute(
+                    "SELECT revision, publication_token FROM quality_state WHERE id=1"
+                ).fetchone()
+            )
+
+        def replay_assertions(token: int, kind: str) -> None:
+            snapshot = _quality_state_snapshot(c)
+            if kind == "matched_count":
+                stale_count = commit_citation_outcome(
+                    c,
+                    arxiv_id="2612.90706",
+                    outcome=classify_semantic_scholar_response(
+                        _ss_ok("2612.90706", 0), "2612.90706"
+                    ),
+                    now_ms=NOW + 90,
+                    fetch_token=token,
+                    policy=policy,
+                )
+                assert stale_count.accepted is False
+                assert stale_count.outcome in ("stale_ignored", "duplicate")
+                assert _quality_state_snapshot(c) == snapshot
+                conflict_404 = commit_citation_outcome(
+                    c,
+                    arxiv_id="2612.90706",
+                    outcome=classify_semantic_scholar_response(
+                        ProviderResponse(status=404, body={"error": "missing"}),
+                        "2612.90706",
+                    ),
+                    now_ms=NOW + 91,
+                    fetch_token=token,
+                    policy=policy,
+                )
+                assert conflict_404.accepted is False
+                assert conflict_404.outcome == "conflicting_replay"
+                assert _quality_state_snapshot(c) == snapshot
+            else:
+                stale_404 = commit_citation_outcome(
+                    c,
+                    arxiv_id="2612.90706",
+                    outcome=classify_semantic_scholar_response(
+                        ProviderResponse(status=404, body={"error": "missing"}),
+                        "2612.90706",
+                    ),
+                    now_ms=NOW + 92,
+                    fetch_token=token,
+                    policy=policy,
+                )
+                assert stale_404.accepted is False
+                assert stale_404.outcome in ("stale_ignored", "duplicate")
+                assert _quality_state_snapshot(c) == snapshot
+                conflict_count = commit_citation_outcome(
+                    c,
+                    arxiv_id="2612.90706",
+                    outcome=classify_semantic_scholar_response(
+                        _ss_ok("2612.90706", 0), "2612.90706"
+                    ),
+                    now_ms=NOW + 93,
+                    fetch_token=token,
+                    policy=policy,
+                )
+                assert conflict_count.accepted is False
+                assert conflict_count.outcome == "conflicting_replay"
+                assert _quality_state_snapshot(c) == snapshot
+
+        # Typed count completion after deletion records matched_count and returns subject_missing.
+        token_typed_count = allocate_fetch_token(c, NOW + 1)
+        state_before = state_row()
+        typed_count = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90705",
+            outcome=classify_semantic_scholar_response(
+                _ss_ok("2612.90705", 0), "2612.90705"
+            ),
+            now_ms=NOW + 2,
+            fetch_token=token_typed_count,
+            policy=policy,
+        )
+        assert typed_count.accepted is False
+        assert typed_count.subject_missing is True
+        assert typed_count.outcome == "subject_missing"
+        assert state_row() == state_before
+        assert receipt(token_typed_count) == ("matched_count", None, None)
+        assert get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE) is None
+        assert list_citation_observations(c, "2612.90706") == []
+        replay_assertions(token_typed_count, "matched_count")
+
+        # Typed no-count completion after deletion records not_indexed and returns subject_missing.
+        token_typed_404 = allocate_fetch_token(c, NOW + 10)
+        state_before = state_row()
+        typed_404 = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90705",
+            outcome=classify_semantic_scholar_response(
+                ProviderResponse(status=404, body={"error": "missing"}),
+                "2612.90705",
+            ),
+            now_ms=NOW + 11,
+            fetch_token=token_typed_404,
+            policy=policy,
+        )
+        assert typed_404.accepted is False
+        assert typed_404.subject_missing is True
+        assert typed_404.outcome == "subject_missing"
+        assert state_row() == state_before
+        assert receipt(token_typed_404) == ("not_indexed", None, None)
+        replay_assertions(token_typed_404, "not_indexed")
+
+        # Direct count writer after deletion records matched_count and blocks reuse.
+        token_direct_count = allocate_fetch_token(c, NOW + 20)
+        state_before = state_row()
+        direct_count = record_citation_observation(
+            c,
+            arxiv_id="2612.90705",
+            citation_count=0,
+            returned_arxiv_id="2612.90705",
+            now_ms=NOW + 21,
+            fetch_token=token_direct_count,
+        )
+        assert direct_count.accepted is False
+        assert direct_count.subject_missing is True
+        assert state_row() == state_before
+        assert receipt(token_direct_count) == ("matched_count", None, None)
+        replay_assertions(token_direct_count, "matched_count")
+
+        # Direct attempt writer after deletion records not_indexed and blocks reuse.
+        token_direct_404 = allocate_fetch_token(c, NOW + 30)
+        state_before = state_row()
+        direct_404 = record_citation_attempt(
+            c,
+            arxiv_id="2612.90705",
+            outcome="not_indexed",
+            now_ms=NOW + 31,
+            fetch_token=token_direct_404,
+            error_class="not_indexed",
+        )
+        assert direct_404.accepted is False
+        assert direct_404.subject_missing is True
+        assert state_row() == state_before
+        assert receipt(token_direct_404) == ("not_indexed", None, None)
+        replay_assertions(token_direct_404, "not_indexed")
+
+        # Reopen the database and verify consumed tokens remain blocked on the retained paper.
+        c.close()
+        c = conn(
+            db_path=isolated_env["db_path"], store_dir=isolated_env["store_dir"]
+        )
+        for token, kind in (
+            (token_typed_count, "matched_count"),
+            (token_typed_404, "not_indexed"),
+            (token_direct_count, "matched_count"),
+            (token_direct_404, "not_indexed"),
+        ):
+            replay_assertions(token, kind)
+        assert list_citation_observations(c, "2612.90706") == []
+    finally:
+        c.close()
+
+
+def test_digest_manifest_contract_fixtures_and_bounds(tmp_path: Path) -> None:
+    from publisher.manifest import (
+        MANIFEST_PROVENANCES,
+        MANIFEST_SCHEMA_VERSION,
+        SUMMARY_LOCALES,
+        ManifestError,
+        manifest_object_path,
+        manifest_object_relpath,
+        parse_digest_manifest,
+        validate_digest_manifest,
+    )
+
+    fixture_dir = Path(__file__).resolve().parent / "fixtures" / "manifest"
+    valid_text = (fixture_dir / "valid_two_locale.json").read_text(encoding="utf-8")
+    valid = json.loads(valid_text)
+    assert MANIFEST_SCHEMA_VERSION == 1
+    assert SUMMARY_LOCALES == frozenset({"English", "Chinese"})
+    assert MANIFEST_PROVENANCES == frozenset({"db_published", "preserved_snapshot"})
+    assert parse_digest_manifest(valid_text) == valid
+    assert parse_digest_manifest(valid_text.encode("utf-8")) == valid
+    assert parse_digest_manifest(valid) == valid
+    assert validate_digest_manifest(valid) == valid
+    digest = valid["dates"]["2026-12-10"]["summaries"]["English"]["digest"]
+    assert manifest_object_relpath(digest) == f"objects/{digest}"
+    assert manifest_object_path(tmp_path, digest) == tmp_path / "objects" / digest
+    with pytest.raises(ManifestError):
+        manifest_object_relpath("not-a-digest")
+
+    rejections = json.loads(
+        (fixture_dir / "rejections.json").read_text(encoding="utf-8")
+    )
+    for name, document in rejections.items():
+        for raw in (document, json.dumps(document)):
+            with pytest.raises(ManifestError) as exc:
+                parse_digest_manifest(raw)
+            assert str(exc.value) == "invalid digest manifest", name
+
+    for bad_raw in (
+        "not json",
+        "[1,2]",
+        "1",
+        b"\xff\xfe",
+        None,
+        123,
+        '{"schema_version":1,"dates":{},"dates":{}}',
+        '{"schema_version":1,"dates":{},"x":"\\ud800"}',
+    ):
+        with pytest.raises(ManifestError):
+            parse_digest_manifest(bad_raw)
+
+    # Wire byte boundary: whitespace at the limit is accepted; one byte more rejects.
+    padding = MAX_MANIFEST_JSON_BYTES - len(valid_text.encode("utf-8"))
+    at_limit = valid_text + " " * padding
+    assert len(at_limit.encode("utf-8")) == MAX_MANIFEST_JSON_BYTES
+    assert parse_digest_manifest(at_limit) == valid
+    with pytest.raises(ManifestError):
+        parse_digest_manifest(at_limit + " ")
+    with pytest.raises(ManifestError):
+        parse_digest_manifest((at_limit + " ").encode("utf-8"))
+    # Decoded object compact size limit.
+    big_valid = json.loads(valid_text)
+    big_valid["schema_version"] = 1
+    assert parse_digest_manifest(big_valid) == valid
+
+    # Structural bounds: depth, string length, collection size, invalid types.
+    nested: Any = 0
+    for _ in range(MAX_MANIFEST_JSON_DEPTH):
+        nested = {"x": nested}
+    with pytest.raises(ManifestError):
+        parse_digest_manifest(nested)
+    with pytest.raises(ManifestError):
+        parse_digest_manifest(
+            {"schema_version": 1, "dates": {}, "x": "a" * (MAX_MANIFEST_JSON_STRING_LENGTH + 1)}
+        )
+    with pytest.raises(ManifestError):
+        parse_digest_manifest(
+            {
+                "schema_version": 1,
+                "dates": {},
+                "x": [0] * (MAX_MANIFEST_JSON_COLLECTION_SIZE + 1),
+            }
+        )

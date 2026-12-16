@@ -78,24 +78,95 @@ _NON_PAPER_TARGET_RE = re.compile(
     r"(?i)\b(?:"
     r"github|github\.com|gitlab|bitbucket|repository|repositories|repo|"
     r"pull\s+request|pull-request|merge\s+request|commit|commits|branch|"
-    r"issue|issues|website|web\s+site|blog|blog\s+post|dataset|datasets|"
+    r"website|web\s+site|blog|blog\s+post|dataset|datasets|"
     r"data\s+set|codebase|code\s+base|source\s+code|package|library|readme|"
     r"wiki|twitter|mastodon|profile|account|channel|server|service|api|"
     r"toolkit|benchmark\s+suite|funding|grant|award|fellowship|scholarship|"
     r"job|position|offer|admission|press\s+release|newsletter|social\s+media|"
-    r"email|mailing\s+list"
+    r"email|mailing\s+list|reading\s+list|syllabus|curriculum|"
+    r"github\s+issue"
     r")\b"
-)
-_PUBLICATION_FOR_TARGET_RE = re.compile(
-    r"(?i)^(?:the\s+)?(?:publication|proceedings|journal|inclusion|"
-    r"special\s+issue|conference\s+proceedings|workshop\s+proceedings)\b"
 )
 _PUBLICATION_AS_TARGET_RE = re.compile(
     r"(?i)^(?:an?\s+|the\s+)?(?:paper|article|journal\s+article|"
     r"proceedings\s+(?:paper|article)|conference\s+(?:paper|article)|"
     r"full\s+paper|short\s+paper|regular\s+paper|research\s+paper|"
-    r"technical\s+paper|workshop\s+paper|book\s+chapter|extended\s+abstract)\b"
+    r"technical\s+paper|workshop\s+paper|book\s+chapter|extended\s+abstract|"
+    r"special\s+issue)\b"
 )
+_PROGRAM_COMMITTEE_RE = re.compile(
+    r"(?i)^(?:the\s+)?program\s+committee\b"
+)
+_VENUE_KEYWORD_RE = re.compile(
+    r"(?i)\b(?:"
+    r"conference|conf\b|proceedings|proceeding|journal|workshop|symposium|"
+    r"transactions|letters|magazine|review|nature|science|cell|special\s+issue|"
+    r"volume|annual|international|ieee|acm|springer|elsevier|arxiv|preprint|"
+    r"technical\s+report|thesis|dissertation|book\s+chapter"
+    r")\b"
+)
+_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+_BLOCKED_TARGET_FIRST_TOKENS = frozenset(
+    {
+        "our",
+        "the",
+        "a",
+        "an",
+        "this",
+        "these",
+        "that",
+        "those",
+        "my",
+        "your",
+        "their",
+        "his",
+        "her",
+        "its",
+        "we",
+        "i",
+        "internal",
+        "some",
+        "any",
+    }
+)
+
+
+def _is_publication_target(cleaned: str) -> bool:
+    if not cleaned:
+        return False
+    if _NON_PAPER_TARGET_RE.search(cleaned):
+        return False
+    if _PROGRAM_COMMITTEE_RE.match(cleaned):
+        return True
+    if _VENUE_KEYWORD_RE.search(cleaned):
+        return True
+    if _YEAR_RE.search(cleaned):
+        return True
+    first_token = cleaned.split()[0]
+    if re.match(r"\A[A-Z][A-Za-z0-9&.+/-]*\Z", first_token):
+        return first_token.lower() not in _BLOCKED_TARGET_FIRST_TOKENS
+    return False
+
+
+def _for_publication_target_is_affirmative(cleaned: str) -> bool:
+    if _NON_PAPER_TARGET_RE.search(cleaned):
+        return False
+    publication = re.match(
+        r"(?i)^publication(?:\s+(?:in|at|by|into|as)\s+(.+))?\s*$", cleaned
+    )
+    if publication is not None:
+        remainder = publication.group(1)
+        if remainder is None:
+            return True
+        return _is_publication_target(remainder.strip())
+    inclusion = re.match(
+        r"(?i)^inclusion\s+(?:in|into|at)\s+(.+?)\s*$", cleaned
+    )
+    if inclusion is not None:
+        return _is_publication_target(inclusion.group(1).strip())
+    if re.match(r"(?i)^(?:the\s+)?(?:proceedings|journal)\b", cleaned):
+        return _is_publication_target(cleaned)
+    return False
 
 
 def _iter_sentences(text: str) -> Iterable[str]:
@@ -123,10 +194,10 @@ def _publication_target_is_affirmative(
         return False
     normalized_prep = (prep or "").lower()
     if normalized_prep == "for":
-        return _PUBLICATION_FOR_TARGET_RE.match(cleaned) is not None
+        return _for_publication_target_is_affirmative(cleaned)
     if normalized_prep == "as":
         return _PUBLICATION_AS_TARGET_RE.match(cleaned) is not None
-    return True
+    return _is_publication_target(cleaned)
 
 
 def comment_contains_publication_statement(comments: str | None) -> bool:

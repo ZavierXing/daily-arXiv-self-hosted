@@ -1,0 +1,122 @@
+{
+  "unknown_schema": {
+    "schema_version": 2,
+    "dates": {}
+  },
+  "string_schema_version": {
+    "schema_version": "1",
+    "dates": {}
+  },
+  "extra_top_level_field": {
+    "schema_version": 1,
+    "dates": {},
+    "generated_at": "2026-12-10"
+  },
+  "invalid_calendar_date": {
+    "schema_version": 1,
+    "dates": {
+      "2026-02-30": {
+        "summaries": {
+          "English": {
+            "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "provenance": "db_published"
+          }
+        }
+      }
+    }
+  },
+  "uppercase_digest": {
+    "schema_version": 1,
+    "dates": {
+      "2026-12-10": {
+        "summaries": {
+          "English": {
+            "digest": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "provenance": "db_published"
+          }
+        }
+      }
+    }
+  },
+  "short_digest": {
+    "schema_version": 1,
+    "dates": {
+      "2026-12-10": {
+        "summaries": {
+          "English": {
+            "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "provenance": "db_published"
+          }
+        }
+      }
+    }
+  },
+  "invalid_provenance": {
+    "schema_version": 1,
+    "dates": {
+      "2026-12-10": {
+        "summaries": {
+          "English": {
+            "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "provenance": "assumed"
+          }
+        }
+      }
+    }
+  },
+  "invalid_locale": {
+    "schema_version": 1,
+    "dates": {
+      "2026-12-10": {
+        "summaries": {
+          "english": {
+            "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "provenance": "db_published"
+          }
+        }
+      }
+    }
+  },
+  "invalid_evidence_digest": {
+    "schema_version": 1,
+    "dates": {
+      "2026-12-10": {
+        "summaries": {
+          "English": {
+            "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "provenance": "db_published"
+          }
+        },
+        "evidence_digest": "not-a-digest"
+      }
+    }
+  },
+  "summary_timestamp_field": {
+    "schema_version": 1,
+    "dates": {
+      "2026-12-10": {
+        "summaries": {
+          "English": {
+            "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "provenance": "db_published",
+            "observed_at": 1765000000000
+          }
+        }
+      }
+    }
+  },
+  "missing_summaries": {
+    "schema_version": 1,
+    "dates": {
+      "2026-12-10": {}
+    }
+  },
+  "empty_summaries": {
+    "schema_version": 1,
+    "dates": {
+      "2026-12-10": {
+        "summaries": {}
+      }
+    }
+  }
+}
