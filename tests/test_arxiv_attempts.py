@@ -19,7 +19,9 @@ import requests
 
 from acquisition.arxiv import (
     ARXIV_ATTEMPT_STATE_KEY,
+    ARXIV_COOLDOWN_HINT_FILENAME,
     ARXIV_PRODUCER_INTENT_LOCK,
+    ARXIV_RUN_PERMIT_LOCK,
     ArxivAttemptConfig,
     ArxivAttemptRejected,
     install_arxiv_attempt_session,
@@ -1150,6 +1152,49 @@ def test_task4b_backfill_rejects_truncated_bozo_feed_and_missing_receipt(
             wait_timeout_ms=1000,
         )
         assert duplicate["status"] == "duplicate_entry"
+
+        # Duplicate exact identities are counted before metadata screening.
+        valid_mixed = _atom_entry_xml(
+            "2612.79552v1",
+            "Duplicate Mixed",
+            "Abstract",
+            ["cs.LG"],
+            t_pub,
+            t_pub,
+        )
+        invalid_mixed = _atom_entry_xml(
+            "2612.79552v1",
+            "Duplicate Mixed",
+            "Abstract",
+            ["cs.LG"],
+            t_pub,
+            t_pub,
+            comment="x" * (MAX_ARXIV_COMMENTS_LENGTH + 1),
+        )
+        for entries_xml in (
+            [valid_mixed, invalid_mixed],
+            [invalid_mixed, valid_mixed],
+        ):
+            client_mixed, _ = _client_with_adapter(
+                lambda _u, _entries=entries_xml: _feed(
+                    total_results=2,
+                    start_index=0,
+                    items_per_page=2,
+                    entries_xml=_entries,
+                )
+            )
+            mixed = fetch_exact_arxiv_version(
+                c,
+                "2612.79552",
+                1,
+                store_dir=store_dir,
+                client=client_mixed,
+                config=config,
+                wait_timeout_ms=1000,
+            )
+            assert mixed["status"] == "duplicate_entry"
+            assert mixed["error_class"] == "duplicate_exact_entry"
+            assert mixed["entry"] is None
     finally:
         c.close()
 
@@ -1679,3 +1724,139 @@ def test_task4b_session_reinstall_restores_original_hook(tmp_path: Path) -> None
         assert adapter.urls == []
     finally:
         c.close()
+
+
+def test_task4b_header_cooldown_survives_post_dispatch_writer_contention(
+    tmp_path: Path,
+) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    for status, action in ((429, "rate"), (503, "service")):
+        dispatch_event = threading.Event()
+        writer_locked = threading.Event()
+        release_writer = threading.Event()
+
+        class ContentionHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                dispatch_event.set()
+                writer_locked.wait(timeout=2.0)
+                self.send_response(status)
+                self.send_header("Retry-After", "2")
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                try:
+                    self.wfile.flush()
+                    time.sleep(0.5)
+                except OSError:
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), ContentionHandler)
+        port = server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        init_conn, store_dir, db_path = _store(tmp_path, f"contention_{status}")
+        init_conn.close()
+
+        def hold_post_dispatch_write():
+            other = conn(db_path=db_path, store_dir=store_dir)
+            try:
+                assert dispatch_event.wait(timeout=2.0)
+                with write_tx(other):
+                    writer_locked.set()
+                    release_writer.wait(3.0)
+            finally:
+                other.close()
+
+        writer = threading.Thread(
+            target=hold_post_dispatch_write, daemon=True
+        )
+        writer.start()
+        try:
+            class ContentionClient(arxiv.Client):
+                def _format_url(self, search, start, page_size):
+                    base = super()._format_url(search, start, page_size)
+                    return (
+                        f"http://127.0.0.1:{port}/api/query?"
+                        + urlparse(base).query
+                    )
+
+            config = ArxivAttemptConfig(
+                spacing_ms=0,
+                timeout_ms=200,
+                backfill_wait_ms=300,
+                cooldown_429_ms=60_000,
+                cooldown_503_ms=10_000,
+                poll_interval_ms=5,
+            )
+            c = conn(db_path=db_path, store_dir=store_dir)
+            try:
+                client = ContentionClient(
+                    page_size=1, delay_seconds=0.0, num_retries=0
+                )
+                started = time.monotonic()
+                result = fetch_exact_arxiv_version(
+                    c,
+                    f"2612.7959{1 if status == 429 else 2}",
+                    1,
+                    store_dir=store_dir,
+                    client=client,
+                    config=config,
+                    wait_timeout_ms=300,
+                    loopback_origin=f"http://127.0.0.1:{port}",
+                )
+                elapsed = time.monotonic() - started
+                assert dispatch_event.is_set()
+                assert writer_locked.is_set()
+                assert elapsed < 0.55, (status, elapsed)
+                assert result["status"] != "matched"
+
+                # Permit is released even while the independent writer still
+                # holds SQLite and the first settlement transaction failed.
+                permit_fd = acquire_handoff_lock_fd(
+                    get_lock_path(ARXIV_RUN_PERMIT_LOCK, store_dir=store_dir),
+                    store_dir=store_dir,
+                    deadline_mono=time.monotonic() + 0.25,
+                )
+                release_handoff_lock_fd(permit_fd)
+                assert (
+                    store_dir / ARXIV_COOLDOWN_HINT_FILENAME
+                ).is_file()
+
+                release_writer.set()
+                writer.join(timeout=2.0)
+                assert not writer.is_alive()
+
+                # A second process honors the received header cooldown after the
+                # writer releases even though the first SQLite write rolled back.
+                client2, adapter2 = _client_with_adapter(lambda _u: _feed())
+                started2 = time.monotonic()
+                blocked = fetch_exact_arxiv_version(
+                    c,
+                    f"2612.7959{1 if status == 429 else 2}",
+                    1,
+                    store_dir=store_dir,
+                    client=client2,
+                    config=config,
+                    wait_timeout_ms=150,
+                )
+                elapsed2 = time.monotonic() - started2
+                assert blocked["status"] == "timeout"
+                assert adapter2.urls == []
+                assert elapsed2 < 0.55
+                state = json.loads(
+                    c.execute(
+                        "SELECT value FROM schema_meta WHERE key=?",
+                        (ARXIV_ATTEMPT_STATE_KEY,),
+                    ).fetchone()[0]
+                )
+                assert state["cooldown_until_ms"] > int(time.time() * 1000)
+            finally:
+                c.close()
+        finally:
+            release_writer.set()
+            writer.join(timeout=2.0)
+            server.shutdown()
+            server.server_close()

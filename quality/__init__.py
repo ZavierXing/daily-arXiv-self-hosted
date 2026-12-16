@@ -85,6 +85,21 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "create_target_set": ("quality.targets", "create_target_set"),
     "load_target_set": ("quality.targets", "load_target_set"),
     "persist_target_set": ("quality.targets", "persist_target_set"),
+    "DEFAULT_BUDGET_RETRY_MS": ("quality.worker", "DEFAULT_BUDGET_RETRY_MS"),
+    "DEFAULT_LEASE_MS": ("quality.worker", "DEFAULT_LEASE_MS"),
+    "DEFAULT_PROVIDER_BUDGETS": ("quality.worker", "DEFAULT_PROVIDER_BUDGETS"),
+    "DEFAULT_RETRY_DELAY_MS": ("quality.worker", "DEFAULT_RETRY_DELAY_MS"),
+    "WorkerBudgetState": ("quality.worker", "WorkerBudgetState"),
+    "WorkerContext": ("quality.worker", "WorkerContext"),
+    "WorkerError": ("quality.worker", "WorkerError"),
+    "WorkerFetchResult": ("quality.worker", "WorkerFetchResult"),
+    "WorkerRunResult": ("quality.worker", "WorkerRunResult"),
+    "WorkerRunState": ("quality.worker", "WorkerRunState"),
+    "WorkerStateError": ("quality.worker", "WorkerStateError"),
+    "WorkerWorkItem": ("quality.worker", "WorkerWorkItem"),
+    "initialize_worker_run": ("quality.worker", "initialize_worker_run"),
+    "inspect_worker_run": ("quality.worker", "inspect_worker_run"),
+    "run_quality_worker": ("quality.worker", "run_quality_worker"),
 }
 
 __all__ = sorted(_LAZY_EXPORTS)

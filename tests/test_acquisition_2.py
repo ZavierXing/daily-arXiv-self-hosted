@@ -509,7 +509,7 @@ def test_github_hop_expired_pause_race_and_deadline_edge_wait_settlement(
     # Final 429 at the total-deadline edge still commits its bounded provider wait.
     c, env = _new_store(tmp_path, "gh_deadline_429", "2612.73102")
     decl, _ = _declare_repo(c, "2612.73102", "Edge/Wait", now_ms=NOW)
-    mono_values = iter([0.0, 0.0, 0.0, 0.11])
+    mono_values = iter([0.0, 0.0, 0.0, 0.0, 0.0, 0.11])
 
     def edge_monotonic():
         try:
@@ -546,7 +546,7 @@ def test_github_hop_expired_pause_race_and_deadline_edge_wait_settlement(
     # Late success after the total deadline is still stopped without observation.
     c, _ = _new_store(tmp_path, "gh_deadline_late_success", "2612.73103")
     decl, _ = _declare_repo(c, "2612.73103", "Edge/Late", now_ms=NOW)
-    mono_values = iter([0.0, 0.0, 0.0, 0.11])
+    mono_values = iter([0.0, 0.0, 0.0, 0.0, 0.0, 0.11])
 
     def late_monotonic():
         try:
@@ -711,4 +711,102 @@ def test_github_hop_rechecks_deadline_before_charge_and_dispatch(tmp_path: Path)
     assert len(calls) == 1
     assert budget.used == 1
     assert list_repository_observations(c, "edge/hop") == []
+    c.close()
+
+
+def test_malformed_initial_header_rejects_truncated_200_with_matching_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b'{"externalIds":{"ArXiv":"2612.73210"},"citationCount":7}'
+
+    def malformed_truncated(sock: socket.socket) -> None:
+        # The stdlib email parser would discard the later Content-Length when it
+        # sees this malformed field name and treat the short body as EOF-framed.
+        sock.sendall(
+            b"HTTP/1.1 200 OK\r\nBad Header: ignored\r\n"
+            + f"Content-Length: {len(payload) + 10}\r\n\r\n".encode("ascii")
+            + payload
+        )
+
+    c, _ = _new_store(tmp_path, "malformed_initial_truncated", "2612.73210")
+    thread = _socket_pair_https_server(monkeypatch, malformed_truncated)
+    result = fetch_semantic_scholar_citation(
+        c,
+        "2612.73210",
+        now_ms=NOW,
+        config=SemanticScholarConfig(timeout_ms=1000),
+        policy=FreshnessPolicy(transient_retry_ms=2000),
+    )
+    thread.join(timeout=1)
+    assert result.source_outcome is not None
+    assert result.source_outcome.accepted is False
+    assert result.outcome in ("network_error", "malformed", "timeout")
+    assert list_citation_observations(c, "2612.73210") == []
+    c.close()
+
+    def folded_complete(sock: socket.socket) -> None:
+        sock.sendall(
+            b"HTTP/1.1 200 OK\r\nX-Folded: first\r\n second\r\n"
+            + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+            + payload
+        )
+
+    c, _ = _new_store(tmp_path, "folded_header_complete", "2612.73210")
+    thread = _socket_pair_https_server(monkeypatch, folded_complete)
+    result = fetch_semantic_scholar_citation(
+        c,
+        "2612.73210",
+        now_ms=NOW,
+        config=SemanticScholarConfig(timeout_ms=1000),
+        policy=FreshnessPolicy(transient_retry_ms=2000),
+    )
+    thread.join(timeout=1)
+    assert result.accepted is True
+    assert result.outcome == "accepted_count"
+    assert [
+        o.citation_count for o in list_citation_observations(c, "2612.73210")
+    ] == [7]
+    c.close()
+
+
+def test_github_hop_deadline_crossing_at_commit_stops_without_late_charge(
+    tmp_path: Path,
+) -> None:
+    c, _ = _new_store(tmp_path, "gh_hop_commit_deadline", "2612.73302")
+    decl, _ = _declare_repo(c, "2612.73302", "Edge/Commit", now_ms=NOW)
+    policy = FreshnessPolicy(transient_retry_ms=2000)
+    # start, initial txn entry/check/commit, fresh dispatch check, first receipt,
+    # hop txn entry, then deadline crosses at hop COMMIT busy-timeout application.
+    mono_values = iter([0.0, 0.0, 0.0, 0.0, 0.0, 0.09, 0.095, 0.11])
+
+    def commit_monotonic() -> float:
+        try:
+            return next(mono_values)
+        except StopIteration:
+            return 0.11
+
+    calls = []
+
+    def transport(request, timeout_ms):
+        calls.append((request.path, timeout_ms, c.in_transaction))
+        return HttpResponse(
+            status=302,
+            headers={"Location": "https://api.github.com/repos/edge/commit"},
+        )
+
+    budget = ProviderBudget(limit=5)
+    result = GitHubAdapter(
+        transport=transport,
+        config=GitHubConfig(timeout_ms=100, total_timeout_ms=100),
+        budget=budget,
+        policy=policy,
+        clock=lambda: NOW,
+        monotonic=commit_monotonic,
+    ).fetch(c, "Edge/Commit", declaration_id=decl, now_ms=NOW)
+    assert result.status == "stopped_deadline"
+    assert result.sent is True and result.sent_count == 1
+    assert len(calls) == 1
+    assert calls[0][2] is False
+    assert budget.used == 1
+    assert list_repository_observations(c, "edge/commit") == []
     c.close()

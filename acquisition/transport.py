@@ -164,6 +164,55 @@ class _HeaderSocketReader:
             pass
 
 
+def _read_validated_headers(fp: Any) -> list[tuple[str, str]]:
+    """Read and strictly validate the complete initial header block."""
+    headers: list[tuple[str, str]] = []
+    while True:
+        line = fp.readline(http.client._MAXLINE + 1)
+        if len(line) > http.client._MAXLINE:
+            raise http.client.LineTooLong("header line")
+        if not line:
+            raise _BodyStreamError("network_error")
+        if line in (b"\r\n", b"\n"):
+            break
+        if line.endswith(b"\r\n"):
+            content = line[:-2]
+        elif line.endswith(b"\n"):
+            content = line[:-1]
+        else:
+            raise _BodyStreamError("network_error")
+        if b"\r" in content or b"\n" in content:
+            raise _BodyStreamError("network_error")
+        if content.startswith((b" ", b"\t")):
+            if not headers:
+                raise _BodyStreamError("network_error")
+            continuation = content.strip(b" \t").decode("iso-8859-1")
+            name, value = headers[-1]
+            headers[-1] = (name, (value + " " + continuation).strip())
+            continue
+        colon = content.find(b":")
+        if colon <= 0:
+            raise _BodyStreamError("network_error")
+        raw_name = content[:colon]
+        if _TRAILER_FIELD_NAME_RE.fullmatch(raw_name) is None:
+            raise _BodyStreamError("network_error")
+        raw_value = content[colon + 1 :]
+        if any(
+            (byte < 0x20 and byte != 0x09) or byte == 0x7F
+            for byte in raw_value
+        ):
+            raise _BodyStreamError("network_error")
+        headers.append(
+            (
+                raw_name.decode("ascii"),
+                raw_value.decode("iso-8859-1").strip(" \t"),
+            )
+        )
+        if len(headers) > http.client._MAXHEADERS:
+            raise http.client.HTTPException("got too many headers")
+    return headers
+
+
 class _HeaderHTTPResponse(http.client.HTTPResponse):
     def __init__(
         self,
@@ -184,6 +233,62 @@ class _HeaderHTTPResponse(http.client.HTTPResponse):
             self.fp = _HeaderSocketReader(raw)
         else:
             self.fp = _HeaderSocketReader(buffered)
+        self._validated_headers: list[tuple[str, str]] = []
+
+    def begin(self) -> None:
+        if self.headers is not None:
+            return
+        while True:
+            version, status, reason = self._read_status()
+            if status != http.client.CONTINUE:
+                break
+            _read_validated_headers(self.fp)
+        self.code = self.status = status
+        self.reason = reason.strip()
+        if version in ("HTTP/1.0", "HTTP/0.9"):
+            self.version = 10
+        elif version.startswith("HTTP/1."):
+            self.version = 11
+        else:
+            raise http.client.UnknownProtocol(version)
+        validated = _read_validated_headers(self.fp)
+        self._validated_headers = validated
+        message = http.client.HTTPMessage()
+        for name, value in validated:
+            message.add_header(name, value)
+        self.headers = self.msg = message
+        tr_enc = self.headers.get("transfer-encoding")
+        if tr_enc and tr_enc.lower() == "chunked":
+            self.chunked = True
+            self.chunk_left = None
+        else:
+            self.chunked = False
+        self.will_close = self._check_close()
+        self.length = None
+        length = self.headers.get("content-length")
+        if length and not self.chunked:
+            try:
+                self.length = int(length)
+            except ValueError:
+                self.length = None
+            else:
+                if self.length < 0:
+                    self.length = None
+        else:
+            self.length = None
+        if (
+            status == http.client.NO_CONTENT
+            or status == http.client.NOT_MODIFIED
+            or 100 <= status < 200
+            or self._method == "HEAD"
+        ):
+            self.length = 0
+        if (
+            not self.will_close
+            and not self.chunked
+            and self.length is None
+        ):
+            self.will_close = True
 
 
 def _raw_from_response(response: Any) -> Any:
@@ -536,7 +641,10 @@ def _child_exchange(
                 pass
         response = connection.getresponse()
         status = int(response.status)
-        raw_headers = list(response.getheaders())
+        raw_headers = list(
+            getattr(response, "_validated_headers", None)
+            or list(response.getheaders())
+        )
         chunked, content_length = _extract_framing_headers(raw_headers)
         headers = bounded_response_headers(
             {key: value for key, value in raw_headers}
@@ -663,6 +771,7 @@ def https_transport(
     allowed_port: int = 443,
     allowed_scheme: str = "https",
     max_response_bytes: int | None = None,
+    allowed_max_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
     monotonic: Callable[[], float] | None = None,
     inherited_lock_fds: tuple[int, ...] = (),
 ) -> HttpResponse:
@@ -682,7 +791,13 @@ def https_transport(
         if max_response_bytes is not None
         else int(getattr(request, "max_response_bytes", MAX_PROVIDER_RESPONSE_BYTES))
     )
-    effective_limit = max(1, min(requested_limit, MAX_PROVIDER_RESPONSE_BYTES))
+    try:
+        hard_limit = int(allowed_max_response_bytes)
+    except (TypeError, ValueError):
+        return HttpResponse(status=None, error_class="network_error")
+    if hard_limit <= 0:
+        return HttpResponse(status=None, error_class="network_error")
+    effective_limit = max(1, min(requested_limit, hard_limit))
     try:
         timeout_int = int(timeout_ms)
     except (TypeError, ValueError):

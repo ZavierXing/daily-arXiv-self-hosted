@@ -1,0 +1,296 @@
+"""Exact-version arXiv backfill routed through the shared attempt seam."""
+
+from __future__ import annotations
+
+import os
+import time
+from typing import Any, Callable, Sequence
+
+import arxiv
+
+from acquisition.arxiv import (
+    ArxivAttemptConfig,
+    ArxivAttemptRejected,
+    ArxivAttemptResponseTooLarge,
+    ArxivAttemptTimeout,
+    arxiv_attempt_session,
+)
+from quality.outcomes import parse_provider_arxiv_id
+
+
+def _normalize_exact_targets(
+    targets: Sequence[str | tuple[str, int] | dict[str, Any]],
+) -> list[tuple[str, int]]:
+    normalized: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for target in targets:
+        raw_id: Any = None
+        raw_version: Any = None
+        if isinstance(target, str):
+            parsed = parse_provider_arxiv_id(target.strip())
+            if parsed is None or not parsed[2]:
+                raise ValueError(f"Exact backfill target requires explicit version: {target!r}")
+            base, version, has_version = parsed
+            if not has_version or version < 1:
+                raise ValueError(f"Exact backfill target requires positive version: {target!r}")
+            raw_id, raw_version = base, version
+        elif isinstance(target, (tuple, list)) and len(target) == 2:
+            raw_id, raw_version = target[0], target[1]
+        elif isinstance(target, dict):
+            raw_id = target.get("arxiv_id")
+            raw_version = target.get("version")
+        else:
+            raise ValueError(f"Unsupported exact backfill target: {target!r}")
+        base = str(raw_id or "").strip()
+        parsed_base = parse_provider_arxiv_id(base)
+        if parsed_base is None or parsed_base[2]:
+            raise ValueError(f"Invalid base arXiv identifier: {raw_id!r}")
+        if isinstance(raw_version, bool) or not isinstance(raw_version, int) or raw_version < 1:
+            raise ValueError(f"Invalid exact arXiv version: {raw_version!r}")
+        key = (parsed_base[0], int(raw_version))
+        if key not in seen:
+            seen.add(key)
+            normalized.append(key)
+    if not normalized or len(normalized) > 200:
+        raise ValueError("Exact backfill requires between 1 and 200 targets")
+    return normalized
+
+
+def fetch_exact_arxiv_versions(
+    conn: sqlite3.Connection,
+    targets: Sequence[str | tuple[str, int] | dict[str, Any]],
+    *,
+    store_dir: str | os.PathLike[str],
+    client: arxiv.Client | None = None,
+    config: ArxivAttemptConfig | None = None,
+    wait_timeout_ms: int | None = None,
+    deadline_mono: float | None = None,
+    clock_ms: Callable[[], int] | None = None,
+    state_clock_ms: Callable[[], int] | None = None,
+    monotonic: Callable[[], float] | None = None,
+    loopback_origin: str | tuple[str, str, int | None] | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch exact versioned arXiv entries through the shared attempt seam."""
+    normalized = _normalize_exact_targets(targets)
+    effective_config = config if config is not None else ArxivAttemptConfig()
+    effective_mono = monotonic if monotonic is not None else time.monotonic
+    if deadline_mono is None:
+        wait_ms = (
+            effective_config.backfill_wait_ms
+            if wait_timeout_ms is None
+            else int(wait_timeout_ms)
+        )
+        if wait_ms <= 0:
+            raise ValueError("wait_timeout_ms must be positive")
+        deadline_mono = effective_mono() + wait_ms / 1000.0
+    if client is None:
+        client = arxiv.Client(
+            page_size=max(1, len(normalized)),
+            delay_seconds=0.0,
+            num_retries=0,
+        )
+    requested_ids = [f"{base}v{version}" for base, version in normalized]
+
+    def _base_results() -> list[dict[str, Any]]:
+        return [
+            {
+                "requested_arxiv_id": base,
+                "requested_version": version,
+                "status": "error",
+                "entry": None,
+                "fetch_token": None,
+                "received_at_ms": None,
+                "error_class": None,
+            }
+            for base, version in normalized
+        ]
+
+    from producer.producer import _extract_result_record
+
+    results = _base_results()
+    with arxiv_attempt_session(
+        client,
+        conn,
+        store_dir=store_dir,
+        mode="backfill",
+        config=effective_config,
+        deadline_mono=deadline_mono,
+        clock_ms=clock_ms,
+        state_clock_ms=state_clock_ms,
+        monotonic=monotonic,
+        loopback_origin=loopback_origin,
+    ) as controller:
+        try:
+            search = arxiv.Search(
+                id_list=requested_ids,
+                max_results=len(requested_ids),
+            )
+            page_url = client._format_url(search, 0, len(requested_ids))
+            controller.reset_last_attempt()
+            feed = client._parse_feed(page_url, first_page=True)
+        except ArxivAttemptTimeout:
+            for result in results:
+                result["status"] = "timeout"
+                result["error_class"] = "timeout"
+            return results
+        except ArxivAttemptRejected:
+            for result in results:
+                result["status"] = "rejected"
+                result["error_class"] = "rejected_destination"
+            return results
+        except ArxivAttemptResponseTooLarge:
+            for result in results:
+                result["status"] = "protocol_error"
+                result["error_class"] = "response_too_large"
+            return results
+        except Exception as exc:
+            error_class = (
+                "http_error" if isinstance(exc, arxiv.HTTPError) else "network_error"
+            )
+            for result in results:
+                result["status"] = "error"
+                result["error_class"] = error_class
+            return results
+
+        if getattr(feed, "bozo", False):
+            for result in results:
+                result["status"] = "protocol_error"
+                result["error_class"] = "malformed_feed"
+            return results
+        receipt = controller.last_attempt
+        attempts = getattr(controller, "attempts", None) or []
+        receipt_ok = bool(
+            receipt is not None
+            and receipt.status_code == 200
+            and receipt.fetch_token > 0
+            and receipt.received_at_ms >= 0
+            and any(
+                attempt.fetch_token == receipt.fetch_token
+                and attempt.status_code == 200
+                for attempt in attempts
+            )
+        )
+        if not receipt_ok:
+            for result in results:
+                result["status"] = "protocol_error"
+                result["error_class"] = "missing_receipt"
+            return results
+        entries = getattr(feed, "entries", None) or []
+        parsed_records: list[dict[str, Any]] = []
+        for entry in entries:
+            try:
+                res = arxiv.Result._from_feed_entry(entry)
+                rec = _extract_result_record(res)
+            except Exception:
+                continue
+            parsed_records.append(rec)
+        for result, (base, version) in zip(results, normalized):
+            exact_identity = [
+                rec
+                for rec in parsed_records
+                if rec.get("arxiv_id") == base
+                and rec.get("version") == version
+                and rec.get("returned_id") == f"{base}v{version}"
+            ]
+            if len(exact_identity) == 1:
+                rec = exact_identity[0]
+                if (
+                    rec.get("metadata_valid") is True
+                    and rec.get("evidence_valid") is True
+                ):
+                    accepted = dict(rec)
+                    accepted["fetch_token"] = (
+                        receipt.fetch_token if receipt else None
+                    )
+                    accepted["received_at_ms"] = (
+                        receipt.received_at_ms if receipt else None
+                    )
+                    result.update(
+                        {
+                            "status": "matched",
+                            "entry": accepted,
+                            "fetch_token": (
+                                receipt.fetch_token if receipt else None
+                            ),
+                            "received_at_ms": (
+                                receipt.received_at_ms if receipt else None
+                            ),
+                            "error_class": None,
+                        }
+                    )
+                    continue
+                if rec.get("metadata_valid") is False:
+                    result["status"] = "invalid_metadata"
+                    result["error_class"] = "invalid_metadata"
+                else:
+                    result["status"] = "invalid_identity"
+                    result["error_class"] = "invalid_returned_identity"
+            elif len(exact_identity) > 1:
+                result["status"] = "duplicate_entry"
+                result["error_class"] = "duplicate_exact_entry"
+            else:
+                same_base = [
+                    rec
+                    for rec in parsed_records
+                    if rec.get("arxiv_id") == base
+                    and rec.get("metadata_valid") is True
+                    and rec.get("evidence_valid") is True
+                ]
+                invalid_metadata = [
+                    rec
+                    for rec in parsed_records
+                    if rec.get("arxiv_id") == base
+                    and rec.get("version") == version
+                    and rec.get("metadata_valid") is False
+                ]
+                invalid_identity = [
+                    rec
+                    for rec in parsed_records
+                    if rec.get("evidence_valid") is not True
+                ]
+                if invalid_metadata:
+                    result["status"] = "invalid_metadata"
+                    result["error_class"] = "invalid_metadata"
+                elif invalid_identity:
+                    result["status"] = "invalid_identity"
+                    result["error_class"] = "invalid_returned_identity"
+                elif same_base:
+                    result["status"] = "mismatched_entry"
+                    result["error_class"] = "mismatched_version"
+                else:
+                    result["status"] = "missing_exact_entry"
+                    result["error_class"] = "missing_exact_entry"
+            if receipt is not None:
+                result["fetch_token"] = receipt.fetch_token
+                result["received_at_ms"] = receipt.received_at_ms
+    return results
+
+
+def fetch_exact_arxiv_version(
+    conn: sqlite3.Connection,
+    arxiv_id: str,
+    version: int,
+    *,
+    store_dir: str | os.PathLike[str],
+    client: arxiv.Client | None = None,
+    config: ArxivAttemptConfig | None = None,
+    wait_timeout_ms: int | None = None,
+    deadline_mono: float | None = None,
+    clock_ms: Callable[[], int] | None = None,
+    state_clock_ms: Callable[[], int] | None = None,
+    monotonic: Callable[[], float] | None = None,
+    loopback_origin: str | tuple[str, str, int | None] | None = None,
+) -> dict[str, Any]:
+    return fetch_exact_arxiv_versions(
+        conn,
+        [(arxiv_id, version)],
+        store_dir=store_dir,
+        client=client,
+        config=config,
+        wait_timeout_ms=wait_timeout_ms,
+        deadline_mono=deadline_mono,
+        clock_ms=clock_ms,
+        state_clock_ms=state_clock_ms,
+        monotonic=monotonic,
+        loopback_origin=loopback_origin,
+    )[0]

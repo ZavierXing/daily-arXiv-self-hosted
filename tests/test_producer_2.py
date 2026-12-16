@@ -414,3 +414,144 @@ def test_task4a_cross_category_winner_and_version_conflict_guard(
         ).fetchone()[0] == 0
     finally:
         c.close()
+
+
+def test_valid_200_entry_atom_page_ingests_and_oversize_response_fails_typed(
+    isolated_env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    t_pub = datetime(2026, 12, 6, 10, 0, tzinfo=timezone.utc)
+    t_run = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    summary = "s" * 1500
+    entries = [
+        _atom_entry_xml(
+            f"2612.{90000 + idx:05d}v1",
+            f"Page Paper {idx}",
+            summary,
+            ["cs.LG"],
+            t_pub,
+            t_pub,
+        )
+        for idx in range(200)
+    ]
+    body = _atom_feed_xml(
+        total_results=200,
+        start_index=0,
+        items_per_page=200,
+        entries_xml=entries,
+    )
+    assert len(body) > 300_000
+    empty_body = _atom_feed_xml(
+        total_results=0,
+        start_index=0,
+        items_per_page=200,
+        entries_xml=[],
+    )
+
+    class PageHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            _, field_name, _, _, start, ipp = _parse_query_params(self.path)
+            payload = (
+                body
+                if field_name == "submittedDate" and start == 0
+                else empty_body
+            )
+            self.send_response(200)
+            self.send_header(
+                "Content-Type", "application/atom+xml; charset=utf-8"
+            )
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), PageHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        class PageClient(arxiv.Client):
+            query_url_format = (
+                f"http://127.0.0.1:{srv.server_port}/api/query?{{}}"
+            )
+
+            def _format_url(self, search, start, page_size):
+                base = super()._format_url(search, start, page_size)
+                return (
+                    f"http://127.0.0.1:{srv.server_port}/api/query?"
+                    + urlparse(base).query
+                )
+
+        report = run_producer(
+            db_path=db_path,
+            store_dir=store_dir,
+            categories=["cs.LG"],
+            update_strategy="range",
+            client_factory=lambda _cfg: PageClient(
+                page_size=200, delay_seconds=0.0, num_retries=0
+            ),
+            now_fn=lambda: t_run,
+        )
+        assert report.papers_inserted == 200
+        assert report.versions_inserted == 200
+        c = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            assert c.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == 200
+            assert c.execute("SELECT COUNT(*) FROM staging_papers").fetchone()[0] == 0
+        finally:
+            c.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Genuinely oversized Atom responses fail explicitly without partial ingest.
+    db2 = isolated_env["root"] / "oversize_atom.sqlite3"
+    store2 = db2.parent
+    initialize_database(db_path=db2, store_dir=store2)
+    srv2 = HTTPServer(("127.0.0.1", 0), PageHandler)
+    threading.Thread(target=srv2.serve_forever, daemon=True).start()
+    import acquisition.arxiv as arxiv_attempt_module
+
+    monkeypatch.setattr(arxiv_attempt_module, "MAX_ARXIV_RESPONSE_BYTES", 4096)
+    try:
+        class OversizeClient(arxiv.Client):
+            query_url_format = (
+                f"http://127.0.0.1:{srv2.server_port}/api/query?{{}}"
+            )
+
+            def _format_url(self, search, start, page_size):
+                base = super()._format_url(search, start, page_size)
+                return (
+                    f"http://127.0.0.1:{srv2.server_port}/api/query?"
+                    + urlparse(base).query
+                )
+
+        with pytest.raises(CoverageError, match="too large"):
+            run_producer(
+                db_path=db2,
+                store_dir=store2,
+                categories=["cs.LG"],
+                update_strategy="range",
+                client_factory=lambda _cfg: OversizeClient(
+                    page_size=200, delay_seconds=0.0, num_retries=0
+                ),
+                now_fn=lambda: t_run,
+            )
+        c2 = conn(db_path=db2, store_dir=store2)
+        try:
+            assert c2.execute("SELECT COUNT(*) FROM papers").fetchone()[0] == 0
+            assert (
+                c2.execute("SELECT COUNT(*) FROM paper_versions").fetchone()[0]
+                == 0
+            )
+            assert (
+                c2.execute("SELECT COUNT(*) FROM staging_papers").fetchone()[0]
+                == 0
+            )
+        finally:
+            c2.close()
+    finally:
+        srv2.shutdown()
+        srv2.server_close()

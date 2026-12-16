@@ -9,6 +9,7 @@ import os
 import re
 import signal
 import sqlite3
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -22,6 +23,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
 
+from quality.models import MAX_ARXIV_RESPONSE_BYTES
 from quality.outcomes import parse_provider_arxiv_id
 from quality.storage import allocate_fetch_token
 from storage.config import get_lock_path
@@ -42,6 +44,7 @@ ARXIV_ADMISSION_LOCK = "arxiv-admission"
 ARXIV_PRODUCER_INTENT_LOCK = "arxiv-producer-intent"
 ARXIV_RUN_PERMIT_LOCK = "arxiv-attempt-permit"
 ARXIV_ATTEMPT_STATE_KEY = "arxiv_attempt_state_v1"
+ARXIV_COOLDOWN_HINT_FILENAME = "arxiv_attempt_cooldown_v1.json"
 MAX_ARXIV_QUERY_URL_LENGTH = 4096
 MAX_ARXIV_ID_LIST_ENTRIES = 200
 MAX_ARXIV_QUERY_RESULTS = 2000
@@ -74,6 +77,10 @@ class ArxivAttemptTimeout(TimeoutError):
 
 class ArxivAttemptRejected(ArxivAttemptError):
     """Raised when a destination or query is not approved for arXiv metadata."""
+
+
+class ArxivAttemptResponseTooLarge(ArxivAttemptError):
+    """Raised when an arXiv Atom response exceeds the bounded page limit."""
 
 
 @dataclass(frozen=True)
@@ -325,6 +332,69 @@ def _producer_intent_active(store_dir: str | os.PathLike[str]) -> bool:
         return True
     release_handoff_lock_fd(fd)
     return False
+
+
+def _cooldown_hint_path(store_dir: str | os.PathLike[str]) -> str:
+    return os.path.join(str(store_dir), ARXIV_COOLDOWN_HINT_FILENAME)
+
+
+def _read_cooldown_hint(store_dir: str | os.PathLike[str]) -> int:
+    path = _cooldown_hint_path(store_dir)
+    try:
+        if os.path.getsize(path) > 1024:
+            return 0
+        with open(path, "r", encoding="utf-8") as handle:
+            parsed = parse_json_strict(handle.read())
+    except Exception:
+        return 0
+    if not isinstance(parsed, dict):
+        return 0
+    raw = parsed.get("cooldown_until_ms")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return 0
+    return int(raw)
+
+
+def _write_cooldown_hint(
+    store_dir: str | os.PathLike[str], cooldown_until_ms: int
+) -> None:
+    if isinstance(cooldown_until_ms, bool) or not isinstance(
+        cooldown_until_ms, int
+    ) or cooldown_until_ms <= 0:
+        return
+    current = _read_cooldown_hint(store_dir)
+    value = max(current, int(cooldown_until_ms))
+    payload = dumps_json_strict({"cooldown_until_ms": value}).encode("utf-8")
+    tmp_path: str | None = None
+    try:
+        os.makedirs(str(store_dir), mode=0o700, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".arxiv-cooldown-", dir=str(store_dir)
+        )
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, _cooldown_hint_path(store_dir))
+        tmp_path = None
+    except Exception:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _remove_cooldown_hint_if_covered(
+    store_dir: str | os.PathLike[str], cooldown_until_ms: int
+) -> None:
+    if cooldown_until_ms <= 0:
+        return
+    try:
+        if _read_cooldown_hint(store_dir) <= cooldown_until_ms:
+            os.unlink(_cooldown_hint_path(store_dir))
+    except OSError:
+        pass
 
 
 def _read_attempt_state(conn: sqlite3.Connection) -> dict[str, int | str | None]:
@@ -600,6 +670,12 @@ class ArxivAttemptSession:
                                     )
                                 now_ms = int(self.state_clock_ms())
                                 state = _read_attempt_state(self.conn)
+                                hint_cooldown = _read_cooldown_hint(self.store_dir)
+                                if hint_cooldown > int(
+                                    state.get("cooldown_until_ms") or 0
+                                ):
+                                    state["cooldown_until_ms"] = hint_cooldown
+                                    _write_attempt_state(self.conn, state)
                                 available_ms = max(
                                     int(state.get("next_permitted_at_ms") or 0),
                                     int(state.get("cooldown_until_ms") or 0),
@@ -813,7 +889,8 @@ class ArxivAttemptSession:
         receipt_ms: int,
         state_receipt_ms: int,
         response: Any | None,
-    ) -> None:
+        deadline_mono: float,
+    ) -> bool:
         cooldown_ms = 0
         if response is not None:
             try:
@@ -841,23 +918,62 @@ class ArxivAttemptSession:
             elif retry_ms is not None and status >= 400:
                 cooldown_ms = retry_ms
         cooldown_ms = min(max(0, cooldown_ms), self.config.max_retry_after_ms)
-        with file_lock(
-            ARXIV_ADMISSION_LOCK,
-            store_dir=self.store_dir,
-            timeout=max(0.05, min(1.0, self.config.timeout_ms / 1000.0)),
-        ):
-            with write_tx(self.conn):
-                state = _read_attempt_state(self.conn)
-                if state.get("active_token") == token:
-                    state["active_mode"] = None
-                    state["active_token"] = None
-                    state["active_until_ms"] = 0
-                if cooldown_ms:
-                    state["cooldown_until_ms"] = max(
-                        int(state.get("cooldown_until_ms") or 0),
-                        state_receipt_ms + cooldown_ms,
+        cooldown_until_ms = (
+            state_receipt_ms + cooldown_ms if cooldown_ms else 0
+        )
+        if cooldown_until_ms:
+            try:
+                _write_cooldown_hint(self.store_dir, cooldown_until_ms)
+            except Exception:
+                pass
+        remaining = deadline_mono - self.monotonic()
+        if remaining <= 0:
+            return False
+        applied_cooldown = 0
+        try:
+            with file_lock(
+                ARXIV_ADMISSION_LOCK,
+                store_dir=self.store_dir,
+                timeout=remaining,
+            ):
+                remaining = deadline_mono - self.monotonic()
+                if remaining <= 0:
+                    return False
+                try:
+                    with write_tx(
+                        self.conn,
+                        deadline_mono=deadline_mono,
+                        mono_fn=self.monotonic,
+                    ):
+                        state = _read_attempt_state(self.conn)
+                        if state.get("active_token") == token:
+                            state["active_mode"] = None
+                            state["active_token"] = None
+                            state["active_until_ms"] = 0
+                        hint_cooldown = _read_cooldown_hint(self.store_dir)
+                        if hint_cooldown > int(
+                            state.get("cooldown_until_ms") or 0
+                        ):
+                            state["cooldown_until_ms"] = hint_cooldown
+                        if cooldown_until_ms:
+                            state["cooldown_until_ms"] = max(
+                                int(state.get("cooldown_until_ms") or 0),
+                                cooldown_until_ms,
+                            )
+                        applied_cooldown = int(
+                            state.get("cooldown_until_ms") or 0
+                        )
+                        _write_attempt_state(self.conn, state)
+                    _remove_cooldown_hint_if_covered(
+                        self.store_dir, applied_cooldown
                     )
-                _write_attempt_state(self.conn, state)
+                    return True
+                except sqlite3.OperationalError:
+                    if self.monotonic() >= deadline_mono:
+                        return False
+                    return False
+        except LockAcquisitionError:
+            return False
 
     def _supervised_http_get(
         self,
@@ -879,6 +995,7 @@ class ArxivAttemptSession:
             port=port,
             path=path,
             headers=dict(headers or {}),
+            max_response_bytes=MAX_ARXIV_RESPONSE_BYTES,
         )
         http_response = https_transport(
             request,
@@ -886,17 +1003,26 @@ class ArxivAttemptSession:
             allowed_host=host,
             allowed_port=port,
             allowed_scheme=scheme,
+            allowed_max_response_bytes=MAX_ARXIV_RESPONSE_BYTES,
             inherited_lock_fds=(permit_fd,),
         )
         if http_response.error_class:
             if http_response.error_class == "timeout":
                 raise ArxivAttemptTimeout("arXiv request deadline exceeded")
             raise requests.exceptions.ConnectionError(url)
+        body = bytes(http_response.body or b"")
+        if (
+            int(http_response.status or 0) == 200
+            and len(body) > MAX_ARXIV_RESPONSE_BYTES
+        ):
+            raise ArxivAttemptResponseTooLarge(
+                "arXiv Atom response exceeded the bounded page limit"
+            )
         response = requests.Response()
         response.status_code = (
             int(http_response.status) if http_response.status is not None else 0
         )
-        response._content = bytes(http_response.body or b"")
+        response._content = body
         response.headers = CaseInsensitiveDict(
             {str(k): str(v) for k, v in http_response.headers.items()}
         )
@@ -1010,6 +1136,7 @@ class ArxivAttemptSession:
                         receipt_ms=receipt_ms,
                         state_receipt_ms=state_receipt_ms,
                         response=response,
+                        deadline_mono=attempt_deadline,
                     )
                 except BaseException:
                     if receipt_ms is None:
@@ -1020,6 +1147,7 @@ class ArxivAttemptSession:
                             receipt_ms=receipt_ms,
                             state_receipt_ms=int(self.state_clock_ms()),
                             response=response,
+                            deadline_mono=outer_deadline,
                         )
                     except Exception:
                         pass

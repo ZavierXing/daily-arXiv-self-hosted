@@ -639,3 +639,114 @@ def test_corrupt_persisted_target_rows_fail_closed(
             load_target_set(c)
     finally:
         c.close()
+
+
+def test_target_contract_rejects_contradictory_rows_and_oversized_requests(
+    isolated_env: dict[str, Path],
+) -> None:
+    from collections.abc import Sequence
+    from dataclasses import replace
+
+    c = _seed_target_store(isolated_env)
+    try:
+        context = _selection_context()
+        persisted = create_target_set(c, context, targets=["2612.61001@1"])
+        original_record = persisted.targets[0]
+        assert original_record.arxiv_version == 1
+        assert original_record.displayed_version == 2
+
+        # A serialized row cannot relabel requested v1 as resolved arXiv v2.
+        row = c.execute(
+            "SELECT value FROM schema_meta WHERE key=?",
+            (TARGET_SET_RECORD_PREFIX + "000000",),
+        ).fetchone()
+        raw = json.loads(row["value"])
+        raw["arxiv_version"] = 2
+        with write_tx(c):
+            c.execute(
+                "UPDATE schema_meta SET value=? WHERE key=?",
+                (
+                    json.dumps(raw),
+                    TARGET_SET_RECORD_PREFIX + "000000",
+                ),
+            )
+        with pytest.raises(TargetSetError):
+            load_target_set(c)
+
+        # Persisting the same contradictory record also fails closed.
+        conflicting = TargetSet(
+            mode="explicit",
+            targets=(replace(original_record, arxiv_version=2),),
+        )
+        with pytest.raises(TargetSetError):
+            persist_target_set(c, conflicting)
+
+        # Contradictory scopes/jobs/outcomes and unhashable field types fail typed.
+        bad_records = [
+            replace(original_record, job_kinds=(TARGET_JOB_VERSION,)),
+            replace(original_record, paper_scoped=False),
+            replace(original_record, version_exists=False),
+            replace(original_record, reason="displayed"),
+            replace(original_record, source=["explicit_version"]),  # type: ignore[arg-type]
+        ]
+        for record in bad_records:
+            with pytest.raises(TargetSetError):
+                persist_target_set(
+                    c,
+                    TargetSet(mode="explicit", targets=(record,)),
+                )
+
+        # Restore a valid set before verifying malformed reload types.
+        restore = TargetSet(mode="explicit", targets=(original_record,))
+        persist_target_set(c, restore)
+        assert load_target_set(c) == restore
+        raw = json.loads(
+            c.execute(
+                "SELECT value FROM schema_meta WHERE key=?",
+                (TARGET_SET_RECORD_PREFIX + "000000",),
+            ).fetchone()["value"]
+        )
+        raw["source"] = ["explicit_version"]
+        with write_tx(c):
+            c.execute(
+                "UPDATE schema_meta SET value=? WHERE key=?",
+                (json.dumps(raw), TARGET_SET_RECORD_PREFIX + "000000"),
+            )
+        with pytest.raises(TargetSetError):
+            load_target_set(c)
+
+        # The explicit count limit is checked before materializing a sequence.
+        class CountedSequence(Sequence[str]):
+            def __init__(self, count: int) -> None:
+                self.count = count
+                self.iterated = 0
+
+            def __len__(self) -> int:
+                return self.count
+
+            def __getitem__(self, index: int) -> str:
+                if index < 0 or index >= self.count:
+                    raise IndexError(index)
+                return f"2612.{80000 + index:05d}"
+
+            def __iter__(self):
+                for index in range(self.count):
+                    self.iterated += 1
+                    yield self[index]
+
+        sequence = CountedSequence(5000)
+        with pytest.raises(TargetSetLimitError):
+            build_target_set(c, context, targets=sequence, max_targets=2)
+        assert sequence.iterated == 0
+
+        def infinite():
+            yield "2612.61001"
+            yield "2612.61002"
+            yield "2612.61006"
+            while True:
+                yield "2612.61007"
+
+        with pytest.raises(TargetSetLimitError):
+            build_target_set(c, context, targets=infinite(), max_targets=2)
+    finally:
+        c.close()

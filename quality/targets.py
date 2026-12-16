@@ -216,21 +216,31 @@ def _normalize_explicit_targets(
     if isinstance(targets, (bytes, bytearray)):
         raise TargetSetError("explicit targets must be a sequence of target requests")
     if isinstance(targets, str):
-        raw_items = [targets]
+        items_iter: Any = iter((targets,))
+        declared_len: int | None = 1
     else:
         try:
-            raw_items = list(targets)
+            declared_len = len(targets)  # type: ignore[arg-type]
+        except TypeError:
+            declared_len = None
+        if declared_len is not None:
+            if isinstance(declared_len, bool) or not isinstance(declared_len, int):
+                raise TargetSetError("invalid explicit target sequence length")
+            if declared_len > max_targets:
+                raise TargetSetLimitError(
+                    f"target request count {declared_len} exceeds {max_targets}"
+                )
+        try:
+            items_iter = iter(targets)  # type: ignore[arg-type]
         except TypeError as exc:
             raise TargetSetError("explicit targets must be a sequence") from exc
-    if not raw_items:
-        raise TargetSetError("explicit targets must contain at least one target")
-    if len(raw_items) > max_targets:
-        raise TargetSetLimitError(
-            f"target request count {len(raw_items)} exceeds {max_targets}"
-        )
     normalized: list[TargetRequest] = []
     seen: set[tuple[str, int | None]] = set()
-    for item in raw_items:
+    for item in items_iter:
+        if len(normalized) >= max_targets:
+            raise TargetSetLimitError(
+                f"target request count exceeds {max_targets}"
+            )
         request = _normalize_target_request(item)
         key = (request.arxiv_id, request.version)
         if key in seen:
@@ -242,6 +252,8 @@ def _normalize_explicit_targets(
             )
         seen.add(key)
         normalized.append(request)
+    if not normalized:
+        raise TargetSetError("explicit targets must contain at least one target")
     return tuple(normalized)
 
 
@@ -407,6 +419,174 @@ def _record_to_dict(record: TargetRecord) -> dict[str, Any]:
     }
 
 
+def _validate_record_semantics(record: TargetRecord, *, mode: str) -> None:
+    source = record.source
+    outcome = record.outcome
+    if mode == "displayed":
+        if source != TARGET_SOURCE_DISPLAYED:
+            raise TargetSetError("displayed target set contains non-displayed target")
+    elif source == TARGET_SOURCE_DISPLAYED:
+        raise TargetSetError("explicit target set contains displayed target")
+    if source != TARGET_SOURCE_EXPLICIT_VERSION and record.requested_version is not None:
+        raise TargetSetError("corrupt persisted target version request")
+    if source == TARGET_SOURCE_EXPLICIT_VERSION and record.requested_version is None:
+        raise TargetSetError("corrupt persisted target version request")
+
+    if source == TARGET_SOURCE_DISPLAYED:
+        if outcome != "displayed":
+            raise TargetSetError("displayed target must have displayed outcome")
+        if record.requested_version is not None:
+            raise TargetSetError("displayed target cannot request a version")
+        if not record.paper_exists or not record.version_exists:
+            raise TargetSetError("displayed target must exist")
+        if not record.paper_scoped:
+            raise TargetSetError("displayed target must be paper-scoped")
+        if record.displayed_version is None or record.paper_date is None:
+            raise TargetSetError("displayed target missing identity/date")
+        expected_version = (
+            record.displayed_version if record.displayed_version > 0 else None
+        )
+    elif source == TARGET_SOURCE_EXPLICIT_PAPER:
+        if outcome not in ("displayed", "no_display_record", "missing_paper"):
+            raise TargetSetError("invalid explicit-paper target outcome")
+        if outcome == "displayed":
+            if (
+                not record.paper_exists
+                or not record.version_exists
+                or not record.paper_scoped
+                or record.displayed_version is None
+                or record.paper_date is None
+            ):
+                raise TargetSetError("invalid displayed explicit-paper target")
+            expected_version = (
+                record.displayed_version if record.displayed_version > 0 else None
+            )
+        elif outcome == "no_display_record":
+            if (
+                not record.paper_exists
+                or record.version_exists
+                or not record.paper_scoped
+                or record.displayed_version is not None
+                or record.arxiv_version is not None
+                or record.arxiv_outcome is not None
+                or record.paper_date is None
+            ):
+                raise TargetSetError("invalid no_display_record target")
+            expected_version = None
+        else:
+            if (
+                record.paper_exists
+                or record.version_exists
+                or record.paper_scoped
+                or record.displayed_version is not None
+                or record.arxiv_version is not None
+                or record.arxiv_outcome is not None
+                or record.paper_date is not None
+            ):
+                raise TargetSetError("invalid missing_paper target")
+            expected_version = None
+    else:
+        if outcome not in (
+            "displayed",
+            "stored_not_displayed",
+            "missing_version",
+            "missing_paper",
+        ):
+            raise TargetSetError("invalid explicit-version target outcome")
+        if outcome == "displayed":
+            if (
+                not record.paper_exists
+                or not record.version_exists
+                or not record.paper_scoped
+                or record.displayed_version is None
+                or record.paper_date is None
+                or record.displayed_version != record.requested_version
+            ):
+                raise TargetSetError("invalid displayed explicit-version target")
+            expected_version = (
+                record.displayed_version if record.displayed_version > 0 else None
+            )
+        elif outcome == "stored_not_displayed":
+            if (
+                not record.paper_exists
+                or not record.version_exists
+                or not record.paper_scoped
+                or record.paper_date is None
+                or (
+                    record.displayed_version is not None
+                    and record.displayed_version == record.requested_version
+                )
+            ):
+                raise TargetSetError("invalid stored_not_displayed target")
+            assert record.requested_version is not None
+            expected_version = (
+                record.requested_version if record.requested_version > 0 else None
+            )
+        elif outcome == "missing_version":
+            if (
+                not record.paper_exists
+                or record.version_exists
+                or record.paper_scoped
+                or record.displayed_version is not None
+                or record.arxiv_version is not None
+                or record.arxiv_outcome is not None
+                or record.paper_date is None
+            ):
+                raise TargetSetError("invalid missing_version target")
+            expected_version = None
+        else:
+            if (
+                record.paper_exists
+                or record.version_exists
+                or record.paper_scoped
+                or record.displayed_version is not None
+                or record.arxiv_version is not None
+                or record.arxiv_outcome is not None
+                or record.paper_date is not None
+            ):
+                raise TargetSetError("invalid missing_paper target")
+            expected_version = None
+
+    if record.arxiv_version != expected_version:
+        raise TargetSetError("target arxiv_version contradicts resolved identity")
+    expected_arxiv_outcome = (
+        "resolved"
+        if expected_version is not None
+        else (
+            "no_arxiv_version"
+            if outcome in ("displayed", "stored_not_displayed")
+            else None
+        )
+    )
+    if record.arxiv_outcome != expected_arxiv_outcome:
+        raise TargetSetError("target arxiv_outcome contradicts resolved identity")
+    expected_reason = (
+        "no_arxiv_version" if expected_arxiv_outcome == "no_arxiv_version" else outcome
+    )
+    if record.reason != expected_reason:
+        raise TargetSetError("target reason contradicts outcome")
+    if record.version_scoped != (expected_version is not None):
+        raise TargetSetError("target version scope contradicts resolved identity")
+    if record.paper_scoped != (outcome in ("displayed", "no_display_record", "stored_not_displayed")):
+        raise TargetSetError("target paper scope contradicts outcome")
+    if record.version_scoped and not record.paper_scoped:
+        raise TargetSetError("version-scoped target must be paper-scoped")
+    expected_jobs = _job_kinds(
+        paper_scoped=record.paper_scoped,
+        version_scoped=record.version_scoped,
+    )
+    if record.job_kinds != expected_jobs:
+        raise TargetSetError("target job_kinds contradict scope")
+    if not record.version_exists and outcome in ("displayed", "stored_not_displayed"):
+        raise TargetSetError("target version existence contradicts outcome")
+    if record.version_exists and outcome not in ("displayed", "stored_not_displayed"):
+        raise TargetSetError("target version existence contradicts outcome")
+    if record.paper_exists and outcome == "missing_paper":
+        raise TargetSetError("target paper existence contradicts outcome")
+    if not record.paper_exists and outcome != "missing_paper":
+        raise TargetSetError("target paper existence contradicts outcome")
+
+
 def _record_from_dict(
     raw: Any, *, position: int, mode: str
 ) -> TargetRecord:
@@ -419,22 +599,14 @@ def _record_from_dict(
     ):
         raise TargetSetError("corrupt persisted target position")
     source = raw["source"]
-    if source not in TARGET_SOURCES:
+    if not isinstance(source, str) or source not in TARGET_SOURCES:
         raise TargetSetError("corrupt persisted target source")
-    if mode == "displayed" and source != TARGET_SOURCE_DISPLAYED:
-        raise TargetSetError("displayed target set contains non-displayed target")
-    if mode == "explicit" and source == TARGET_SOURCE_DISPLAYED:
-        raise TargetSetError("explicit target set contains displayed target")
     arxiv_id = _canonical_base_id(raw["arxiv_id"])
     requested_version = raw["requested_version"]
     if requested_version is not None:
         requested_version = _validate_version_value(
             requested_version, field_name="requested_version", minimum=0
         )
-    if (source == TARGET_SOURCE_EXPLICIT_VERSION) != (
-        requested_version is not None
-    ):
-        raise TargetSetError("corrupt persisted target version request")
     paper_date = raw["paper_date"]
     if paper_date is not None and (
         not isinstance(paper_date, str) or not is_valid_date_str(paper_date)
@@ -453,22 +625,15 @@ def _record_from_dict(
     outcome = raw["outcome"]
     reason = raw["reason"]
     arxiv_outcome = raw["arxiv_outcome"]
-    if outcome not in TARGET_OUTCOMES:
+    if not isinstance(outcome, str) or outcome not in TARGET_OUTCOMES:
         raise TargetSetError("corrupt persisted target outcome")
-    if reason not in TARGET_REASONS:
+    if not isinstance(reason, str) or reason not in TARGET_REASONS:
         raise TargetSetError("corrupt persisted target reason")
-    if arxiv_outcome not in (None, "resolved", "no_arxiv_version"):
+    if arxiv_outcome is not None and (
+        not isinstance(arxiv_outcome, str)
+        or arxiv_outcome not in ("resolved", "no_arxiv_version")
+    ):
         raise TargetSetError("corrupt persisted target arxiv_outcome")
-    if arxiv_outcome == "resolved":
-        if arxiv_version is None:
-            raise TargetSetError("resolved target is missing arxiv_version")
-    elif arxiv_version is not None:
-        raise TargetSetError("target arxiv_version does not match outcome")
-    if arxiv_outcome == "no_arxiv_version":
-        if reason != "no_arxiv_version":
-            raise TargetSetError("synthetic v0 target must report no_arxiv_version")
-    elif reason != outcome:
-        raise TargetSetError("target reason does not match outcome")
     booleans: dict[str, bool] = {}
     for field in (
         "paper_exists",
@@ -493,9 +658,7 @@ def _record_from_dict(
     )
     if job_kinds != expected_jobs or len(set(job_kinds)) != len(job_kinds):
         raise TargetSetError("corrupt persisted target job_kinds")
-    if booleans["version_scoped"] and arxiv_version is None:
-        raise TargetSetError("version-scoped target has no resolved version")
-    return TargetRecord(
+    record = TargetRecord(
         position=position,
         source=source,
         arxiv_id=arxiv_id,
@@ -512,6 +675,8 @@ def _record_from_dict(
         version_scoped=booleans["version_scoped"],
         job_kinds=job_kinds,
     )
+    _validate_record_semantics(record, mode=mode)
+    return record
 
 
 def _validated_target_set(
