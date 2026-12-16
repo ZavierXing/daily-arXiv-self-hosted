@@ -149,7 +149,11 @@ cd ..
 
 # 第五步：更新文件列表 / Step 5: Update file list
 echo "步骤5：更新文件列表... / Step 5: Updating file list..."
-ls data/*.jsonl | sed 's|data/||' > assets/file-list.txt
+MANIFEST_STORE_DIR="${ARXIV_STORE_DIR:-$PWD/var}"
+if ! ls data/*.jsonl 2>/dev/null | sed 's|data/||' | python3 -m publisher.plaintext_manifest --manifest assets/file-list.txt --store-dir "$MANIFEST_STORE_DIR"; then
+    echo "❌ 更新文件列表失败 / File list update refused" >&2
+    exit 1
+fi
 echo "✅ 文件列表更新完成 / File list updated"
 
 # 完成总结 / Completion summary

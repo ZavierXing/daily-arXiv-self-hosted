@@ -331,11 +331,17 @@ def test_task8a_digest_rebuild_drain_parity_preserved_bytes_and_old_manifest_gra
         assert read_object_bytes(data_dir, evidence1_digest) == evidence1_bytes
         file_list = assets_dir / "file-list.txt"
         grace_ms = 100
+        tracked_row = c.execute(
+            "SELECT value FROM schema_meta WHERE key='quality_unreferenced_objects_v1'"
+        ).fetchone()
+        retirement_ms = json.loads(str(tracked_row["value"]))["objects"][
+            evidence1_digest
+        ]
         assert prune_unreferenced_objects(
             c,
             data_dir=data_dir,
             file_list_path=file_list,
-            now_ms=drain_as_of + grace_ms - 1,
+            now_ms=retirement_ms + grace_ms - 1,
             grace_ms=grace_ms,
         ) == []
         assert object_path(data_dir, evidence1_digest).exists()
@@ -343,7 +349,7 @@ def test_task8a_digest_rebuild_drain_parity_preserved_bytes_and_old_manifest_gra
             c,
             data_dir=data_dir,
             file_list_path=file_list,
-            now_ms=drain_as_of + grace_ms,
+            now_ms=retirement_ms + grace_ms,
             grace_ms=grace_ms,
         )
         assert evidence1_digest in pruned
@@ -461,17 +467,11 @@ def test_task8a_digest_manifest_failure_keeps_previous_visibility_and_guards_she
     import subprocess
 
     root = Path(__file__).resolve().parent.parent
-    local_text = (root / "run-local.sh").read_text(encoding="utf-8")
-    workflow_text = (root / ".github" / "workflows" / "run.yml").read_text(
-        encoding="utf-8"
-    )
-    for text in (local_text, workflow_text):
-        assert "schema_version" in text
-        assert '"dates"' in text
-        assert "file-list.txt" in text
-    assert subprocess.run(
-        ["bash", "-n", str(root / "run-local.sh")], capture_output=True
-    ).returncode == 0
+    for script in ("run-local.sh", "run.sh"):
+        assert subprocess.run(
+            ["bash", "-n", str(root / script)], capture_output=True
+        ).returncode == 0
+    assert (root / "publisher" / "plaintext_manifest.py").is_file()
 
 
 def test_task8a_digest_failure_before_manifest_preserves_old_visibility(

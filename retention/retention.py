@@ -29,7 +29,13 @@ from consumer.queue import (
 )
 from consumer.scheduler import reconcile_consumer_schedule
 from producer.producer import DEFAULT_STAGING_TTL_HOURS, _parse_pos_int
-from publisher.delivery import DeliveryError, prune_unreferenced_objects
+from publisher.delivery import (
+    DeliveryError,
+    detect_active_manifest,
+    prune_unreferenced_objects,
+    reconcile_object_tracking,
+    verify_manifest_objects,
+)
 from publisher.publisher import rebuild_all_from_db, validate_existing_managed_jsonl
 from quality.storage import prune_unreferenced_repository_evidence
 from storage.config import (
@@ -780,9 +786,26 @@ def run_retention(
 
         try:
             with file_lock("producer", store_dir=resolved_store_dir, blocking=False):
-                with file_lock("publish", store_dir=resolved_store_dir, blocking=False):
+                with file_lock("publish", store_dir=resolved_store_dir):
                     try:
-                        validate_existing_managed_jsonl(resolved_data_dir)
+                        file_list_path = resolved_assets_dir / "file-list.txt"
+                        active_manifest = detect_active_manifest(file_list_path)
+                        if active_manifest.format == "digest":
+                            verify_manifest_objects(
+                                resolved_data_dir, active_manifest.digest
+                            )
+                        else:
+                            validate_existing_managed_jsonl(resolved_data_dir)
+                        reconcile_object_tracking(
+                            c,
+                            data_dir=resolved_data_dir,
+                            manifest=(
+                                active_manifest.digest
+                                if active_manifest.format == "digest"
+                                else None
+                            ),
+                            now_ms=now_ms,
+                        )
                     except Exception as exc:
                         err_msg = f"Managed JSONL pre-delete validation failed: {exc}"
                         logger.error(err_msg)

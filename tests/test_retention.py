@@ -2411,11 +2411,11 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
         calls.append((list(cmd), dict(kwargs)))
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    # Hold publish.lock in a separate OS process so real cross-process flock triggers busy skip.
+    # Hold producer.lock in a separate OS process so real cross-process flock triggers busy skip.
     locker_script = (
         "import sys; sys.path.insert(0, sys.argv[1]); "
         "from storage.locks import file_lock\n"
-        "with file_lock('publish', store_dir=sys.argv[2], blocking=True):\n"
+        "with file_lock('producer', store_dir=sys.argv[2], blocking=True):\n"
         "    print('LOCKED', flush=True)\n"
         "    sys.stdin.read()\n"
     )
@@ -2811,7 +2811,7 @@ def test_lock_busy_audit_failure_still_schedules_resume(
     locker_script = (
         "import sys; sys.path.insert(0, sys.argv[1]); "
         "from storage.locks import file_lock\n"
-        "with file_lock('publish', store_dir=sys.argv[2], blocking=True):\n"
+        "with file_lock('producer', store_dir=sys.argv[2], blocking=True):\n"
         "    print('LOCKED', flush=True)\n"
         "    sys.stdin.read()\n"
     )

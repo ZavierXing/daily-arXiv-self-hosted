@@ -19,6 +19,7 @@ from publisher.manifest import (
     parse_digest_manifest,
     validate_digest_manifest,
 )
+from quality.models import MAX_MANIFEST_JSON_BYTES
 from storage.schema import is_valid_date_str, parse_json_strict
 
 OBJECTS_DIRNAME = "objects"
@@ -77,15 +78,32 @@ def _ensure_regular_or_absent(path: Path) -> None:
         raise DeliveryError(f"refusing non-regular publication object: {path}")
 
 
+def _read_manifest_bytes_bounded(file_list_path: Path) -> bytes:
+    _ensure_regular_or_absent(file_list_path)
+    if not file_list_path.exists():
+        return b""
+    try:
+        size = file_list_path.stat().st_size
+    except OSError as exc:
+        raise DeliveryError(f"cannot read manifest {file_list_path}: {exc}") from exc
+    if size > MAX_MANIFEST_JSON_BYTES:
+        raise DeliveryError("manifest exceeds wire size limit")
+    try:
+        with file_list_path.open("rb") as handle:
+            raw = handle.read(MAX_MANIFEST_JSON_BYTES + 1)
+    except OSError as exc:
+        raise DeliveryError(f"cannot read manifest {file_list_path}: {exc}") from exc
+    if len(raw) > MAX_MANIFEST_JSON_BYTES:
+        raise DeliveryError("manifest exceeds wire size limit")
+    return raw
+
+
 def detect_active_manifest(file_list_path: Path) -> ActiveManifest:
     """Resolve the active manifest format from file-list.txt under publish lock."""
     _ensure_regular_or_absent(file_list_path)
     if not file_list_path.exists():
         return ActiveManifest(format="plaintext", digest=None)
-    try:
-        raw = file_list_path.read_bytes()
-    except OSError as exc:
-        raise DeliveryError(f"cannot read manifest {file_list_path}: {exc}") from exc
+    raw = _read_manifest_bytes_bounded(file_list_path)
     try:
         text = raw.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
@@ -323,6 +341,54 @@ def read_object_bytes(data_dir: str | os.PathLike[str], digest: str) -> bytes:
     return payload
 
 
+def verify_manifest_objects(
+    data_dir: str | os.PathLike[str], manifest: Mapping[str, Any] | None
+) -> None:
+    """Verify every summary/evidence reference in a manifest before visibility."""
+    for digest in sorted(referenced_digests(manifest)):
+        read_object_bytes(data_dir, digest)
+
+
+def reconcile_object_tracking(
+    conn: sqlite3.Connection,
+    *,
+    data_dir: str | os.PathLike[str],
+    manifest: Mapping[str, Any] | None,
+    now_ms: int,
+) -> None:
+    """Recover unreferenced-object tracking from the active manifest and object store."""
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise DeliveryError("object tracking time must be a non-negative integer")
+    referenced = referenced_digests(manifest)
+    tracked = _load_unreferenced_map(conn)
+    changed = False
+    for digest in list(tracked):
+        if digest in referenced:
+            del tracked[digest]
+            changed = True
+    objects_dir = Path(data_dir) / OBJECTS_DIRNAME
+    present: set[str] = set()
+    if objects_dir.is_dir():
+        for entry in sorted(objects_dir.iterdir(), key=lambda p: p.name):
+            name = entry.name
+            if not _is_digest(name):
+                continue
+            _ensure_regular_or_absent(entry)
+            if not entry.is_file():
+                continue
+            present.add(name)
+    for digest in list(tracked):
+        if digest not in present:
+            del tracked[digest]
+            changed = True
+    for digest in sorted(present - referenced):
+        if digest not in tracked:
+            tracked[digest] = int(now_ms)
+            changed = True
+    if changed:
+        _save_unreferenced_map(conn, tracked)
+
+
 def _load_unreferenced_map(conn: sqlite3.Connection) -> dict[str, int]:
     row = conn.execute(
         "SELECT value FROM schema_meta WHERE key=?", (UNREFERENCED_OBJECTS_KEY,)
@@ -454,7 +520,9 @@ __all__ = [
     "object_path",
     "prune_unreferenced_objects",
     "read_object_bytes",
+    "reconcile_object_tracking",
     "referenced_digests",
     "sync_objects_dir",
     "update_unreferenced_objects",
+    "verify_manifest_objects",
 ]

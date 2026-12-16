@@ -361,11 +361,32 @@ def _settlement_is_definitive_repository(
     )
 
 
+def _prepare_settlement_observations(
+    item: WorkerWorkItem,
+    normalized: WorkerFetchResult,
+) -> dict[int, PreparedArxivObservation | None]:
+    """Prepare exact-version arXiv observations before any settlement write transaction."""
+    prepared: dict[int, PreparedArxivObservation | None] = {}
+    if item.source != SOURCE_ARXIV:
+        return prepared
+    for settlement in normalized.settlements:
+        if settlement.outcome != "observed":
+            continue
+        try:
+            prepared[settlement.fetch_token] = _prepared_for_settlement(
+                item, None, settlement  # type: ignore[arg-type]
+            )
+        except _SettlementCommitFailed:
+            prepared[settlement.fetch_token] = None
+    return prepared
+
+
 def _validate_settlements(
     item: WorkerWorkItem,
     normalized: WorkerFetchResult,
     grants: tuple[WorkerSendGrant, ...],
     now_ms: int,
+    prepared_observations: dict[int, PreparedArxivObservation | None] | None = None,
 ) -> tuple[
     list[tuple[WorkerSendGrant, WorkerSettlement, PreparedArxivObservation | None]],
     set[tuple[int, str]],
@@ -411,8 +432,10 @@ def _validate_settlements(
             if outcome == "observed":
                 if item.target_version is None:
                     raise _SettlementCommitFailed("commit_mismatch")
-                _settlement_returned_identity(
-                    item, settlement, require_version=True
+                returned_base, returned_version, _has_version = (
+                    _settlement_returned_identity(
+                        item, settlement, require_version=True
+                    )
                 )
             elif outcome not in ARXIV_ATTEMPT_OUTCOMES and outcome not in PROVIDER_FAILURE_OUTCOMES:
                 raise _SettlementCommitFailed("commit_mismatch")
@@ -427,7 +450,21 @@ def _validate_settlements(
                 raise _SettlementCommitFailed("commit_mismatch")
             if outcome in (REPOSITORY_ACCESSIBLE, REPOSITORY_ARCHIVED):
                 _settlement_repository_identity(item, grant, settlement)
-        prepared = _prepared_for_settlement(item, grant, settlement)
+        if item.source == SOURCE_ARXIV and settlement.outcome == "observed":
+            if prepared_observations is None:
+                raise _SettlementCommitFailed("commit_mismatch")
+            prepared = prepared_observations.get(settlement.fetch_token)
+            if prepared is None:
+                raise _SettlementCommitFailed("commit_mismatch")
+            if (
+                prepared.arxiv_id != item.arxiv_id
+                or prepared.version != item.target_version
+                or prepared.arxiv_id != returned_base
+                or prepared.version != returned_version
+            ):
+                raise _SettlementCommitFailed("commit_mismatch")
+        else:
+            prepared = None
         validated.append((grant, settlement, prepared))
         if _settlement_is_success(item, grant, settlement):
             success_target = True

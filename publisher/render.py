@@ -255,6 +255,7 @@ def render_date_publication(
             preserved_files=paths,
             now_ms=int(as_of_ms),
             policy=policy,
+            displayed_rows=selected_rows,
         )
         summary_lines: list[str] = []
         for row in selected_rows:

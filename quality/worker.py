@@ -120,13 +120,22 @@ from quality.worker_state import (
 from quality.worker_settlement import (
     _normalize_result,
     _persist_settlements,
-    _prepared_for_settlement,
+    _prepare_settlement_observations,
     _settlement_is_definitive_repository,
     _settlement_is_success,
     _validate_settlements,
 )
 from storage.config import get_store_dir
 from storage.db import read_tx, write_tx
+
+
+def _effective_policy_snapshot(
+    conn: sqlite3.Connection, fallback: FreshnessPolicy
+) -> FreshnessPolicy:
+    from quality.publication_state import resolve_effective_policy
+
+    policy, _changed = resolve_effective_policy(conn, fallback, persist=False)
+    return policy
 
 
 def _subject_error(conn: sqlite3.Connection, item: WorkerWorkItem) -> str | None:
@@ -398,6 +407,7 @@ def _claim_next_work(
         state = _load_run_state(conn, run_id)
         if state.retired or state.successor_run_id is not None:
             return None
+        policy = _effective_policy_snapshot(conn, policy)
         items = list(state.items)
         budgets = dict(state.budgets)
         by_id = {item.work_id: item for item in items}
@@ -698,6 +708,8 @@ def _claim_next_work(
                 _conn=conn,
                 _clock=clock,
                 _policy=policy,
+                _lease_deadline_mono=time.monotonic()
+                + max(0, int(updated.lease_expires_at_ms) - int(now_ms)) / 1000.0,
             )
             break
         if claimed is None:
@@ -744,6 +756,7 @@ def _consume_worker_send(
             state = _load_run_state(conn, run_id)
             if state.retired or state.successor_run_id is not None:
                 return None
+            policy = _effective_policy_snapshot(conn, policy)
             item = next(
                 (entry for entry in state.items if entry.work_id == work_id), None
             )
@@ -908,6 +921,7 @@ def _dispatch_grant_allowed(
 ) -> bool:
     if now_ms >= grant.lease_expires_at_ms:
         return False
+    policy = _effective_policy_snapshot(conn, policy)
     state = _load_run_state(conn, run_id)
     if state.retired or state.successor_run_id is not None:
         return False
@@ -1141,6 +1155,7 @@ def _revoke_worker_send(
     token: int,
     now_ms: int,
     deadline_mono: float | None = None,
+    allow_started: bool = False,
 ) -> bool:
     effective_deadline = (
         deadline_mono if deadline_mono is not None else _revocation_deadline()
@@ -1160,7 +1175,9 @@ def _revoke_worker_send(
             target_grant = next(
                 (g for g in item.send_grants if g.token == int(token)), None
             )
-            if target_grant is None or target_grant.started_at_ms is not None:
+            if target_grant is None:
+                return False
+            if target_grant.started_at_ms is not None and not allow_started:
                 return False
             remaining_tokens = tuple(t for t in item.send_tokens if t != int(token))
             remaining_grants = tuple(
@@ -1327,6 +1344,7 @@ def _settle_claim(
     result: Any,
     clock: Callable[[], int],
     policy: FreshnessPolicy,
+    prepared_observations: dict[int, PreparedArxivObservation | None] | None = None,
 ) -> tuple[str, WorkerWorkItem | None]:
     try:
         with write_tx(conn):
@@ -1334,6 +1352,7 @@ def _settle_claim(
             state = _load_run_state(conn, run_id)
             if state.retired or state.successor_run_id is not None:
                 return "discarded", None
+            policy = _effective_policy_snapshot(conn, policy)
             item = next(
                 (entry for entry in state.items if entry.work_id == work_id),
                 None,
@@ -1400,7 +1419,11 @@ def _settle_claim(
                 if grant.lease_token == lease_token
             )
             validated, settled_bindings = _validate_settlements(
-                item, normalized, grants, now_ms
+                item,
+                normalized,
+                grants,
+                now_ms,
+                prepared_observations=prepared_observations,
             )
             try:
                 _persist_settlements(
@@ -1563,6 +1586,18 @@ def _mark_commit_failed(
 _HANDLER_TIMEOUT = object()
 
 
+class _WorkerDeadlineExceeded(BaseException):
+    pass
+
+
+def _handler_timeout_result() -> WorkerFetchResult:
+    return WorkerFetchResult(
+        outcome=WORK_OUTCOME_RETRYABLE,
+        error_class="deadline_exceeded",
+        retry_after_ms=DEFAULT_RETRY_DELAY_MS,
+    )
+
+
 def _run_handler_with_deadline(
     ctx: WorkerContext, handler: WorkerSourceHandler
 ) -> WorkerFetchResult:
@@ -1570,6 +1605,35 @@ def _run_handler_with_deadline(
     import threading
 
     deadline = ctx.dispatch_deadline_mono
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return _handler_timeout_result()
+    if threading.current_thread() is threading.main_thread():
+        import signal
+
+        if hasattr(signal, "SIGALRM") and hasattr(signal, "setitimer"):
+            previous_handler = signal.getsignal(signal.SIGALRM)
+
+            def _interrupt_deadline(signum: int, frame: Any) -> None:
+                raise _WorkerDeadlineExceeded()
+
+            signal.signal(signal.SIGALRM, _interrupt_deadline)
+            signal.setitimer(signal.ITIMER_REAL, max(0.001, remaining))
+            try:
+                try:
+                    return handler(ctx)
+                except _WorkerDeadlineExceeded:
+                    return _handler_timeout_result()
+                except BaseException as exc:
+                    if not isinstance(exc, Exception):
+                        raise
+                    return WorkerFetchResult(
+                        outcome=WORK_OUTCOME_FAILED,
+                        error_class="handler_error",
+                    )
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                signal.signal(signal.SIGALRM, previous_handler)
     result_box: dict[str, Any] = {}
     error_box: dict[str, BaseException] = {}
     done = threading.Event()
@@ -1588,13 +1652,8 @@ def _run_handler_with_deadline(
         daemon=True,
     )
     thread.start()
-    remaining = max(0.0, deadline - time.monotonic())
-    if not done.wait(timeout=remaining):
-        return WorkerFetchResult(
-            outcome=WORK_OUTCOME_RETRYABLE,
-            error_class="deadline_exceeded",
-            retry_after_ms=DEFAULT_RETRY_DELAY_MS,
-        )
+    if not done.wait(timeout=max(0.0, remaining)):
+        return _handler_timeout_result()
     if "error" in error_box:
         error = error_box["error"]
         if not isinstance(error, Exception):
@@ -1691,6 +1750,10 @@ def run_quality_worker(
                 result = _run_handler_with_deadline(ctx, handler)
         if conn.in_transaction:
             raise WorkerError("worker handler left an open transaction")
+        prepared_preview = _normalize_result(result, DEFAULT_RETRY_DELAY_MS)
+        prepared_observations = _prepare_settlement_observations(
+            ctx.item, prepared_preview
+        )
         status, _item = _settle_claim(
             conn,
             run_id=run_id,
@@ -1700,6 +1763,7 @@ def run_quality_worker(
             result=result,
             clock=clock,
             policy=policy,
+            prepared_observations=prepared_observations,
         )
         if status == "settled":
             settled_count += 1

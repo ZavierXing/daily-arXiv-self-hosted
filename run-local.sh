@@ -81,11 +81,11 @@ log "步骤4: 转 Markdown..."
 
 # ---- 5. 更新文件列表(前端据此发现可用日期)--------------------------------
 log "步骤5: 更新文件列表..."
-if [ -f assets/file-list.txt ] && python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if isinstance(d, dict) and d.get("schema_version") == 1 and "dates" in d else 1)' assets/file-list.txt 2>/dev/null; then
-  log "❌ assets/file-list.txt 是活动的 digest 清单，拒绝用明文列表覆盖"
-  exit 2
+MANIFEST_STORE_DIR="${ARXIV_STORE_DIR:-$PWD/var}"
+if ! ls data/*_AI_enhanced_*.jsonl 2>/dev/null | sed 's|data/||' | python3 -m publisher.plaintext_manifest --manifest assets/file-list.txt --store-dir "$MANIFEST_STORE_DIR"; then
+  log "❌ 更新文件列表失败(可能是活动的 digest 清单或写入被拒绝)"
+  exit 1
 fi
-ls data/*_AI_enhanced_*.jsonl 2>/dev/null | sed 's|data/||' > assets/file-list.txt
 log "文件列表: $(wc -l < assets/file-list.txt) 个增强文件"
 
 log "===== 每日流水线完成 ($today) ====="

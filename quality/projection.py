@@ -287,6 +287,7 @@ def project_date_evidence(
     as_of_ms: int | None = None,
     policy: FreshnessPolicy | None = None,
     provider: str = SEMANTIC_SCHOLAR_SOURCE,
+    displayed_rows: Iterable[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build one locale-neutral evidence payload for a date from one read snapshot.
 
@@ -322,9 +323,12 @@ def project_date_evidence(
         preserved_rows.extend(_parse_preserved_rows(locale, path))
 
     with _read_snapshot(conn):
-        displayed = select_displayed_records(
-            conn, context, paper_date=paper_date
-        )
+        if displayed_rows is None:
+            displayed = select_displayed_records(
+                conn, context, paper_date=paper_date
+            )
+        else:
+            displayed = [dict(row) for row in displayed_rows]
 
         bases_in_order: list[str] = []
         seen_bases: set[str] = set()

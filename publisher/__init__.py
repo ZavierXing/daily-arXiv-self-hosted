@@ -23,6 +23,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "resolve_version_target": ("publisher.selection", "resolve_version_target"),
     "select_displayed_records": ("publisher.selection", "select_displayed_records"),
     "drain_dirty_from_db": ("publisher.publisher", "drain_dirty_from_db"),
+    "cutover_to_digest": ("publisher.publisher", "cutover_to_digest"),
     "ensure_managed_english_filename": ("publisher.publisher", "ensure_managed_english_filename"),
     "format_jsonl_record": ("publisher.publisher", "format_jsonl_record"),
     "project_date_evidence": ("quality.projection", "project_date_evidence"),

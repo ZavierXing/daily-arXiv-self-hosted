@@ -27,6 +27,7 @@ FRESHNESS_SUBJECT_PREFIX = "quality_freshness_event_v1:subject:"
 FRESHNESS_DUE_PREFIX = "quality_freshness_due_v1:"
 FRESHNESS_POLICY_KEY = "quality_freshness_policy_v1"
 FRESHNESS_RECONCILED_KEY = "quality_freshness_reconciled_v1"
+FRESHNESS_EVIDENCE_DIRTY_PREFIX = "quality_evidence_dirty_v1:"
 MAX_DUE_EVENTS_PER_SWEEP = 1000
 _MAX_MEMBERSHIP_DATES = 100_000
 _MAX_EVENT_COUNT = 1_000_000
@@ -173,11 +174,33 @@ def remember_effective_policy(
     return True
 
 
-def freshness_reconciliation_complete(conn: sqlite3.Connection) -> bool:
+def freshness_reconciliation_complete(
+    conn: sqlite3.Connection,
+    policy: FreshnessPolicy | None = None,
+) -> bool:
     row = conn.execute(
-        "SELECT 1 FROM schema_meta WHERE key=?", (FRESHNESS_RECONCILED_KEY,)
+        "SELECT value FROM schema_meta WHERE key=?", (FRESHNESS_RECONCILED_KEY,)
     ).fetchone()
-    return row is not None
+    if row is None:
+        return False
+    if policy is None:
+        return True
+    try:
+        payload = parse_json_strict(str(row["value"]))
+    except Exception:
+        return False
+    if (
+        not isinstance(payload, dict)
+        or set(payload.keys()) != {"version", "policy"}
+        or payload.get("version") != PUBLICATION_STATE_VERSION
+        or not isinstance(payload.get("policy"), Mapping)
+    ):
+        return False
+    try:
+        recorded = _policy_from_dict(payload["policy"])
+    except PublicationStateError:
+        return False
+    return recorded == policy
 
 
 def mark_freshness_reconciled(
@@ -187,6 +210,36 @@ def mark_freshness_reconciled(
         conn,
         FRESHNESS_RECONCILED_KEY,
         {"version": PUBLICATION_STATE_VERSION, "policy": _policy_to_dict(policy)},
+    )
+
+
+def load_evidence_dirty_tokens(conn: sqlite3.Connection) -> dict[str, int]:
+    rows = conn.execute(
+        """SELECT key, value FROM schema_meta
+           WHERE substr(key,1,?)=? ORDER BY key ASC""",
+        (len(FRESHNESS_EVIDENCE_DIRTY_PREFIX), FRESHNESS_EVIDENCE_DIRTY_PREFIX),
+    ).fetchall()
+    result: dict[str, int] = {}
+    for row in rows:
+        date_str = str(row["key"])[len(FRESHNESS_EVIDENCE_DIRTY_PREFIX) :]
+        if not is_valid_date_str(date_str):
+            continue
+        try:
+            value = int(str(row["value"]))
+        except ValueError:
+            continue
+        if value >= 0:
+            result[date_str] = value
+    return result
+
+
+def clear_evidence_dirty_token(
+    conn: sqlite3.Connection, date_str: str, token: int
+) -> None:
+    conn.execute(
+        """DELETE FROM schema_meta
+           WHERE key=? AND CAST(value AS INTEGER) <= ?""",
+        (FRESHNESS_EVIDENCE_DIRTY_PREFIX + str(date_str), int(token)),
     )
 
 
@@ -391,6 +444,8 @@ def mark_dates_dirty(
     conn: sqlite3.Connection,
     dates: Iterable[str],
     now_ms: int,
+    *,
+    evidence_only: bool = False,
 ) -> list[str]:
     ordered = sorted(
         {
@@ -400,6 +455,21 @@ def mark_dates_dirty(
         }
     )
     for date_str in ordered:
+        previous = conn.execute(
+            "SELECT updated_at FROM publisher_dirty_dates WHERE paper_date=?",
+            (date_str,),
+        ).fetchone()
+        previous_ts = int(previous["updated_at"]) if previous is not None else None
+        token_key = FRESHNESS_EVIDENCE_DIRTY_PREFIX + date_str
+        previous_token_row = conn.execute(
+            "SELECT value FROM schema_meta WHERE key=?", (token_key,)
+        ).fetchone()
+        previous_token: int | None = None
+        if previous_token_row is not None:
+            try:
+                previous_token = int(str(previous_token_row["value"]))
+            except ValueError:
+                previous_token = None
         conn.execute(
             """INSERT INTO publisher_dirty_dates (paper_date, updated_at)
                VALUES (?, ?)
@@ -409,6 +479,20 @@ def mark_dates_dirty(
                        publisher_dirty_dates.updated_at + 1
                    )""",
             (date_str, int(now_ms)),
+        )
+        row = conn.execute(
+            "SELECT updated_at FROM publisher_dirty_dates WHERE paper_date=?",
+            (date_str,),
+        ).fetchone()
+        if row is None or not evidence_only:
+            continue
+        # Only an unbroken evidence-only dirty chain preserves carried snapshots.
+        if previous_ts is not None and previous_token != previous_ts:
+            continue
+        conn.execute(
+            """INSERT INTO schema_meta(key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+            (token_key, str(int(row["updated_at"]))),
         )
     return ordered
 
@@ -597,7 +681,7 @@ def record_evidence_dirty(
             dates = sorted(fallback)
     else:
         return []
-    return mark_dates_dirty(conn, dates, now_ms)
+    return mark_dates_dirty(conn, dates, now_ms, evidence_only=True)
 
 
 def _event_key(
@@ -1066,7 +1150,11 @@ def reconcile_freshness_events(
                 conn, str(old_normalized["source"]), old_normalized
             )
         )
-    marked = mark_dates_dirty(conn, dirty_dates, now_ms) if dirty_dates else []
+    marked = (
+        mark_dates_dirty(conn, dirty_dates, now_ms, evidence_only=True)
+        if dirty_dates
+        else []
+    )
     if marked:
         _next_state(conn, now_ms, advance_publication=True)
     return marked if changed else []
@@ -1150,7 +1238,11 @@ def process_due_freshness_transitions(
             )
     if matched_due:
         _next_state(conn, now_ms, advance_publication=True)
-    marked = mark_dates_dirty(conn, dirty_dates, now_ms) if dirty_dates else []
+    marked = (
+        mark_dates_dirty(conn, dirty_dates, now_ms, evidence_only=True)
+        if dirty_dates
+        else []
+    )
     return marked
 
 
@@ -1165,9 +1257,12 @@ __all__ = [
     "MEMBERSHIP_STAGED_KEY",
     "PUBLICATION_STATE_VERSION",
     "PublicationStateError",
+    "FRESHNESS_EVIDENCE_DIRTY_PREFIX",
+    "clear_evidence_dirty_token",
     "configure_publication_policy",
     "dates_with_retained_evidence",
     "freshness_reconciliation_complete",
+    "load_evidence_dirty_tokens",
     "load_effective_policy",
     "load_fanout_membership",
     "load_membership_map",

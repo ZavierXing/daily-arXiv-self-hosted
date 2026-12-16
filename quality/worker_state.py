@@ -405,6 +405,31 @@ class WorkerFetchResult:
     completed_bindings: tuple[tuple[int, str], ...] | None = None
 
 
+@contextmanager
+def _defer_sigalrm() -> Iterator[None]:
+    import signal
+    import threading
+
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or not hasattr(signal, "pthread_sigmask")
+        or not hasattr(signal, "sigtimedwait")
+        or not hasattr(signal, "SIGALRM")
+    ):
+        yield
+        return
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+    try:
+        yield
+    finally:
+        try:
+            while signal.sigtimedwait({signal.SIGALRM}, 0) is not None:
+                pass
+        except (InterruptedError, OSError):
+            pass
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
 @dataclass(frozen=True)
 class WorkerContext:
     run_id: str
@@ -417,6 +442,9 @@ class WorkerContext:
     _clock: Callable[[], int] = field(repr=False, compare=False)
     _policy: FreshnessPolicy = field(
         repr=False, compare=False, default=DEFAULT_FRESHNESS_POLICY
+    )
+    _lease_deadline_mono: float | None = field(
+        repr=False, compare=False, default=None
     )
     _send_state: dict[str, Any] = field(
         default_factory=dict, repr=False, compare=False
@@ -457,14 +485,20 @@ class WorkerContext:
     ) -> float:
         import time
 
-        now_clock = int(self._clock())
-        lease_deadline = self.item.lease_expires_at_ms
-        if lease_deadline is None:
-            lease_deadline = now_clock
-        remaining_ms = int(lease_deadline) - now_clock
-        if remaining_ms <= 0:
-            return time.monotonic()
-        deadline = time.monotonic() + remaining_ms / 1000.0
+        current_mono = time.monotonic()
+        if self._lease_deadline_mono is not None:
+            deadline = self._lease_deadline_mono
+            if deadline <= current_mono:
+                return current_mono
+        else:
+            now_clock = int(self._clock())
+            lease_deadline = self.item.lease_expires_at_ms
+            if lease_deadline is None:
+                lease_deadline = now_clock
+            remaining_ms = int(lease_deadline) - now_clock
+            if remaining_ms <= 0:
+                return current_mono
+            deadline = current_mono + remaining_ms / 1000.0
         if operation_deadline_mono is not None:
             if isinstance(operation_deadline_mono, bool):
                 return time.monotonic()
@@ -528,125 +562,149 @@ class WorkerContext:
                     "association_id and repo_key must be provided together"
                 )
             requested_binding = (int(association_id), str(repo_key))
-        deadline_mono = self._operation_deadline_mono(operation_deadline_mono)
-        grant = _consume_worker_send(
-            self._conn,
-            run_id=self.run_id,
-            work_id=self.item.work_id,
-            owner_id=self.owner_id,
-            lease_token=self.lease_token,
-            provider=chosen,
-            clock=self._clock,
-            lease_expires_at_ms=self.item.lease_expires_at_ms,
-            policy=self._policy,
-            requested_binding=requested_binding,
-            deadline_mono=deadline_mono,
-        )
-        if grant is None:
-            return False
-        post_ms = int(self._clock())
-        if post_ms >= int(grant.lease_expires_at_ms) or time.monotonic() >= deadline_mono:
-            _revoke_worker_send(
+        with _defer_sigalrm():
+            deadline_mono = self._operation_deadline_mono(operation_deadline_mono)
+            grant = _consume_worker_send(
+                self._conn,
+                run_id=self.run_id,
+                work_id=self.item.work_id,
+                owner_id=self.owner_id,
+                lease_token=self.lease_token,
+                provider=chosen,
+                clock=self._clock,
+                lease_expires_at_ms=self.item.lease_expires_at_ms,
+                policy=self._policy,
+                requested_binding=requested_binding,
+                deadline_mono=deadline_mono,
+            )
+            if grant is None:
+                return False
+            post_ms = int(self._clock())
+            if post_ms >= int(grant.lease_expires_at_ms) or time.monotonic() >= deadline_mono:
+                _revoke_worker_send(
+                    self._conn,
+                    run_id=self.run_id,
+                    work_id=self.item.work_id,
+                    owner_id=self.owner_id,
+                    lease_token=self.lease_token,
+                    token=grant.token,
+                    now_ms=post_ms,
+                )
+                return False
+            dispatched = _mark_worker_send_dispatched(
                 self._conn,
                 run_id=self.run_id,
                 work_id=self.item.work_id,
                 owner_id=self.owner_id,
                 lease_token=self.lease_token,
                 token=grant.token,
-                now_ms=post_ms,
+                provider=chosen,
+                clock=self._clock,
+                lease_expires_at_ms=grant.lease_expires_at_ms,
+                policy=self._policy,
+                deadline_mono=deadline_mono,
             )
-            return False
-        dispatched = _mark_worker_send_dispatched(
-            self._conn,
-            run_id=self.run_id,
-            work_id=self.item.work_id,
-            owner_id=self.owner_id,
-            lease_token=self.lease_token,
-            token=grant.token,
-            provider=chosen,
-            clock=self._clock,
-            lease_expires_at_ms=grant.lease_expires_at_ms,
-            policy=self._policy,
-            deadline_mono=deadline_mono,
-        )
-        if dispatched is None:
-            _revoke_worker_send(
+            if dispatched is None:
+                _revoke_worker_send(
+                    self._conn,
+                    run_id=self.run_id,
+                    work_id=self.item.work_id,
+                    owner_id=self.owner_id,
+                    lease_token=self.lease_token,
+                    token=grant.token,
+                    now_ms=int(self._clock()),
+                )
+                return False
+            post_ms = int(self._clock())
+            if post_ms >= int(dispatched.lease_expires_at_ms) or time.monotonic() >= deadline_mono:
+                _revoke_worker_send(
+                    self._conn,
+                    run_id=self.run_id,
+                    work_id=self.item.work_id,
+                    owner_id=self.owner_id,
+                    lease_token=self.lease_token,
+                    token=dispatched.token,
+                    now_ms=post_ms,
+                )
+                return False
+            if not _dispatch_grant_allowed(
                 self._conn,
                 run_id=self.run_id,
                 work_id=self.item.work_id,
                 owner_id=self.owner_id,
                 lease_token=self.lease_token,
-                token=grant.token,
-                now_ms=int(self._clock()),
-            )
-            return False
-        post_ms = int(self._clock())
-        if post_ms >= int(dispatched.lease_expires_at_ms) or time.monotonic() >= deadline_mono:
-            _revoke_worker_send(
+                provider=chosen,
+                grant=dispatched,
+                now_ms=post_ms,
+                policy=self._policy,
+            ):
+                _revoke_worker_send(
+                    self._conn,
+                    run_id=self.run_id,
+                    work_id=self.item.work_id,
+                    owner_id=self.owner_id,
+                    lease_token=self.lease_token,
+                    token=dispatched.token,
+                    now_ms=post_ms,
+                )
+                return False
+            started = _mark_worker_send_started(
                 self._conn,
                 run_id=self.run_id,
                 work_id=self.item.work_id,
                 owner_id=self.owner_id,
                 lease_token=self.lease_token,
                 token=dispatched.token,
-                now_ms=post_ms,
+                provider=chosen,
+                clock=self._clock,
+                lease_expires_at_ms=dispatched.lease_expires_at_ms,
+                policy=self._policy,
+                deadline_mono=deadline_mono,
             )
-            return False
-        if not _dispatch_grant_allowed(
-            self._conn,
-            run_id=self.run_id,
-            work_id=self.item.work_id,
-            owner_id=self.owner_id,
-            lease_token=self.lease_token,
-            provider=chosen,
-            grant=dispatched,
-            now_ms=post_ms,
-            policy=self._policy,
-        ):
-            _revoke_worker_send(
-                self._conn,
-                run_id=self.run_id,
-                work_id=self.item.work_id,
-                owner_id=self.owner_id,
-                lease_token=self.lease_token,
-                token=dispatched.token,
-                now_ms=post_ms,
-            )
-            return False
-        started = _mark_worker_send_started(
-            self._conn,
-            run_id=self.run_id,
-            work_id=self.item.work_id,
-            owner_id=self.owner_id,
-            lease_token=self.lease_token,
-            token=dispatched.token,
-            provider=chosen,
-            clock=self._clock,
-            lease_expires_at_ms=dispatched.lease_expires_at_ms,
-            policy=self._policy,
-            deadline_mono=deadline_mono,
-        )
-        if started is None:
-            _revoke_worker_send(
-                self._conn,
-                run_id=self.run_id,
-                work_id=self.item.work_id,
-                owner_id=self.owner_id,
-                lease_token=self.lease_token,
-                token=dispatched.token,
-                now_ms=int(self._clock()),
-            )
-            return False
-        final_ms = int(self._clock())
-        if final_ms >= int(started.lease_expires_at_ms) or time.monotonic() >= deadline_mono:
-            # The send was started and remains charged, but its I/O is cancelled
-            # by the expired deadline before the handler can issue requests.
-            return False
-        self._send_state["fetch_token"] = int(started.token)
-        self._send_state["admitted_at_ms"] = int(started.admitted_at_ms)
-        self._send_state.setdefault("send_tokens", []).append(int(started.token))
-        self._send_state.setdefault("grants", []).append(started)
-        return True
+            if started is None:
+                _revoke_worker_send(
+                    self._conn,
+                    run_id=self.run_id,
+                    work_id=self.item.work_id,
+                    owner_id=self.owner_id,
+                    lease_token=self.lease_token,
+                    token=dispatched.token,
+                    now_ms=int(self._clock()),
+                )
+                return False
+            final_ms = int(self._clock())
+            if (
+                final_ms >= int(started.lease_expires_at_ms)
+                or time.monotonic() >= deadline_mono
+                or not _dispatch_grant_allowed(
+                    self._conn,
+                    run_id=self.run_id,
+                    work_id=self.item.work_id,
+                    owner_id=self.owner_id,
+                    lease_token=self.lease_token,
+                    provider=chosen,
+                    grant=started,
+                    now_ms=final_ms,
+                    policy=self._policy,
+                )
+            ):
+                # The request was never handed to the handler; refund its reservation.
+                _revoke_worker_send(
+                    self._conn,
+                    run_id=self.run_id,
+                    work_id=self.item.work_id,
+                    owner_id=self.owner_id,
+                    lease_token=self.lease_token,
+                    token=started.token,
+                    now_ms=final_ms,
+                    allow_started=True,
+                )
+                return False
+            self._send_state["fetch_token"] = int(started.token)
+            self._send_state["admitted_at_ms"] = int(started.admitted_at_ms)
+            self._send_state.setdefault("send_tokens", []).append(int(started.token))
+            self._send_state.setdefault("grants", []).append(started)
+            return True
 
 @dataclass(frozen=True)
 class WorkerRunResult:
