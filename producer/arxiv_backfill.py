@@ -105,7 +105,49 @@ def fetch_exact_arxiv_versions(
             for base, version in normalized
         ]
 
-    from producer.producer import _extract_result_record
+    from producer.producer import _extract_result_record, _validate_atom_entry_id
+
+    def _raw_exact_identity(raw_entry_id: Any) -> tuple[str, int] | None:
+        if not isinstance(raw_entry_id, str) or not raw_entry_id:
+            return None
+        if len(raw_entry_id) > 2048 or any(ch.isspace() for ch in raw_entry_id):
+            return None
+        from urllib.parse import urlsplit
+
+        try:
+            parsed = urlsplit(raw_entry_id)
+        except ValueError:
+            return None
+        if parsed.scheme not in ("http", "https"):
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        if (parsed.hostname or "").lower() != "arxiv.org":
+            return None
+        try:
+            port = parsed.port
+        except ValueError:
+            return None
+        if port is not None and port != (443 if parsed.scheme == "https" else 80):
+            return None
+        if parsed.query or parsed.fragment or ";" in parsed.path:
+            return None
+        if not parsed.path.startswith("/abs/"):
+            return None
+        raw_id = parsed.path[len("/abs/") :]
+        if not raw_id or raw_id.endswith("/") or "//" in raw_id:
+            return None
+        if any(part in ("", ".", "..") for part in raw_id.split("/")):
+            return None
+        parsed_id = parse_provider_arxiv_id(raw_id)
+        if parsed_id is None:
+            return None
+        base_id, version, has_version = parsed_id
+        if not has_version or version < 1:
+            return None
+        if _validate_atom_entry_id(raw_entry_id, base_id, version) != f"{base_id}v{version}":
+            return None
+        return base_id, version
 
     results = _base_results()
     with arxiv_attempt_session(
@@ -175,7 +217,19 @@ def fetch_exact_arxiv_versions(
                 result["status"] = "protocol_error"
                 result["error_class"] = "missing_receipt"
             return results
-        entries = getattr(feed, "entries", None) or []
+        entries = list(getattr(feed, "entries", None) or [])
+        raw_exact_counts: dict[tuple[str, int], int] = {}
+        for entry in entries:
+            raw_entry_id = (
+                entry.get("id")
+                if hasattr(entry, "get")
+                else getattr(entry, "id", None)
+            )
+            raw_identity = _raw_exact_identity(raw_entry_id)
+            if raw_identity is not None:
+                raw_exact_counts[raw_identity] = (
+                    raw_exact_counts.get(raw_identity, 0) + 1
+                )
         parsed_records: list[dict[str, Any]] = []
         for entry in entries:
             try:
@@ -185,6 +239,14 @@ def fetch_exact_arxiv_versions(
                 continue
             parsed_records.append(rec)
         for result, (base, version) in zip(results, normalized):
+            raw_exact_count = raw_exact_counts.get((base, version), 0)
+            if raw_exact_count > 1:
+                result["status"] = "duplicate_entry"
+                result["error_class"] = "duplicate_exact_entry"
+                if receipt is not None:
+                    result["fetch_token"] = receipt.fetch_token
+                    result["received_at_ms"] = receipt.received_at_ms
+                continue
             exact_identity = [
                 rec
                 for rec in parsed_records
@@ -192,6 +254,13 @@ def fetch_exact_arxiv_versions(
                 and rec.get("version") == version
                 and rec.get("returned_id") == f"{base}v{version}"
             ]
+            if raw_exact_count == 1 and not exact_identity:
+                result["status"] = "invalid_metadata"
+                result["error_class"] = "invalid_metadata"
+                if receipt is not None:
+                    result["fetch_token"] = receipt.fetch_token
+                    result["received_at_ms"] = receipt.received_at_ms
+                continue
             if len(exact_identity) == 1:
                 rec = exact_identity[0]
                 if (

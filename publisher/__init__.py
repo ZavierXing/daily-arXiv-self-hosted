@@ -25,6 +25,15 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "drain_dirty_from_db": ("publisher.publisher", "drain_dirty_from_db"),
     "ensure_managed_english_filename": ("publisher.publisher", "ensure_managed_english_filename"),
     "format_jsonl_record": ("publisher.publisher", "format_jsonl_record"),
+    "project_date_evidence": ("quality.projection", "project_date_evidence"),
+    "project_date_evidence_snapshot": (
+        "quality.projection",
+        "project_date_evidence_snapshot",
+    ),
+    "resolve_member_evidence": (
+        "quality.projection",
+        "resolve_member_evidence",
+    ),
     "rebuild_all_from_db": ("publisher.publisher", "rebuild_all_from_db"),
     "validate_existing_managed_jsonl": ("publisher.publisher", "validate_existing_managed_jsonl"),
 }

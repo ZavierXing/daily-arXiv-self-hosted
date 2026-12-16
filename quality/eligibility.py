@@ -33,6 +33,12 @@ DAY_MS = 24 * 60 * 60 * 1000
 HOUR_MS = 60 * 60 * 1000
 MINUTE_MS = 60 * 1000
 
+# Stable version of the pure eligibility rules below. Bump this whenever the
+# evaluation ordering or reason semantics change so stored/published snapshots
+# remain auditable against the rule that produced them.
+ELIGIBILITY_RULE_VERSION = 1
+ELIGIBILITY_RULE_NAME = "eligibility_v1"
+
 _BOUNDARY_RE = re.compile(r"[.!?;]+(?=\s|$)")
 _PENDING_OR_NEGATED_RE = re.compile(
     r"(?i)(?:"
@@ -621,8 +627,24 @@ def _obs_sort_key(obs: Any) -> tuple[int, int]:
     return (int(obs.fetch_token), int(obs.observation_id))
 
 
+def _finalize_evaluation(
+    result: dict[str, Any],
+    *,
+    now_ms: int,
+    next_deadline: int | None = None,
+) -> dict[str, Any]:
+    """Attach stable snapshot/rule metadata shared by all typed evaluators."""
+    result["rule_version"] = ELIGIBILITY_RULE_VERSION
+    result["reason"] = result.get("unavailable_reason")
+    if next_deadline is None:
+        next_deadline = result.get("freshness_deadline")
+    result["next_freshness_deadline"] = next_deadline
+    return result
+
+
 def _history_for_arxiv(obs: ArxivMetadataObservation, deadline: int | None) -> dict[str, Any]:
     return {
+        "scope": "version",
         "observed_at": int(obs.observed_at),
         "freshness_deadline": deadline,
         "source": obs.source,
@@ -680,13 +702,13 @@ def evaluate_recorded_publication(
     }
     if int(version) <= 0:
         base["unavailable_reason"] = "no_arxiv_version"
-        return base
+        return _finalize_evaluation(base, now_ms=now_ms)
     if not ordered:
         if latest_attempt is not None and latest_attempt.last_outcome != "observed":
             base["unavailable_reason"] = latest_attempt.last_outcome
         else:
             base["unavailable_reason"] = "metadata_not_observed"
-        return base
+        return _finalize_evaluation(base, now_ms=now_ms)
 
     latest = ordered[0]
     deadline = freshness_deadline(latest.observed_at, policy.arxiv_metadata_freshness_ms)
@@ -695,24 +717,24 @@ def evaluate_recorded_publication(
     base["identity_provenance"] = latest.identity_provenance
     if latest.identity_provenance != "verified_exact":
         base["unavailable_reason"] = "unverified_version_provenance"
-        return base
+        return _finalize_evaluation(base, now_ms=now_ms)
     if not is_fresh(latest.observed_at, policy.arxiv_metadata_freshness_ms, now_ms):
         base["state"] = STATE_STALE
         base["unavailable_reason"] = "freshness_expired"
-        return base
+        return _finalize_evaluation(base, now_ms=now_ms)
 
     base["comments"] = latest.comments
     if not has_recorded_publication_information(
         latest.comments, latest.journal_ref, latest.doi
     ):
         base["unavailable_reason"] = "no_recorded_publication_info"
-        return base
+        return _finalize_evaluation(base, now_ms=now_ms)
 
     base["state"] = STATE_CURRENT
     base["current"] = True
     base["journal_ref"] = latest.journal_ref
     base["doi"] = latest.doi
-    return base
+    return _finalize_evaluation(base, now_ms=now_ms)
 
 
 def _attempt_dict(attempt: CitationAttempt | RepositoryAttempt | None) -> dict[str, Any] | None:
@@ -760,6 +782,7 @@ def evaluate_citation(
     filtered = [obs for obs in ordered if obs.provider == provider]
     history = [
         {
+            "scope": "paper",
             "count": int(obs.citation_count),
             "observed_at": int(obs.observed_at),
             "freshness_deadline": freshness_deadline(
@@ -785,7 +808,7 @@ def evaluate_citation(
     }
     if not filtered:
         result["unavailable_reason"] = _citation_reason_from_attempt(latest_attempt)
-        return result
+        return _finalize_evaluation(result, now_ms=now_ms)
 
     latest = filtered[0]
     deadline = freshness_deadline(latest.observed_at, policy.citation_freshness_ms)
@@ -794,18 +817,19 @@ def evaluate_citation(
     if not is_fresh(latest.observed_at, policy.citation_freshness_ms, now_ms):
         result["state"] = STATE_STALE
         result["unavailable_reason"] = "freshness_expired"
-        return result
+        return _finalize_evaluation(result, now_ms=now_ms)
 
     result["state"] = STATE_CURRENT
     result["current"] = True
     result["count"] = int(latest.citation_count)
-    return result
+    return _finalize_evaluation(result, now_ms=now_ms)
 
 
 def repository_history_entry(
     obs: RepositoryObservation, deadline: int | None
 ) -> dict[str, Any]:
     return {
+        "scope": "version",
         "observed_at": int(obs.observed_at),
         "freshness_deadline": deadline,
         "source": obs.source,
@@ -900,12 +924,27 @@ def evaluate_repository(
         "history": history,
     }
 
+    def finish(*, next_deadline: int | None = None) -> dict[str, Any]:
+        if next_deadline is None:
+            candidates = [
+                deadline
+                for deadline in (
+                    result.get("freshness_deadline"),
+                    result.get("declaration_freshness_deadline"),
+                )
+                if deadline is not None
+            ]
+            next_deadline = min(candidates) if candidates else None
+        return _finalize_evaluation(
+            result, now_ms=now_ms, next_deadline=next_deadline
+        )
+
     if declaration is None:
         result["unavailable_reason"] = "declaration_removed"
-        return result
+        return finish()
     if metadata_observed_at is None:
         result["unavailable_reason"] = "metadata_not_observed"
-        return result
+        return finish()
 
     blocked_token: int | None = None
     if latest_attempt is not None:
@@ -921,7 +960,7 @@ def evaluate_repository(
         result["state"] = STATE_INACCESSIBLE
         result["unavailable_reason"] = "repository_inaccessible"
         result["accessible"] = False
-        return result
+        return finish()
 
     metadata_fresh = is_fresh(
         metadata_observed_at, policy.arxiv_metadata_freshness_ms, now_ms
@@ -934,7 +973,7 @@ def evaluate_repository(
                 latest_obs.observed_at, policy.repository_freshness_ms
             )
         result["unavailable_reason"] = "declaration_freshness_expired"
-        return result
+        return finish()
 
     if latest_obs is None:
         if latest_attempt is None:
@@ -943,7 +982,7 @@ def evaluate_repository(
             result["unavailable_reason"] = "observation_missing"
         else:
             result["unavailable_reason"] = latest_attempt.last_outcome
-        return result
+        return finish()
 
     deadline = freshness_deadline(latest_obs.observed_at, policy.repository_freshness_ms)
     result["observed_at"] = int(latest_obs.observed_at)
@@ -951,11 +990,11 @@ def evaluate_repository(
     if latest_obs.fact_provenance != "verified_exact":
         result["state"] = STATE_UNAVAILABLE
         result["unavailable_reason"] = "unverified_repository_facts"
-        return result
+        return finish()
     if not is_fresh(latest_obs.observed_at, policy.repository_freshness_ms, now_ms):
         result["state"] = STATE_STALE
         result["unavailable_reason"] = "freshness_expired"
-        return result
+        return finish()
 
     result["state"] = STATE_CURRENT
     result["current"] = True
@@ -964,7 +1003,7 @@ def evaluate_repository(
     result["stars"] = latest_obs.stars
     result["forks"] = latest_obs.forks
     result["pushed_at"] = latest_obs.pushed_at
-    return result
+    return finish()
 
 
 def provider_pause_outcome(

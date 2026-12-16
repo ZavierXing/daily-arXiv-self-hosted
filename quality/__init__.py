@@ -17,6 +17,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "RepositoryObservation": ("quality.models", "RepositoryObservation"),
     "FreshnessPolicy": ("quality.eligibility", "FreshnessPolicy"),
     "DEFAULT_FRESHNESS_POLICY": ("quality.eligibility", "DEFAULT_FRESHNESS_POLICY"),
+    "ELIGIBILITY_RULE_VERSION": ("quality.eligibility", "ELIGIBILITY_RULE_VERSION"),
+    "ELIGIBILITY_RULE_NAME": ("quality.eligibility", "ELIGIBILITY_RULE_NAME"),
     "evaluate_recorded_publication": ("quality.eligibility", "evaluate_recorded_publication"),
     "evaluate_citation": ("quality.eligibility", "evaluate_citation"),
     "evaluate_repository": ("quality.eligibility", "evaluate_repository"),
@@ -66,6 +68,36 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "commit_citation_outcome": ("quality.storage", "commit_citation_outcome"),
     "commit_repository_outcome": ("quality.storage", "commit_repository_outcome"),
     "project_paper_evidence": ("quality.storage", "project_paper_evidence"),
+    "project_paper_evidence_snapshot": (
+        "quality.snapshot",
+        "project_paper_evidence_snapshot",
+    ),
+    "evaluate_paper_evidence_snapshot": (
+        "quality.snapshot",
+        "evaluate_paper_evidence_snapshot",
+    ),
+    "DATE_EVIDENCE_SCHEMA_VERSION": (
+        "quality.projection",
+        "DATE_EVIDENCE_SCHEMA_VERSION",
+    ),
+    "date_evidence_version_key": (
+        "quality.projection",
+        "date_evidence_version_key",
+    ),
+    "project_date_evidence": ("quality.projection", "project_date_evidence"),
+    "project_date_evidence_snapshot": (
+        "quality.projection",
+        "project_date_evidence_snapshot",
+    ),
+    "build_date_evidence_projection": (
+        "quality.projection",
+        "build_date_evidence_projection",
+    ),
+    "build_date_evidence": ("quality.projection", "build_date_evidence"),
+    "resolve_member_evidence": (
+        "quality.projection",
+        "resolve_member_evidence",
+    ),
     "list_repository_associations": ("quality.storage", "list_repository_associations"),
     "list_repository_attempt_events": (
         "quality.storage",
@@ -85,6 +117,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "create_target_set": ("quality.targets", "create_target_set"),
     "load_target_set": ("quality.targets", "load_target_set"),
     "persist_target_set": ("quality.targets", "persist_target_set"),
+    "TARGET_SET_SNAPSHOT_VERSION": (
+        "quality.targets",
+        "TARGET_SET_SNAPSHOT_VERSION",
+    ),
+    "serialize_target_set": ("quality.targets", "serialize_target_set"),
+    "deserialize_target_set": ("quality.targets", "deserialize_target_set"),
     "DEFAULT_BUDGET_RETRY_MS": ("quality.worker", "DEFAULT_BUDGET_RETRY_MS"),
     "DEFAULT_LEASE_MS": ("quality.worker", "DEFAULT_LEASE_MS"),
     "DEFAULT_PROVIDER_BUDGETS": ("quality.worker", "DEFAULT_PROVIDER_BUDGETS"),
@@ -97,6 +135,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "WorkerRunState": ("quality.worker", "WorkerRunState"),
     "WorkerStateError": ("quality.worker", "WorkerStateError"),
     "WorkerWorkItem": ("quality.worker", "WorkerWorkItem"),
+    "create_successor_worker_run": (
+        "quality.worker",
+        "create_successor_worker_run",
+    ),
     "initialize_worker_run": ("quality.worker", "initialize_worker_run"),
     "inspect_worker_run": ("quality.worker", "inspect_worker_run"),
     "run_quality_worker": ("quality.worker", "run_quality_worker"),

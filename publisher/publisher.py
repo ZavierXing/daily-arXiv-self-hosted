@@ -35,6 +35,13 @@ from storage.schema import (
     parse_managed_english_filename,
 )
 
+from quality.projection import (
+    build_date_evidence,
+    date_evidence_version_key,
+    project_date_evidence,
+    project_date_evidence_snapshot,
+    resolve_member_evidence,
+)
 from publisher.selection import (
     SelectionContext,
     TargetResolution,
@@ -155,8 +162,19 @@ def _validate_legacy_profiles(profiles: list[str]) -> list[str]:
     return profiles
 
 
-def format_jsonl_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
-    """Convert a selected SQLite row into the frontend JSONL contract dict."""
+def format_jsonl_record(
+    row: sqlite3.Row | dict[str, Any],
+    evidence: Mapping[str, Any] | None = None,
+    *,
+    date_evidence: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Convert a selected SQLite row into the frontend JSONL contract dict.
+
+    The exact selected version (including synthetic ``0``) is exported on every
+    fresh record. ``evidence`` is optional so legacy rows and callers remain
+    byte/schema compatible; when a date evidence payload is supplied, only this
+    record's paper-scoped citations and exact-version evidence slice is attached.
+    """
     try:
         authors = parse_json_strict(row["authors_json"])
     except Exception as exc:
@@ -235,8 +253,27 @@ def format_jsonl_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     raw_content = payload.get("content_tags")
     content_tags = [str(tag) for tag in raw_content] if isinstance(raw_content, list) else []
 
+    if evidence is not None and date_evidence is not None:
+        raise PublisherError("provide evidence or date_evidence, not both")
+    supplied_evidence = date_evidence if date_evidence is not None else evidence
+
+    raw_version = row["version"] if "version" in row.keys() else 0
+    if raw_version is None:
+        raw_version = 0
+    if (
+        isinstance(raw_version, bool)
+        or not isinstance(raw_version, int)
+        or raw_version < 0
+    ):
+        raise PublisherError(
+            f"Invalid displayed version for {row['arxiv_id']}: {raw_version!r}"
+        )
+    displayed_version = int(raw_version)
+
     record: dict[str, Any] = {
         "id": row["arxiv_id"],
+        "version": displayed_version,
+        "displayed_version": displayed_version,
         "title": row["title"],
         "summary": row["summary"],
         "authors": authors,
@@ -252,6 +289,37 @@ def format_jsonl_record(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "deep": deep,
         "trend_tags": trend_tags,
     }
+    if supplied_evidence is not None:
+        if not isinstance(supplied_evidence, Mapping):
+            raise PublisherError(
+                f"Invalid evidence payload for {row['arxiv_id']}: expected object"
+            )
+        if (
+            "citations" in supplied_evidence
+            or "versions" in supplied_evidence
+            or "version_evidence" in supplied_evidence
+        ):
+            base = str(row["arxiv_id"])
+            citations = supplied_evidence.get("citations", {})
+            versions = supplied_evidence.get(
+                "versions", supplied_evidence.get("version_evidence", {})
+            )
+            if not isinstance(citations, Mapping) or not isinstance(versions, Mapping):
+                raise PublisherError(
+                    f"Invalid evidence maps for {row['arxiv_id']}"
+                )
+            version_key = f"{base}@{displayed_version}"
+            sliced: dict[str, Any] = {
+                "citations": {},
+                "versions": {},
+            }
+            if base in citations:
+                sliced["citations"][base] = citations[base]
+            if version_key in versions:
+                sliced["versions"][version_key] = versions[version_key]
+            record["evidence"] = sliced
+        else:
+            record["evidence"] = dict(supplied_evidence)
     return validate_jsonl_record(record)
 
 
@@ -301,6 +369,25 @@ def validate_jsonl_record(record: dict[str, Any]) -> dict[str, Any]:
     rel = record["relevance_score"]
     if rel is not None and (isinstance(rel, bool) or not isinstance(rel, (int, float))):
         raise PublisherError("relevance_score must be int, float, or null")
+    version_present = "version" in record
+    displayed_present = "displayed_version" in record
+    for key in ("version", "displayed_version"):
+        if key in record:
+            value = record[key]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 0
+            ):
+                raise PublisherError(f"{key} must be a non-negative integer")
+    if (
+        version_present
+        and displayed_present
+        and record["version"] != record["displayed_version"]
+    ):
+        raise PublisherError("version and displayed_version must match")
+    if "evidence" in record and not isinstance(record["evidence"], dict):
+        raise PublisherError("evidence must be an object")
     return record
 
 

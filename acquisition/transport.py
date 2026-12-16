@@ -62,13 +62,23 @@ class HttpResponse:
 Transport = Callable[[HttpRequest, int], Any]
 
 
+_PROTOCOL_HEADER_NAMES = frozenset(
+    {
+        "retry-after",
+        "x-ratelimit-remaining",
+        "x-ratelimit-reset",
+        "x-ratelimit-limit",
+        "x-ratelimit-used",
+        "location",
+    }
+)
+
+
 def bounded_response_headers(headers: Any) -> dict[str, str]:
     if not isinstance(headers, Mapping):
         return {}
-    result: dict[str, str] = {}
-    for index, (key, value) in enumerate(headers.items()):
-        if index >= MAX_RESPONSE_HEADERS:
-            break
+    entries: list[tuple[str, str, str]] = []
+    for key, value in headers.items():
         if not isinstance(key, str) or not key or len(key) > 128:
             continue
         if value is None:
@@ -76,6 +86,14 @@ def bounded_response_headers(headers: Any) -> dict[str, str]:
         text_value = str(value)
         if len(text_value) > MAX_HEADER_VALUE_LENGTH:
             text_value = text_value[:MAX_HEADER_VALUE_LENGTH]
+        entries.append((key, text_value, key.strip().lower()))
+    ordered = [
+        entry for entry in entries if entry[2] in _PROTOCOL_HEADER_NAMES
+    ] + [entry for entry in entries if entry[2] not in _PROTOCOL_HEADER_NAMES]
+    result: dict[str, str] = {}
+    for key, text_value, _lower in ordered:
+        if len(result) >= MAX_RESPONSE_HEADERS:
+            break
         result[key] = text_value
     return result
 
@@ -185,6 +203,12 @@ def _read_validated_headers(fp: Any) -> list[tuple[str, str]]:
             raise _BodyStreamError("network_error")
         if content.startswith((b" ", b"\t")):
             if not headers:
+                raise _BodyStreamError("network_error")
+            continuation_bytes = content.lstrip(b" \t")
+            if any(
+                (byte < 0x20 and byte != 0x09) or byte == 0x7F
+                for byte in continuation_bytes
+            ):
                 raise _BodyStreamError("network_error")
             continuation = content.strip(b" \t").decode("iso-8859-1")
             name, value = headers[-1]

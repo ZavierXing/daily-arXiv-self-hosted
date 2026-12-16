@@ -18,14 +18,17 @@ from quality.models import (
     PROVIDER_RATE_LIMITED,
     SEMANTIC_SCHOLAR_SOURCE,
 )
+from quality.projection import project_date_evidence
 from quality.storage import (
     allocate_fetch_token,
     get_provider_state,
     list_arxiv_metadata_observations,
     list_citation_observations,
     record_arxiv_metadata_observation,
+    project_paper_evidence,
     record_citation_observation,
     record_provider_failure,
+    record_repository_observation,
 )
 from quality.targets import create_target_set, load_target_set
 from quality.worker import (
@@ -50,6 +53,7 @@ from quality.worker import (
     WorkerError,
     WorkerFetchResult,
     WorkerStateError,
+    create_successor_worker_run,
     initialize_worker_run,
     inspect_worker_run,
     run_quality_worker,
@@ -334,7 +338,6 @@ def test_citation_worker_commits_evidence_and_outcome_atomically_and_restarts_sk
             budgets={SEMANTIC_SCHOLAR_SOURCE: 5},
         )
         core_before = _core_snapshot(c)
-        token = allocate_fetch_token(c, NOW + 20)
         calls: list[str] = []
 
         def handler(ctx: Any) -> WorkerFetchResult:
@@ -342,6 +345,8 @@ def test_citation_worker_commits_evidence_and_outcome_atomically_and_restarts_sk
             assert ctx.item.source == SOURCE_CITATION
             assert ctx.item.provider == SEMANTIC_SCHOLAR_SOURCE
             assert ctx.consume_send() is True
+            token = ctx.fetch_token
+            assert token is not None
 
             def commit(conn: sqlite3.Connection) -> Any:
                 return record_citation_observation(
@@ -356,6 +361,8 @@ def test_citation_worker_commits_evidence_and_outcome_atomically_and_restarts_sk
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
+                fetch_token=token,
+                received_at_ms=NOW + 25,
             )
 
         result = run_quality_worker(
@@ -380,7 +387,8 @@ def test_citation_worker_commits_evidence_and_outcome_atomically_and_restarts_sk
         assert result.state.budgets[SEMANTIC_SCHOLAR_SOURCE].used == 1
         assert result.state.outcome_counts() == {WORK_OUTCOME_ACCEPTED: 1}
         obs = list_citation_observations(c, aid)
-        assert [(o.citation_count, o.fetch_token) for o in obs] == [(0, token)]
+        assert len(obs) == 1 and obs[0].citation_count == 0
+        assert obs[0].fetch_token == item.send_tokens[-1]
         assert _core_snapshot(c) == core_before
 
         # Restart/reinvoke skips terminal work and never sends again.
@@ -429,12 +437,13 @@ def test_commit_failure_rolls_back_evidence_then_retries(
             lease_ms=1000,
             retry_delay_ms=500,
         )
-        token = allocate_fetch_token(c, NOW + 11)
         attempts: list[int] = []
 
         def handler(ctx: Any) -> WorkerFetchResult:
             attempts.append(clock_box[0])
             assert ctx.consume_send() is True
+            token = ctx.fetch_token
+            assert token is not None
             if len(attempts) == 1:
                 def commit(conn: sqlite3.Connection) -> Any:
                     record_citation_observation(
@@ -456,7 +465,12 @@ def test_commit_failure_rolls_back_evidence_then_retries(
                         now_ms=NOW + 20,
                         fetch_token=token,
                     )
-            return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED, commit=commit)
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_ACCEPTED,
+                commit=commit,
+                fetch_token=token,
+                received_at_ms=NOW + 12,
+            )
 
         first = run_quality_worker(
             c,
@@ -565,7 +579,8 @@ def test_provider_pauses_and_failed_work_release_without_blocking_other_sources(
             if ctx.item.arxiv_id == aid_a and not fail_once["done"]:
                 fail_once["done"] = True
                 raise RuntimeError("sensitive raw exception text")
-            token = allocate_fetch_token(ctx._conn, clock_box[0] + 1)
+            token = ctx.fetch_token
+            assert token is not None
 
             def commit(conn: sqlite3.Connection) -> Any:
                 return record_citation_observation(
@@ -580,6 +595,8 @@ def test_provider_pauses_and_failed_work_release_without_blocking_other_sources(
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_TERMINAL,
                 commit=commit,
+                fetch_token=token,
+                received_at_ms=clock_box[0] + 1,
             )
 
         mixed = run_quality_worker(
@@ -734,7 +751,26 @@ def test_durable_per_run_provider_budgets_charge_each_send_and_stop_work(
             # Two actual sends (including a redirect/hop) for the first item.
             assert ctx.consume_send() is True
             assert ctx.consume_send() is True
-            return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED)
+            token = ctx.fetch_token
+            assert token is not None
+            aid = ctx.item.arxiv_id
+
+            def commit(conn: sqlite3.Connection) -> Any:
+                return record_citation_observation(
+                    conn,
+                    arxiv_id=aid,
+                    citation_count=0,
+                    returned_arxiv_id=aid,
+                    now_ms=clock_box[0] + 1,
+                    fetch_token=token,
+                )
+
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_ACCEPTED,
+                commit=commit,
+                fetch_token=token,
+                received_at_ms=clock_box[0] + 1,
+            )
 
         result = run_quality_worker(
             c,
@@ -765,67 +801,79 @@ def test_durable_per_run_provider_budgets_charge_each_send_and_stop_work(
             assert durable.budgets[SEMANTIC_SCHOLAR_SOURCE].used == 2
         finally:
             reopened.close()
+        # At the recorded retry time, an explicit successor run gets fresh counters
+        # while carrying terminal outcomes and the frozen target list forward.
         clock_box[0] = by_id[aid_b].next_retry_at or 0
-        stopped = run_quality_worker(
+        successor_state = create_successor_worker_run(
             c,
-            store_dir=isolated_env["store_dir"],
-            handlers={SOURCE_CITATION: handler},
-            run_id="budget",
-            owner_id="owner-2",
-            clock_ms=lambda: clock_box[0],
-            max_claims=2,
-        )
-        assert stopped.claimed_count == 0
-        assert calls == [aid_a]
-        updated_b = next(
-            item for item in stopped.state.items if item.arxiv_id == aid_b
-        )
-        assert updated_b.status == WORK_STATUS_RETRY_WAIT
-        assert updated_b.last_outcome == WORK_OUTCOME_BUDGET_STOPPED
-        assert updated_b.next_retry_at == clock_box[0] + 5000
-
-        # A new run gets an independent durable per-run budget.
-        initialize_worker_run(
-            c,
+            previous_run_id="budget",
             run_id="budget2",
             now_ms=clock_box[0],
             lease_ms=1000,
             budgets={SEMANTIC_SCHOLAR_SOURCE: 1},
         )
+        successor_by_id = {
+            item.arxiv_id: item for item in successor_state.items
+        }
+        assert successor_state.previous_run_id == "budget"
+        assert successor_by_id[aid_a].status == WORK_STATUS_TERMINAL
+        assert successor_by_id[aid_a].last_outcome == WORK_OUTCOME_ACCEPTED
+        assert successor_by_id[aid_b].status == WORK_STATUS_RETRY_WAIT
+        assert successor_by_id[aid_b].last_outcome == WORK_OUTCOME_BUDGET_STOPPED
+        assert successor_by_id[aid_b].next_retry_at == clock_box[0]
+        assert successor_state.budgets[SEMANTIC_SCHOLAR_SOURCE].used == 0
+        assert successor_state.target_set == result.state.target_set
         fresh_calls: list[str] = []
 
-        def one_send_then_stop(ctx: Any) -> WorkerFetchResult:
+        def successor_handler(ctx: Any) -> WorkerFetchResult:
             fresh_calls.append(ctx.item.arxiv_id)
             if not ctx.consume_send():
                 return WorkerFetchResult(
                     outcome=WORK_OUTCOME_BUDGET_STOPPED,
                     retry_after_ms=777,
                 )
-            # Simulate a second hop attempting to exceed the limit.
-            if not ctx.consume_send():
-                return WorkerFetchResult(
-                    outcome=WORK_OUTCOME_BUDGET_STOPPED,
-                    retry_after_ms=777,
+            token = ctx.fetch_token
+            assert token is not None
+            aid = ctx.item.arxiv_id
+
+            def commit(conn: sqlite3.Connection) -> Any:
+                return record_citation_observation(
+                    conn,
+                    arxiv_id=aid,
+                    citation_count=2,
+                    returned_arxiv_id=aid,
+                    now_ms=clock_box[0] + 1,
+                    fetch_token=token,
                 )
-            return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED)
+
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_ACCEPTED,
+                commit=commit,
+                fetch_token=token,
+                received_at_ms=clock_box[0] + 1,
+            )
 
         fresh = run_quality_worker(
             c,
             store_dir=isolated_env["store_dir"],
-            handlers={SOURCE_CITATION: one_send_then_stop},
+            handlers={SOURCE_CITATION: successor_handler},
             run_id="budget2",
             owner_id="owner-3",
             clock_ms=lambda: clock_box[0],
             max_claims=2,
         )
-        assert fresh_calls == [aid_a]
+        # The previously completed paper is carried as terminal and is not resent.
+        assert fresh_calls == [aid_b]
         assert fresh.claimed_count == 1
-        first_item = next(
-            item for item in fresh.state.items if item.arxiv_id == aid_a
-        )
-        assert first_item.last_outcome == WORK_OUTCOME_BUDGET_STOPPED
-        assert first_item.next_retry_at == clock_box[0] + 777
+        assert fresh.settled_count == 1
+        fresh_by_id = {item.arxiv_id: item for item in fresh.state.items}
+        assert fresh_by_id[aid_a].status == WORK_STATUS_TERMINAL
+        assert fresh_by_id[aid_a].attempt_count == 1
+        assert fresh_by_id[aid_b].status == WORK_STATUS_TERMINAL
+        assert fresh_by_id[aid_b].last_outcome == WORK_OUTCOME_ACCEPTED
         assert fresh.state.budgets[SEMANTIC_SCHOLAR_SOURCE].used == 1
+        assert [o.citation_count for o in list_citation_observations(c, aid_a)] == [0]
+        assert [o.citation_count for o in list_citation_observations(c, aid_b)] == [2]
     finally:
         c.close()
 
@@ -839,17 +887,6 @@ def test_arxiv_precedes_repository_and_declaration_removal_prevents_commit(
         aid = "2612.91401"
         _seed_versioned_paper(c, aid, version=1, now_ms=NOW)
         _add_analysis(c, aid, 1, relevance=9, now_ms=NOW + 1)
-        token0 = allocate_fetch_token(c, NOW + 2)
-        initial = record_arxiv_metadata_observation(
-            c,
-            arxiv_id=aid,
-            version=1,
-            now_ms=NOW + 2,
-            comments="Code: https://github.com/Org/Worker",
-            returned_id=f"{aid}v1",
-            fetch_token=token0,
-        )
-        assert initial.accepted is True
         # Explicit stored version target has citation + version work.
         create_target_set(c, context, targets=[f"{aid}@1"])
         clock_box = [NOW + 10]
@@ -878,7 +915,26 @@ def test_arxiv_precedes_repository_and_declaration_removal_prevents_commit(
                     retry_after_ms=500,
                     error_class="transient",
                 )
-            return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED)
+            token = ctx.fetch_token
+            assert token is not None
+
+            def commit(conn: sqlite3.Connection) -> Any:
+                return record_arxiv_metadata_observation(
+                    conn,
+                    arxiv_id=aid,
+                    version=1,
+                    now_ms=clock_box[0] + 1,
+                    comments="Code: https://github.com/Org/Worker",
+                    returned_id=f"{aid}v1",
+                    fetch_token=token,
+                )
+
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_ACCEPTED,
+                commit=commit,
+                fetch_token=token,
+                received_at_ms=clock_box[0] + 1,
+            )
 
         def repository_handler(ctx: Any) -> WorkerFetchResult:
             repo_calls["n"] += 1
@@ -914,6 +970,8 @@ def test_arxiv_precedes_repository_and_declaration_removal_prevents_commit(
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
+                fetch_token=ctx.fetch_token,
+                received_at_ms=clock_box[0] + 1,
             )
 
         handlers = {
@@ -987,13 +1045,17 @@ def test_competing_workers_single_lease_and_expired_lease_recovery_discards_stal
         claimed_first = threading.Event()
         release_first = threading.Event()
         worker1_commit_called = {"n": 0}
-        token1 = allocate_fetch_token(c1, NOW + 11)
-        token2 = allocate_fetch_token(c1, NOW + 12)
 
         def handler1(ctx: Any) -> WorkerFetchResult:
             claimed_first.set()
             assert release_first.wait(timeout=3.0)
-            assert ctx.consume_send() is True
+            if not ctx.consume_send():
+                return WorkerFetchResult(
+                    outcome=WORK_OUTCOME_FAILED,
+                    error_class="lease_lost",
+                )
+            token = ctx.fetch_token
+            assert token is not None
 
             def commit(conn: sqlite3.Connection) -> Any:
                 worker1_commit_called["n"] += 1
@@ -1003,10 +1065,15 @@ def test_competing_workers_single_lease_and_expired_lease_recovery_discards_stal
                     citation_count=7,
                     returned_arxiv_id=aid,
                     now_ms=NOW + 15,
-                    fetch_token=token1,
+                    fetch_token=token,
                 )
 
-            return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED, commit=commit)
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_ACCEPTED,
+                commit=commit,
+                fetch_token=token,
+                received_at_ms=NOW + 15,
+            )
 
         result_box: dict[str, Any] = {}
 
@@ -1042,6 +1109,8 @@ def test_competing_workers_single_lease_and_expired_lease_recovery_discards_stal
         def handler2(ctx: Any) -> WorkerFetchResult:
             second_calls["n"] += 1
             assert ctx.consume_send() is True
+            token = ctx.fetch_token
+            assert token is not None
 
             def commit(conn: sqlite3.Connection) -> Any:
                 return record_citation_observation(
@@ -1050,10 +1119,15 @@ def test_competing_workers_single_lease_and_expired_lease_recovery_discards_stal
                     citation_count=42,
                     returned_arxiv_id=aid,
                     now_ms=clock_box[0] + 1,
-                    fetch_token=token2,
+                    fetch_token=token,
                 )
 
-            return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED, commit=commit)
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_ACCEPTED,
+                commit=commit,
+                fetch_token=token,
+                received_at_ms=clock_box[0] + 1,
+            )
 
         blocked = run_quality_worker(
             c2,
@@ -1142,10 +1216,11 @@ def test_interrupted_lease_is_recovered_on_restart(
         assert leased.attempt_count == 1
 
         clock_box[0] = NOW + 10 + 51
-        token = allocate_fetch_token(c, clock_box[0])
 
         def success_handler(ctx: Any) -> WorkerFetchResult:
             assert ctx.consume_send() is True
+            token = ctx.fetch_token
+            assert token is not None
 
             def commit(conn: sqlite3.Connection) -> Any:
                 return record_citation_observation(
@@ -1157,7 +1232,12 @@ def test_interrupted_lease_is_recovered_on_restart(
                     fetch_token=token,
                 )
 
-            return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED, commit=commit)
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_ACCEPTED,
+                commit=commit,
+                fetch_token=token,
+                received_at_ms=clock_box[0] + 1,
+            )
 
         recovered = run_quality_worker(
             c,
@@ -1206,6 +1286,8 @@ def test_claim_and_settlement_revalidate_subject_and_retention_deletion(
         def handler(ctx: Any) -> WorkerFetchResult:
             calls.append(ctx.item.arxiv_id)
             assert ctx.item.arxiv_id == aid_b
+            assert ctx.consume_send() is True
+            token = ctx.fetch_token
             other = conn(
                 db_path=isolated_env["db_path"],
                 store_dir=isolated_env["store_dir"],
@@ -1227,10 +1309,15 @@ def test_claim_and_settlement_revalidate_subject_and_retention_deletion(
                     citation_count=3,
                     returned_arxiv_id=aid_b,
                     now_ms=NOW + 20,
-                    fetch_token=allocate_fetch_token(conn, NOW + 19),
+                    fetch_token=token,
                 )
 
-            return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED, commit=commit)
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_ACCEPTED,
+                commit=commit,
+                fetch_token=token,
+                received_at_ms=NOW + 20,
+            )
 
         result = run_quality_worker(
             c,
@@ -1314,7 +1401,11 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
             relevance=5,
             now_ms=NOW + 5,
         )
-        create_target_set(c, context)
+        create_target_set(
+            c,
+            context,
+            targets=[old_id, v0_id, "2612.91799", f"{old_id}@9"],
+        )
         selection_before = select_displayed_records(c, context)
         assert [r["arxiv_id"] for r in selection_before] == [old_id, v0_id]
         assert [r["version"] for r in selection_before] == [1, 0]
@@ -1342,11 +1433,12 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
 
         def citation_handler(ctx: Any) -> WorkerFetchResult:
             assert ctx.consume_send() is True
+            token = ctx.fetch_token
+            assert token is not None
             count = 10 if ctx.item.arxiv_id == old_id else 0
             aid = ctx.item.arxiv_id
 
             def commit(conn: sqlite3.Connection) -> Any:
-                token = allocate_fetch_token(conn, NOW + 40)
                 return record_citation_observation(
                     conn,
                     arxiv_id=aid,
@@ -1356,15 +1448,21 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
                     fetch_token=token,
                 )
 
-            return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED, commit=commit)
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_ACCEPTED,
+                commit=commit,
+                fetch_token=token,
+                received_at_ms=NOW + 40,
+            )
 
         def arxiv_handler(ctx: Any) -> WorkerFetchResult:
             assert ctx.item.arxiv_id == old_id
             assert ctx.item.target_version == 1
             assert ctx.consume_send() is True
+            token = ctx.fetch_token
+            assert token is not None
 
             def commit(conn: sqlite3.Connection) -> Any:
-                token = allocate_fetch_token(conn, NOW + 41)
                 return record_arxiv_metadata_observation(
                     conn,
                     arxiv_id=old_id,
@@ -1378,7 +1476,12 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
                     fetch_token=token,
                 )
 
-            return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED, commit=commit)
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_ACCEPTED,
+                commit=commit,
+                fetch_token=token,
+                received_at_ms=NOW + 41,
+            )
 
         def repository_handler(ctx: Any) -> WorkerFetchResult:
             repo_calls["n"] += 1
@@ -1386,7 +1489,29 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
             assert ctx.item.target_version == 1
             assert ctx.item.bindings
             assert ctx.consume_send() is True
-            return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED)
+            token = ctx.fetch_token
+            assert token is not None
+            association_id, repo_key = ctx.item.bindings[0]
+
+            def commit(conn: sqlite3.Connection) -> Any:
+                return record_repository_observation(
+                    conn,
+                    repo_key=repo_key,
+                    now_ms=NOW + 42,
+                    archived=False,
+                    stars=11,
+                    forks=2,
+                    pushed_at="2026-12-01T12:00:00Z",
+                    fetch_token=token,
+                    association_id=association_id,
+                )
+
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_ACCEPTED,
+                commit=commit,
+                fetch_token=token,
+                received_at_ms=NOW + 42,
+            )
 
         result = run_quality_worker(
             c,
@@ -1404,6 +1529,18 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
         assert result.claimed_count == 4
         assert result.settled_count == 4
         assert repo_calls["n"] == 1
+        assert result.state.target_counts() == {
+            "displayed": 2,
+            "missing_paper": 1,
+            "missing_version": 1,
+        }
+        source_counts = result.state.source_counts()
+        assert source_counts[SOURCE_CITATION]["total"] == 2
+        assert source_counts[SOURCE_ARXIV]["total"] == 1
+        assert source_counts[SOURCE_REPOSITORY]["total"] == 1
+        assert source_counts[SOURCE_CITATION]["outcomes"] == {
+            WORK_OUTCOME_ACCEPTED: 2
+        }
         assert all(item.status == WORK_STATUS_TERMINAL for item in result.state.items)
         assert all(
             item.last_outcome == WORK_OUTCOME_ACCEPTED
@@ -1444,6 +1581,37 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
                  AND ended_at IS NULL""",
             (old_id,),
         ).fetchone()[0] == 1
+        projected = project_paper_evidence(
+            c, arxiv_id=old_id, version=1, now_ms=NOW + 50
+        )
+        assert projected["repositories"][0]["current"] is True
+        assert projected["repositories"][0]["repo_key"] == "org/displayedold"
+        assert projected["repositories"][0]["stars"] == 11
+        assert projected["repositories"][0]["forks"] == 2
+        assert projected["repositories"][0]["archived"] is False
+        date_evidence = project_date_evidence(
+            c,
+            "2026-12-01",
+            selection_context=context,
+            preserved_files={"English": en_path, "Chinese": zh_path},
+            now_ms=NOW + 55,
+        )
+        assert date_evidence["citations"][old_id]["count"] == 10
+        assert date_evidence["citations"][v0_id]["count"] == 0
+        assert date_evidence["members"][old_id]["locales"]["English"][
+            "displayed_version"
+        ] == 1
+        assert date_evidence["versions"][f"{old_id}@1"]["repositories"][0][
+            "stars"
+        ] == 11
+        assert date_evidence["members"][old_id]["locales"]["Chinese"][
+            "version_unavailable_reason"
+        ] == "no_explicit_version"
+        assert date_evidence["members"][v0_id]["locales"]["English"][
+            "displayed_version"
+        ] == 0
+        assert en_path.read_bytes() == en_bytes
+        assert zh_path.read_bytes() == zh_bytes
 
         assert _core_snapshot(c) == core_before
         assert select_displayed_records(c, context) == selection_before

@@ -835,3 +835,65 @@ def load_target_set(conn: sqlite3.Connection) -> TargetSet | None:
             seen.add(key)
             records.append(record)
         return TargetSet(mode=mode, targets=tuple(records))
+
+
+TARGET_SET_SNAPSHOT_VERSION = 1
+
+
+def serialize_target_set(
+    target_set: TargetSet,
+    *,
+    max_targets: int = MAX_TARGET_SET_SIZE,
+) -> dict[str, Any]:
+    """Return a strict JSON-ready copy of a validated ordered target set."""
+    limit = _validate_max_targets(max_targets)
+    validated = _validated_target_set(target_set, max_targets=limit)
+    return {
+        "format_version": TARGET_SET_SNAPSHOT_VERSION,
+        "mode": validated.mode,
+        "targets": [_record_to_dict(record) for record in validated.targets],
+    }
+
+
+def deserialize_target_set(
+    raw: Any,
+    *,
+    max_targets: int = MAX_TARGET_SET_SIZE,
+) -> TargetSet:
+    """Validate and reconstruct an immutable target-set snapshot."""
+    limit = _validate_max_targets(max_targets)
+    if not isinstance(raw, Mapping) or set(raw.keys()) != {
+        "format_version",
+        "mode",
+        "targets",
+    }:
+        raise TargetSetError("corrupt target set snapshot shape")
+    version = raw["format_version"]
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version != TARGET_SET_SNAPSHOT_VERSION
+    ):
+        raise TargetSetError("unsupported target set snapshot version")
+    mode = raw["mode"]
+    if mode not in ("displayed", "explicit"):
+        raise TargetSetError("corrupt target set snapshot mode")
+    raw_targets = raw["targets"]
+    if not isinstance(raw_targets, list):
+        raise TargetSetError("corrupt target set snapshot targets")
+    if len(raw_targets) > limit:
+        raise TargetSetLimitError(
+            f"target set snapshot count {len(raw_targets)} exceeds {limit}"
+        )
+    if mode == "explicit" and not raw_targets:
+        raise TargetSetError("explicit target set snapshot cannot be empty")
+    records: list[TargetRecord] = []
+    seen: set[tuple[str, int | None]] = set()
+    for position, item in enumerate(raw_targets):
+        record = _record_from_dict(item, position=position, mode=mode)
+        key = (record.arxiv_id, record.requested_version)
+        if key in seen:
+            raise TargetSetError("duplicate target in persisted snapshot")
+        seen.add(key)
+        records.append(record)
+    return TargetSet(mode=mode, targets=tuple(records))

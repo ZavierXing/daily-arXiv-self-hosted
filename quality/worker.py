@@ -1,20 +1,15 @@
-"""Resumable per-source quality worker persisted in v5 schema_meta rows."""
+"""Resumable per-source quality worker execution over frozen target state."""
 
 from __future__ import annotations
 
 import os
-import re
 import sqlite3
-import time
 import uuid
-from collections import Counter
-from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Iterator, Mapping
+from dataclasses import replace
+from typing import Any, Callable, Mapping
 
 from quality.eligibility import DEFAULT_FRESHNESS_POLICY, FreshnessPolicy
 from quality.models import (
-    ARXIV_SOURCE,
     GITHUB_SOURCE,
     KNOWN_PROVIDERS,
     PROVIDER_AUTH_FAILURE,
@@ -25,1073 +20,81 @@ from quality.models import (
     PROVIDER_SERVER_ERROR,
     PROVIDER_TIMEOUT,
     SEMANTIC_SCHOLAR_SOURCE,
-    SQLITE_MAX_INT,
 )
-from quality.outcomes import (
-    canonical_repository_from_identity,
-    parse_provider_arxiv_id,
-)
+from quality.outcomes import canonical_repository_from_identity
 from quality.storage import (
+    allocate_fetch_token,
     find_open_repository_declarations,
     provider_wait_until,
     record_provider_failure,
 )
-from quality.targets import (
-    MAX_TARGET_SET_SIZE,
-    TARGET_JOB_CITATION,
-    TARGET_JOB_VERSION,
-    TARGET_OUTCOMES,
-    TARGET_REASONS,
-    TargetSet,
-    load_target_set,
+from quality.targets import TARGET_JOB_CITATION, TARGET_JOB_VERSION
+from quality.worker_state import (
+    DEFAULT_BUDGET_RETRY_MS,
+    DEFAULT_LEASE_MS,
+    DEFAULT_PROVIDER_BUDGETS,
+    DEFAULT_RETRY_DELAY_MS,
+    MAX_PROVIDER_BUDGET,
+    MAX_WORK_ITEMS,
+    MAX_WORKER_DELAY_MS,
+    PROVIDER_FAILURE_OUTCOMES,
+    RETRY_WORK_OUTCOMES,
+    SOURCE_ARXIV,
+    SOURCE_CITATION,
+    SOURCE_ORDER,
+    SOURCE_PROVIDER,
+    SOURCE_REPOSITORY,
+    TERMINAL_WORK_OUTCOMES,
+    WORK_OUTCOMES,
+    WORK_OUTCOME_ACCEPTED,
+    WORK_OUTCOME_BUDGET_STOPPED,
+    WORK_OUTCOME_DECLARATION_MISSING,
+    WORK_OUTCOME_FAILED,
+    WORK_OUTCOME_FRESH,
+    WORK_OUTCOME_NO_RECORD,
+    WORK_OUTCOME_PROVIDER_PAUSED,
+    WORK_OUTCOME_RETRYABLE,
+    WORK_OUTCOME_SUBJECT_MISSING,
+    WORK_OUTCOME_TERMINAL,
+    WORK_SOURCES,
+    WORK_STATUS_LEASED,
+    WORK_STATUS_PENDING,
+    WORK_STATUS_RETRY_WAIT,
+    WORK_STATUS_TERMINAL,
+    WORK_STATUSES,
+    WORKER_FORMAT_VERSION,
+    WORKER_NAMESPACE,
+    WorkerBudgetState,
+    WorkerContext,
+    WorkerError,
+    WorkerFetchResult,
+    WorkerRunResult,
+    WorkerRunState,
+    WorkerSourceHandler,
+    WorkerStateError,
+    WorkerWorkItem,
+    _ERROR_CLASS_RE,
+    _SettlementCommitFailed,
+    _load_run_state,
+    _normalize_budgets,
+    _parse_work,
+    _resolve_clock,
+    _validate_delay_ms,
+    _validate_int,
+    _validate_owner_id,
+    _validate_run_id,
+    _work_id_for,
+    _work_items_from_target_set,
+    _work_to_dict,
+    _write_budget_for_run,
+    _write_meta,
+    _write_work,
+    create_successor_worker_run,
+    initialize_worker_run,
+    inspect_worker_run,
 )
 from storage.config import get_store_dir
-from storage.db import read_tx, write_tx
-from storage.schema import dumps_json_strict, parse_json_strict
-
-WORKER_NAMESPACE = "quality_worker_v1"
-WORKER_FORMAT_VERSION = 1
-MAX_WORK_ITEMS = MAX_TARGET_SET_SIZE * 3
-DEFAULT_LEASE_MS = 30_000
-DEFAULT_RETRY_DELAY_MS = 60_000
-DEFAULT_BUDGET_RETRY_MS = 60_000
-MAX_WORKER_DELAY_MS = 24 * 60 * 60 * 1000
-MAX_PROVIDER_BUDGET = 1_000_000
-
-DEFAULT_PROVIDER_BUDGETS: dict[str, int] = {
-    SEMANTIC_SCHOLAR_SOURCE: 100,
-    ARXIV_SOURCE: 100,
-    GITHUB_SOURCE: 100,
-}
-
-SOURCE_CITATION = "citation"
-SOURCE_ARXIV = "arxiv"
-SOURCE_REPOSITORY = "repository"
-WORK_SOURCES = frozenset({SOURCE_CITATION, SOURCE_ARXIV, SOURCE_REPOSITORY})
-SOURCE_PROVIDER: dict[str, str] = {
-    SOURCE_CITATION: SEMANTIC_SCHOLAR_SOURCE,
-    SOURCE_ARXIV: ARXIV_SOURCE,
-    SOURCE_REPOSITORY: GITHUB_SOURCE,
-}
-SOURCE_ORDER: dict[str, int] = {
-    SOURCE_CITATION: 0,
-    SOURCE_ARXIV: 1,
-    SOURCE_REPOSITORY: 2,
-}
-
-WORK_STATUS_PENDING = "pending"
-WORK_STATUS_LEASED = "leased"
-WORK_STATUS_RETRY_WAIT = "retry_wait"
-WORK_STATUS_TERMINAL = "terminal"
-WORK_STATUSES = frozenset(
-    {
-        WORK_STATUS_PENDING,
-        WORK_STATUS_LEASED,
-        WORK_STATUS_RETRY_WAIT,
-        WORK_STATUS_TERMINAL,
-    }
-)
-
-WORK_OUTCOME_ACCEPTED = "accepted"
-WORK_OUTCOME_TERMINAL = "terminal"
-WORK_OUTCOME_NO_RECORD = "no_record"
-WORK_OUTCOME_RETRYABLE = "retryable"
-WORK_OUTCOME_PROVIDER_PAUSED = "provider_paused"
-WORK_OUTCOME_BUDGET_STOPPED = "budget_stopped"
-WORK_OUTCOME_SUBJECT_MISSING = "subject_missing"
-WORK_OUTCOME_DECLARATION_MISSING = "declaration_missing"
-WORK_OUTCOME_FAILED = "failed"
-WORK_OUTCOMES = frozenset(
-    {
-        WORK_OUTCOME_ACCEPTED,
-        WORK_OUTCOME_TERMINAL,
-        WORK_OUTCOME_NO_RECORD,
-        WORK_OUTCOME_RETRYABLE,
-        WORK_OUTCOME_PROVIDER_PAUSED,
-        WORK_OUTCOME_BUDGET_STOPPED,
-        WORK_OUTCOME_SUBJECT_MISSING,
-        WORK_OUTCOME_DECLARATION_MISSING,
-        WORK_OUTCOME_FAILED,
-    }
-)
-TERMINAL_WORK_OUTCOMES = frozenset(
-    {
-        WORK_OUTCOME_ACCEPTED,
-        WORK_OUTCOME_TERMINAL,
-        WORK_OUTCOME_NO_RECORD,
-        WORK_OUTCOME_SUBJECT_MISSING,
-        WORK_OUTCOME_DECLARATION_MISSING,
-    }
-)
-RETRY_WORK_OUTCOMES = frozenset(
-    {
-        WORK_OUTCOME_RETRYABLE,
-        WORK_OUTCOME_PROVIDER_PAUSED,
-        WORK_OUTCOME_BUDGET_STOPPED,
-        WORK_OUTCOME_FAILED,
-    }
-)
-PROVIDER_FAILURE_OUTCOMES = frozenset(
-    {
-        PROVIDER_AUTH_FAILURE,
-        PROVIDER_RATE_LIMITED,
-        PROVIDER_TIMEOUT,
-        PROVIDER_NETWORK_ERROR,
-        PROVIDER_SERVER_ERROR,
-        PROVIDER_MALFORMED,
-        PROVIDER_PROTOCOL_ERROR,
-    }
-)
-
-_RUN_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
-_ERROR_CLASS_RE = re.compile(r"\A[a-z][a-z0-9_]{0,63}\Z")
-
-_META_FIELDS = frozenset(
-    {
-        "format_version",
-        "run_id",
-        "target_mode",
-        "target_count",
-        "work_count",
-        "lease_ms",
-        "retry_delay_ms",
-        "budget_retry_ms",
-        "created_at_ms",
-        "updated_at_ms",
-        "next_lease_token",
-    }
-)
-_BUDGET_FIELDS = frozenset(
-    {
-        "format_version",
-        "provider",
-        "limit",
-        "used",
-        "updated_at_ms",
-    }
-)
-_WORK_FIELDS = frozenset(
-    {
-        "format_version",
-        "work_id",
-        "run_id",
-        "position",
-        "target_position",
-        "source",
-        "provider",
-        "arxiv_id",
-        "target_version",
-        "target_outcome",
-        "target_reason",
-        "requested_version",
-        "displayed_version",
-        "arxiv_version",
-        "paper_scoped",
-        "version_scoped",
-        "depends_on",
-        "status",
-        "last_outcome",
-        "attempt_count",
-        "lease_owner",
-        "lease_token",
-        "lease_expires_at_ms",
-        "next_retry_at",
-        "bindings",
-        "last_attempt_at_ms",
-        "completed_at_ms",
-        "error_class",
-        "created_at_ms",
-        "updated_at_ms",
-    }
-)
-
-
-class WorkerError(ValueError):
-    """Raised for invalid worker requests or operations."""
-
-
-class WorkerStateError(WorkerError):
-    """Raised when persisted worker state is missing or corrupt."""
-
-
-@dataclass(frozen=True)
-class WorkerBudgetState:
-    provider: str
-    limit: int
-    used: int
-    updated_at_ms: int
-
-    @property
-    def remaining(self) -> int:
-        return max(0, int(self.limit) - int(self.used))
-
-
-@dataclass(frozen=True)
-class WorkerWorkItem:
-    work_id: str
-    run_id: str
-    position: int
-    target_position: int
-    source: str
-    provider: str
-    arxiv_id: str
-    target_version: int | None
-    target_outcome: str
-    target_reason: str
-    requested_version: int | None
-    displayed_version: int | None
-    arxiv_version: int | None
-    paper_scoped: bool
-    version_scoped: bool
-    depends_on: str | None
-    status: str
-    last_outcome: str | None
-    attempt_count: int
-    lease_owner: str | None
-    lease_token: int | None
-    lease_expires_at_ms: int | None
-    next_retry_at: int | None
-    bindings: tuple[tuple[int, str], ...]
-    last_attempt_at_ms: int | None
-    completed_at_ms: int | None
-    error_class: str | None
-    created_at_ms: int
-    updated_at_ms: int
-
-
-@dataclass(frozen=True)
-class WorkerRunState:
-    run_id: str
-    target_mode: str
-    target_count: int
-    work_count: int
-    lease_ms: int
-    retry_delay_ms: int
-    budget_retry_ms: int
-    created_at_ms: int
-    updated_at_ms: int
-    next_lease_token: int
-    budgets: dict[str, WorkerBudgetState]
-    items: tuple[WorkerWorkItem, ...]
-
-    def status_counts(self) -> dict[str, int]:
-        counts = Counter(item.status for item in self.items)
-        return {status: counts.get(status, 0) for status in sorted(WORK_STATUSES)}
-
-    def outcome_counts(self) -> dict[str, int]:
-        counts = Counter(
-            item.last_outcome
-            for item in self.items
-            if item.last_outcome is not None
-        )
-        return {
-            outcome: counts.get(outcome, 0)
-            for outcome in sorted(WORK_OUTCOMES)
-            if counts.get(outcome, 0)
-        }
-
-
-@dataclass(frozen=True)
-class WorkerFetchResult:
-    outcome: str
-    commit: Callable[[sqlite3.Connection], Any] | None = field(
-        default=None, repr=False, compare=False
-    )
-    provider_outcome: str | None = None
-    retry_after_ms: int | None = None
-    next_retry_at: int | None = None
-    error_class: str | None = None
-
-
-@dataclass(frozen=True)
-class WorkerContext:
-    run_id: str
-    owner_id: str
-    lease_token: int
-    now_ms: int
-    store_dir: str
-    item: WorkerWorkItem
-    _conn: sqlite3.Connection = field(repr=False, compare=False)
-    _clock: Callable[[], int] = field(repr=False, compare=False)
-
-    def consume_send(self, provider: str | None = None) -> bool:
-        chosen = self.item.provider if provider is None else provider
-        return _consume_worker_send(
-            self._conn,
-            run_id=self.run_id,
-            work_id=self.item.work_id,
-            owner_id=self.owner_id,
-            lease_token=self.lease_token,
-            provider=chosen,
-            now_ms=self._clock(),
-        )
-
-
-@dataclass(frozen=True)
-class WorkerRunResult:
-    run_id: str
-    owner_id: str
-    claimed_count: int
-    settled_count: int
-    discarded_count: int
-    state: WorkerRunState
-
-
-class _SettlementCommitFailed(Exception):
-    pass
-
-
-WorkerSourceHandler = Callable[[WorkerContext], WorkerFetchResult]
-
-
-def _validate_int(
-    value: Any,
-    name: str,
-    *,
-    minimum: int = 0,
-    maximum: int = SQLITE_MAX_INT,
-) -> int:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or value < minimum
-        or value > maximum
-    ):
-        raise WorkerError(f"{name} must be an integer in {minimum}..{maximum}")
-    return int(value)
-
-
-def _validate_run_id(run_id: Any) -> str:
-    if not isinstance(run_id, str) or _RUN_ID_RE.fullmatch(run_id) is None:
-        raise WorkerError("run_id must match [A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-    return run_id
-
-
-def _validate_owner_id(owner_id: Any) -> str:
-    if (
-        not isinstance(owner_id, str)
-        or not owner_id.strip()
-        or len(owner_id) > 128
-        or any(ord(ch) < 0x20 for ch in owner_id)
-    ):
-        raise WorkerError("owner_id must be a non-empty bounded string")
-    return owner_id
-
-
-def _validate_delay_ms(value: Any, name: str) -> int:
-    return _validate_int(value, name, minimum=1, maximum=MAX_WORKER_DELAY_MS)
-
-
-def _epoch_ms() -> int:
-    return int(time.time() * 1000)
-
-
-def _resolve_clock(
-    *,
-    now_ms: int | None,
-    clock_ms: Callable[[], int] | None,
-) -> Callable[[], int]:
-    if now_ms is not None and clock_ms is not None:
-        raise WorkerError("provide now_ms or clock_ms, not both")
-    if clock_ms is not None:
-        if not callable(clock_ms):
-            raise WorkerError("clock_ms must be callable")
-
-        def _clock() -> int:
-            return _validate_int(clock_ms(), "clock_ms", minimum=0)
-
-        return _clock
-    if now_ms is not None:
-        fixed = _validate_int(now_ms, "now_ms", minimum=0)
-        return lambda: fixed
-
-    def _wall_clock() -> int:
-        return _validate_int(_epoch_ms(), "clock_ms", minimum=0)
-
-    return _wall_clock
-
-
-def _normalize_budgets(
-    budgets: Mapping[str, int] | None,
-) -> dict[str, int]:
-    normalized = dict(DEFAULT_PROVIDER_BUDGETS)
-    if budgets is None:
-        return normalized
-    if not isinstance(budgets, Mapping):
-        raise WorkerError("budgets must be a mapping of provider to limit")
-    for provider, raw_limit in budgets.items():
-        if provider not in KNOWN_PROVIDERS:
-            raise WorkerError(f"unknown provider budget: {provider!r}")
-        normalized[provider] = _validate_int(
-            raw_limit,
-            f"budget[{provider}]",
-            minimum=0,
-            maximum=MAX_PROVIDER_BUDGET,
-        )
-    return normalized
-
-
-def _run_prefix(run_id: str) -> str:
-    return f"{WORKER_NAMESPACE}:run:{run_id}:"
-
-
-def _meta_key(run_id: str) -> str:
-    return _run_prefix(run_id) + "meta"
-
-
-def _budget_key(run_id: str, provider: str) -> str:
-    return _run_prefix(run_id) + f"budget:{provider}"
-
-
-def _work_key(run_id: str, position: int) -> str:
-    return _run_prefix(run_id) + f"work:{position:06d}"
-
-
-def _work_id_for(target_position: int, source: str) -> str:
-    return f"{target_position}:{source}"
-
-
-@contextmanager
-def _read_snapshot(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    if conn.in_transaction:
-        yield conn
-        return
-    with read_tx(conn):
-        yield conn
-
-
-def _budget_to_dict(budget: WorkerBudgetState) -> dict[str, Any]:
-    return {
-        "format_version": WORKER_FORMAT_VERSION,
-        "provider": budget.provider,
-        "limit": budget.limit,
-        "used": budget.used,
-        "updated_at_ms": budget.updated_at_ms,
-    }
-
-
-def _work_to_dict(item: WorkerWorkItem) -> dict[str, Any]:
-    return {
-        "format_version": WORKER_FORMAT_VERSION,
-        "work_id": item.work_id,
-        "run_id": item.run_id,
-        "position": item.position,
-        "target_position": item.target_position,
-        "source": item.source,
-        "provider": item.provider,
-        "arxiv_id": item.arxiv_id,
-        "target_version": item.target_version,
-        "target_outcome": item.target_outcome,
-        "target_reason": item.target_reason,
-        "requested_version": item.requested_version,
-        "displayed_version": item.displayed_version,
-        "arxiv_version": item.arxiv_version,
-        "paper_scoped": item.paper_scoped,
-        "version_scoped": item.version_scoped,
-        "depends_on": item.depends_on,
-        "status": item.status,
-        "last_outcome": item.last_outcome,
-        "attempt_count": item.attempt_count,
-        "lease_owner": item.lease_owner,
-        "lease_token": item.lease_token,
-        "lease_expires_at_ms": item.lease_expires_at_ms,
-        "next_retry_at": item.next_retry_at,
-        "bindings": [[assoc, repo] for assoc, repo in item.bindings],
-        "last_attempt_at_ms": item.last_attempt_at_ms,
-        "completed_at_ms": item.completed_at_ms,
-        "error_class": item.error_class,
-        "created_at_ms": item.created_at_ms,
-        "updated_at_ms": item.updated_at_ms,
-    }
-
-
-def _meta_to_dict(state: WorkerRunState) -> dict[str, Any]:
-    return {
-        "format_version": WORKER_FORMAT_VERSION,
-        "run_id": state.run_id,
-        "target_mode": state.target_mode,
-        "target_count": state.target_count,
-        "work_count": state.work_count,
-        "lease_ms": state.lease_ms,
-        "retry_delay_ms": state.retry_delay_ms,
-        "budget_retry_ms": state.budget_retry_ms,
-        "created_at_ms": state.created_at_ms,
-        "updated_at_ms": state.updated_at_ms,
-        "next_lease_token": state.next_lease_token,
-    }
-
-
-def _write_meta(conn: sqlite3.Connection, state: WorkerRunState) -> None:
-    conn.execute(
-        """INSERT INTO schema_meta(key, value) VALUES (?, ?)
-           ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-        (_meta_key(state.run_id), dumps_json_strict(_meta_to_dict(state))),
-    )
-
-
-def _write_budget_for_run(
-    conn: sqlite3.Connection, run_id: str, budget: WorkerBudgetState
-) -> None:
-    conn.execute(
-        """INSERT INTO schema_meta(key, value) VALUES (?, ?)
-           ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-        (
-            _budget_key(run_id, budget.provider),
-            dumps_json_strict(_budget_to_dict(budget)),
-        ),
-    )
-
-
-def _write_work(conn: sqlite3.Connection, item: WorkerWorkItem) -> None:
-    conn.execute(
-        """INSERT INTO schema_meta(key, value) VALUES (?, ?)
-           ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-        (
-            _work_key(item.run_id, item.position),
-            dumps_json_strict(_work_to_dict(item)),
-        ),
-    )
-
-
-def _parse_work(
-    raw: Any,
-    *,
-    run_id: str,
-    expected_position: int,
-    work_count: int,
-    target_count: int,
-) -> WorkerWorkItem:
-    if not isinstance(raw, Mapping) or set(raw.keys()) != _WORK_FIELDS:
-        raise WorkerStateError("corrupt worker work row shape")
-    if (
-        isinstance(raw["format_version"], bool)
-        or raw["format_version"] != WORKER_FORMAT_VERSION
-    ):
-        raise WorkerStateError("unsupported worker work row version")
-    if raw["run_id"] != run_id:
-        raise WorkerStateError("worker work row run mismatch")
-    position = _validate_int(raw["position"], "work position", maximum=MAX_WORK_ITEMS)
-    if position != expected_position or position >= work_count:
-        raise WorkerStateError("corrupt worker work position")
-    target_position = _validate_int(
-        raw["target_position"],
-        "target_position",
-        maximum=MAX_TARGET_SET_SIZE,
-    )
-    if target_position >= target_count:
-        raise WorkerStateError("worker work target_position out of range")
-    source = raw["source"]
-    if not isinstance(source, str) or source not in WORK_SOURCES:
-        raise WorkerStateError("corrupt worker source")
-    provider = raw["provider"]
-    if provider != SOURCE_PROVIDER[source]:
-        raise WorkerStateError("corrupt worker provider")
-    work_id = raw["work_id"]
-    if work_id != _work_id_for(target_position, source):
-        raise WorkerStateError("corrupt worker work_id")
-    arxiv_id = raw["arxiv_id"]
-    parsed_arxiv = parse_provider_arxiv_id(arxiv_id)
-    if parsed_arxiv is None or parsed_arxiv[2]:
-        raise WorkerStateError("corrupt worker arxiv_id")
-    target_outcome = raw["target_outcome"]
-    target_reason = raw["target_reason"]
-    if not isinstance(target_outcome, str) or target_outcome not in TARGET_OUTCOMES:
-        raise WorkerStateError("corrupt worker target_outcome")
-    if not isinstance(target_reason, str) or target_reason not in TARGET_REASONS:
-        raise WorkerStateError("corrupt worker target_reason")
-
-    def optional_version(value: Any, minimum: int) -> int | None:
-        if value is None:
-            return None
-        return _validate_int(value, "worker version", minimum=minimum)
-
-    requested_version = optional_version(raw["requested_version"], 0)
-    displayed_version = optional_version(raw["displayed_version"], 0)
-    arxiv_version = optional_version(raw["arxiv_version"], 1)
-    target_version = optional_version(raw["target_version"], 1)
-    if source == SOURCE_CITATION:
-        if target_version is not None:
-            raise WorkerStateError("citation work cannot have target_version")
-    else:
-        if target_version is None or arxiv_version != target_version:
-            raise WorkerStateError("version work target_version mismatch")
-    paper_scoped = raw["paper_scoped"]
-    version_scoped = raw["version_scoped"]
-    if not isinstance(paper_scoped, bool) or not isinstance(version_scoped, bool):
-        raise WorkerStateError("corrupt worker scope flags")
-    if not paper_scoped:
-        raise WorkerStateError("worker work must be paper-scoped")
-    if source != SOURCE_CITATION and not version_scoped:
-        raise WorkerStateError("version work must be version-scoped")
-    depends_on = raw["depends_on"]
-    if source == SOURCE_REPOSITORY:
-        expected_dep = _work_id_for(target_position, SOURCE_ARXIV)
-        if depends_on != expected_dep:
-            raise WorkerStateError("corrupt repository dependency")
-    elif depends_on is not None:
-        raise WorkerStateError("corrupt worker dependency")
-    status = raw["status"]
-    if not isinstance(status, str) or status not in WORK_STATUSES:
-        raise WorkerStateError("corrupt worker status")
-    last_outcome = raw["last_outcome"]
-    if last_outcome is not None and (
-        not isinstance(last_outcome, str) or last_outcome not in WORK_OUTCOMES
-    ):
-        raise WorkerStateError("corrupt worker last_outcome")
-    attempt_count = _validate_int(
-        raw["attempt_count"], "attempt_count", maximum=SQLITE_MAX_INT
-    )
-    lease_owner = raw["lease_owner"]
-    lease_token = raw["lease_token"]
-    lease_expires_at_ms = raw["lease_expires_at_ms"]
-    next_retry_at = raw["next_retry_at"]
-    last_attempt_at_ms = raw["last_attempt_at_ms"]
-    completed_at_ms = raw["completed_at_ms"]
-    if lease_owner is not None:
-        lease_owner = _validate_owner_id(lease_owner)
-    if lease_token is not None:
-        lease_token = _validate_int(lease_token, "lease_token", minimum=1)
-    for name, value in (
-        ("lease_expires_at_ms", lease_expires_at_ms),
-        ("next_retry_at", next_retry_at),
-        ("last_attempt_at_ms", last_attempt_at_ms),
-        ("completed_at_ms", completed_at_ms),
-    ):
-        if value is not None:
-            _validate_int(value, name, minimum=0)
-    error_class = raw["error_class"]
-    if error_class is not None and (
-        not isinstance(error_class, str)
-        or _ERROR_CLASS_RE.fullmatch(error_class) is None
-    ):
-        raise WorkerStateError("corrupt worker error_class")
-    bindings_raw = raw["bindings"]
-    if not isinstance(bindings_raw, list):
-        raise WorkerStateError("corrupt worker bindings")
-    bindings: list[tuple[int, str]] = []
-    for pair in bindings_raw:
-        if not isinstance(pair, list) or len(pair) != 2:
-            raise WorkerStateError("corrupt worker binding pair")
-        assoc_id = _validate_int(pair[0], "binding association_id", minimum=1)
-        repo_key = pair[1]
-        if (
-            not isinstance(repo_key, str)
-            or canonical_repository_from_identity(repo_key) is None
-        ):
-            raise WorkerStateError("corrupt worker binding repo")
-        bindings.append((assoc_id, repo_key))
-    if len(set(bindings)) != len(bindings):
-        raise WorkerStateError("duplicate worker binding")
-    created_at_ms = _validate_int(raw["created_at_ms"], "created_at_ms", minimum=0)
-    updated_at_ms = _validate_int(raw["updated_at_ms"], "updated_at_ms", minimum=0)
-
-    if status == WORK_STATUS_PENDING:
-        if (
-            last_outcome is not None
-            or attempt_count != 0
-            or lease_owner is not None
-            or lease_token is not None
-            or lease_expires_at_ms is not None
-            or next_retry_at is not None
-            or completed_at_ms is not None
-            or error_class is not None
-        ):
-            raise WorkerStateError("corrupt pending worker item")
-    elif status == WORK_STATUS_LEASED:
-        if (
-            last_outcome is not None
-            or attempt_count < 1
-            or lease_owner is None
-            or lease_token is None
-            or lease_expires_at_ms is None
-            or next_retry_at is not None
-            or completed_at_ms is not None
-            or error_class is not None
-            or last_attempt_at_ms is None
-        ):
-            raise WorkerStateError("corrupt leased worker item")
-    elif status == WORK_STATUS_RETRY_WAIT:
-        if (
-            last_outcome not in RETRY_WORK_OUTCOMES
-            or lease_owner is not None
-            or lease_token is not None
-            or lease_expires_at_ms is not None
-            or next_retry_at is None
-            or completed_at_ms is not None
-            or (
-                last_outcome
-                in (WORK_OUTCOME_RETRYABLE, WORK_OUTCOME_FAILED)
-                and attempt_count < 1
-            )
-        ):
-            raise WorkerStateError("corrupt retry worker item")
-    else:
-        if (
-            last_outcome not in TERMINAL_WORK_OUTCOMES
-            or lease_owner is not None
-            or lease_token is not None
-            or lease_expires_at_ms is not None
-            or next_retry_at is not None
-            or completed_at_ms is None
-        ):
-            raise WorkerStateError("corrupt terminal worker item")
-    if attempt_count == 0 and last_attempt_at_ms is not None:
-        raise WorkerStateError("corrupt worker attempt timestamp")
-    if attempt_count > 0 and last_attempt_at_ms is None:
-        raise WorkerStateError("corrupt worker attempt timestamp")
-    return WorkerWorkItem(
-        work_id=work_id,
-        run_id=run_id,
-        position=position,
-        target_position=target_position,
-        source=source,
-        provider=provider,
-        arxiv_id=arxiv_id,
-        target_version=target_version,
-        target_outcome=target_outcome,
-        target_reason=target_reason,
-        requested_version=requested_version,
-        displayed_version=displayed_version,
-        arxiv_version=arxiv_version,
-        paper_scoped=paper_scoped,
-        version_scoped=version_scoped,
-        depends_on=depends_on,
-        status=status,
-        last_outcome=last_outcome,
-        attempt_count=attempt_count,
-        lease_owner=lease_owner,
-        lease_token=lease_token,
-        lease_expires_at_ms=lease_expires_at_ms,
-        next_retry_at=next_retry_at,
-        bindings=tuple(bindings),
-        last_attempt_at_ms=last_attempt_at_ms,
-        completed_at_ms=completed_at_ms,
-        error_class=error_class,
-        created_at_ms=created_at_ms,
-        updated_at_ms=updated_at_ms,
-    )
-
-
-def _load_run_state_inner(conn: sqlite3.Connection, run_id: str) -> WorkerRunState:
-    run_id = _validate_run_id(run_id)
-    prefix = _run_prefix(run_id)
-    rows = conn.execute(
-        """SELECT key, value FROM schema_meta
-           WHERE substr(key, 1, ?) = ?
-           ORDER BY key ASC""",
-        (len(prefix), prefix),
-    ).fetchall()
-    if not rows:
-        raise WorkerStateError(f"worker run {run_id!r} not found")
-    meta_raw: Any | None = None
-    budgets: dict[str, WorkerBudgetState] = {}
-    work_map: dict[int, Any] = {}
-    for row in rows:
-        key = str(row["key"])
-        try:
-            value = parse_json_strict(str(row["value"]))
-        except Exception as exc:
-            raise WorkerStateError("corrupt worker JSON state") from exc
-        if key == prefix + "meta":
-            if meta_raw is not None:
-                raise WorkerStateError("duplicate worker meta")
-            meta_raw = value
-            continue
-        if key.startswith(prefix + "budget:"):
-            provider = key[len(prefix + "budget:") :]
-            if provider not in KNOWN_PROVIDERS or provider in budgets:
-                raise WorkerStateError("corrupt worker budget key")
-            if (
-                not isinstance(value, Mapping)
-                or set(value.keys()) != _BUDGET_FIELDS
-                or isinstance(value["format_version"], bool)
-                or value["format_version"] != WORKER_FORMAT_VERSION
-                or value["provider"] != provider
-            ):
-                raise WorkerStateError("corrupt worker budget shape")
-            limit = _validate_int(
-                value["limit"],
-                "budget limit",
-                minimum=0,
-                maximum=MAX_PROVIDER_BUDGET,
-            )
-            used = _validate_int(
-                value["used"], "budget used", minimum=0, maximum=MAX_PROVIDER_BUDGET
-            )
-            if used > limit:
-                raise WorkerStateError("worker budget used exceeds limit")
-            updated_at_ms = _validate_int(
-                value["updated_at_ms"], "budget updated_at_ms", minimum=0
-            )
-            budgets[provider] = WorkerBudgetState(
-                provider=provider,
-                limit=limit,
-                used=used,
-                updated_at_ms=updated_at_ms,
-            )
-            continue
-        if key.startswith(prefix + "work:"):
-            if not isinstance(value, Mapping):
-                raise WorkerStateError("corrupt worker work row")
-            position_raw = value.get("position")
-            if isinstance(position_raw, bool) or not isinstance(position_raw, int):
-                raise WorkerStateError("corrupt worker work position")
-            if _work_key(run_id, position_raw) != key:
-                raise WorkerStateError("worker work key mismatch")
-            if position_raw in work_map:
-                raise WorkerStateError("duplicate worker work row")
-            # Parse after meta to know counts; store raw for second pass.
-            work_map[position_raw] = value  # type: ignore[assignment]
-            continue
-        raise WorkerStateError("unknown worker state key")
-    if meta_raw is None or not isinstance(meta_raw, Mapping) or set(meta_raw.keys()) != _META_FIELDS:
-        raise WorkerStateError("corrupt worker run metadata")
-    if (
-        isinstance(meta_raw["format_version"], bool)
-        or meta_raw["format_version"] != WORKER_FORMAT_VERSION
-    ):
-        raise WorkerStateError("unsupported worker metadata version")
-    if meta_raw["run_id"] != run_id:
-        raise WorkerStateError("worker metadata run mismatch")
-    mode = meta_raw["target_mode"]
-    if mode not in ("displayed", "explicit"):
-        raise WorkerStateError("corrupt worker target_mode")
-    target_count = _validate_int(
-        meta_raw["target_count"],
-        "target_count",
-        maximum=MAX_TARGET_SET_SIZE,
-    )
-    work_count = _validate_int(
-        meta_raw["work_count"], "work_count", maximum=MAX_WORK_ITEMS
-    )
-    if mode == "explicit" and target_count == 0:
-        raise WorkerStateError("invalid explicit worker run target count")
-    lease_ms = _validate_delay_ms(meta_raw["lease_ms"], "lease_ms")
-    retry_delay_ms = _validate_delay_ms(
-        meta_raw["retry_delay_ms"], "retry_delay_ms"
-    )
-    budget_retry_ms = _validate_delay_ms(
-        meta_raw["budget_retry_ms"], "budget_retry_ms"
-    )
-    created_at_ms = _validate_int(meta_raw["created_at_ms"], "created_at_ms", minimum=0)
-    updated_at_ms = _validate_int(meta_raw["updated_at_ms"], "updated_at_ms", minimum=0)
-    next_lease_token = _validate_int(
-        meta_raw["next_lease_token"], "next_lease_token", minimum=0
-    )
-    if set(budgets.keys()) != set(KNOWN_PROVIDERS):
-        raise WorkerStateError("worker run is missing provider budgets")
-    if len(work_map) != work_count:
-        raise WorkerStateError("worker work row count mismatch")
-    items: list[WorkerWorkItem] = []
-    for position in range(work_count):
-        if position not in work_map:
-            raise WorkerStateError("worker work positions are not contiguous")
-        parsed = _parse_work(
-            work_map[position],
-            run_id=run_id,
-            expected_position=position,
-            work_count=work_count,
-            target_count=target_count,
-        )
-        items.append(parsed)
-    items.sort(key=lambda item: item.position)
-    order_keys = [
-        (item.target_position, SOURCE_ORDER[item.source]) for item in items
-    ]
-    if order_keys != sorted(order_keys):
-        raise WorkerStateError("worker work ordering is invalid")
-    by_id = {item.work_id: item for item in items}
-    if len(by_id) != len(items):
-        raise WorkerStateError("duplicate worker work_id")
-    for item in items:
-        if item.depends_on is not None:
-            dep = by_id.get(item.depends_on)
-            if dep is None:
-                raise WorkerStateError("worker dependency missing")
-        if item.lease_token is not None and item.lease_token > next_lease_token:
-            raise WorkerStateError("worker lease token exceeds sequence")
-    return WorkerRunState(
-        run_id=run_id,
-        target_mode=mode,
-        target_count=target_count,
-        work_count=work_count,
-        lease_ms=lease_ms,
-        retry_delay_ms=retry_delay_ms,
-        budget_retry_ms=budget_retry_ms,
-        created_at_ms=created_at_ms,
-        updated_at_ms=updated_at_ms,
-        next_lease_token=next_lease_token,
-        budgets=budgets,
-        items=tuple(items),
-    )
-
-
-def _load_run_state(conn: sqlite3.Connection, run_id: str) -> WorkerRunState:
-    try:
-        return _load_run_state_inner(conn, run_id)
-    except WorkerStateError:
-        raise
-    except WorkerError as exc:
-        raise WorkerStateError("corrupt persisted worker state") from exc
-
-
-def _work_items_from_target_set(
-    target_set: TargetSet, run_id: str, now_ms: int
-) -> list[WorkerWorkItem]:
-    items: list[WorkerWorkItem] = []
-    position = 0
-    for target in target_set.targets:
-        sources: list[str] = []
-        for job in target.job_kinds:
-            if job == TARGET_JOB_CITATION:
-                sources.append(SOURCE_CITATION)
-            elif job == TARGET_JOB_VERSION:
-                sources.extend((SOURCE_ARXIV, SOURCE_REPOSITORY))
-            else:
-                raise WorkerStateError(f"unsupported target job kind: {job!r}")
-        # Keep canonical source order per target.
-        ordered_sources = sorted(set(sources), key=lambda s: SOURCE_ORDER[s])
-        arxiv_work_id: str | None = None
-        for source in ordered_sources:
-            work_id = _work_id_for(target.position, source)
-            if source == SOURCE_REPOSITORY:
-                if arxiv_work_id is None:
-                    arxiv_work_id = _work_id_for(
-                        target.position, SOURCE_ARXIV
-                    )
-                depends_on = arxiv_work_id
-                target_version = target.arxiv_version
-                if target_version is None or target_version <= 0:
-                    raise WorkerStateError("version target missing resolved version")
-            else:
-                depends_on = None
-                target_version = None
-                if source == SOURCE_ARXIV:
-                    if target.arxiv_version is None or target.arxiv_version <= 0:
-                        raise WorkerStateError(
-                            "version target missing resolved version"
-                        )
-                    target_version = target.arxiv_version
-                    arxiv_work_id = work_id
-            if position >= MAX_WORK_ITEMS:
-                raise WorkerStateError("worker work limit exceeded")
-            items.append(
-                WorkerWorkItem(
-                    work_id=work_id,
-                    run_id=run_id,
-                    position=position,
-                    target_position=target.position,
-                    source=source,
-                    provider=SOURCE_PROVIDER[source],
-                    arxiv_id=target.arxiv_id,
-                    target_version=target_version,
-                    target_outcome=target.outcome,
-                    target_reason=target.reason,
-                    requested_version=target.requested_version,
-                    displayed_version=target.displayed_version,
-                    arxiv_version=target.arxiv_version,
-                    paper_scoped=target.paper_scoped,
-                    version_scoped=target.version_scoped,
-                    depends_on=depends_on,
-                    status=WORK_STATUS_PENDING,
-                    last_outcome=None,
-                    attempt_count=0,
-                    lease_owner=None,
-                    lease_token=None,
-                    lease_expires_at_ms=None,
-                    next_retry_at=None,
-                    bindings=(),
-                    last_attempt_at_ms=None,
-                    completed_at_ms=None,
-                    error_class=None,
-                    created_at_ms=now_ms,
-                    updated_at_ms=now_ms,
-                )
-            )
-            position += 1
-    return items
-
-
-def initialize_worker_run(
-    conn: sqlite3.Connection,
-    *,
-    run_id: str = "default",
-    now_ms: int | None = None,
-    clock_ms: Callable[[], int] | None = None,
-    lease_ms: int = DEFAULT_LEASE_MS,
-    retry_delay_ms: int = DEFAULT_RETRY_DELAY_MS,
-    budget_retry_ms: int = DEFAULT_BUDGET_RETRY_MS,
-    budgets: Mapping[str, int] | None = None,
-) -> WorkerRunState:
-    """Create or load one durable worker run over the persisted task5a target set."""
-    run_id = _validate_run_id(run_id)
-    lease = _validate_delay_ms(lease_ms, "lease_ms")
-    retry = _validate_delay_ms(retry_delay_ms, "retry_delay_ms")
-    budget_retry = _validate_delay_ms(budget_retry_ms, "budget_retry_ms")
-    normalized_budgets = _normalize_budgets(budgets)
-    clock = _resolve_clock(now_ms=now_ms, clock_ms=clock_ms)
-    target_set = load_target_set(conn)
-    if target_set is None:
-        raise WorkerError("persisted task5a target set is required")
-    if len(target_set.targets) > MAX_TARGET_SET_SIZE:
-        raise WorkerError("persisted target set exceeds worker limit")
-    with write_tx(conn):
-        meta_row = conn.execute(
-            "SELECT 1 FROM schema_meta WHERE key=?", (_meta_key(run_id),)
-        ).fetchone()
-        if meta_row is not None:
-            existing = _load_run_state(conn, run_id)
-            existing_limits = {
-                provider: budget.limit
-                for provider, budget in existing.budgets.items()
-            }
-            if existing_limits != normalized_budgets:
-                raise WorkerError("worker run already exists with different budgets")
-            return existing
-        prefix = _run_prefix(run_id)
-        stray = conn.execute(
-            "SELECT 1 FROM schema_meta WHERE substr(key,1,?) = ? LIMIT 1",
-            (len(prefix), prefix),
-        ).fetchone()
-        if stray is not None:
-            raise WorkerStateError("worker run has stray state without metadata")
-        now = clock()
-        items = _work_items_from_target_set(target_set, run_id, now)
-        budgets_state = {
-            provider: WorkerBudgetState(
-                provider=provider,
-                limit=normalized_budgets[provider],
-                used=0,
-                updated_at_ms=now,
-            )
-            for provider in KNOWN_PROVIDERS
-        }
-        state = WorkerRunState(
-            run_id=run_id,
-            target_mode=target_set.mode,
-            target_count=len(target_set.targets),
-            work_count=len(items),
-            lease_ms=lease,
-            retry_delay_ms=retry,
-            budget_retry_ms=budget_retry,
-            created_at_ms=now,
-            updated_at_ms=now,
-            next_lease_token=0,
-            budgets=budgets_state,
-            items=tuple(items),
-        )
-        _write_meta(conn, state)
-        for provider in sorted(KNOWN_PROVIDERS):
-            _write_budget_for_run(conn, run_id, budgets_state[provider])
-        for item in items:
-            _write_work(conn, item)
-        return state
-
-
-def inspect_worker_run(conn: sqlite3.Connection, run_id: str = "default") -> WorkerRunState:
-    run_id = _validate_run_id(run_id)
-    with _read_snapshot(conn):
-        return _load_run_state(conn, run_id)
+from storage.db import write_tx
 
 
 def _subject_error(conn: sqlite3.Connection, item: WorkerWorkItem) -> str | None:
@@ -1136,6 +139,140 @@ def _open_repository_bindings(
     return tuple(bindings)
 
 
+def _safe_error_code(outcome: Any, default: str = "retry_wait") -> str:
+    text = str(outcome or "")
+    return text if _ERROR_CLASS_RE.fullmatch(text) is not None else default
+
+
+def _source_readiness(
+    conn: sqlite3.Connection,
+    item: WorkerWorkItem,
+    *,
+    now_ms: int,
+    policy: FreshnessPolicy,
+    open_bindings: tuple[tuple[int, str], ...] | None = None,
+    completed_bindings: tuple[tuple[int, str], ...] = (),
+) -> tuple[str, int | None, str | None] | None:
+    if item.source == SOURCE_CITATION:
+        row = conn.execute(
+            """SELECT observed_at
+               FROM quality_citation_observations
+               WHERE arxiv_id=? AND provider=?
+               ORDER BY fetch_token DESC, observation_id DESC
+               LIMIT 1""",
+            (item.arxiv_id, item.provider),
+        ).fetchone()
+        if row is not None and now_ms < int(row["observed_at"]) + policy.citation_freshness_ms:
+            return ("fresh", None, None)
+        attempt = conn.execute(
+            """SELECT last_outcome, next_retry_at, no_record_until
+               FROM quality_citation_attempts
+               WHERE arxiv_id=? AND provider=?""",
+            (item.arxiv_id, item.provider),
+        ).fetchone()
+        if attempt is not None:
+            outcome = str(attempt["last_outcome"])
+            if outcome == "not_indexed":
+                until = attempt["no_record_until"]
+                if until is None:
+                    until = attempt["next_retry_at"]
+                if until is not None and now_ms < int(until):
+                    return ("retry", int(until), "not_indexed")
+            next_retry = attempt["next_retry_at"]
+            if next_retry is not None and now_ms < int(next_retry):
+                return ("retry", int(next_retry), _safe_error_code(outcome))
+        return None
+
+    if item.source == SOURCE_ARXIV:
+        row = conn.execute(
+            """SELECT observed_at, identity_provenance
+               FROM quality_arxiv_metadata_observations
+               WHERE arxiv_id=? AND version=?
+               ORDER BY fetch_token DESC, observation_id DESC
+               LIMIT 1""",
+            (item.arxiv_id, item.target_version),
+        ).fetchone()
+        if (
+            row is not None
+            and row["identity_provenance"] == "verified_exact"
+            and now_ms
+            < int(row["observed_at"]) + policy.arxiv_metadata_freshness_ms
+        ):
+            return ("fresh", None, None)
+        attempt = conn.execute(
+            """SELECT last_outcome, next_retry_at
+               FROM quality_arxiv_metadata_attempts
+               WHERE arxiv_id=? AND version=?""",
+            (item.arxiv_id, item.target_version),
+        ).fetchone()
+        if attempt is not None:
+            next_retry = attempt["next_retry_at"]
+            if next_retry is not None and now_ms < int(next_retry):
+                return (
+                    "retry",
+                    int(next_retry),
+                    _safe_error_code(attempt["last_outcome"]),
+                )
+        return None
+
+    # Repository work readiness is evaluated over unfinished repository bindings.
+    bindings = open_bindings or ()
+    completed = set(completed_bindings)
+    todo = [binding for binding in bindings if binding not in completed]
+    if not todo:
+        return None
+    all_fresh = True
+    for _association_id, repo_key in todo:
+        row = conn.execute(
+            """SELECT observed_at
+               FROM quality_repository_observations
+               WHERE repo_key=?
+               ORDER BY fetch_token DESC, observation_id DESC
+               LIMIT 1""",
+            (repo_key,),
+        ).fetchone()
+        if row is None or now_ms >= int(row["observed_at"]) + policy.repository_freshness_ms:
+            all_fresh = False
+            break
+    if all_fresh:
+        meta = conn.execute(
+            """SELECT observed_at
+               FROM quality_arxiv_metadata_observations
+               WHERE arxiv_id=? AND version=?
+                 AND identity_provenance='verified_exact'
+               ORDER BY fetch_token DESC, observation_id DESC
+               LIMIT 1""",
+            (item.arxiv_id, item.target_version),
+        ).fetchone()
+        if (
+            meta is not None
+            and now_ms
+            < int(meta["observed_at"]) + policy.arxiv_metadata_freshness_ms
+        ):
+            return ("fresh", None, None)
+    retry_until: int | None = None
+    all_waiting = True
+    for _association_id, repo_key in todo:
+        attempt = conn.execute(
+            """SELECT next_retry_at
+               FROM quality_repository_attempts
+               WHERE repo_key=?""",
+            (repo_key,),
+        ).fetchone()
+        if (
+            attempt is None
+            or attempt["next_retry_at"] is None
+            or now_ms >= int(attempt["next_retry_at"])
+        ):
+            all_waiting = False
+            break
+        retry_value = int(attempt["next_retry_at"])
+        retry_until = retry_value if retry_until is None else max(retry_until, retry_value)
+    if all_waiting and retry_until is not None:
+        return ("retry", retry_until, "retry_wait")
+    return None
+
+
 def _claim_next_work(
     conn: sqlite3.Connection,
     *,
@@ -1144,6 +281,7 @@ def _claim_next_work(
     now_ms: int,
     clock: Callable[[], int],
     store_dir: str,
+    policy: FreshnessPolicy,
 ) -> WorkerContext | None:
     with write_tx(conn):
         state = _load_run_state(conn, run_id)
@@ -1166,48 +304,7 @@ def _claim_next_work(
                     continue
             elif item.status != WORK_STATUS_PENDING:
                 raise WorkerStateError("invalid worker status")
-            if item.depends_on is not None:
-                dep = by_id.get(item.depends_on)
-                if dep is None:
-                    raise WorkerStateError("worker dependency missing")
-                if dep.status != WORK_STATUS_TERMINAL:
-                    continue
-            wait_until = provider_wait_until(conn, item.provider, now_ms)
-            if wait_until is not None:
-                updated = replace(
-                    item,
-                    status=WORK_STATUS_RETRY_WAIT,
-                    last_outcome=WORK_OUTCOME_PROVIDER_PAUSED,
-                    next_retry_at=wait_until,
-                    lease_owner=None,
-                    lease_token=None,
-                    lease_expires_at_ms=None,
-                    completed_at_ms=None,
-                    error_class=None,
-                    updated_at_ms=now_ms,
-                )
-                items[idx] = updated
-                by_id[updated.work_id] = updated
-                modified.append(updated)
-                continue
-            budget = budgets[item.provider]
-            if budget.used >= budget.limit:
-                updated = replace(
-                    item,
-                    status=WORK_STATUS_RETRY_WAIT,
-                    last_outcome=WORK_OUTCOME_BUDGET_STOPPED,
-                    next_retry_at=now_ms + state.budget_retry_ms,
-                    lease_owner=None,
-                    lease_token=None,
-                    lease_expires_at_ms=None,
-                    completed_at_ms=None,
-                    error_class=None,
-                    updated_at_ms=now_ms,
-                )
-                items[idx] = updated
-                by_id[updated.work_id] = updated
-                modified.append(updated)
-                continue
+
             subject_error = _subject_error(conn, item)
             if subject_error is not None:
                 updated = replace(
@@ -1226,12 +323,26 @@ def _claim_next_work(
                 by_id[updated.work_id] = updated
                 modified.append(updated)
                 continue
+
             bindings = item.bindings
+            completed_bindings = item.completed_bindings
+            open_bindings: tuple[tuple[int, str], ...] | None = None
             if item.source == SOURCE_REPOSITORY:
-                bindings = _open_repository_bindings(
+                open_bindings = _open_repository_bindings(
                     conn, item.arxiv_id, int(item.target_version or 0)
                 )
-                if not bindings:
+                open_set = set(open_bindings)
+                completed_bindings = tuple(
+                    binding
+                    for binding in item.completed_bindings
+                    if binding in open_set
+                )
+                dep = by_id.get(item.depends_on or "")
+                if dep is None:
+                    raise WorkerStateError("worker dependency missing")
+                if dep.status != WORK_STATUS_TERMINAL and not open_bindings:
+                    continue
+                if not open_bindings:
                     updated = replace(
                         item,
                         status=WORK_STATUS_TERMINAL,
@@ -1241,6 +352,8 @@ def _claim_next_work(
                         lease_expires_at_ms=None,
                         next_retry_at=None,
                         bindings=(),
+                        completed_bindings=(),
+                        send_tokens=(),
                         completed_at_ms=now_ms,
                         error_class=None,
                         updated_at_ms=now_ms,
@@ -1249,6 +362,95 @@ def _claim_next_work(
                     by_id[updated.work_id] = updated
                     modified.append(updated)
                     continue
+                bindings = open_bindings
+
+            readiness = _source_readiness(
+                conn,
+                item,
+                now_ms=now_ms,
+                policy=policy,
+                open_bindings=open_bindings,
+                completed_bindings=completed_bindings,
+            )
+            if readiness is not None:
+                kind, retry_until, reason = readiness
+                if kind == "fresh":
+                    updated = replace(
+                        item,
+                        status=WORK_STATUS_TERMINAL,
+                        last_outcome=WORK_OUTCOME_FRESH,
+                        lease_owner=None,
+                        lease_token=None,
+                        lease_expires_at_ms=None,
+                        next_retry_at=None,
+                        bindings=bindings,
+                        completed_bindings=completed_bindings,
+                        completed_at_ms=now_ms,
+                        error_class=None,
+                        updated_at_ms=now_ms,
+                    )
+                else:
+                    updated = replace(
+                        item,
+                        status=WORK_STATUS_RETRY_WAIT,
+                        last_outcome=WORK_OUTCOME_RETRYABLE,
+                        lease_owner=None,
+                        lease_token=None,
+                        lease_expires_at_ms=None,
+                        next_retry_at=retry_until,
+                        bindings=bindings,
+                        completed_bindings=completed_bindings,
+                        completed_at_ms=None,
+                        error_class=reason,
+                        updated_at_ms=now_ms,
+                    )
+                items[idx] = updated
+                by_id[updated.work_id] = updated
+                modified.append(updated)
+                continue
+
+            wait_until = provider_wait_until(conn, item.provider, now_ms)
+            if wait_until is not None:
+                updated = replace(
+                    item,
+                    status=WORK_STATUS_RETRY_WAIT,
+                    last_outcome=WORK_OUTCOME_PROVIDER_PAUSED,
+                    next_retry_at=wait_until,
+                    lease_owner=None,
+                    lease_token=None,
+                    lease_expires_at_ms=None,
+                    bindings=bindings,
+                    completed_bindings=completed_bindings,
+                    completed_at_ms=None,
+                    error_class=None,
+                    updated_at_ms=now_ms,
+                )
+                items[idx] = updated
+                by_id[updated.work_id] = updated
+                modified.append(updated)
+                continue
+
+            budget = budgets[item.provider]
+            if budget.used >= budget.limit:
+                updated = replace(
+                    item,
+                    status=WORK_STATUS_RETRY_WAIT,
+                    last_outcome=WORK_OUTCOME_BUDGET_STOPPED,
+                    next_retry_at=now_ms + state.budget_retry_ms,
+                    lease_owner=None,
+                    lease_token=None,
+                    lease_expires_at_ms=None,
+                    bindings=bindings,
+                    completed_bindings=completed_bindings,
+                    completed_at_ms=None,
+                    error_class=None,
+                    updated_at_ms=now_ms,
+                )
+                items[idx] = updated
+                by_id[updated.work_id] = updated
+                modified.append(updated)
+                continue
+
             token = state.next_lease_token + 1
             updated = replace(
                 item,
@@ -1260,6 +462,8 @@ def _claim_next_work(
                 lease_expires_at_ms=now_ms + state.lease_ms,
                 next_retry_at=None,
                 bindings=bindings,
+                completed_bindings=completed_bindings,
+                send_tokens=(),
                 last_attempt_at_ms=now_ms,
                 completed_at_ms=None,
                 error_class=None,
@@ -1312,66 +516,91 @@ def _consume_worker_send(
     owner_id: str,
     lease_token: int,
     provider: str,
-    now_ms: int,
-) -> bool:
+    clock: Callable[[], int],
+) -> tuple[int, int] | None:
     if provider not in KNOWN_PROVIDERS:
         raise WorkerError(f"unknown provider: {provider!r}")
     with write_tx(conn):
+        now_ms = clock()
         state = _load_run_state(conn, run_id)
-        item = next((item for item in state.items if item.work_id == work_id), None)
+        item = next((entry for entry in state.items if entry.work_id == work_id), None)
         if (
             item is None
             or item.status != WORK_STATUS_LEASED
             or item.lease_token != lease_token
             or item.lease_owner != owner_id
+            or item.lease_expires_at_ms is None
+            or now_ms >= item.lease_expires_at_ms
         ):
-            return False
+            return None
         if provider != item.provider:
             raise WorkerError("worker budget provider mismatch")
+        if _subject_error(conn, item) is not None:
+            return None
+        if item.source == SOURCE_REPOSITORY:
+            current = set(
+                _open_repository_bindings(
+                    conn, item.arxiv_id, int(item.target_version or 0)
+                )
+            )
+            if not item.bindings or any(binding not in current for binding in item.bindings):
+                return None
+        if provider_wait_until(conn, provider, now_ms) is not None:
+            return None
         budget = state.budgets[provider]
         if budget.used >= budget.limit:
-            return False
+            return None
+        fetch_token = allocate_fetch_token(conn, now_ms)
+        updated_item = replace(
+            item,
+            send_tokens=item.send_tokens + (int(fetch_token),),
+            updated_at_ms=now_ms,
+        )
         updated_budget = replace(
             budget,
             used=budget.used + 1,
             updated_at_ms=now_ms,
         )
         _write_budget_for_run(conn, run_id, updated_budget)
-        return True
+        _write_work(conn, updated_item)
+        new_items = tuple(
+            updated_item if entry.work_id == work_id else entry
+            for entry in state.items
+        )
+        _write_meta(
+            conn,
+            replace(
+                state,
+                items=new_items,
+                budgets={**state.budgets, provider: updated_budget},
+                updated_at_ms=now_ms,
+            ),
+        )
+        return int(fetch_token), now_ms
 
 
 def _normalize_result(result: Any, retry_delay_ms: int) -> WorkerFetchResult:
-    if not isinstance(result, WorkerFetchResult):
+    def invalid() -> WorkerFetchResult:
         return WorkerFetchResult(
             outcome=WORK_OUTCOME_FAILED,
             error_class="invalid_result",
-            next_retry_at=None,
             retry_after_ms=retry_delay_ms,
         )
+
+    if not isinstance(result, WorkerFetchResult):
+        return invalid()
     outcome = result.outcome
     if not isinstance(outcome, str) or outcome not in WORK_OUTCOMES:
-        return WorkerFetchResult(
-            outcome=WORK_OUTCOME_FAILED,
-            error_class="invalid_result",
-            retry_after_ms=retry_delay_ms,
-        )
+        return invalid()
     commit = result.commit
     if commit is not None and not callable(commit):
-        return WorkerFetchResult(
-            outcome=WORK_OUTCOME_FAILED,
-            error_class="invalid_result",
-            retry_after_ms=retry_delay_ms,
-        )
+        return invalid()
     provider_outcome = result.provider_outcome
     if provider_outcome is not None and (
         not isinstance(provider_outcome, str)
         or provider_outcome not in PROVIDER_FAILURE_OUTCOMES
     ):
-        return WorkerFetchResult(
-            outcome=WORK_OUTCOME_FAILED,
-            error_class="invalid_result",
-            retry_after_ms=retry_delay_ms,
-        )
+        return invalid()
     retry_after = result.retry_after_ms
     if retry_after is not None:
         try:
@@ -1382,21 +611,52 @@ def _normalize_result(result: Any, retry_delay_ms: int) -> WorkerFetchResult:
                 maximum=MAX_WORKER_DELAY_MS,
             )
         except WorkerError:
-            return WorkerFetchResult(
-                outcome=WORK_OUTCOME_FAILED,
-                error_class="invalid_result",
-                retry_after_ms=retry_delay_ms,
-            )
+            return invalid()
     next_retry = result.next_retry_at
     if next_retry is not None:
         try:
             next_retry = _validate_int(next_retry, "next_retry_at", minimum=0)
         except WorkerError:
-            return WorkerFetchResult(
-                outcome=WORK_OUTCOME_FAILED,
-                error_class="invalid_result",
-                retry_after_ms=retry_delay_ms,
+            return invalid()
+    fetch_token = result.fetch_token
+    if fetch_token is not None:
+        try:
+            fetch_token = _validate_int(fetch_token, "fetch_token", minimum=1)
+        except WorkerError:
+            return invalid()
+    received_at_ms = result.received_at_ms
+    if received_at_ms is not None:
+        try:
+            received_at_ms = _validate_int(
+                received_at_ms, "received_at_ms", minimum=0
             )
+        except WorkerError:
+            return invalid()
+    completed_bindings: tuple[tuple[int, str], ...] | None = None
+    if result.completed_bindings is not None:
+        raw_completed = result.completed_bindings
+        if not isinstance(raw_completed, (list, tuple)):
+            return invalid()
+        completed_list: list[tuple[int, str]] = []
+        for pair in raw_completed:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                return invalid()
+            try:
+                assoc_id = _validate_int(
+                    pair[0], "completed binding association_id", minimum=1
+                )
+            except WorkerError:
+                return invalid()
+            repo_key = pair[1]
+            if (
+                not isinstance(repo_key, str)
+                or canonical_repository_from_identity(repo_key) is None
+            ):
+                return invalid()
+            completed_list.append((assoc_id, repo_key))
+        if len(set(completed_list)) != len(completed_list):
+            return invalid()
+        completed_bindings = tuple(sorted(completed_list))
     error_class = result.error_class
     if error_class is not None and (
         not isinstance(error_class, str)
@@ -1410,6 +670,9 @@ def _normalize_result(result: Any, retry_delay_ms: int) -> WorkerFetchResult:
         retry_after_ms=retry_after,
         next_retry_at=next_retry,
         error_class=error_class,
+        fetch_token=fetch_token,
+        received_at_ms=received_at_ms,
+        completed_bindings=completed_bindings,
     )
 
 
@@ -1438,7 +701,13 @@ def _apply_result(
         last_outcome = outcome
         error_class = (
             None
-            if outcome in (WORK_OUTCOME_ACCEPTED, WORK_OUTCOME_TERMINAL, WORK_OUTCOME_NO_RECORD)
+            if outcome
+            in (
+                WORK_OUTCOME_ACCEPTED,
+                WORK_OUTCOME_FRESH,
+                WORK_OUTCOME_TERMINAL,
+                WORK_OUTCOME_NO_RECORD,
+            )
             else result.error_class
         )
         return _cleared_lease(
@@ -1507,7 +776,6 @@ def _apply_result(
             completed_at_ms=None,
             error_class=result.error_class,
         )
-    # retryable or failed
     next_retry = result.next_retry_at
     if next_retry is None:
         delay = (
@@ -1532,6 +800,45 @@ def _apply_result(
     )
 
 
+def _token_evidence_committed(
+    conn: sqlite3.Connection, item: WorkerWorkItem, fetch_token: int
+) -> bool:
+    if item.source == SOURCE_CITATION:
+        row = conn.execute(
+            """SELECT 1 FROM quality_citation_observations
+               WHERE arxiv_id=? AND provider=? AND fetch_token=?
+               LIMIT 1""",
+            (item.arxiv_id, item.provider, int(fetch_token)),
+        ).fetchone()
+        return row is not None
+    if item.source == SOURCE_ARXIV:
+        row = conn.execute(
+            """SELECT 1 FROM quality_arxiv_metadata_observations
+               WHERE arxiv_id=? AND version=? AND source='arxiv'
+                 AND fetch_token=?
+               LIMIT 1""",
+            (item.arxiv_id, item.target_version, int(fetch_token)),
+        ).fetchone()
+        return row is not None
+    uncompleted = [
+        binding
+        for binding in item.bindings
+        if binding not in item.completed_bindings
+    ]
+    if not uncompleted:
+        return False
+    for _association_id, repo_key in uncompleted:
+        row = conn.execute(
+            """SELECT 1 FROM quality_repository_observations
+               WHERE repo_key=? AND fetch_token=?
+               LIMIT 1""",
+            (repo_key, int(fetch_token)),
+        ).fetchone()
+        if row is None:
+            return False
+    return True
+
+
 def _settle_claim(
     conn: sqlite3.Connection,
     *,
@@ -1540,11 +847,12 @@ def _settle_claim(
     lease_token: int,
     work_id: str,
     result: Any,
-    now_ms: int,
+    clock: Callable[[], int],
     policy: FreshnessPolicy,
 ) -> tuple[str, WorkerWorkItem | None]:
     try:
         with write_tx(conn):
+            now_ms = clock()
             state = _load_run_state(conn, run_id)
             item = next(
                 (entry for entry in state.items if entry.work_id == work_id),
@@ -1560,17 +868,26 @@ def _settle_claim(
             ):
                 return "discarded", None
             normalized = _normalize_result(result, state.retry_delay_ms)
+            current_bindings: set[tuple[int, str]] | None = None
             subject_error = _subject_error(conn, item)
-            if subject_error is None and item.source == SOURCE_REPOSITORY:
-                current = set(
+            if item.source == SOURCE_REPOSITORY:
+                current_bindings = set(
                     _open_repository_bindings(
                         conn, item.arxiv_id, int(item.target_version or 0)
                     )
                 )
                 if not item.bindings or any(
-                    binding not in current for binding in item.bindings
+                    binding not in current_bindings for binding in item.bindings
                 ):
                     subject_error = WORK_OUTCOME_DECLARATION_MISSING
+                elif normalized.completed_bindings is not None and any(
+                    binding not in current_bindings
+                    or binding not in item.bindings
+                    for binding in normalized.completed_bindings
+                ):
+                    raise _SettlementCommitFailed("commit_token_mismatch")
+            elif normalized.completed_bindings:
+                raise _SettlementCommitFailed("commit_token_mismatch")
             if subject_error is not None:
                 terminal = _cleared_lease(
                     item,
@@ -1582,39 +899,100 @@ def _settle_claim(
                     error_class=None,
                 )
                 _write_work(conn, terminal)
-                _write_meta(conn, replace(state, updated_at_ms=now_ms))
+                new_items = tuple(
+                    terminal if entry.work_id == work_id else entry
+                    for entry in state.items
+                )
+                _write_meta(
+                    conn,
+                    replace(state, items=new_items, updated_at_ms=now_ms),
+                )
                 return "settled", terminal
+            if (
+                normalized.fetch_token is not None
+                and normalized.fetch_token not in item.send_tokens
+            ):
+                raise _SettlementCommitFailed("commit_token_mismatch")
+            if normalized.outcome == WORK_OUTCOME_ACCEPTED:
+                if normalized.commit is None:
+                    raise _SettlementCommitFailed("commit_missing")
+                if (
+                    normalized.fetch_token is None
+                    or normalized.received_at_ms is None
+                ):
+                    raise _SettlementCommitFailed("commit_token_mismatch")
+            elif normalized.commit is not None:
+                if (
+                    normalized.fetch_token is None
+                    or normalized.fetch_token not in item.send_tokens
+                ):
+                    raise _SettlementCommitFailed("commit_token_mismatch")
             if normalized.commit is not None:
                 try:
                     commit_result = normalized.commit(conn)
-                    if (
-                        commit_result is not None
-                        and getattr(commit_result, "accepted", None) is False
-                    ):
-                        raise _SettlementCommitFailed("commit rejected")
-                except _SettlementCommitFailed:
-                    raise
                 except Exception as exc:
-                    raise _SettlementCommitFailed("commit failed") from exc
+                    raise _SettlementCommitFailed("commit_failed") from exc
+                if (
+                    commit_result is not None
+                    and getattr(commit_result, "accepted", None) is False
+                ):
+                    raise _SettlementCommitFailed("commit_rejected")
+                if normalized.outcome == WORK_OUTCOME_ACCEPTED and getattr(
+                    commit_result, "accepted", None
+                ) is not True:
+                    raise _SettlementCommitFailed("commit_rejected")
+            if normalized.outcome == WORK_OUTCOME_ACCEPTED:
+                token = normalized.fetch_token
+                if token is None or not _token_evidence_committed(
+                    conn, item, token
+                ):
+                    raise _SettlementCommitFailed("commit_mismatch")
+            completed = set(item.completed_bindings)
+            if normalized.completed_bindings:
+                completed.update(normalized.completed_bindings)
+            if normalized.outcome == WORK_OUTCOME_ACCEPTED:
+                if item.source == SOURCE_REPOSITORY:
+                    completed.update(item.bindings)
+            if item.source == SOURCE_REPOSITORY:
+                if current_bindings is not None:
+                    completed = {
+                        binding
+                        for binding in completed
+                        if binding in current_bindings
+                    }
+                merged_completed = tuple(sorted(completed))
+            else:
+                merged_completed = ()
+            item_for_apply = replace(
+                item, completed_bindings=merged_completed
+            )
             updated = _apply_result(
                 conn,
                 state,
-                item,
+                item_for_apply,
                 normalized,
                 now_ms=now_ms,
                 policy=policy,
             )
             _write_work(conn, updated)
-            _write_meta(conn, replace(state, updated_at_ms=now_ms))
+            new_items = tuple(
+                updated if entry.work_id == work_id else entry
+                for entry in state.items
+            )
+            _write_meta(
+                conn,
+                replace(state, items=new_items, updated_at_ms=now_ms),
+            )
             return "settled", updated
-    except _SettlementCommitFailed:
+    except _SettlementCommitFailed as exc:
         return _mark_commit_failed(
             conn,
             run_id=run_id,
             owner_id=owner_id,
             lease_token=lease_token,
             work_id=work_id,
-            now_ms=now_ms,
+            clock=clock,
+            error_class=exc.error_class,
         )
 
 
@@ -1625,9 +1003,11 @@ def _mark_commit_failed(
     owner_id: str,
     lease_token: int,
     work_id: str,
-    now_ms: int,
+    clock: Callable[[], int],
+    error_class: str,
 ) -> tuple[str, WorkerWorkItem | None]:
     with write_tx(conn):
+        now_ms = clock()
         state = _load_run_state(conn, run_id)
         item = next(
             (entry for entry in state.items if entry.work_id == work_id),
@@ -1642,6 +1022,11 @@ def _mark_commit_failed(
             or item.lease_expires_at_ms <= now_ms
         ):
             return "discarded", None
+        safe_class = (
+            error_class
+            if _ERROR_CLASS_RE.fullmatch(error_class) is not None
+            else "commit_failed"
+        )
         updated = _cleared_lease(
             item,
             now_ms,
@@ -1649,10 +1034,17 @@ def _mark_commit_failed(
             last_outcome=WORK_OUTCOME_FAILED,
             next_retry_at=now_ms + state.retry_delay_ms,
             completed_at_ms=None,
-            error_class="commit_failed",
+            error_class=safe_class,
         )
         _write_work(conn, updated)
-        _write_meta(conn, replace(state, updated_at_ms=now_ms))
+        new_items = tuple(
+            updated if entry.work_id == work_id else entry
+            for entry in state.items
+        )
+        _write_meta(
+            conn,
+            replace(state, items=new_items, updated_at_ms=now_ms),
+        )
         return "settled", updated
 
 
@@ -1690,7 +1082,6 @@ def run_quality_worker(
     resolved_store = str(get_store_dir(store_dir))
     if conn.in_transaction:
         raise WorkerError("worker connection must not have an open transaction")
-    # Validate run existence and state up front.
     _load_run_state(conn, run_id)
     claimed_count = 0
     settled_count = 0
@@ -1704,6 +1095,7 @@ def run_quality_worker(
             now_ms=now,
             clock=clock,
             store_dir=resolved_store,
+            policy=policy,
         )
         if ctx is None:
             break
@@ -1726,7 +1118,6 @@ def run_quality_worker(
                 )
         if conn.in_transaction:
             raise WorkerError("worker handler left an open transaction")
-        settle_now = clock()
         status, _item = _settle_claim(
             conn,
             run_id=run_id,
@@ -1734,7 +1125,7 @@ def run_quality_worker(
             lease_token=ctx.lease_token,
             work_id=ctx.item.work_id,
             result=result,
-            now_ms=settle_now,
+            clock=clock,
             policy=policy,
         )
         if status == "settled":
