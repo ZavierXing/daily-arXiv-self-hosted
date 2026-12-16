@@ -39,7 +39,10 @@ from quality.models import (
     MAX_ARXIV_SUMMARY_LENGTH,
     MAX_ARXIV_TITLE_LENGTH,
 )
-from quality.outcomes import parse_provider_arxiv_id
+from quality.outcomes import (
+    parse_github_declarations_from_fields,
+    parse_provider_arxiv_id,
+)
 from quality.storage import (
     allocate_fetch_token,
     record_arxiv_metadata_observation,
@@ -489,6 +492,19 @@ def _ensure_staging_evidence_table(c: sqlite3.Connection) -> None:
                evidence_valid INTEGER NOT NULL,
                received_at_ms INTEGER NOT NULL,
                fetch_token INTEGER,
+               PRIMARY KEY (run_id, category, arxiv_id, version)
+           )"""
+    )
+
+
+def _ensure_staged_declarations_table(c: sqlite3.Connection) -> None:
+    c.execute(
+        """CREATE TEMP TABLE IF NOT EXISTS _staging_declarations (
+               run_id TEXT NOT NULL,
+               category TEXT NOT NULL,
+               arxiv_id TEXT NOT NULL,
+               version INTEGER NOT NULL,
+               declarations_json TEXT NOT NULL,
                PRIMARY KEY (run_id, category, arxiv_id, version)
            )"""
     )
@@ -1196,6 +1212,7 @@ def _process_one_paper_group(
     report: ProducerReport,
     max_attempts: int = 3,
     run_id: str | None = None,
+    use_preparsed_declarations: bool = False,
 ) -> None:
     existing_paper = c.execute(
         """SELECT arxiv_id, paper_date, arxiv_published_at, arxiv_updated_at,
@@ -1390,6 +1407,18 @@ def _process_one_paper_group(
             }
             received_at_ms = int(evidence["received_at_ms"])
             fetch_token = int(evidence["fetch_token"])
+            declarations = None
+            if use_preparsed_declarations:
+                decl_row = c.execute(
+                    """SELECT declarations_json FROM _staging_declarations
+                       WHERE run_id=? AND category=? AND arxiv_id=? AND version=?""",
+                    (run_id, winner_category, arxiv_id, ver),
+                ).fetchone()
+                declarations = (
+                    parse_json_strict(decl_row["declarations_json"])
+                    if decl_row is not None
+                    else []
+                )
             record_arxiv_metadata_observation(
                 c,
                 arxiv_id=arxiv_id,
@@ -1402,6 +1431,7 @@ def _process_one_paper_group(
                 title=payload["evidence_title"],
                 returned_id=payload["returned_id"],
                 fetch_token=fetch_token,
+                preparsed_declarations=declarations,
             )
 
     if should_enqueue_latest and final_latest_ver not in conflicted_versions:
@@ -1470,6 +1500,39 @@ def _apply_staged_ingest(
         raise ProducerError(msg)
 
     _ensure_staging_evidence_table(c)
+    _ensure_staged_declarations_table(c)
+    c.execute("DELETE FROM _staging_declarations WHERE run_id=?", (run_id,))
+    for ev_row in c.execute(
+        """SELECT category, arxiv_id, version, comments, journal_ref, doi,
+                  evidence_title, evidence_summary
+           FROM _staging_evidence
+           WHERE run_id=?""",
+        (run_id,),
+    ):
+        parsed = parse_github_declarations_from_fields(
+            ev_row["evidence_title"],
+            ev_row["evidence_summary"],
+            ev_row["comments"],
+            ev_row["journal_ref"],
+            ev_row["doi"],
+        )
+        c.execute(
+            """INSERT INTO _staging_declarations (
+                   run_id, category, arxiv_id, version, declarations_json
+               ) VALUES (?,?,?,?,?)""",
+            (
+                run_id,
+                str(ev_row["category"]),
+                str(ev_row["arxiv_id"]),
+                int(ev_row["version"]),
+                dumps_json_strict(
+                    [
+                        [declaration.key, declaration.canonical_url]
+                        for declaration in parsed
+                    ]
+                ),
+            ),
+        )
     with write_tx(c):
         c.execute("CREATE TEMP TABLE IF NOT EXISTS _run_dirty_dates (paper_date TEXT PRIMARY KEY)")
         c.execute("DELETE FROM _run_dirty_dates")
@@ -1494,6 +1557,7 @@ def _apply_staged_ingest(
                     _process_one_paper_group(
                         c, current_id, current_ver_map, current_profile, now_ms, report,
                         max_attempts=max_attempts, run_id=run_id,
+                        use_preparsed_declarations=True,
                     )
                     current_ver_map = {}
                 current_id = row_id
@@ -1503,6 +1567,7 @@ def _apply_staged_ingest(
                 _process_one_paper_group(
                     c, current_id, current_ver_map, current_profile, now_ms, report,
                     max_attempts=max_attempts, run_id=run_id,
+                    use_preparsed_declarations=True,
                 )
         finally:
             cur_stage.close()
@@ -1526,6 +1591,7 @@ def _apply_staged_ingest(
 
         c.execute("DELETE FROM staging_papers WHERE run_id = ?", (run_id,))
         c.execute("DELETE FROM _staging_evidence WHERE run_id = ?", (run_id,))
+        c.execute("DELETE FROM _staging_declarations WHERE run_id = ?", (run_id,))
         c.execute(
             "UPDATE producer_runs SET finished_at = ?, status = 'committed' WHERE run_id = ?",
             (now_ms, run_id),

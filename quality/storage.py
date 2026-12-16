@@ -49,6 +49,11 @@ from quality.outcomes import (
     parse_provider_arxiv_id,
     sanitize_outcome_reason,
 )
+from quality.publication_state import (
+    record_evidence_dirty,
+    remove_freshness_event,
+    upsert_freshness_event,
+)
 from quality.storage_core import (
     CITATION_ATTEMPT_NON_ACCEPTED,
     _PROVIDER_WIDE_OUTCOMES,
@@ -446,6 +451,7 @@ def record_repository_observation(
     association_id: int | None = None,
     source: str = GITHUB_SOURCE,
     source_version: str = "github_repo_v1",
+    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
 ) -> CommitResult:
     identity = _validate_repository_identity(repo_key)
     if source != GITHUB_SOURCE:
@@ -665,6 +671,19 @@ def record_repository_observation(
                 conn, identity.key, event_id, now_ms
             )
         _upsert_provider_success(conn, GITHUB_SOURCE, now_ms, revision)
+        record_evidence_dirty(
+            conn,
+            source="repository",
+            repo_key=identity.key,
+            now_ms=now_ms,
+        )
+        upsert_freshness_event(
+            conn,
+            source="repository",
+            repo_key=identity.key,
+            revision=revision,
+            due_at_ms=int(now_ms) + policy.repository_freshness_ms,
+        )
         return CommitResult(
             accepted=True,
             outcome=attempt_outcome,
@@ -900,6 +919,18 @@ def record_repository_attempt(
             _link_event_to_active_associations(
                 conn, identity.key, event_id, now_ms
             )
+        record_evidence_dirty(
+            conn,
+            source="repository",
+            repo_key=identity.key,
+            now_ms=now_ms,
+        )
+        if definitive_update:
+            remove_freshness_event(
+                conn,
+                source="repository",
+                repo_key=identity.key,
+            )
         return CommitResult(
             accepted=True,
             outcome=outcome,
@@ -1080,6 +1111,7 @@ def commit_repository_outcome(
                 association_id=association_id,
                 source=GITHUB_SOURCE,
                 source_version=source_version,
+                policy=policy,
             )
         if name == REPOSITORY_REDIRECT_ALLOWED:
             return CommitResult(

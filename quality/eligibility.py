@@ -637,7 +637,13 @@ def _finalize_evaluation(
     result["rule_version"] = ELIGIBILITY_RULE_VERSION
     result["reason"] = result.get("unavailable_reason")
     if next_deadline is None:
-        next_deadline = result.get("freshness_deadline")
+        deadline = result.get("freshness_deadline")
+        if (
+            result.get("current") is True
+            and deadline is not None
+            and int(deadline) > int(now_ms)
+        ):
+            next_deadline = int(deadline)
     result["next_freshness_deadline"] = next_deadline
     return result
 
@@ -925,14 +931,14 @@ def evaluate_repository(
     }
 
     def finish(*, next_deadline: int | None = None) -> dict[str, Any]:
-        if next_deadline is None:
+        if next_deadline is None and result.get("current") is True:
             candidates = [
-                deadline
+                int(deadline)
                 for deadline in (
                     result.get("freshness_deadline"),
                     result.get("declaration_freshness_deadline"),
                 )
-                if deadline is not None
+                if deadline is not None and int(deadline) > int(now_ms)
             ]
             next_deadline = min(candidates) if candidates else None
         return _finalize_evaluation(

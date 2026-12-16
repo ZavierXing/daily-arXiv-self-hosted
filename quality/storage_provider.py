@@ -50,6 +50,11 @@ from quality.outcomes import (
     sanitize_outcome_reason,
     strict_normalize_arxiv_id,
 )
+from quality.publication_state import (
+    record_evidence_dirty,
+    remove_freshness_event,
+    upsert_freshness_event,
+)
 from quality.storage_core import (
     CITATION_ATTEMPT_NON_ACCEPTED,
     _PROVIDER_WIDE_OUTCOMES,
@@ -667,6 +672,8 @@ def record_arxiv_metadata_observation(
     fetch_token: int | None = None,
     source: str = ARXIV_SOURCE,
     source_version: str = "arxiv_metadata_v1",
+    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
+    preparsed_declarations: Any = None,
 ) -> CommitResult:
     base = _validate_base_arxiv_id(arxiv_id)
     ver = _validate_version(version)
@@ -756,13 +763,28 @@ def record_arxiv_metadata_observation(
             details={"reason": "returned_version_mismatch"},
         )
 
-    declarations = parse_github_declarations_from_fields(
-        cleaned_title,
-        cleaned_summary,
-        cleaned_comments,
-        cleaned_journal,
-        cleaned_doi,
-    )
+    if preparsed_declarations is None:
+        raw_declarations = parse_github_declarations_from_fields(
+            cleaned_title,
+            cleaned_summary,
+            cleaned_comments,
+            cleaned_journal,
+            cleaned_doi,
+        )
+    else:
+        raw_declarations = tuple(preparsed_declarations)
+    declarations: list[tuple[str, str]] = []
+    for declaration in raw_declarations:
+        if isinstance(declaration, (tuple, list)) and len(declaration) == 2:
+            declarations.append((str(declaration[0]), str(declaration[1])))
+        elif isinstance(declaration, dict):
+            declarations.append(
+                (str(declaration["key"]), str(declaration["canonical_url"]))
+            )
+        else:
+            declarations.append(
+                (str(declaration.key), str(declaration.canonical_url))
+            )
 
     with _atomic(conn):
         exists = conn.execute(
@@ -795,12 +817,7 @@ def record_arxiv_metadata_observation(
             existing_decl_set = tuple(
                 (row["repo_key"], row["declared_url"]) for row in existing_decl_rows
             )
-            incoming_decl_set = tuple(
-                sorted(
-                    (declaration.key, declaration.canonical_url)
-                    for declaration in declarations
-                )
-            )
+            incoming_decl_set = tuple(sorted(declarations))
             same_payload = (
                 duplicate["comments"] == cleaned_comments
                 and duplicate["journal_ref"] == cleaned_journal
@@ -855,7 +872,7 @@ def record_arxiv_metadata_observation(
             ),
         )
         observation_id = int(cur.lastrowid)
-        for declaration in declarations:
+        for repo_key, canonical_url in declarations:
             conn.execute(
                 """INSERT INTO quality_repository_declarations (
                        observation_id, arxiv_id, version, repo_key,
@@ -866,8 +883,8 @@ def record_arxiv_metadata_observation(
                     observation_id,
                     base,
                     ver,
-                    declaration.key,
-                    declaration.canonical_url,
+                    repo_key,
+                    canonical_url,
                     int(now_ms),
                 ),
             )
@@ -878,7 +895,7 @@ def record_arxiv_metadata_observation(
             (base, ver),
         ).fetchall()
         active_by_key = {row["repo_key"]: int(row["association_id"]) for row in active_associations}
-        declaration_keys = {declaration.key for declaration in declarations}
+        declaration_keys = {repo_key for repo_key, _url in declarations}
         for row in active_associations:
             if row["repo_key"] not in declaration_keys:
                 conn.execute(
@@ -888,14 +905,14 @@ def record_arxiv_metadata_observation(
                     (int(now_ms), observation_id, revision, int(row["association_id"])),
                 )
         new_associations: list[tuple[int, str]] = []
-        for declaration in declarations:
-            existing_assoc = active_by_key.get(declaration.key)
+        for repo_key, canonical_url in declarations:
+            existing_assoc = active_by_key.get(repo_key)
             if existing_assoc is not None:
                 conn.execute(
                     """UPDATE quality_repository_associations
                        SET declared_url=?, declaration_provenance='verified_exact'
                        WHERE association_id=?""",
-                    (declaration.canonical_url, existing_assoc),
+                    (canonical_url, existing_assoc),
                 )
             else:
                 cur_assoc = conn.execute(
@@ -907,15 +924,15 @@ def record_arxiv_metadata_observation(
                     (
                         base,
                         ver,
-                        declaration.key,
-                        declaration.canonical_url,
+                        repo_key,
+                        canonical_url,
                         int(now_ms),
                         observation_id,
                         revision,
                     ),
                 )
                 new_associations.append(
-                    (int(cur_assoc.lastrowid), declaration.key)
+                    (int(cur_assoc.lastrowid), repo_key)
                 )
         for assoc_id, repo_key in new_associations:
             _link_reused_evidence_to_association(
@@ -944,6 +961,47 @@ def record_arxiv_metadata_observation(
                 (base, ver, int(now_ms), token, revision),
             )
         _upsert_provider_success(conn, ARXIV_SOURCE, now_ms, revision)
+        record_evidence_dirty(
+            conn,
+            source="arxiv_metadata",
+            arxiv_id=base,
+            version=ver,
+            now_ms=now_ms,
+        )
+        due_at_ms = int(now_ms) + policy.arxiv_metadata_freshness_ms
+        upsert_freshness_event(
+            conn,
+            source="arxiv_metadata",
+            arxiv_id=base,
+            version=ver,
+            revision=revision,
+            due_at_ms=due_at_ms,
+        )
+        has_repositories = bool(declarations) or (
+            conn.execute(
+                """SELECT 1 FROM quality_repository_associations
+                   WHERE arxiv_id=? AND version=? AND ended_at IS NULL
+                   LIMIT 1""",
+                (base, ver),
+            ).fetchone()
+            is not None
+        )
+        if has_repositories:
+            upsert_freshness_event(
+                conn,
+                source="declaration",
+                arxiv_id=base,
+                version=ver,
+                revision=revision,
+                due_at_ms=due_at_ms,
+            )
+        else:
+            remove_freshness_event(
+                conn,
+                source="declaration",
+                arxiv_id=base,
+                version=ver,
+            )
         return CommitResult(
             accepted=True,
             outcome="observed",
@@ -1070,6 +1128,13 @@ def record_arxiv_metadata_attempt(
                 revision,
             ),
         )
+        record_evidence_dirty(
+            conn,
+            source="arxiv_attempt",
+            arxiv_id=base,
+            version=ver,
+            now_ms=now_ms,
+        )
         return CommitResult(
             accepted=True,
             outcome=outcome,
@@ -1089,6 +1154,7 @@ def record_citation_observation(
     fetch_token: int | None = None,
     provider: str = SEMANTIC_SCHOLAR_SOURCE,
     source_version: str = "semantic_scholar_graph_v1",
+    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
 ) -> CommitResult:
     base = _validate_base_arxiv_id(arxiv_id)
     if provider != SEMANTIC_SCHOLAR_SOURCE:
@@ -1277,6 +1343,20 @@ def record_citation_observation(
                 (base, provider, int(now_ms), token, revision),
             )
         _upsert_provider_success(conn, provider, now_ms, revision)
+        record_evidence_dirty(
+            conn,
+            source="citation",
+            arxiv_id=base,
+            now_ms=now_ms,
+        )
+        upsert_freshness_event(
+            conn,
+            source="citation",
+            arxiv_id=base,
+            provider=provider,
+            revision=revision,
+            due_at_ms=int(now_ms) + policy.citation_freshness_ms,
+        )
         return CommitResult(
             accepted=True,
             outcome=CITATION_ACCEPTED,
@@ -1439,6 +1519,12 @@ def _write_citation_attempt_locked(
                 revision,
             ),
         )
+        record_evidence_dirty(
+            conn,
+            source="citation",
+            arxiv_id=base,
+            now_ms=now_ms,
+        )
         return CommitResult(
             accepted=True,
             outcome=outcome,
@@ -1599,6 +1685,7 @@ def commit_citation_outcome(
                 fetch_token=fetch_token,
                 provider=provider,
                 source_version=source_version,
+                policy=policy,
             )
         if name in CITATION_ATTEMPT_NON_ACCEPTED:
             next_retry_at = None

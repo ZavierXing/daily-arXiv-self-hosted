@@ -886,7 +886,11 @@ def run_retention(
                                    SELECT DISTINCT paper_date, ?
                                    FROM temp.expired_candidates
                                    WHERE true
-                                   ON CONFLICT(paper_date) DO UPDATE SET updated_at = excluded.updated_at""",
+                                   ON CONFLICT(paper_date) DO UPDATE SET
+                                       updated_at = MAX(
+                                           excluded.updated_at,
+                                           publisher_dirty_dates.updated_at + 1
+                                       )""",
                                 (now_ms,),
                             )
 

@@ -20,7 +20,11 @@ from quality.eligibility import (
     ELIGIBILITY_RULE_VERSION,
     FreshnessPolicy,
 )
-from quality.models import SEMANTIC_SCHOLAR_SOURCE
+from quality.models import (
+    MAX_ARXIV_VERSION_DIGITS,
+    SEMANTIC_SCHOLAR_SOURCE,
+    SQLITE_MAX_INT,
+)
 from quality.snapshot import (
     _read_snapshot,
     project_paper_evidence_snapshot,
@@ -29,7 +33,6 @@ from storage.jsonl import iter_jsonl_file_lines
 from storage.schema import (
     is_valid_arxiv_id,
     is_valid_date_str,
-    parse_arxiv_id_version,
     parse_json_strict,
 )
 
@@ -39,13 +42,87 @@ _MANAGED_LOCALE_RE = re.compile(
 )
 
 
+def _validate_version_number(value: Any) -> int | None:
+    """Return a bounded non-negative version integer, or None when invalid."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        if value < 0 or value > SQLITE_MAX_INT:
+            return None
+        if len(str(value)) > MAX_ARXIV_VERSION_DIGITS:
+            return None
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if re.fullmatch(r"v?[0-9]+", stripped) is None:
+            return None
+        digits = stripped[1:] if stripped.startswith("v") else stripped
+        if not digits or len(digits) > MAX_ARXIV_VERSION_DIGITS:
+            return None
+        parsed = int(digits)
+        if parsed < 0 or parsed > SQLITE_MAX_INT:
+            return None
+        return parsed
+    return None
+
+
+def _split_bounded_arxiv_identifier(
+    raw_id: Any,
+) -> tuple[str | None, int | None, str | None]:
+    """Extract a base id and bounded optional version suffix without huge int conversion."""
+    if not isinstance(raw_id, str):
+        return None, None, "invalid_identity"
+    text = raw_id.strip()
+    if text.startswith("http://") or text.startswith("https://"):
+        text = text.rstrip("/").rsplit("/", 1)[-1]
+    if not text:
+        return None, None, "invalid_identity"
+    match = re.match(r"\A(?P<base>.+?)v(?P<digit>[0-9]+)\Z", text)
+    if match is not None:
+        base = match.group("base")
+        digits = match.group("digit")
+        if len(digits) > MAX_ARXIV_VERSION_DIGITS:
+            return base, None, "invalid_explicit_version"
+        parsed = int(digits)
+        if parsed < 0 or parsed > SQLITE_MAX_INT:
+            return base, None, "invalid_explicit_version"
+        return base, parsed, None
+    return text, None, None
+
+
+def _decode_identity_fields(
+    raw_id: Any,
+    supplied_versions: list[Any],
+) -> tuple[str | None, int | None, str | None]:
+    """One bounded decoder for file rows and explicit resolver calls."""
+    base, explicit, reason = _split_bounded_arxiv_identifier(raw_id)
+    if base is None or not is_valid_arxiv_id(base):
+        return None, None, "invalid_identity"
+    if reason is not None:
+        return base, None, reason
+    for raw_value in supplied_versions:
+        if raw_value is None:
+            continue
+        parsed = _validate_version_number(raw_value)
+        if parsed is None:
+            return base, None, "invalid_explicit_version"
+        if explicit is not None and explicit != parsed:
+            return base, None, "conflicting_version_identity"
+        explicit = parsed
+    return base, explicit, None
+
+
 def date_evidence_version_key(arxiv_id: str, version: int) -> str:
     """Return the canonical exact identity key used for version evidence."""
-    base, _parsed_version, _has_version = parse_arxiv_id_version(str(arxiv_id))
-    if not is_valid_arxiv_id(base):
+    base, _parsed_version, _has_version = _split_bounded_arxiv_identifier(
+        str(arxiv_id)
+    )
+    if base is None or not is_valid_arxiv_id(base):
         raise ValueError(f"Invalid arXiv identifier: {arxiv_id!r}")
     if isinstance(version, bool) or not isinstance(version, int) or version < 0:
         raise ValueError(f"version must be a non-negative integer, got {version!r}")
+    if version > SQLITE_MAX_INT or len(str(version)) > MAX_ARXIV_VERSION_DIGITS:
+        raise ValueError(f"version must be a bounded non-negative integer, got {version!r}")
     return f"{base}@{version}"
 
 
@@ -105,35 +182,16 @@ def _normalize_preserved_files(
     return entries
 
 
-def _explicit_version_from_row(
-    parsed_version: int,
-    has_parsed_version: bool,
+def _decode_preserved_row_identity(
+    raw_id: str,
     item: Mapping[str, Any],
-) -> tuple[int | None, str | None]:
-    field_version: int | None = None
-    for field_name in ("version", "displayed_version", "arxiv_version"):
-        raw = item.get(field_name)
-        if raw is None:
-            continue
-        if isinstance(raw, str) and re.fullmatch(r"v?[0-9]+", raw.strip()):
-            raw = int(raw.strip().lstrip("v"))
-        if (
-            isinstance(raw, bool)
-            or not isinstance(raw, int)
-            or raw < 0
-        ):
-            return None, "invalid_explicit_version"
-        if field_version is not None and field_version != raw:
-            return None, "conflicting_version_identity"
-        field_version = raw
-    if has_parsed_version:
-        if field_version is not None and field_version != parsed_version:
-            return None, "conflicting_version_identity"
-        return parsed_version, None
-    if field_version is not None:
-        return field_version, None
-    return None, None
-
+) -> tuple[str | None, int | None, str | None]:
+    supplied = [
+        item.get(field_name)
+        for field_name in ("version", "displayed_version", "arxiv_version")
+        if field_name in item and item.get(field_name) is not None
+    ]
+    return _decode_identity_fields(raw_id, supplied)
 
 def _parse_preserved_rows(
     locale: str,
@@ -152,14 +210,11 @@ def _parse_preserved_rows(
         raw_id = item.get("id")
         if not isinstance(raw_id, str) or not raw_id.strip():
             continue
-        base_id, parsed_version, has_parsed_version = parse_arxiv_id_version(
-            raw_id.strip()
+        base_id, explicit_version, conflict_reason = _decode_preserved_row_identity(
+            raw_id.strip(), item
         )
-        if not is_valid_arxiv_id(base_id):
+        if base_id is None or not is_valid_arxiv_id(base_id):
             continue
-        explicit_version, conflict_reason = _explicit_version_from_row(
-            parsed_version, has_parsed_version, item
-        )
         rows.append(
             {
                 "locale": locale,
@@ -493,19 +548,32 @@ def resolve_member_evidence(
 ) -> dict[str, Any]:
     """Resolve paper-scoped citations and exact-version evidence for one member.
 
-    A preserved row without an explicit version passes ``version=None`` and gets
-    citations plus an explicit ``no_explicit_version`` reason. An explicit version
-    receives version evidence only when the exact ``base@version`` key exists.
+    Uses the same bounded identity decoder as preserved-file projection. Invalid
+    or conflicting version fields/arguments return an explicit unavailable reason
+    while retaining paper-scoped citations.
     """
-    base, parsed_version, has_version = parse_arxiv_id_version(str(arxiv_id))
-    if not is_valid_arxiv_id(base):
+    supplied_versions = [] if version is None else [version]
+    base, explicit, identity_reason = _decode_identity_fields(
+        str(arxiv_id), supplied_versions
+    )
+    if base is None or not is_valid_arxiv_id(base):
         raise ValueError(f"Invalid arXiv identifier: {arxiv_id!r}")
-    if version is None and has_version:
-        version = parsed_version
     citations = projection.get("citations", {})
     versions = projection.get("versions", projection.get("version_evidence", {}))
     citation = citations.get(base) if isinstance(citations, Mapping) else None
-    if version is None:
+    if identity_reason is not None:
+        return {
+            "arxiv_id": base,
+            "version": None,
+            "citation_key": base,
+            "citations": citation,
+            "citation_count": citation,
+            "version_key": None,
+            "version_evidence": None,
+            "version_available": False,
+            "version_unavailable_reason": identity_reason,
+        }
+    if explicit is None:
         return {
             "arxiv_id": base,
             "version": None,
@@ -517,13 +585,11 @@ def resolve_member_evidence(
             "version_available": False,
             "version_unavailable_reason": "no_explicit_version",
         }
-    if isinstance(version, bool) or not isinstance(version, int) or version < 0:
-        raise ValueError(f"version must be a non-negative integer, got {version!r}")
-    key = date_evidence_version_key(base, version)
+    key = date_evidence_version_key(base, explicit)
     version_entry = versions.get(key) if isinstance(versions, Mapping) else None
     return {
         "arxiv_id": base,
-        "version": version,
+        "version": explicit,
         "citation_key": base,
         "citations": citation,
         "citation_count": citation,

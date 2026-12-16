@@ -248,58 +248,50 @@ def _project_paper_evidence_in_snapshot(
         repo_status["unavailable_reason"] = "unverified_version_provenance"
     elif latest_declarations and not current_declarations:
         repo_status["unavailable_reason"] = "unverified_declaration_provenance"
-    else:
-        if not is_fresh(
-            latest_metadata.observed_at,
-            policy.arxiv_metadata_freshness_ms,
-            now_ms,
-        ):
-            if repositories:
-                repo_status["state"] = "stale"
-                repo_status["unavailable_reason"] = "metadata_freshness_expired"
-            elif all_declarations:
-                repo_status["unavailable_reason"] = "declaration_removed"
-            else:
-                repo_status["unavailable_reason"] = "no_declared_repository"
-        elif not repositories:
-            if all_declarations:
-                repo_status["unavailable_reason"] = "declaration_removed"
-            else:
-                repo_status["unavailable_reason"] = "no_declared_repository"
+    elif not repositories:
+        if all_declarations:
+            repo_status["unavailable_reason"] = "declaration_removed"
         else:
-            if any(entry["current"] for entry in repositories):
-                repo_status["state"] = "current"
-                repo_status["current"] = True
-            elif any(entry["state"] == "stale" for entry in repositories):
-                repo_status["state"] = "stale"
-                repo_status["unavailable_reason"] = "freshness_expired"
-            elif all(entry["state"] == "inaccessible" for entry in repositories):
-                repo_status["state"] = "inaccessible"
-                repo_status["unavailable_reason"] = "repository_inaccessible"
-            else:
-                repo_status["unavailable_reason"] = next(
-                    (
-                        entry["unavailable_reason"]
-                        for entry in repositories
-                        if entry["unavailable_reason"]
-                    ),
-                    "no_declared_repository",
-                )
+            repo_status["unavailable_reason"] = "no_declared_repository"
+    elif any(entry["current"] for entry in repositories):
+        repo_status["state"] = "current"
+        repo_status["current"] = True
+    elif any(entry["state"] == "inaccessible" for entry in repositories):
+        repo_status["state"] = "inaccessible"
+        repo_status["unavailable_reason"] = "repository_inaccessible"
+    elif any(entry["state"] == "stale" for entry in repositories):
+        repo_status["state"] = "stale"
+        repo_status["unavailable_reason"] = next(
+            (
+                entry["unavailable_reason"]
+                for entry in repositories
+                if entry["state"] == "stale"
+                and entry.get("unavailable_reason")
+            ),
+            "freshness_expired",
+        )
+    else:
+        repo_status["unavailable_reason"] = next(
+            (
+                entry["unavailable_reason"]
+                for entry in repositories
+                if entry.get("unavailable_reason")
+            ),
+            "no_declared_repository",
+        )
 
     repo_status["rule_version"] = ELIGIBILITY_RULE_VERSION
     repo_status["reason"] = repo_status["unavailable_reason"]
-    deadlines = [
-        value
-        for value in (
-            repo_status.get("metadata_freshness_deadline"),
-            *(
-                entry.get("freshness_deadline")
-                for entry in repositories
-            ),
-        )
-        if value is not None
+    future_deadlines = [
+        int(entry["next_freshness_deadline"])
+        for entry in repositories
+        if entry.get("current") is True
+        and entry.get("next_freshness_deadline") is not None
+        and int(entry["next_freshness_deadline"]) > int(now_ms)
     ]
-    repo_status["next_freshness_deadline"] = min(deadlines) if deadlines else None
+    repo_status["next_freshness_deadline"] = (
+        min(future_deadlines) if future_deadlines else None
+    )
     repo_status["history"] = declaration_history
 
     return {

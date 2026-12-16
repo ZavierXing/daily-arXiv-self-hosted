@@ -167,6 +167,8 @@ _META_FIELDS = frozenset(
         "next_lease_token",
         "previous_run_id",
         "earliest_retry_at_ms",
+        "retired",
+        "successor_run_id",
     }
 )
 _BUDGET_FIELDS = frozenset(
@@ -207,6 +209,7 @@ _WORK_FIELDS = frozenset(
         "bindings",
         "completed_bindings",
         "send_tokens",
+        "send_grants",
         "last_attempt_at_ms",
         "completed_at_ms",
         "error_class",
@@ -237,6 +240,19 @@ class WorkerBudgetState:
 
 
 @dataclass(frozen=True)
+class WorkerSendGrant:
+    token: int
+    lease_token: int
+    provider: str
+    arxiv_id: str
+    version: int | None
+    association_id: int | None
+    repo_key: str | None
+    admitted_at_ms: int
+    lease_expires_at_ms: int
+
+
+@dataclass(frozen=True)
 class WorkerWorkItem:
     work_id: str
     run_id: str
@@ -264,6 +280,7 @@ class WorkerWorkItem:
     bindings: tuple[tuple[int, str], ...]
     completed_bindings: tuple[tuple[int, str], ...]
     send_tokens: tuple[int, ...]
+    send_grants: tuple[WorkerSendGrant, ...]
     last_attempt_at_ms: int | None
     completed_at_ms: int | None
     error_class: str | None
@@ -288,6 +305,8 @@ class WorkerRunState:
     target_set: TargetSet
     previous_run_id: str | None = None
     earliest_retry_at_ms: int | None = None
+    retired: bool = False
+    successor_run_id: str | None = None
 
     def status_counts(self) -> dict[str, int]:
         counts = Counter(item.status for item in self.items)
@@ -381,11 +400,23 @@ class WorkerContext:
     def send_tokens(self) -> tuple[int, ...]:
         return tuple(int(t) for t in self._send_state.get("send_tokens", ()))
 
+    @property
+    def grants(self) -> tuple[WorkerSendGrant, ...]:
+        return tuple(self._send_state.get("grants", ()))
+
+    @property
+    def current_grant(self) -> WorkerSendGrant | None:
+        grants = self.grants
+        return grants[-1] if grants else None
+
     def current_time_ms(self) -> int:
         return int(self._clock())
 
     def consume_send(self, provider: str | None = None) -> bool:
-        from quality.worker import _consume_worker_send
+        from quality.worker import (
+            _consume_worker_send,
+            _revoke_worker_send,
+        )
 
         chosen = self.item.provider if provider is None else provider
         grant = _consume_worker_send(
@@ -399,10 +430,22 @@ class WorkerContext:
         )
         if grant is None:
             return False
-        token, admitted_at_ms = grant
-        self._send_state["fetch_token"] = int(token)
-        self._send_state["admitted_at_ms"] = int(admitted_at_ms)
-        self._send_state.setdefault("send_tokens", []).append(int(token))
+        post_ms = int(self._clock())
+        if post_ms >= int(grant.lease_expires_at_ms):
+            _revoke_worker_send(
+                self._conn,
+                run_id=self.run_id,
+                work_id=self.item.work_id,
+                owner_id=self.owner_id,
+                lease_token=self.lease_token,
+                token=grant.token,
+                now_ms=post_ms,
+            )
+            return False
+        self._send_state["fetch_token"] = int(grant.token)
+        self._send_state["admitted_at_ms"] = int(grant.admitted_at_ms)
+        self._send_state.setdefault("send_tokens", []).append(int(grant.token))
+        self._send_state.setdefault("grants", []).append(grant)
         return True
 
 
@@ -599,6 +642,20 @@ def _work_to_dict(item: WorkerWorkItem) -> dict[str, Any]:
             [assoc, repo] for assoc, repo in item.completed_bindings
         ],
         "send_tokens": list(item.send_tokens),
+        "send_grants": [
+            {
+                "token": grant.token,
+                "lease_token": grant.lease_token,
+                "provider": grant.provider,
+                "arxiv_id": grant.arxiv_id,
+                "version": grant.version,
+                "association_id": grant.association_id,
+                "repo_key": grant.repo_key,
+                "admitted_at_ms": grant.admitted_at_ms,
+                "lease_expires_at_ms": grant.lease_expires_at_ms,
+            }
+            for grant in item.send_grants
+        ],
         "last_attempt_at_ms": item.last_attempt_at_ms,
         "completed_at_ms": item.completed_at_ms,
         "error_class": item.error_class,
@@ -632,6 +689,8 @@ def _meta_to_dict(state: WorkerRunState) -> dict[str, Any]:
         "next_lease_token": state.next_lease_token,
         "previous_run_id": state.previous_run_id,
         "earliest_retry_at_ms": _earliest_retry_at_ms(state.items),
+        "retired": bool(state.retired),
+        "successor_run_id": state.successor_run_id,
     }
 
 
@@ -830,6 +889,81 @@ def _parse_work(
         send_tokens.append(token)
     if len(send_tokens) > 1000:
         raise WorkerStateError("too many worker send tokens")
+    grants_raw = raw["send_grants"]
+    if not isinstance(grants_raw, list) or len(grants_raw) != len(send_tokens):
+        raise WorkerStateError("corrupt worker send_grants")
+    grant_fields = {
+        "token",
+        "lease_token",
+        "provider",
+        "arxiv_id",
+        "version",
+        "association_id",
+        "repo_key",
+        "admitted_at_ms",
+        "lease_expires_at_ms",
+    }
+    send_grants: list[WorkerSendGrant] = []
+    binding_set = set(bindings)
+    for index, grant_raw in enumerate(grants_raw):
+        if not isinstance(grant_raw, Mapping) or set(grant_raw.keys()) != grant_fields:
+            raise WorkerStateError("corrupt worker send grant shape")
+        token = _validate_int(grant_raw["token"], "grant token", minimum=1)
+        if token != send_tokens[index]:
+            raise WorkerStateError("worker grant token mismatch")
+        grant_lease_token = _validate_int(
+            grant_raw["lease_token"], "grant lease_token", minimum=1
+        )
+        if grant_raw["provider"] != provider:
+            raise WorkerStateError("worker grant provider mismatch")
+        if grant_raw["arxiv_id"] != arxiv_id:
+            raise WorkerStateError("worker grant arxiv_id mismatch")
+        grant_version = optional_version(grant_raw["version"], 0)
+        if source == SOURCE_CITATION:
+            if grant_version is not None:
+                raise WorkerStateError("citation grant cannot have version")
+        elif grant_version != target_version:
+            raise WorkerStateError("worker grant version mismatch")
+        assoc_id = grant_raw["association_id"]
+        repo_key = grant_raw["repo_key"]
+        if assoc_id is None and repo_key is None:
+            grant_binding = None
+        else:
+            if isinstance(assoc_id, bool) or not isinstance(assoc_id, int):
+                raise WorkerStateError("corrupt worker grant association")
+            if (
+                not isinstance(repo_key, str)
+                or canonical_repository_from_identity(repo_key) is None
+            ):
+                raise WorkerStateError("corrupt worker grant repo")
+            grant_binding = (int(assoc_id), repo_key)
+            if source != SOURCE_REPOSITORY or grant_binding not in binding_set:
+                raise WorkerStateError("worker grant binding mismatch")
+        if source == SOURCE_REPOSITORY and grant_binding is None:
+            raise WorkerStateError("repository grant requires binding")
+        admitted = _validate_int(
+            grant_raw["admitted_at_ms"], "grant admitted_at_ms", minimum=0
+        )
+        expires = _validate_int(
+            grant_raw["lease_expires_at_ms"],
+            "grant lease_expires_at_ms",
+            minimum=0,
+        )
+        if expires <= admitted:
+            raise WorkerStateError("corrupt worker grant deadline")
+        send_grants.append(
+            WorkerSendGrant(
+                token=token,
+                lease_token=grant_lease_token,
+                provider=provider,
+                arxiv_id=arxiv_id,
+                version=grant_version,
+                association_id=grant_binding[0] if grant_binding else None,
+                repo_key=grant_binding[1] if grant_binding else None,
+                admitted_at_ms=admitted,
+                lease_expires_at_ms=expires,
+            )
+        )
     created_at_ms = _validate_int(raw["created_at_ms"], "created_at_ms", minimum=0)
     updated_at_ms = _validate_int(raw["updated_at_ms"], "updated_at_ms", minimum=0)
 
@@ -909,6 +1043,7 @@ def _parse_work(
         bindings=tuple(bindings),
         completed_bindings=tuple(completed_bindings),
         send_tokens=tuple(send_tokens),
+        send_grants=tuple(send_grants),
         last_attempt_at_ms=last_attempt_at_ms,
         completed_at_ms=completed_at_ms,
         error_class=error_class,
@@ -1012,6 +1147,14 @@ def _load_run_state_inner(conn: sqlite3.Connection, run_id: str) -> WorkerRunSta
         earliest_retry_at_ms = _validate_int(
             earliest_retry_at_ms, "earliest_retry_at_ms", minimum=0
         )
+    retired = meta_raw["retired"]
+    if not isinstance(retired, bool):
+        raise WorkerStateError("corrupt worker retired flag")
+    successor_run_id = meta_raw["successor_run_id"]
+    if successor_run_id is not None:
+        successor_run_id = _validate_run_id(successor_run_id)
+    if retired != (successor_run_id is not None):
+        raise WorkerStateError("corrupt worker retirement state")
     if targets_raw is None:
         raise WorkerStateError("worker run is missing frozen target snapshot")
     try:
@@ -1121,6 +1264,8 @@ def _load_run_state_inner(conn: sqlite3.Connection, run_id: str) -> WorkerRunSta
         target_set=frozen_target_set,
         previous_run_id=previous_run_id,
         earliest_retry_at_ms=earliest_retry_at_ms,
+        retired=retired,
+        successor_run_id=successor_run_id,
     )
 
 
@@ -1201,6 +1346,7 @@ def _work_items_from_target_set(
                     bindings=(),
                     completed_bindings=(),
                     send_tokens=(),
+                    send_grants=(),
                     last_attempt_at_ms=None,
                     completed_at_ms=None,
                     error_class=None,
@@ -1331,6 +1477,9 @@ def create_successor_worker_run(
     with write_tx(conn):
         now = clock()
         previous = _load_run_state(conn, previous_run_id)
+        if previous.successor_run_id is not None:
+            if previous.successor_run_id != run_id:
+                raise WorkerError("previous run already handed off to another successor")
         existing_row = conn.execute(
             "SELECT 1 FROM schema_meta WHERE key=?", (_meta_key(run_id),)
         ).fetchone()
@@ -1344,6 +1493,8 @@ def create_successor_worker_run(
             ):
                 raise WorkerError("successor run already exists with different budgets")
             return existing
+        if previous.successor_run_id is not None:
+            raise WorkerError("previous run already handed off to another successor")
         for item in previous.items:
             if (
                 item.status == WORK_STATUS_LEASED
@@ -1393,6 +1544,7 @@ def create_successor_worker_run(
                     bindings=prev.bindings,
                     completed_bindings=prev.completed_bindings,
                     send_tokens=prev.send_tokens,
+                    send_grants=prev.send_grants,
                     last_attempt_at_ms=prev.last_attempt_at_ms,
                     completed_at_ms=prev.completed_at_ms,
                     error_class=prev.error_class,
@@ -1412,6 +1564,7 @@ def create_successor_worker_run(
                     bindings=prev.bindings,
                     completed_bindings=prev.completed_bindings,
                     send_tokens=(),
+                    send_grants=(),
                     last_attempt_at_ms=prev.last_attempt_at_ms,
                     completed_at_ms=None,
                     error_class="lease_expired",
@@ -1431,6 +1584,7 @@ def create_successor_worker_run(
                     bindings=prev.bindings,
                     completed_bindings=prev.completed_bindings,
                     send_tokens=(),
+                    send_grants=(),
                     last_attempt_at_ms=prev.last_attempt_at_ms,
                     completed_at_ms=None,
                     error_class=prev.error_class,
@@ -1444,6 +1598,7 @@ def create_successor_worker_run(
                     bindings=prev.bindings,
                     completed_bindings=prev.completed_bindings,
                     send_tokens=(),
+                    send_grants=(),
                     last_attempt_at_ms=prev.last_attempt_at_ms,
                     created_at_ms=now,
                     updated_at_ms=now,
@@ -1481,5 +1636,13 @@ def create_successor_worker_run(
             _write_budget_for_run(conn, run_id, budgets_state[provider])
         for item in new_items:
             _write_work(conn, item)
+        _write_meta(
+            conn,
+            replace(
+                previous,
+                retired=True,
+                successor_run_id=run_id,
+                updated_at_ms=now,
+            ),
+        )
         return state
-

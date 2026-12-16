@@ -181,7 +181,6 @@ _CORE_TABLES = (
     "paper_versions",
     "analysis_results",
     "analysis_jobs",
-    "publisher_dirty_dates",
     "producer_state",
     "marks",
     "reviews",
@@ -354,7 +353,7 @@ def test_citation_worker_commits_evidence_and_outcome_atomically_and_restarts_sk
                     arxiv_id=ctx.item.arxiv_id,
                     citation_count=0,
                     returned_arxiv_id=ctx.item.arxiv_id,
-                    now_ms=NOW + 25,
+                    now_ms=NOW + 20,
                     fetch_token=token,
                 )
 
@@ -362,7 +361,7 @@ def test_citation_worker_commits_evidence_and_outcome_atomically_and_restarts_sk
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=NOW + 25,
+                received_at_ms=NOW + 20,
             )
 
         result = run_quality_worker(
@@ -451,7 +450,7 @@ def test_commit_failure_rolls_back_evidence_then_retries(
                         arxiv_id=aid,
                         citation_count=7,
                         returned_arxiv_id=aid,
-                        now_ms=NOW + 12,
+                        now_ms=clock_box[0],
                         fetch_token=token,
                     )
                     raise RuntimeError("simulated settle failure")
@@ -462,14 +461,14 @@ def test_commit_failure_rolls_back_evidence_then_retries(
                         arxiv_id=aid,
                         citation_count=7,
                         returned_arxiv_id=aid,
-                        now_ms=NOW + 20,
+                        now_ms=clock_box[0],
                         fetch_token=token,
                     )
             return WorkerFetchResult(
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=NOW + 12,
+                received_at_ms=clock_box[0],
             )
 
         first = run_quality_worker(
@@ -588,7 +587,7 @@ def test_provider_pauses_and_failed_work_release_without_blocking_other_sources(
                     arxiv_id=ctx.item.arxiv_id,
                     citation_count=1,
                     returned_arxiv_id=ctx.item.arxiv_id,
-                    now_ms=clock_box[0] + 1,
+                    now_ms=clock_box[0],
                     fetch_token=token,
                 )
 
@@ -596,7 +595,7 @@ def test_provider_pauses_and_failed_work_release_without_blocking_other_sources(
                 outcome=WORK_OUTCOME_TERMINAL,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=clock_box[0] + 1,
+                received_at_ms=clock_box[0],
             )
 
         mixed = run_quality_worker(
@@ -761,7 +760,7 @@ def test_durable_per_run_provider_budgets_charge_each_send_and_stop_work(
                     arxiv_id=aid,
                     citation_count=0,
                     returned_arxiv_id=aid,
-                    now_ms=clock_box[0] + 1,
+                    now_ms=clock_box[0],
                     fetch_token=token,
                 )
 
@@ -769,7 +768,7 @@ def test_durable_per_run_provider_budgets_charge_each_send_and_stop_work(
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=clock_box[0] + 1,
+                received_at_ms=clock_box[0],
             )
 
         result = run_quality_worker(
@@ -842,7 +841,7 @@ def test_durable_per_run_provider_budgets_charge_each_send_and_stop_work(
                     arxiv_id=aid,
                     citation_count=2,
                     returned_arxiv_id=aid,
-                    now_ms=clock_box[0] + 1,
+                    now_ms=clock_box[0],
                     fetch_token=token,
                 )
 
@@ -850,7 +849,7 @@ def test_durable_per_run_provider_budgets_charge_each_send_and_stop_work(
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=clock_box[0] + 1,
+                received_at_ms=clock_box[0],
             )
 
         fresh = run_quality_worker(
@@ -923,7 +922,7 @@ def test_arxiv_precedes_repository_and_declaration_removal_prevents_commit(
                     conn,
                     arxiv_id=aid,
                     version=1,
-                    now_ms=clock_box[0] + 1,
+                    now_ms=clock_box[0],
                     comments="Code: https://github.com/Org/Worker",
                     returned_id=f"{aid}v1",
                     fetch_token=token,
@@ -933,7 +932,7 @@ def test_arxiv_precedes_repository_and_declaration_removal_prevents_commit(
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=clock_box[0] + 1,
+                received_at_ms=clock_box[0],
             )
 
         def repository_handler(ctx: Any) -> WorkerFetchResult:
@@ -954,7 +953,7 @@ def test_arxiv_precedes_repository_and_declaration_removal_prevents_commit(
                     other,
                     arxiv_id=aid,
                     version=1,
-                    now_ms=clock_box[0] + 1,
+                    now_ms=clock_box[0],
                     comments="No repository link now",
                     returned_id=f"{aid}v1",
                     fetch_token=other_token,
@@ -971,7 +970,7 @@ def test_arxiv_precedes_repository_and_declaration_removal_prevents_commit(
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=ctx.fetch_token,
-                received_at_ms=clock_box[0] + 1,
+                received_at_ms=clock_box[0],
             )
 
         handlers = {
@@ -1118,7 +1117,7 @@ def test_competing_workers_single_lease_and_expired_lease_recovery_discards_stal
                     arxiv_id=aid,
                     citation_count=42,
                     returned_arxiv_id=aid,
-                    now_ms=clock_box[0] + 1,
+                    now_ms=clock_box[0],
                     fetch_token=token,
                 )
 
@@ -1126,7 +1125,7 @@ def test_competing_workers_single_lease_and_expired_lease_recovery_discards_stal
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=clock_box[0] + 1,
+                received_at_ms=clock_box[0],
             )
 
         blocked = run_quality_worker(
@@ -1228,7 +1227,7 @@ def test_interrupted_lease_is_recovered_on_restart(
                     arxiv_id=aid,
                     citation_count=5,
                     returned_arxiv_id=aid,
-                    now_ms=clock_box[0] + 1,
+                    now_ms=clock_box[0],
                     fetch_token=token,
                 )
 
@@ -1236,7 +1235,7 @@ def test_interrupted_lease_is_recovered_on_restart(
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=clock_box[0] + 1,
+                received_at_ms=clock_box[0],
             )
 
         recovered = run_quality_worker(
@@ -1444,7 +1443,7 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
                     arxiv_id=aid,
                     citation_count=count,
                     returned_arxiv_id=aid,
-                    now_ms=NOW + 40,
+                    now_ms=NOW + 10,
                     fetch_token=token,
                 )
 
@@ -1452,7 +1451,7 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=NOW + 40,
+                received_at_ms=NOW + 10,
             )
 
         def arxiv_handler(ctx: Any) -> WorkerFetchResult:
@@ -1467,7 +1466,7 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
                     conn,
                     arxiv_id=old_id,
                     version=1,
-                    now_ms=NOW + 41,
+                    now_ms=NOW + 10,
                     comments=(
                         "Accepted at MLSys 2026. "
                         "Code: https://github.com/Org/DisplayedOld"
@@ -1480,7 +1479,7 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=NOW + 41,
+                received_at_ms=NOW + 10,
             )
 
         def repository_handler(ctx: Any) -> WorkerFetchResult:
@@ -1497,7 +1496,7 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
                 return record_repository_observation(
                     conn,
                     repo_key=repo_key,
-                    now_ms=NOW + 42,
+                    now_ms=NOW + 10,
                     archived=False,
                     stars=11,
                     forks=2,
@@ -1510,7 +1509,7 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=NOW + 42,
+                received_at_ms=NOW + 10,
             )
 
         result = run_quality_worker(
@@ -1614,6 +1613,10 @@ def test_integrated_worker_fixture_preserves_selection_v0_exclusions_latest_vers
         assert zh_path.read_bytes() == zh_bytes
 
         assert _core_snapshot(c) == core_before
+        dirty = c.execute(
+            "SELECT paper_date FROM publisher_dirty_dates ORDER BY paper_date"
+        ).fetchall()
+        assert [str(row["paper_date"]) for row in dirty] == ["2026-12-01"]
         assert select_displayed_records(c, context) == selection_before
         assert en_path.read_bytes() == en_bytes
         assert zh_path.read_bytes() == zh_bytes

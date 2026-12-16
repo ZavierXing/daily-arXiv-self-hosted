@@ -353,7 +353,7 @@ def test_worker_global_fetch_tokens_fence_out_of_order_runs_and_require_matching
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=NOW + 30,
+                received_at_ms=NOW + 10,
             )
 
         old_result: dict[str, Any] = {}
@@ -403,7 +403,7 @@ def test_worker_global_fetch_tokens_fence_out_of_order_runs_and_require_matching
                     arxiv_id=aid,
                     citation_count=2,
                     returned_arxiv_id=aid,
-                    now_ms=NOW + 21,
+                    now_ms=NOW + 20,
                     fetch_token=token,
                 )
 
@@ -411,7 +411,7 @@ def test_worker_global_fetch_tokens_fence_out_of_order_runs_and_require_matching
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=NOW + 21,
+                received_at_ms=NOW + 20,
             )
 
         newer = run_quality_worker(
@@ -490,7 +490,7 @@ def test_worker_global_fetch_tokens_fence_out_of_order_runs_and_require_matching
                     arxiv_id=aid_mismatch,
                     citation_count=9,
                     returned_arxiv_id=aid_mismatch,
-                    now_ms=NOW + 31,
+                    now_ms=NOW + 20,
                     fetch_token=other_token,
                 )
 
@@ -498,7 +498,7 @@ def test_worker_global_fetch_tokens_fence_out_of_order_runs_and_require_matching
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=NOW + 31,
+                received_at_ms=NOW + 20,
             )
 
         mismatch = run_quality_worker(
@@ -579,7 +579,7 @@ def test_worker_fresh_observation_and_active_not_indexed_lifetime_skip_sends(
                     arxiv_id=aid_negative,
                     citation_count=3,
                     returned_arxiv_id=aid_negative,
-                    now_ms=clock_box[0] + 1,
+                    now_ms=clock_box[0],
                     fetch_token=token_now,
                 )
 
@@ -587,7 +587,7 @@ def test_worker_fresh_observation_and_active_not_indexed_lifetime_skip_sends(
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token_now,
-                received_at_ms=clock_box[0] + 1,
+                received_at_ms=clock_box[0],
             )
 
         skipped = run_quality_worker(
@@ -816,7 +816,7 @@ def test_repository_runs_with_existing_verified_declaration_when_arxiv_is_paused
                 return record_repository_observation(
                     conn,
                     repo_key=repo_key,
-                    now_ms=clock_box[0] + 1,
+                    now_ms=clock_box[0],
                     archived=False,
                     stars=5,
                     forks=1,
@@ -830,7 +830,7 @@ def test_repository_runs_with_existing_verified_declaration_when_arxiv_is_paused
                     outcome=WORK_OUTCOME_RETRYABLE,
                     commit=commit,
                     fetch_token=token,
-                    received_at_ms=clock_box[0] + 1,
+                    received_at_ms=clock_box[0],
                     retry_after_ms=500,
                     error_class="partial_bindings",
                     completed_bindings=(todo[0],),
@@ -839,7 +839,7 @@ def test_repository_runs_with_existing_verified_declaration_when_arxiv_is_paused
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=clock_box[0] + 1,
+                received_at_ms=clock_box[0],
             )
 
         handlers = {
@@ -940,7 +940,7 @@ def test_worker_reports_missing_target_dispositions_and_source_counts(
                     arxiv_id=aid,
                     citation_count=0,
                     returned_arxiv_id=aid,
-                    now_ms=NOW + 20,
+                    now_ms=NOW + 10,
                     fetch_token=token,
                 )
 
@@ -948,7 +948,7 @@ def test_worker_reports_missing_target_dispositions_and_source_counts(
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=NOW + 20,
+                received_at_ms=NOW + 10,
             )
 
         def arxiv_handler(ctx: Any) -> WorkerFetchResult:
@@ -961,7 +961,7 @@ def test_worker_reports_missing_target_dispositions_and_source_counts(
                     conn,
                     arxiv_id=aid,
                     version=1,
-                    now_ms=NOW + 21,
+                    now_ms=NOW + 10,
                     comments="No repository link",
                     returned_id=f"{aid}v1",
                     fetch_token=token,
@@ -971,7 +971,7 @@ def test_worker_reports_missing_target_dispositions_and_source_counts(
                 outcome=WORK_OUTCOME_ACCEPTED,
                 commit=commit,
                 fetch_token=token,
-                received_at_ms=NOW + 21,
+                received_at_ms=NOW + 10,
             )
 
         def repository_handler(ctx: Any) -> WorkerFetchResult:

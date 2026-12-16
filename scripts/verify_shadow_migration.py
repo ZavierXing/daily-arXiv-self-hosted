@@ -8,6 +8,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable
@@ -21,6 +22,8 @@ from publisher.publisher import (  # noqa: E402
     build_appendix_c_sql,
     format_jsonl_record,
 )
+from publisher.selection import resolve_selection_context  # noqa: E402
+from quality.projection import project_date_evidence  # noqa: E402
 from storage.config import (  # noqa: E402
     get_analysis_profile,
     get_publish_legacy_profiles,
@@ -946,10 +949,61 @@ def _verify_public_projection(
             "legacy_profiles_json": json.dumps(legacy_profiles),
         },
     ).fetchall()
+    selection_context = resolve_selection_context(
+        current_profile=current_profile,
+        legacy_profiles=legacy_profiles,
+    )
+    rows_by_date: dict[str, list[sqlite3.Row]] = defaultdict(list)
+    for row in rows:
+        rows_by_date[str(row["paper_date"])].append(row)
+
+    def _published_as_of(date_str: str) -> int:
+        evidence_path = data_dir / f"{date_str}_AI_enhanced_Evidence.json"
+        if evidence_path.is_file():
+            try:
+                payload = json.loads(evidence_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                payload = None
+            if isinstance(payload, dict):
+                raw_as_of = payload.get("as_of")
+                if isinstance(raw_as_of, int) and not isinstance(raw_as_of, bool):
+                    return raw_as_of
+        return int(time.time() * 1000)
+
     expected: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    required_quality_tables = {
+        "quality_arxiv_metadata_attempts",
+        "quality_arxiv_metadata_observations",
+        "quality_citation_attempts",
+        "quality_citation_observations",
+        "quality_repository_associations",
+        "quality_repository_attempts",
+        "quality_repository_declarations",
+        "quality_repository_observations",
+    }
+    existing_tables = {
+        str(row[0]).lower()
+        for row in target.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    quality_projection_available = required_quality_tables.issubset(existing_tables)
     try:
-        for row in rows:
-            expected[str(row["paper_date"])][str(row["arxiv_id"])] = format_jsonl_record(row)
+        for date_str, date_rows in rows_by_date.items():
+            evidence = None
+            if quality_projection_available:
+                evidence = project_date_evidence(
+                    target,
+                    date_str,
+                    selection_context=selection_context,
+                    preserved_files=[],
+                    now_ms=_published_as_of(date_str),
+                )
+            for row in date_rows:
+                expected[date_str][str(row["arxiv_id"])] = format_jsonl_record(
+                    row,
+                    evidence=evidence,
+                )
     except PublisherError as exc:
         raise ShadowVerificationError(
             f"cannot build expected English record from target DB: {exc}"

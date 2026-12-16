@@ -8,6 +8,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, TextIO
@@ -35,12 +36,26 @@ from storage.schema import (
     parse_managed_english_filename,
 )
 
+from quality.eligibility import DEFAULT_FRESHNESS_POLICY, FreshnessPolicy
 from quality.projection import (
     build_date_evidence,
     date_evidence_version_key,
     project_date_evidence,
     project_date_evidence_snapshot,
     resolve_member_evidence,
+)
+from quality.publication_state import (
+    mark_dates_dirty,
+    process_due_freshness_transitions,
+    promote_staged_membership,
+    recover_staged_membership,
+    register_staged_membership,
+)
+from publisher.render import (
+    evidence_filename_for_date,
+    merge_membership_sources,
+    parse_evidence_filename,
+    render_date_publication,
 )
 from publisher.selection import (
     SelectionContext,
@@ -77,6 +92,7 @@ class RebuildReport:
     rows_written: int = 0
     files_deleted: list[str] = field(default_factory=list)
     chinese_preserved: list[str] = field(default_factory=list)
+    evidence_written: list[str] = field(default_factory=list)
 
 
 def _ensure_valid_public_destination(dest: Path) -> None:
@@ -448,58 +464,101 @@ def _read_preserved_chinese_entries(file_list_path: Path, data_dir: Path) -> lis
     return preserved_zh
 
 
-def _stream_rows_to_temp_files(
-    rows: Iterable[Mapping[str, Any]],
-    *,
-    resolved_data_dir: Path,
-    temp_files: list[tuple[str, Path, Path]],
-    report: RebuildReport,
-) -> None:
-    """Stream sorted displayed rows grouped by paper_date into fsynced temp files."""
-    active_fh: TextIO | None = None
-    current_date: str | None = None
-    try:
-        for row in rows:
-            pdate = row["paper_date"]
-            if pdate != current_date:
-                if active_fh is not None:
-                    active_fh.flush()
-                    os.fsync(active_fh.fileno())
-                    active_fh.close()
-                    active_fh = None
-                current_date = pdate
-                target_name = ensure_managed_english_filename(
-                    f"{pdate}_AI_enhanced_English.jsonl"
-                )
-                target_path = resolved_data_dir / target_name
-                _ensure_valid_public_destination(target_path)
-                tmp_path, active_fh = _open_exclusive_temp(
-                    resolved_data_dir, f".tmp-{pdate}-", ".jsonl"
-                )
-                temp_files.append((pdate, tmp_path, target_path))
-
-            rec = format_jsonl_record(row)
+def _write_temp_bytes(
+    parent_dir: Path,
+    prefix: str,
+    suffix: str,
+    payload: bytes,
+) -> Path:
+    last_exc: OSError | None = None
+    for _ in range(16):
+        candidate = parent_dir / f"{prefix}{secrets.token_hex(6)}{suffix}"
+        try:
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError as exc:
+            last_exc = exc
+            continue
+        try:
+            os.fchmod(fd, 0o644)
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            os.fsync(fd)
+        except BaseException:
             try:
-                line_out = dumps_json_strict(rec)
-            except ValueError as exc:
-                raise PublisherError(
-                    f"Cannot serialize non-standard JSON for {row['arxiv_id']}: {exc}"
-                ) from exc
-            active_fh.write(line_out + "\n")
-            report.rows_written += 1
-
-        if active_fh is not None:
-            active_fh.flush()
-            os.fsync(active_fh.fileno())
-            active_fh.close()
-            active_fh = None
-    except BaseException:
-        if active_fh is not None:
-            try:
-                active_fh.close()
+                os.close(fd)
             except OSError:
                 pass
-        raise
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
+            raise
+        os.close(fd)
+        return candidate
+    raise PublisherError(
+        f"Failed to create exclusive temporary file in {parent_dir}: {last_exc}"
+    )
+
+
+def _preserved_by_date(
+    preserved_zh: list[str], data_dir: Path
+) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
+    for name in preserved_zh:
+        match = _MANAGED_ZH_RE.match(name)
+        if match is None:
+            continue
+        date_str = match.group("date")
+        if not is_valid_date_str(date_str):
+            continue
+        path = data_dir / match.group("name")
+        if path.is_file():
+            result.setdefault(date_str, []).append(match.group("name"))
+    for names in result.values():
+        names.sort()
+    return result
+
+
+def _read_dirty_tokens(c: sqlite3.Connection) -> list[tuple[str, int]]:
+    return [
+        (str(row["paper_date"]), int(row["updated_at"]))
+        for row in c.execute(
+            "SELECT paper_date, updated_at FROM publisher_dirty_dates ORDER BY paper_date"
+        ).fetchall()
+    ]
+
+
+def _stage_rendered_date(
+    rendered: Any,
+    *,
+    resolved_data_dir: Path,
+    summary_temp_files: list[tuple[str, Path, Path]],
+    evidence_temp_files: list[tuple[str, Path, Path]],
+    report: RebuildReport,
+) -> None:
+    pdate = rendered.paper_date
+    if rendered.should_write_summary:
+        target_path = resolved_data_dir / rendered.summary_filename
+        _ensure_valid_public_destination(target_path)
+        tmp_path = _write_temp_bytes(
+            resolved_data_dir, f".tmp-{pdate}-", ".jsonl", rendered.summary_bytes
+        )
+        summary_temp_files.append((pdate, tmp_path, target_path))
+        report.rows_written += rendered.rows_written
+    if rendered.should_write_evidence:
+        target_path = resolved_data_dir / rendered.evidence_filename
+        _ensure_valid_public_destination(target_path)
+        tmp_path = _write_temp_bytes(
+            resolved_data_dir,
+            f".tmp-{pdate}-evidence-",
+            ".json",
+            rendered.evidence_bytes,
+        )
+        evidence_temp_files.append((pdate, tmp_path, target_path))
 
 
 def _commit_staged_publish(
@@ -508,14 +567,21 @@ def _commit_staged_publish(
     resolved_data_dir: Path,
     file_list_path: Path,
     temp_files: list[tuple[str, Path, Path]],
+    evidence_temp_files: list[tuple[str, Path, Path]] | None = None,
     manifest_entries: list[str],
     prune_paths: list[Path],
     observed_dirty: list[tuple[str, int]],
     clear_rebuild_pending: bool,
     report: RebuildReport,
+    rendered_memberships: Mapping[str, Any] | None = None,
+    replace_membership: bool = False,
 ) -> None:
-    """Stage manifest, atomically swap files -> manifest -> prune -> dirty cleanup."""
+    """Stage manifest, atomically swap files -> manifest -> prune -> guarded cleanup."""
+    evidence_files = list(evidence_temp_files or [])
     tmp_manifest: Path | None = None
+    all_temp_paths = [tmp_path for _, tmp_path, _ in temp_files] + [
+        tmp_path for _, tmp_path, _ in evidence_files
+    ]
     try:
         tmp_manifest, mf = _open_exclusive_temp(
             file_list_path.parent, ".tmp-file-list-", ".txt"
@@ -530,12 +596,20 @@ def _commit_staged_publish(
         _ensure_valid_public_destination(file_list_path)
         for _, _, target_path in temp_files:
             _ensure_valid_public_destination(target_path)
+        for _, _, target_path in evidence_files:
+            _ensure_valid_public_destination(target_path)
 
+        written_dates: list[str] = []
         for pdate, tmp_path, target_path in temp_files:
             os.replace(tmp_path, target_path)
-            report.dates_written.append(pdate)
-        if temp_files:
+            if pdate not in written_dates:
+                written_dates.append(pdate)
+        for pdate, tmp_path, target_path in evidence_files:
+            os.replace(tmp_path, target_path)
+            report.evidence_written.append(target_path.name)
+        if temp_files or evidence_files:
             _fsync_dir(resolved_data_dir)
+        report.dates_written.extend(written_dates)
 
         _atomic_replace_text(tmp_manifest, file_list_path)
         tmp_manifest = None
@@ -559,11 +633,23 @@ def _commit_staged_publish(
                 c.execute(
                     "DELETE FROM schema_meta WHERE key IN ('publisher_rebuild_pending', 'publisher_rebuild_pending_dates')"
                 )
+            if rendered_memberships is not None:
+                promote_staged_membership(
+                    c,
+                    rendered_memberships,
+                    replace_all=replace_membership,
+                )
     finally:
         if tmp_manifest is not None:
             try:
                 if tmp_manifest.exists():
                     tmp_manifest.unlink()
+            except OSError:
+                pass
+        for tmp_path in all_temp_paths:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
             except OSError:
                 pass
 
@@ -635,8 +721,10 @@ def rebuild_all_from_db(
     assume_locked: bool = False,
     current_profile: str | None = None,
     legacy_profiles: list[str] | None = None,
+    now_ms: int | None = None,
+    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
 ) -> RebuildReport:
-    """Rebuild all managed English JSONL files and assets/file-list.txt from one snapshot."""
+    """Rebuild all managed summary and evidence files from one guarded snapshot."""
     (
         resolved_data_dir,
         resolved_assets_dir,
@@ -657,54 +745,137 @@ def rebuild_all_from_db(
     def _run_with_lock() -> RebuildReport:
         file_list_path = _prepare_public_dirs(resolved_data_dir, resolved_assets_dir)
         preserved_zh, _ = _read_existing_manifest(file_list_path, resolved_data_dir)
+        preserved_map = _preserved_by_date(preserved_zh, resolved_data_dir)
 
         owns_conn = conn is None
-        c = conn if conn is not None else db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir)
+        c = conn if conn is not None else db_conn(
+            db_path=resolved_db_path, store_dir=resolved_store_dir
+        )
         report = RebuildReport()
-        temp_files: list[tuple[str, Path, Path]] = []
+        summary_temp_files: list[tuple[str, Path, Path]] = []
+        evidence_temp_files: list[tuple[str, Path, Path]] = []
         observed_dirty: list[tuple[str, int]] = []
+        rendered_memberships: dict[str, Any] = {}
+        as_of_ms = int(now_ms if now_ms is not None else time.time() * 1000)
 
         try:
-            with read_tx(c):
-                observed_dirty = [
-                    (r["paper_date"], int(r["updated_at"]))
-                    for r in c.execute(
-                        "SELECT paper_date, updated_at FROM publisher_dirty_dates ORDER BY paper_date"
-                    ).fetchall()
-                ]
-                _stream_rows_to_temp_files(
-                    iter_displayed_records(c, selection_context),
-                    resolved_data_dir=resolved_data_dir,
-                    temp_files=temp_files,
-                    report=report,
-                )
+            with write_tx(c):
+                recovered_dates = recover_staged_membership(c)
+                if recovered_dates:
+                    mark_dates_dirty(c, recovered_dates, as_of_ms)
+                process_due_freshness_transitions(c, as_of_ms)
 
-            written_names = {target_path.name for _, _, target_path in temp_files}
+            with read_tx(c):
+                preliminary_rows = list(
+                    select_displayed_records(c, selection_context)
+                )
+            render_dates = sorted(
+                {
+                    str(row["paper_date"])
+                    for row in preliminary_rows
+                }
+                | set(preserved_map.keys())
+            )
+            staged: dict[str, Any] = {}
+            for pdate in render_dates:
+                date_rows = [
+                    row
+                    for row in preliminary_rows
+                    if str(row["paper_date"]) == pdate
+                ]
+                date_paths = [
+                    resolved_data_dir / name
+                    for name in preserved_map.get(pdate, ())
+                ]
+                staged[pdate] = merge_membership_sources(
+                    date_rows, date_paths
+                )
+            if staged:
+                with write_tx(c):
+                    register_staged_membership(c, staged)
+
+            with read_tx(c):
+                observed_dirty = _read_dirty_tokens(c)
+                rows_by_date: dict[str, list[dict[str, Any]]] = {}
+                for row in select_displayed_records(c, selection_context):
+                    rows_by_date.setdefault(
+                        str(row["paper_date"]), []
+                    ).append(dict(row))
+                snapshot_dates = sorted(
+                    set(rows_by_date.keys()) | set(preserved_map.keys())
+                )
+                for pdate in snapshot_dates:
+                    date_paths = [
+                        resolved_data_dir / name
+                        for name in preserved_map.get(pdate, ())
+                    ]
+                    rendered = render_date_publication(
+                        c,
+                        paper_date=pdate,
+                        selection_context=selection_context,
+                        preserved_paths=date_paths,
+                        as_of_ms=as_of_ms,
+                        policy=policy,
+                        rows=rows_by_date.get(pdate, []),
+                        formatter=format_jsonl_record,
+                    )
+                    rendered_memberships[pdate] = rendered.membership
+                    _stage_rendered_date(
+                        rendered,
+                        resolved_data_dir=resolved_data_dir,
+                        summary_temp_files=summary_temp_files,
+                        evidence_temp_files=evidence_temp_files,
+                        report=report,
+                    )
+
+            written_names = {
+                target_path.name
+                for _, _, target_path in summary_temp_files
+            }
+            written_evidence_names = {
+                target_path.name
+                for _, _, target_path in evidence_temp_files
+            }
             report.chinese_preserved = list(preserved_zh)
             manifest_entries = sorted(set(preserved_zh) | written_names)
             prune_paths = [
                 entry
-                for entry in sorted(resolved_data_dir.iterdir(), key=lambda p: p.name)
+                for entry in sorted(
+                    resolved_data_dir.iterdir(), key=lambda p: p.name
+                )
                 if (
                     entry.is_file()
-                    and parse_managed_english_filename(entry.name) is not None
-                    and entry.name not in written_names
+                    and (
+                        (
+                            parse_managed_english_filename(entry.name)
+                            is not None
+                            and entry.name not in written_names
+                        )
+                        or (
+                            parse_evidence_filename(entry.name) is not None
+                            and entry.name not in written_evidence_names
+                        )
+                    )
                 )
             ]
             _commit_staged_publish(
                 c,
                 resolved_data_dir=resolved_data_dir,
                 file_list_path=file_list_path,
-                temp_files=temp_files,
+                temp_files=summary_temp_files,
+                evidence_temp_files=evidence_temp_files,
                 manifest_entries=manifest_entries,
                 prune_paths=prune_paths,
                 observed_dirty=observed_dirty,
                 clear_rebuild_pending=True,
                 report=report,
+                rendered_memberships=rendered_memberships,
+                replace_membership=True,
             )
             return report
         except BaseException:
-            _cleanup_temp_files(temp_files)
+            _cleanup_temp_files(summary_temp_files)
+            _cleanup_temp_files(evidence_temp_files)
             raise
         finally:
             if owns_conn:
@@ -727,8 +898,10 @@ def drain_dirty_from_db(
     assume_locked: bool = False,
     current_profile: str | None = None,
     legacy_profiles: list[str] | None = None,
+    now_ms: int | None = None,
+    policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
 ) -> RebuildReport:
-    """Publish dirty dates incrementally (or full rebuild if publisher_rebuild_pending is set)."""
+    """Publish dirty dates incrementally through the shared guarded renderer."""
     (
         resolved_data_dir,
         resolved_assets_dir,
@@ -748,16 +921,18 @@ def drain_dirty_from_db(
 
     def _run_with_lock() -> RebuildReport:
         owns_conn = conn is None
-        c = conn if conn is not None else db_conn(db_path=resolved_db_path, store_dir=resolved_store_dir)
+        c = conn if conn is not None else db_conn(
+            db_path=resolved_db_path, store_dir=resolved_store_dir
+        )
         report = RebuildReport()
-        temp_files: list[tuple[str, Path, Path]] = []
+        summary_temp_files: list[tuple[str, Path, Path]] = []
+        evidence_temp_files: list[tuple[str, Path, Path]] = []
         observed_dirty: list[tuple[str, int]] = []
-        needs_full_rebuild = False
-        file_list_path: Path | None = None
-        preserved_zh: list[str] = []
-        preserved_en: set[str] = set()
+        rendered_memberships: dict[str, Any] = {}
+        as_of_ms = int(now_ms if now_ms is not None else time.time() * 1000)
 
         try:
+            needs_full_rebuild = False
             with read_tx(c):
                 pend_row = c.execute(
                     "SELECT value FROM schema_meta WHERE key = 'publisher_rebuild_pending'"
@@ -768,32 +943,6 @@ def drain_dirty_from_db(
                     "yes",
                 ):
                     needs_full_rebuild = True
-                else:
-                    observed_dirty = [
-                        (r["paper_date"], int(r["updated_at"]))
-                        for r in c.execute(
-                            "SELECT paper_date, updated_at FROM publisher_dirty_dates ORDER BY paper_date"
-                        ).fetchall()
-                    ]
-                    if observed_dirty:
-                        file_list_path = _prepare_public_dirs(
-                            resolved_data_dir, resolved_assets_dir
-                        )
-                        preserved_zh, preserved_en = _read_existing_manifest(
-                            file_list_path, resolved_data_dir
-                        )
-                        report.chinese_preserved = list(preserved_zh)
-                        for pdate, _ in observed_dirty:
-                            ensure_managed_english_filename(f"{pdate}_AI_enhanced_English.jsonl")
-                            _stream_rows_to_temp_files(
-                                iter_displayed_records(
-                                    c, selection_context, paper_date=pdate
-                                ),
-                                resolved_data_dir=resolved_data_dir,
-                                temp_files=temp_files,
-                                report=report,
-                            )
-
             if needs_full_rebuild:
                 return rebuild_all_from_db(
                     c,
@@ -804,41 +953,135 @@ def drain_dirty_from_db(
                     assume_locked=True,
                     current_profile=resolved_current,
                     legacy_profiles=resolved_legacy,
+                    now_ms=as_of_ms,
+                    policy=policy,
                 )
 
-            if not observed_dirty:
+            with write_tx(c):
+                recovered_dates = recover_staged_membership(c)
+                if recovered_dates:
+                    mark_dates_dirty(c, recovered_dates, as_of_ms)
+                process_due_freshness_transitions(c, as_of_ms)
+            with read_tx(c):
+                planned_dirty = _read_dirty_tokens(c)
+            if not planned_dirty:
                 return report
 
-            assert file_list_path is not None
-            written_names = {target_path.name for _, _, target_path in temp_files}
+            file_list_path = _prepare_public_dirs(
+                resolved_data_dir, resolved_assets_dir
+            )
+            preserved_zh, preserved_en = _read_existing_manifest(
+                file_list_path, resolved_data_dir
+            )
+            preserved_map = _preserved_by_date(preserved_zh, resolved_data_dir)
+            report.chinese_preserved = list(preserved_zh)
+            planned_dates = [pdate for pdate, _ in planned_dirty]
+
+            staged: dict[str, Any] = {}
+            for pdate in planned_dates:
+                ensure_managed_english_filename(
+                    f"{pdate}_AI_enhanced_English.jsonl"
+                )
+                with read_tx(c):
+                    date_rows = select_displayed_records(
+                        c, selection_context, paper_date=pdate
+                    )
+                date_paths = [
+                    resolved_data_dir / name
+                    for name in preserved_map.get(pdate, ())
+                ]
+                staged[pdate] = merge_membership_sources(
+                    date_rows, date_paths
+                )
+            with write_tx(c):
+                register_staged_membership(c, staged)
+
+            with read_tx(c):
+                observed_dirty = _read_dirty_tokens(c)
+                dirty_dates = [pdate for pdate, _ in observed_dirty]
+                for pdate in dirty_dates:
+                    ensure_managed_english_filename(
+                        f"{pdate}_AI_enhanced_English.jsonl"
+                    )
+                    date_rows = select_displayed_records(
+                        c, selection_context, paper_date=pdate
+                    )
+                    date_paths = [
+                        resolved_data_dir / name
+                        for name in preserved_map.get(pdate, ())
+                    ]
+                    rendered = render_date_publication(
+                        c,
+                        paper_date=pdate,
+                        selection_context=selection_context,
+                        preserved_paths=date_paths,
+                        as_of_ms=as_of_ms,
+                        policy=policy,
+                        rows=date_rows,
+                        formatter=format_jsonl_record,
+                    )
+                    rendered_memberships[pdate] = rendered.membership
+                    _stage_rendered_date(
+                        rendered,
+                        resolved_data_dir=resolved_data_dir,
+                        summary_temp_files=summary_temp_files,
+                        evidence_temp_files=evidence_temp_files,
+                        report=report,
+                    )
+
+            if not observed_dirty:
+                _cleanup_temp_files(summary_temp_files)
+                _cleanup_temp_files(evidence_temp_files)
+                return report
+
+            written_names = {
+                target_path.name
+                for _, _, target_path in summary_temp_files
+            }
+            written_evidence_names = {
+                target_path.name
+                for _, _, target_path in evidence_temp_files
+            }
             dirty_filenames = {
-                ensure_managed_english_filename(f"{pdate}_AI_enhanced_English.jsonl")
+                ensure_managed_english_filename(
+                    f"{pdate}_AI_enhanced_English.jsonl"
+                )
                 for pdate, _ in observed_dirty
             }
-            empty_dirty_paths = [
+            prune_paths: list[Path] = [
                 resolved_data_dir / fname
                 for fname in sorted(dirty_filenames)
                 if fname not in written_names
             ]
+            for pdate, _ in observed_dirty:
+                ename = evidence_filename_for_date(pdate)
+                if ename not in written_evidence_names:
+                    prune_paths.append(resolved_data_dir / ename)
             unaffected_en = {
                 name for name in preserved_en if name not in dirty_filenames
             }
-            manifest_entries = sorted(set(preserved_zh) | unaffected_en | written_names)
+            manifest_entries = sorted(
+                set(preserved_zh) | unaffected_en | written_names
+            )
 
             _commit_staged_publish(
                 c,
                 resolved_data_dir=resolved_data_dir,
                 file_list_path=file_list_path,
-                temp_files=temp_files,
+                temp_files=summary_temp_files,
+                evidence_temp_files=evidence_temp_files,
                 manifest_entries=manifest_entries,
-                prune_paths=empty_dirty_paths,
+                prune_paths=prune_paths,
                 observed_dirty=observed_dirty,
                 clear_rebuild_pending=False,
                 report=report,
+                rendered_memberships=rendered_memberships,
+                replace_membership=False,
             )
             return report
         except BaseException:
-            _cleanup_temp_files(temp_files)
+            _cleanup_temp_files(summary_temp_files)
+            _cleanup_temp_files(evidence_temp_files)
             raise
         finally:
             if owns_conn:

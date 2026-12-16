@@ -10,6 +10,7 @@ from typing import Any, Callable, Mapping
 
 from quality.eligibility import DEFAULT_FRESHNESS_POLICY, FreshnessPolicy
 from quality.models import (
+    ARXIV_SOURCE,
     GITHUB_SOURCE,
     KNOWN_PROVIDERS,
     PROVIDER_AUTH_FAILURE,
@@ -19,6 +20,7 @@ from quality.models import (
     PROVIDER_RATE_LIMITED,
     PROVIDER_SERVER_ERROR,
     PROVIDER_TIMEOUT,
+    REPOSITORY_INACCESSIBLE,
     SEMANTIC_SCHOLAR_SOURCE,
 )
 from quality.outcomes import canonical_repository_from_identity
@@ -70,6 +72,7 @@ from quality.worker_state import (
     WorkerFetchResult,
     WorkerRunResult,
     WorkerRunState,
+    WorkerSendGrant,
     WorkerSourceHandler,
     WorkerStateError,
     WorkerWorkItem,
@@ -94,7 +97,7 @@ from quality.worker_state import (
     inspect_worker_run,
 )
 from storage.config import get_store_dir
-from storage.db import write_tx
+from storage.db import read_tx, write_tx
 
 
 def _subject_error(conn: sqlite3.Connection, item: WorkerWorkItem) -> str | None:
@@ -221,57 +224,102 @@ def _source_readiness(
     todo = [binding for binding in bindings if binding not in completed]
     if not todo:
         return None
-    all_fresh = True
-    for _association_id, repo_key in todo:
-        row = conn.execute(
-            """SELECT observed_at
+    states = _repository_binding_states(
+        conn,
+        item,
+        todo,
+        now_ms=now_ms,
+        policy=policy,
+    )
+    ready = [binding for binding in todo if states[binding][0] == "ready"]
+    if ready:
+        return None
+    waiting = [
+        int(states[binding][1])
+        for binding in todo
+        if states[binding][0] == "wait"
+        and states[binding][1] is not None
+    ]
+    if waiting:
+        return ("retry", min(waiting), "retry_wait")
+    if all(states[binding][0] == "fresh" for binding in todo):
+        return ("fresh", None, None)
+    return None
+
+
+def _repository_binding_states(
+    conn: sqlite3.Connection,
+    item: WorkerWorkItem,
+    bindings: tuple[tuple[int, str], ...],
+    *,
+    now_ms: int,
+    policy: FreshnessPolicy,
+) -> dict[tuple[int, str], tuple[str, int | None]]:
+    meta = conn.execute(
+        """SELECT observed_at, identity_provenance
+           FROM quality_arxiv_metadata_observations
+           WHERE arxiv_id=? AND version=?
+           ORDER BY fetch_token DESC, observation_id DESC
+           LIMIT 1""",
+        (item.arxiv_id, item.target_version),
+    ).fetchone()
+    metadata_fresh = bool(
+        meta is not None
+        and meta["identity_provenance"] == "verified_exact"
+        and now_ms
+        < int(meta["observed_at"]) + policy.arxiv_metadata_freshness_ms
+    )
+    states: dict[tuple[int, str], tuple[str, int | None]] = {}
+    for binding in bindings:
+        _assoc_id, repo_key = binding
+        obs = conn.execute(
+            """SELECT observed_at, fetch_token, fact_provenance
                FROM quality_repository_observations
                WHERE repo_key=?
                ORDER BY fetch_token DESC, observation_id DESC
                LIMIT 1""",
             (repo_key,),
         ).fetchone()
-        if row is None or now_ms >= int(row["observed_at"]) + policy.repository_freshness_ms:
-            all_fresh = False
-            break
-    if all_fresh:
-        meta = conn.execute(
-            """SELECT observed_at
-               FROM quality_arxiv_metadata_observations
-               WHERE arxiv_id=? AND version=?
-                 AND identity_provenance='verified_exact'
-               ORDER BY fetch_token DESC, observation_id DESC
-               LIMIT 1""",
-            (item.arxiv_id, item.target_version),
-        ).fetchone()
-        if (
-            meta is not None
-            and now_ms
-            < int(meta["observed_at"]) + policy.arxiv_metadata_freshness_ms
-        ):
-            return ("fresh", None, None)
-    retry_until: int | None = None
-    all_waiting = True
-    for _association_id, repo_key in todo:
         attempt = conn.execute(
-            """SELECT next_retry_at
+            """SELECT last_outcome, next_retry_at, definitive_outcome,
+                      definitive_fetch_token, last_fetch_token
                FROM quality_repository_attempts
                WHERE repo_key=?""",
             (repo_key,),
         ).fetchone()
-        if (
-            attempt is None
-            or attempt["next_retry_at"] is None
-            or now_ms >= int(attempt["next_retry_at"])
-        ):
-            all_waiting = False
-            break
-        retry_value = int(attempt["next_retry_at"])
-        retry_until = retry_value if retry_until is None else max(retry_until, retry_value)
-    if all_waiting and retry_until is not None:
-        return ("retry", retry_until, "retry_wait")
-    return None
-
+        blocked_definitive = False
+        if attempt is not None:
+            obs_token = int(obs["fetch_token"]) if obs is not None else 0
+            definitive_token = attempt["definitive_fetch_token"]
+            if (
+                attempt["definitive_outcome"] == REPOSITORY_INACCESSIBLE
+                and definitive_token is not None
+                and int(definitive_token) > obs_token
+            ):
+                blocked_definitive = True
+            elif (
+                attempt["last_outcome"] == REPOSITORY_INACCESSIBLE
+                and int(attempt["last_fetch_token"]) > obs_token
+            ):
+                blocked_definitive = True
+        fresh = bool(
+            metadata_fresh
+            and obs is not None
+            and obs["fact_provenance"] == "verified_exact"
+            and not blocked_definitive
+            and now_ms
+            < int(obs["observed_at"]) + policy.repository_freshness_ms
+        )
+        if fresh:
+            states[binding] = ("fresh", None)
+            continue
+        if attempt is not None and attempt["next_retry_at"] is not None:
+            retry_at = int(attempt["next_retry_at"])
+            if retry_at > now_ms:
+                states[binding] = ("wait", retry_at)
+                continue
+        states[binding] = ("ready", None)
+    return states
 
 def _claim_next_work(
     conn: sqlite3.Connection,
@@ -285,6 +333,8 @@ def _claim_next_work(
 ) -> WorkerContext | None:
     with write_tx(conn):
         state = _load_run_state(conn, run_id)
+        if state.retired or state.successor_run_id is not None:
+            return None
         items = list(state.items)
         budgets = dict(state.budgets)
         by_id = {item.work_id: item for item in items}
@@ -354,6 +404,7 @@ def _claim_next_work(
                         bindings=(),
                         completed_bindings=(),
                         send_tokens=(),
+                        send_grants=(),
                         completed_at_ms=now_ms,
                         error_class=None,
                         updated_at_ms=now_ms,
@@ -363,6 +414,89 @@ def _claim_next_work(
                     modified.append(updated)
                     continue
                 bindings = open_bindings
+                todo_bindings = [
+                    binding
+                    for binding in open_bindings
+                    if binding not in set(completed_bindings)
+                ]
+                if not todo_bindings:
+                    updated = replace(
+                        item,
+                        status=WORK_STATUS_TERMINAL,
+                        last_outcome=WORK_OUTCOME_FRESH,
+                        lease_owner=None,
+                        lease_token=None,
+                        lease_expires_at_ms=None,
+                        next_retry_at=None,
+                        bindings=bindings,
+                        completed_bindings=completed_bindings,
+                        completed_at_ms=now_ms,
+                        error_class=None,
+                        updated_at_ms=now_ms,
+                    )
+                    items[idx] = updated
+                    by_id[updated.work_id] = updated
+                    modified.append(updated)
+                    continue
+                binding_states = _repository_binding_states(
+                    conn,
+                    item,
+                    tuple(todo_bindings),
+                    now_ms=now_ms,
+                    policy=policy,
+                )
+                ready_bindings = [
+                    binding
+                    for binding in todo_bindings
+                    if binding_states[binding][0] == "ready"
+                ]
+                waiting_retries = [
+                    int(binding_states[binding][1])
+                    for binding in todo_bindings
+                    if binding_states[binding][0] == "wait"
+                    and binding_states[binding][1] is not None
+                ]
+                if not ready_bindings:
+                    if waiting_retries:
+                        updated = replace(
+                            item,
+                            status=WORK_STATUS_RETRY_WAIT,
+                            last_outcome=WORK_OUTCOME_RETRYABLE,
+                            lease_owner=None,
+                            lease_token=None,
+                            lease_expires_at_ms=None,
+                            next_retry_at=min(waiting_retries),
+                            bindings=bindings,
+                            completed_bindings=completed_bindings,
+                            completed_at_ms=None,
+                            error_class="retry_wait",
+                            updated_at_ms=now_ms,
+                        )
+                    else:
+                        updated = replace(
+                            item,
+                            status=WORK_STATUS_TERMINAL,
+                            last_outcome=WORK_OUTCOME_FRESH,
+                            lease_owner=None,
+                            lease_token=None,
+                            lease_expires_at_ms=None,
+                            next_retry_at=None,
+                            bindings=bindings,
+                            completed_bindings=completed_bindings,
+                            completed_at_ms=now_ms,
+                            error_class=None,
+                            updated_at_ms=now_ms,
+                        )
+                    items[idx] = updated
+                    by_id[updated.work_id] = updated
+                    modified.append(updated)
+                    continue
+                ready_set = set(ready_bindings)
+                bindings = tuple(ready_bindings) + tuple(
+                    binding
+                    for binding in open_bindings
+                    if binding not in ready_set
+                )
 
             readiness = _source_readiness(
                 conn,
@@ -464,6 +598,7 @@ def _claim_next_work(
                 bindings=bindings,
                 completed_bindings=completed_bindings,
                 send_tokens=(),
+                send_grants=(),
                 last_attempt_at_ms=now_ms,
                 completed_at_ms=None,
                 error_class=None,
@@ -517,12 +652,15 @@ def _consume_worker_send(
     lease_token: int,
     provider: str,
     clock: Callable[[], int],
-) -> tuple[int, int] | None:
+) -> WorkerSendGrant | None:
     if provider not in KNOWN_PROVIDERS:
         raise WorkerError(f"unknown provider: {provider!r}")
+    grant_box: list[WorkerSendGrant | None] = [None]
     with write_tx(conn):
         now_ms = clock()
         state = _load_run_state(conn, run_id)
+        if state.retired or state.successor_run_id is not None:
+            return None
         item = next((entry for entry in state.items if entry.work_id == work_id), None)
         if (
             item is None
@@ -537,23 +675,57 @@ def _consume_worker_send(
             raise WorkerError("worker budget provider mismatch")
         if _subject_error(conn, item) is not None:
             return None
+        association_id: int | None = None
+        repo_key: str | None = None
+        grant_version = (
+            None if item.source == SOURCE_CITATION else item.target_version
+        )
         if item.source == SOURCE_REPOSITORY:
-            current = set(
-                _open_repository_bindings(
-                    conn, item.arxiv_id, int(item.target_version or 0)
-                )
+            current = _open_repository_bindings(
+                conn, item.arxiv_id, int(item.target_version or 0)
             )
-            if not item.bindings or any(binding not in current for binding in item.bindings):
+            current_set = set(current)
+            candidates = [
+                binding
+                for binding in item.bindings
+                if binding in current_set
+                and binding not in set(item.completed_bindings)
+            ]
+            if not candidates:
                 return None
+            already_granted = {
+                (grant.association_id, grant.repo_key)
+                for grant in item.send_grants
+                if grant.lease_token == lease_token
+            }
+            unbound = [
+                binding
+                for binding in candidates
+                if binding not in already_granted
+            ]
+            chosen = unbound[0] if unbound else candidates[0]
+            association_id, repo_key = chosen
         if provider_wait_until(conn, provider, now_ms) is not None:
             return None
         budget = state.budgets[provider]
         if budget.used >= budget.limit:
             return None
         fetch_token = allocate_fetch_token(conn, now_ms)
+        grant = WorkerSendGrant(
+            token=int(fetch_token),
+            lease_token=int(lease_token),
+            provider=item.provider,
+            arxiv_id=item.arxiv_id,
+            version=grant_version,
+            association_id=association_id,
+            repo_key=repo_key,
+            admitted_at_ms=int(now_ms),
+            lease_expires_at_ms=int(item.lease_expires_at_ms),
+        )
         updated_item = replace(
             item,
             send_tokens=item.send_tokens + (int(fetch_token),),
+            send_grants=item.send_grants + (grant,),
             updated_at_ms=now_ms,
         )
         updated_budget = replace(
@@ -576,7 +748,134 @@ def _consume_worker_send(
                 updated_at_ms=now_ms,
             ),
         )
-        return int(fetch_token), now_ms
+        grant_box[0] = grant
+    grant = grant_box[0]
+    if grant is None:
+        return None
+    post_ms = int(clock())
+    if post_ms >= grant.lease_expires_at_ms or not _dispatch_grant_allowed(
+        conn,
+        run_id=run_id,
+        work_id=work_id,
+        owner_id=owner_id,
+        lease_token=lease_token,
+        provider=provider,
+        grant=grant,
+        now_ms=post_ms,
+    ):
+        _revoke_worker_send(
+            conn,
+            run_id=run_id,
+            work_id=work_id,
+            owner_id=owner_id,
+            lease_token=lease_token,
+            token=grant.token,
+            now_ms=post_ms,
+        )
+        return None
+    return grant
+
+
+def _dispatch_grant_allowed(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    work_id: str,
+    owner_id: str,
+    lease_token: int,
+    provider: str,
+    grant: WorkerSendGrant,
+    now_ms: int,
+) -> bool:
+    if now_ms >= grant.lease_expires_at_ms:
+        return False
+    state = _load_run_state(conn, run_id)
+    if state.retired or state.successor_run_id is not None:
+        return False
+    item = next((entry for entry in state.items if entry.work_id == work_id), None)
+    if (
+        item is None
+        or item.status != WORK_STATUS_LEASED
+        or item.lease_token != lease_token
+        or item.lease_owner != owner_id
+        or item.lease_expires_at_ms is None
+        or now_ms >= item.lease_expires_at_ms
+    ):
+        return False
+    if _subject_error(conn, item) is not None:
+        return False
+    if grant.token not in item.send_tokens:
+        return False
+    if item.source == SOURCE_REPOSITORY:
+        if grant.association_id is None or grant.repo_key is None:
+            return False
+        current = set(
+            _open_repository_bindings(
+                conn, item.arxiv_id, int(item.target_version or 0)
+            )
+        )
+        if (grant.association_id, grant.repo_key) not in current:
+            return False
+    if provider_wait_until(conn, provider, now_ms) is not None:
+        return False
+    return True
+
+
+def _revoke_worker_send(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    work_id: str,
+    owner_id: str,
+    lease_token: int,
+    token: int,
+    now_ms: int,
+) -> bool:
+    with write_tx(conn):
+        state = _load_run_state(conn, run_id)
+        item = next((entry for entry in state.items if entry.work_id == work_id), None)
+        if item is None:
+            return False
+        if item.lease_owner != owner_id or item.lease_token != lease_token:
+            return False
+        if int(token) not in item.send_tokens:
+            return False
+        remaining_tokens = tuple(t for t in item.send_tokens if t != int(token))
+        remaining_grants = tuple(
+            grant for grant in item.send_grants if grant.token != int(token)
+        )
+        if len(remaining_grants) != len(remaining_tokens):
+            return False
+        budget = state.budgets[item.provider]
+        if budget.used <= 0:
+            return False
+        updated_item = replace(
+            item,
+            send_tokens=remaining_tokens,
+            send_grants=remaining_grants,
+            updated_at_ms=now_ms,
+        )
+        updated_budget = replace(
+            budget,
+            used=budget.used - 1,
+            updated_at_ms=now_ms,
+        )
+        _write_budget_for_run(conn, run_id, updated_budget)
+        _write_work(conn, updated_item)
+        new_items = tuple(
+            updated_item if entry.work_id == work_id else entry
+            for entry in state.items
+        )
+        _write_meta(
+            conn,
+            replace(
+                state,
+                items=new_items,
+                budgets={**state.budgets, item.provider: updated_budget},
+                updated_at_ms=now_ms,
+            ),
+        )
+        return True
 
 
 def _normalize_result(result: Any, retry_delay_ms: int) -> WorkerFetchResult:
@@ -800,43 +1099,307 @@ def _apply_result(
     )
 
 
-def _token_evidence_committed(
-    conn: sqlite3.Connection, item: WorkerWorkItem, fetch_token: int
-) -> bool:
+def _grant_receipt_bounds(
+    normalized: WorkerFetchResult,
+    grants_by_token: dict[int, WorkerSendGrant],
+    now_ms: int,
+) -> tuple[WorkerSendGrant | None, int | None]:
+    if normalized.commit is None and normalized.outcome != WORK_OUTCOME_ACCEPTED:
+        if normalized.completed_bindings:
+            raise _SettlementCommitFailed("commit_mismatch")
+        if (
+            normalized.fetch_token is not None
+            and normalized.fetch_token not in grants_by_token
+        ):
+            raise _SettlementCommitFailed("commit_token_mismatch")
+        return None, None
+    if normalized.fetch_token is None:
+        raise _SettlementCommitFailed("commit_token_mismatch")
+    grant = grants_by_token.get(normalized.fetch_token)
+    if grant is None:
+        raise _SettlementCommitFailed("commit_token_mismatch")
+    receipt = normalized.received_at_ms
+    if receipt is None:
+        raise _SettlementCommitFailed("commit_receipt_mismatch")
+    if (
+        receipt < grant.admitted_at_ms
+        or receipt >= grant.lease_expires_at_ms
+        or receipt > now_ms
+    ):
+        raise _SettlementCommitFailed("commit_receipt_mismatch")
+    return grant, int(receipt)
+
+
+def _check_grant_timestamp(
+    ts: int,
+    grant: WorkerSendGrant,
+    *,
+    expected_receipt: int | None,
+    now_ms: int,
+) -> None:
+    if (
+        ts < grant.admitted_at_ms
+        or ts >= grant.lease_expires_at_ms
+        or ts > now_ms
+    ):
+        raise _SettlementCommitFailed("commit_receipt_mismatch")
+    if expected_receipt is not None and ts != expected_receipt:
+        raise _SettlementCommitFailed("commit_receipt_mismatch")
+
+
+def _inspect_grant_writes(
+    conn: sqlite3.Connection,
+    item: WorkerWorkItem,
+    grants: tuple[WorkerSendGrant, ...],
+    normalized: WorkerFetchResult,
+    now_ms: int,
+) -> dict[int, dict[str, list[dict[str, Any]]]]:
+    matched: dict[int, dict[str, list[dict[str, Any]]]] = {}
+    result_token = normalized.fetch_token
+    result_receipt = normalized.received_at_ms
+    for grant in grants:
+        token = grant.token
+        expected_receipt = (
+            int(result_receipt)
+            if token == result_token and result_receipt is not None
+            else None
+        )
+        rows: dict[str, list[dict[str, Any]]] = {
+            "citation_observations": [],
+            "citation_attempts": [],
+            "provider_attempts": [],
+            "arxiv_observations": [],
+            "arxiv_attempts": [],
+            "repository_observations": [],
+            "repository_events": [],
+        }
+        if item.source == SOURCE_CITATION:
+            for row in conn.execute(
+                """SELECT observation_id, arxiv_id, provider, observed_at
+                   FROM quality_citation_observations WHERE fetch_token=?""",
+                (token,),
+            ).fetchall():
+                if (
+                    row["arxiv_id"] != item.arxiv_id
+                    or row["provider"] != item.provider
+                ):
+                    raise _SettlementCommitFailed("commit_mismatch")
+                _check_grant_timestamp(
+                    int(row["observed_at"]),
+                    grant,
+                    expected_receipt=expected_receipt,
+                    now_ms=now_ms,
+                )
+                rows["citation_observations"].append(dict(row))
+            for row in conn.execute(
+                """SELECT arxiv_id, provider, last_attempt_at, last_outcome
+                   FROM quality_citation_attempts WHERE last_fetch_token=?""",
+                (token,),
+            ).fetchall():
+                if (
+                    row["arxiv_id"] != item.arxiv_id
+                    or row["provider"] != item.provider
+                ):
+                    raise _SettlementCommitFailed("commit_mismatch")
+                _check_grant_timestamp(
+                    int(row["last_attempt_at"]),
+                    grant,
+                    expected_receipt=expected_receipt,
+                    now_ms=now_ms,
+                )
+                rows["citation_attempts"].append(dict(row))
+        elif item.source == SOURCE_ARXIV:
+            for row in conn.execute(
+                """SELECT observation_id, arxiv_id, version, source, observed_at
+                   FROM quality_arxiv_metadata_observations WHERE fetch_token=?""",
+                (token,),
+            ).fetchall():
+                if (
+                    row["arxiv_id"] != item.arxiv_id
+                    or row["source"] != ARXIV_SOURCE
+                    or item.target_version is None
+                    or int(row["version"]) != int(item.target_version)
+                ):
+                    raise _SettlementCommitFailed("commit_mismatch")
+                _check_grant_timestamp(
+                    int(row["observed_at"]),
+                    grant,
+                    expected_receipt=expected_receipt,
+                    now_ms=now_ms,
+                )
+                rows["arxiv_observations"].append(dict(row))
+            for row in conn.execute(
+                """SELECT arxiv_id, version, last_attempt_at, last_outcome
+                   FROM quality_arxiv_metadata_attempts
+                   WHERE last_fetch_token=?""",
+                (token,),
+            ).fetchall():
+                if (
+                    row["arxiv_id"] != item.arxiv_id
+                    or item.target_version is None
+                    or int(row["version"]) != int(item.target_version)
+                ):
+                    raise _SettlementCommitFailed("commit_mismatch")
+                _check_grant_timestamp(
+                    int(row["last_attempt_at"]),
+                    grant,
+                    expected_receipt=expected_receipt,
+                    now_ms=now_ms,
+                )
+                rows["arxiv_attempts"].append(dict(row))
+        else:
+            if grant.association_id is None or grant.repo_key is None:
+                raise _SettlementCommitFailed("commit_mismatch")
+            for row in conn.execute(
+                """SELECT observation_id, repo_key, observed_at, fact_provenance
+                   FROM quality_repository_observations WHERE fetch_token=?""",
+                (token,),
+            ).fetchall():
+                if row["repo_key"] != grant.repo_key:
+                    raise _SettlementCommitFailed("commit_mismatch")
+                _check_grant_timestamp(
+                    int(row["observed_at"]),
+                    grant,
+                    expected_receipt=expected_receipt,
+                    now_ms=now_ms,
+                )
+                linked = conn.execute(
+                    """SELECT 1 FROM quality_repository_association_observations
+                       WHERE association_id=? AND observation_id=?""",
+                    (int(grant.association_id), int(row["observation_id"])),
+                ).fetchone()
+                if linked is None:
+                    raise _SettlementCommitFailed("commit_mismatch")
+                rows["repository_observations"].append(dict(row))
+            for row in conn.execute(
+                """SELECT event_id, repo_key, attempted_at, outcome,
+                          definitive_outcome
+                   FROM quality_repository_attempt_events
+                   WHERE fetch_token=?""",
+                (token,),
+            ).fetchall():
+                if row["repo_key"] != grant.repo_key:
+                    raise _SettlementCommitFailed("commit_mismatch")
+                _check_grant_timestamp(
+                    int(row["attempted_at"]),
+                    grant,
+                    expected_receipt=expected_receipt,
+                    now_ms=now_ms,
+                )
+                linked = conn.execute(
+                    """SELECT 1 FROM quality_repository_association_events
+                       WHERE association_id=? AND event_id=?""",
+                    (int(grant.association_id), int(row["event_id"])),
+                ).fetchone()
+                if linked is None:
+                    raise _SettlementCommitFailed("commit_mismatch")
+                rows["repository_events"].append(dict(row))
+        for row in conn.execute(
+            """SELECT provider, received_at FROM quality_provider_attempts
+               WHERE fetch_token=?""",
+            (token,),
+        ).fetchall():
+            if row["provider"] != item.provider:
+                raise _SettlementCommitFailed("commit_mismatch")
+            _check_grant_timestamp(
+                int(row["received_at"]),
+                grant,
+                expected_receipt=expected_receipt,
+                now_ms=now_ms,
+            )
+            rows["provider_attempts"].append(dict(row))
+        matched[token] = rows
+    return matched
+
+
+def _matching_rows_for_token(
+    item: WorkerWorkItem, rows: dict[str, list[dict[str, Any]]]
+) -> list[dict[str, Any]]:
     if item.source == SOURCE_CITATION:
-        row = conn.execute(
-            """SELECT 1 FROM quality_citation_observations
-               WHERE arxiv_id=? AND provider=? AND fetch_token=?
-               LIMIT 1""",
-            (item.arxiv_id, item.provider, int(fetch_token)),
-        ).fetchone()
-        return row is not None
+        return [
+            *rows["citation_observations"],
+            *rows["citation_attempts"],
+            *rows["provider_attempts"],
+        ]
     if item.source == SOURCE_ARXIV:
-        row = conn.execute(
-            """SELECT 1 FROM quality_arxiv_metadata_observations
-               WHERE arxiv_id=? AND version=? AND source='arxiv'
-                 AND fetch_token=?
-               LIMIT 1""",
-            (item.arxiv_id, item.target_version, int(fetch_token)),
-        ).fetchone()
-        return row is not None
-    uncompleted = [
-        binding
-        for binding in item.bindings
-        if binding not in item.completed_bindings
-    ]
-    if not uncompleted:
-        return False
-    for _association_id, repo_key in uncompleted:
-        row = conn.execute(
-            """SELECT 1 FROM quality_repository_observations
-               WHERE repo_key=? AND fetch_token=?
-               LIMIT 1""",
-            (repo_key, int(fetch_token)),
-        ).fetchone()
-        if row is None:
-            return False
-    return True
+        return [
+            *rows["arxiv_observations"],
+            *rows["arxiv_attempts"],
+            *rows["provider_attempts"],
+        ]
+    return [*rows["repository_observations"], *rows["repository_events"]]
+
+
+def _binding_has_typed_outcome(
+    grants: tuple[WorkerSendGrant, ...],
+    matched: dict[int, dict[str, list[dict[str, Any]]]],
+    binding: tuple[int, str],
+    *,
+    require_success: bool,
+) -> bool:
+    for grant in grants:
+        if (grant.association_id, grant.repo_key) != binding:
+            continue
+        rows = matched.get(grant.token, {})
+        if rows.get("repository_observations"):
+            return True
+        if not require_success:
+            for event in rows.get("repository_events", ()):
+                if (
+                    event.get("outcome") == REPOSITORY_INACCESSIBLE
+                    or event.get("definitive_outcome")
+                    == REPOSITORY_INACCESSIBLE
+                ):
+                    return True
+    return False
+
+
+def _validate_committed_evidence(
+    item: WorkerWorkItem,
+    grants: tuple[WorkerSendGrant, ...],
+    normalized: WorkerFetchResult,
+    matched: dict[int, dict[str, list[dict[str, Any]]]],
+) -> set[tuple[int, str]]:
+    result_token = normalized.fetch_token
+    if result_token is None or result_token not in matched:
+        raise _SettlementCommitFailed("commit_token_mismatch")
+    if not _matching_rows_for_token(item, matched[result_token]):
+        raise _SettlementCommitFailed("commit_mismatch")
+    matched_bindings: set[tuple[int, str]] = set()
+    if item.source == SOURCE_REPOSITORY:
+        if normalized.completed_bindings:
+            for binding in normalized.completed_bindings:
+                if not _binding_has_typed_outcome(
+                    grants, matched, binding, require_success=False
+                ):
+                    raise _SettlementCommitFailed("commit_mismatch")
+                matched_bindings.add(binding)
+        if normalized.outcome == WORK_OUTCOME_ACCEPTED:
+            granted_bindings = sorted(
+                {
+                    (grant.association_id, grant.repo_key)
+                    for grant in grants
+                    if grant.association_id is not None
+                    and grant.repo_key is not None
+                }
+            )
+            if not granted_bindings:
+                raise _SettlementCommitFailed("commit_mismatch")
+            for binding in granted_bindings:
+                if not _binding_has_typed_outcome(
+                    grants, matched, binding, require_success=True
+                ):
+                    raise _SettlementCommitFailed("commit_mismatch")
+                matched_bindings.add(binding)
+    elif normalized.outcome == WORK_OUTCOME_ACCEPTED:
+        rows = matched[result_token]
+        if item.source == SOURCE_CITATION:
+            if not rows["citation_observations"]:
+                raise _SettlementCommitFailed("commit_mismatch")
+        elif item.source == SOURCE_ARXIV:
+            if not rows["arxiv_observations"]:
+                raise _SettlementCommitFailed("commit_mismatch")
+    return matched_bindings
 
 
 def _settle_claim(
@@ -854,6 +1417,8 @@ def _settle_claim(
         with write_tx(conn):
             now_ms = clock()
             state = _load_run_state(conn, run_id)
+            if state.retired or state.successor_run_id is not None:
+                return "discarded", None
             item = next(
                 (entry for entry in state.items if entry.work_id == work_id),
                 None,
@@ -885,9 +1450,9 @@ def _settle_claim(
                     or binding not in item.bindings
                     for binding in normalized.completed_bindings
                 ):
-                    raise _SettlementCommitFailed("commit_token_mismatch")
+                    raise _SettlementCommitFailed("commit_mismatch")
             elif normalized.completed_bindings:
-                raise _SettlementCommitFailed("commit_token_mismatch")
+                raise _SettlementCommitFailed("commit_mismatch")
             if subject_error is not None:
                 terminal = _cleared_lease(
                     item,
@@ -908,25 +1473,26 @@ def _settle_claim(
                     replace(state, items=new_items, updated_at_ms=now_ms),
                 )
                 return "settled", terminal
+            grants = tuple(
+                grant
+                for grant in item.send_grants
+                if grant.lease_token == lease_token
+            )
+            grants_by_token = {grant.token: grant for grant in grants}
             if (
                 normalized.fetch_token is not None
-                and normalized.fetch_token not in item.send_tokens
+                and normalized.fetch_token not in grants_by_token
             ):
                 raise _SettlementCommitFailed("commit_token_mismatch")
             if normalized.outcome == WORK_OUTCOME_ACCEPTED:
                 if normalized.commit is None:
                     raise _SettlementCommitFailed("commit_missing")
-                if (
-                    normalized.fetch_token is None
-                    or normalized.received_at_ms is None
-                ):
+                if normalized.fetch_token is None:
                     raise _SettlementCommitFailed("commit_token_mismatch")
-            elif normalized.commit is not None:
-                if (
-                    normalized.fetch_token is None
-                    or normalized.fetch_token not in item.send_tokens
-                ):
-                    raise _SettlementCommitFailed("commit_token_mismatch")
+            result_grant, result_receipt = _grant_receipt_bounds(
+                normalized, grants_by_token, now_ms
+            )
+            matched: dict[int, dict[str, list[dict[str, Any]]]] = {}
             if normalized.commit is not None:
                 try:
                     commit_result = normalized.commit(conn)
@@ -941,25 +1507,89 @@ def _settle_claim(
                     commit_result, "accepted", None
                 ) is not True:
                     raise _SettlementCommitFailed("commit_rejected")
-            if normalized.outcome == WORK_OUTCOME_ACCEPTED:
-                token = normalized.fetch_token
-                if token is None or not _token_evidence_committed(
-                    conn, item, token
+                matched = _inspect_grant_writes(
+                    conn, item, grants, normalized, now_ms
+                )
+                matched_bindings = _validate_committed_evidence(
+                    item, grants, normalized, matched
+                )
+            else:
+                matched_bindings = set()
+                if (
+                    normalized.completed_bindings
+                    and item.source == SOURCE_REPOSITORY
                 ):
                     raise _SettlementCommitFailed("commit_mismatch")
             completed = set(item.completed_bindings)
-            if normalized.completed_bindings:
-                completed.update(normalized.completed_bindings)
-            if normalized.outcome == WORK_OUTCOME_ACCEPTED:
-                if item.source == SOURCE_REPOSITORY:
-                    completed.update(item.bindings)
+            equalized_for_apply = normalized
             if item.source == SOURCE_REPOSITORY:
+                if normalized.completed_bindings:
+                    completed.update(normalized.completed_bindings)
+                if normalized.outcome == WORK_OUTCOME_ACCEPTED:
+                    completed.update(matched_bindings)
                 if current_bindings is not None:
                     completed = {
                         binding
                         for binding in completed
                         if binding in current_bindings
                     }
+                remaining = [
+                    binding
+                    for binding in sorted(current_bindings or ())
+                    if binding not in completed
+                ]
+                if remaining:
+                    states = _repository_binding_states(
+                        conn,
+                        item,
+                        tuple(remaining),
+                        now_ms=now_ms,
+                        policy=policy,
+                    )
+                    waiting = [
+                        int(states[binding][1])
+                        for binding in remaining
+                        if states[binding][0] == "wait"
+                        and states[binding][1] is not None
+                    ]
+                    ready_remaining = any(
+                        states[binding][0] == "ready"
+                        for binding in remaining
+                    )
+                    only_fresh = all(
+                        states[binding][0] == "fresh"
+                        for binding in remaining
+                    )
+                    if only_fresh:
+                        completed.update(remaining)
+                    elif (
+                        equalized_for_apply.outcome == WORK_OUTCOME_ACCEPTED
+                    ):
+                        raise _SettlementCommitFailed("commit_mismatch")
+                    elif (
+                        equalized_for_apply.outcome in TERMINAL_WORK_OUTCOMES
+                    ):
+                        next_retry = (
+                            now_ms
+                            if ready_remaining
+                            else min(waiting)
+                        )
+                        equalized_for_apply = replace(
+                            equalized_for_apply,
+                            outcome=WORK_OUTCOME_RETRYABLE,
+                            error_class="retry_wait",
+                            next_retry_at=next_retry,
+                            retry_after_ms=None,
+                        )
+                    elif (
+                        equalized_for_apply.outcome == WORK_OUTCOME_RETRYABLE
+                        and not ready_remaining
+                        and waiting
+                    ):
+                        equalized_for_apply = replace(
+                            equalized_for_apply,
+                            next_retry_at=min(waiting),
+                        )
                 merged_completed = tuple(sorted(completed))
             else:
                 merged_completed = ()
@@ -970,7 +1600,7 @@ def _settle_claim(
                 conn,
                 state,
                 item_for_apply,
-                normalized,
+                equalized_for_apply,
                 now_ms=now_ms,
                 policy=policy,
             )
@@ -1102,20 +1732,29 @@ def run_quality_worker(
         if conn.in_transaction:
             raise WorkerError("worker claim left an open transaction")
         claimed_count += 1
-        handler = normalized_handlers.get(ctx.item.source)
-        if handler is None:
+        if (
+            ctx.item.lease_expires_at_ms is not None
+            and clock() >= ctx.item.lease_expires_at_ms
+        ):
             result: Any = WorkerFetchResult(
                 outcome=WORK_OUTCOME_FAILED,
-                error_class="handler_missing",
+                error_class="lease_expired",
             )
         else:
-            try:
-                result = handler(ctx)
-            except Exception:
+            handler = normalized_handlers.get(ctx.item.source)
+            if handler is None:
                 result = WorkerFetchResult(
                     outcome=WORK_OUTCOME_FAILED,
-                    error_class="handler_error",
+                    error_class="handler_missing",
                 )
+            else:
+                try:
+                    result = handler(ctx)
+                except Exception:
+                    result = WorkerFetchResult(
+                        outcome=WORK_OUTCOME_FAILED,
+                        error_class="handler_error",
+                    )
         if conn.in_transaction:
             raise WorkerError("worker handler left an open transaction")
         status, _item = _settle_claim(
