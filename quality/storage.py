@@ -35,6 +35,11 @@ from quality.models import (
     CommitResult,
     GITHUB_SOURCE,
     KNOWN_PROVIDERS,
+    MAX_ARXIV_COMMENTS_LENGTH,
+    MAX_ARXIV_DOI_LENGTH,
+    MAX_ARXIV_JOURNAL_REF_LENGTH,
+    MAX_ARXIV_SUMMARY_LENGTH,
+    MAX_ARXIV_TITLE_LENGTH,
     PROVIDER_AUTH_FAILURE,
     PROVIDER_MALFORMED,
     PROVIDER_NETWORK_ERROR,
@@ -151,13 +156,33 @@ def _resolve_fetch_token(
     return fetch_token
 
 
-def _clean_optional_text(value: Any, *, field_name: str) -> str | None:
+_METADATA_TEXT_LIMITS: dict[str, int] = {
+    "title": MAX_ARXIV_TITLE_LENGTH,
+    "summary": MAX_ARXIV_SUMMARY_LENGTH,
+    "comments": MAX_ARXIV_COMMENTS_LENGTH,
+    "journal_ref": MAX_ARXIV_JOURNAL_REF_LENGTH,
+    "doi": MAX_ARXIV_DOI_LENGTH,
+}
+
+
+def _validate_metadata_text(
+    value: Any, *, field_name: str
+) -> tuple[str | None, str | None]:
     if value is None:
-        return None
+        return None, None
     if not isinstance(value, str):
-        raise ValueError(f"{field_name} must be a string or None")
+        return None, "invalid_text_type"
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None, "invalid_text_encoding"
+    if "\x00" in value:
+        return None, "invalid_text_control"
+    limit = _METADATA_TEXT_LIMITS[field_name]
+    if len(value) > limit:
+        return None, "text_too_long"
     stripped = value.strip()
-    return stripped or None
+    return stripped or None, None
 
 
 def _validate_base_arxiv_id(raw: str) -> str:
@@ -271,11 +296,26 @@ def _record_provider_failure_locked(
         "SELECT * FROM quality_provider_state WHERE provider=?", (provider,)
     ).fetchone()
     already = conn.execute(
-        """SELECT 1 FROM quality_provider_attempts
+        """SELECT outcome FROM quality_provider_attempts
            WHERE provider=? AND fetch_token=?""",
         (provider, fetch_token),
     ).fetchone()
     if already is not None:
+        if already["outcome"] != outcome:
+            return CommitResult(
+                accepted=False,
+                outcome="conflicting_replay",
+                revision=int(existing["revision"]) if existing is not None else None,
+                publication_token=_current_publication_token(conn),
+                stale=True,
+                details={
+                    "reason": "conflicting_result_for_token",
+                    "existing_outcome": already["outcome"],
+                    "conflicting_outcome": outcome,
+                    "fetch_token": int(fetch_token),
+                    **_provider_details_from_row(existing),
+                },
+            )
         return CommitResult(
             accepted=False,
             outcome=outcome,
@@ -576,13 +616,39 @@ def record_arxiv_metadata_observation(
         return CommitResult(accepted=False, outcome="no_arxiv_version")
     if source != ARXIV_SOURCE:
         raise ValueError(f"arXiv metadata observation source must be {ARXIV_SOURCE!r}")
-    cleaned_comments = _clean_optional_text(comments, field_name="comments")
-    cleaned_journal = _clean_optional_text(journal_ref, field_name="journal_ref")
-    cleaned_doi = _clean_optional_text(doi, field_name="doi")
-    cleaned_summary = _clean_optional_text(summary, field_name="summary")
-    cleaned_title = _clean_optional_text(title, field_name="title")
-    if not isinstance(source_version, str) or not source_version.strip():
-        raise ValueError("source_version must be a non-empty string")
+    cleaned_values: dict[str, str | None] = {}
+    for field_name, value in (
+        ("comments", comments),
+        ("journal_ref", journal_ref),
+        ("doi", doi),
+        ("summary", summary),
+        ("title", title),
+    ):
+        cleaned, error = _validate_metadata_text(value, field_name=field_name)
+        if error is not None:
+            return CommitResult(
+                accepted=False,
+                outcome="invalid_input",
+                publication_token=_current_publication_token(conn),
+                details={"reason": error, "field": field_name},
+            )
+        cleaned_values[field_name] = cleaned
+    cleaned_comments = cleaned_values["comments"]
+    cleaned_journal = cleaned_values["journal_ref"]
+    cleaned_doi = cleaned_values["doi"]
+    cleaned_summary = cleaned_values["summary"]
+    cleaned_title = cleaned_values["title"]
+    if (
+        not isinstance(source_version, str)
+        or not source_version.strip()
+        or len(source_version) > 128
+    ):
+        return CommitResult(
+            accepted=False,
+            outcome="invalid_input",
+            publication_token=_current_publication_token(conn),
+            details={"reason": "invalid_source_version"},
+        )
 
     if returned_id is None:
         return CommitResult(
@@ -1988,6 +2054,95 @@ def _attach_provider_details(
     return replace(result, details=details)
 
 
+def _replay_conflict(
+    conn: sqlite3.Connection,
+    *,
+    existing_outcomes: set[str],
+    expected_outcome: str,
+    fetch_token: int,
+) -> CommitResult | None:
+    for existing in sorted(existing_outcomes):
+        if existing != expected_outcome:
+            return CommitResult(
+                accepted=False,
+                outcome="conflicting_replay",
+                publication_token=_current_publication_token(conn),
+                stale=True,
+                details={
+                    "reason": "conflicting_result_for_token",
+                    "existing_outcome": existing,
+                    "conflicting_outcome": expected_outcome,
+                    "fetch_token": int(fetch_token),
+                },
+            )
+    return None
+
+
+def _citation_recorded_token_outcomes(
+    conn: sqlite3.Connection,
+    arxiv_id: str,
+    provider: str,
+    fetch_token: int,
+) -> set[str]:
+    outcomes: set[str] = set()
+    provider_row = conn.execute(
+        """SELECT outcome FROM quality_provider_attempts
+           WHERE provider=? AND fetch_token=?""",
+        (provider, int(fetch_token)),
+    ).fetchone()
+    if provider_row is not None:
+        outcomes.add(str(provider_row["outcome"]))
+    observation = conn.execute(
+        """SELECT 1 FROM quality_citation_observations
+           WHERE arxiv_id=? AND provider=? AND fetch_token=?""",
+        (arxiv_id, provider, int(fetch_token)),
+    ).fetchone()
+    if observation is not None:
+        outcomes.add("matched_count")
+    attempt = conn.execute(
+        """SELECT last_outcome FROM quality_citation_attempts
+           WHERE arxiv_id=? AND provider=? AND last_fetch_token=?""",
+        (arxiv_id, provider, int(fetch_token)),
+    ).fetchone()
+    if attempt is not None:
+        outcomes.add(str(attempt["last_outcome"]))
+    return outcomes
+
+
+def _repository_recorded_token_outcomes(
+    conn: sqlite3.Connection,
+    repo_key: str,
+    fetch_token: int,
+) -> set[str]:
+    outcomes: set[str] = set()
+    provider_row = conn.execute(
+        """SELECT outcome FROM quality_provider_attempts
+           WHERE provider=? AND fetch_token=?""",
+        (GITHUB_SOURCE, int(fetch_token)),
+    ).fetchone()
+    if provider_row is not None:
+        outcomes.add(str(provider_row["outcome"]))
+    event = conn.execute(
+        """SELECT outcome FROM quality_repository_attempt_events
+           WHERE repo_key=? AND fetch_token=?""",
+        (repo_key, int(fetch_token)),
+    ).fetchone()
+    if event is not None:
+        outcomes.add(str(event["outcome"]))
+    observation = conn.execute(
+        """SELECT archived FROM quality_repository_observations
+           WHERE repo_key=? AND fetch_token=?""",
+        (repo_key, int(fetch_token)),
+    ).fetchone()
+    if observation is not None:
+        outcomes.add(
+            REPOSITORY_ARCHIVED
+            if int(observation["archived"])
+            else REPOSITORY_ACCESSIBLE
+        )
+    return outcomes
+
+
 def commit_citation_outcome(
     conn: sqlite3.Connection,
     *,
@@ -2021,55 +2176,79 @@ def commit_citation_outcome(
                     "outcome_requested_arxiv_id": requested_arxiv,
                 },
             )
-    provider_mismatch = (
-        requested_arxiv is not None and requested_arxiv != base
-    )
+    requested_matches = requested_arxiv == base
     if name == CITATION_ACCEPTED:
         if not outcome.accepted or outcome.value is None or outcome.returned_arxiv_id is None:
             raise ValueError("Accepted citation outcome is missing its count or returned identity")
-        return record_citation_observation(
-            conn,
-            arxiv_id=base,
-            citation_count=outcome.value,
-            returned_arxiv_id=outcome.returned_arxiv_id,
-            now_ms=now_ms,
-            fetch_token=fetch_token,
-            provider=provider,
-            source_version=source_version,
-        )
-    if name in CITATION_ATTEMPT_NON_ACCEPTED:
-        next_retry_at = None
-        no_record_until = None
-        if name == CITATION_NOT_INDEXED:
-            no_record_until = now_ms + policy.not_indexed_ttl_ms
-            next_retry_at = no_record_until
-        else:
-            next_retry_at = now_ms + policy.transient_retry_ms
-        return record_citation_attempt(
-            conn,
-            arxiv_id=base,
-            outcome=name,
-            now_ms=now_ms,
-            fetch_token=fetch_token,
-            provider=provider,
-            error_class=outcome.reason,
-            next_retry_at=next_retry_at,
-            no_record_until=no_record_until,
-            policy=policy,
-        )
-    if name in (PROVIDER_AUTH_FAILURE, PROVIDER_RATE_LIMITED):
-        return record_provider_failure(
-            conn,
-            provider=provider,
-            outcome=name,
-            now_ms=now_ms,
-            fetch_token=fetch_token,
-            retry_after_ms=outcome.retry_after_ms,
-            error_class=outcome.reason,
-            policy=policy,
-        )
-    if name in TRANSIENT_PROVIDER_OUTCOMES:
-        with _atomic(conn):
+        if strict_normalize_arxiv_id(outcome.returned_arxiv_id) != base:
+            return CommitResult(
+                accepted=False,
+                outcome="identity_mismatch",
+                publication_token=_current_publication_token(conn),
+                details={
+                    "reason": "returned_identity_mismatch",
+                    "returned_arxiv_id": outcome.returned_arxiv_id,
+                },
+            )
+
+    with _atomic(conn):
+        if fetch_token is not None:
+            token = _resolve_fetch_token(conn, fetch_token, now_ms)
+            expected = "matched_count" if name == CITATION_ACCEPTED else name
+            conflict = _replay_conflict(
+                conn,
+                existing_outcomes=_citation_recorded_token_outcomes(
+                    conn, base, provider, token
+                ),
+                expected_outcome=expected,
+                fetch_token=token,
+            )
+            if conflict is not None:
+                return _attach_provider_details(conn, conflict, provider)
+
+        if name == CITATION_ACCEPTED:
+            return record_citation_observation(
+                conn,
+                arxiv_id=base,
+                citation_count=outcome.value,
+                returned_arxiv_id=outcome.returned_arxiv_id,
+                now_ms=now_ms,
+                fetch_token=fetch_token,
+                provider=provider,
+                source_version=source_version,
+            )
+        if name in CITATION_ATTEMPT_NON_ACCEPTED:
+            next_retry_at = None
+            no_record_until = None
+            if name == CITATION_NOT_INDEXED:
+                no_record_until = now_ms + policy.not_indexed_ttl_ms
+                next_retry_at = no_record_until
+            else:
+                next_retry_at = now_ms + policy.transient_retry_ms
+            return record_citation_attempt(
+                conn,
+                arxiv_id=base,
+                outcome=name,
+                now_ms=now_ms,
+                fetch_token=fetch_token,
+                provider=provider,
+                error_class=outcome.reason,
+                next_retry_at=next_retry_at,
+                no_record_until=no_record_until,
+                policy=policy,
+            )
+        if name in (PROVIDER_AUTH_FAILURE, PROVIDER_RATE_LIMITED):
+            return record_provider_failure(
+                conn,
+                provider=provider,
+                outcome=name,
+                now_ms=now_ms,
+                fetch_token=fetch_token,
+                retry_after_ms=outcome.retry_after_ms,
+                error_class=outcome.reason,
+                policy=policy,
+            )
+        if name in TRANSIENT_PROVIDER_OUTCOMES:
             token = _resolve_fetch_token(conn, fetch_token, now_ms)
             provider_result = _record_provider_failure_locked(
                 conn,
@@ -2081,7 +2260,7 @@ def commit_citation_outcome(
                 error_class=outcome.reason,
                 policy=policy,
             )
-            if provider_mismatch or provider_result.stale:
+            if not requested_matches or provider_result.stale:
                 return _attach_provider_details(conn, provider_result, provider)
             effective_retry_at = provider_wait_until(
                 conn, provider, now_ms=now_ms
@@ -2135,24 +2314,53 @@ def commit_repository_outcome(
                     "outcome_requested_repo": requested_repo,
                 },
             )
-    provider_mismatch = (
-        requested_repo is not None and requested_repo != identity.key
-    )
-
-    if provider_wide:
-        if name in (PROVIDER_AUTH_FAILURE, PROVIDER_RATE_LIMITED):
-            return record_provider_failure(
-                conn,
-                provider=GITHUB_SOURCE,
-                outcome=name,
-                now_ms=now_ms,
-                fetch_token=fetch_token,
-                retry_after_ms=outcome.retry_after_ms,
-                error_class=outcome.reason,
-                policy=policy,
+    requested_matches = requested_repo == identity.key
+    if name in (REPOSITORY_ACCESSIBLE, REPOSITORY_ARCHIVED):
+        if not outcome.accepted:
+            raise ValueError("Repository success outcome must be accepted")
+        returned_identity = (
+            canonical_repository_from_identity(outcome.returned_repo)
+            if isinstance(outcome.returned_repo, str)
+            else None
+        )
+        if returned_identity is None or returned_identity.key != identity.key:
+            return CommitResult(
+                accepted=False,
+                outcome="identity_mismatch",
+                publication_token=_current_publication_token(conn),
+                details={
+                    "reason": "returned_identity_mismatch",
+                    "returned_repo": outcome.returned_repo,
+                },
             )
-        if name in TRANSIENT_PROVIDER_OUTCOMES:
-            with _atomic(conn):
+
+    with _atomic(conn):
+        if fetch_token is not None:
+            token = _resolve_fetch_token(conn, fetch_token, now_ms)
+            conflict = _replay_conflict(
+                conn,
+                existing_outcomes=_repository_recorded_token_outcomes(
+                    conn, identity.key, token
+                ),
+                expected_outcome=name,
+                fetch_token=token,
+            )
+            if conflict is not None:
+                return _attach_provider_details(conn, conflict, GITHUB_SOURCE)
+
+        if provider_wide:
+            if name in (PROVIDER_AUTH_FAILURE, PROVIDER_RATE_LIMITED):
+                return record_provider_failure(
+                    conn,
+                    provider=GITHUB_SOURCE,
+                    outcome=name,
+                    now_ms=now_ms,
+                    fetch_token=fetch_token,
+                    retry_after_ms=outcome.retry_after_ms,
+                    error_class=outcome.reason,
+                    policy=policy,
+                )
+            if name in TRANSIENT_PROVIDER_OUTCOMES:
                 token = _resolve_fetch_token(conn, fetch_token, now_ms)
                 provider_result = _record_provider_failure_locked(
                     conn,
@@ -2164,7 +2372,7 @@ def commit_repository_outcome(
                     error_class=outcome.reason,
                     policy=policy,
                 )
-                if provider_mismatch or provider_result.stale:
+                if not requested_matches or provider_result.stale:
                     return _attach_provider_details(
                         conn, provider_result, GITHUB_SOURCE
                     )
@@ -2184,17 +2392,14 @@ def commit_repository_outcome(
                     policy=policy,
                 )
                 return _attach_provider_details(conn, result, GITHUB_SOURCE)
-        raise ValueError(f"Unsupported repository source outcome: {name!r}")
+            raise ValueError(f"Unsupported repository source outcome: {name!r}")
 
-    with _atomic(conn):
         declaration_error = _check_repository_declaration(
             conn, identity.key, declaration_id, association_id
         )
         if declaration_error is not None:
             return declaration_error
         if name in (REPOSITORY_ACCESSIBLE, REPOSITORY_ARCHIVED):
-            if not outcome.accepted:
-                raise ValueError("Repository success outcome must be accepted")
             facts = outcome.facts or {}
             canonical_url = facts.get("canonical_url") or identity.canonical_url
             return record_repository_observation(

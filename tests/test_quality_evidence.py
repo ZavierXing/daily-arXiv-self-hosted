@@ -18,6 +18,15 @@ from quality.models import (
     ARXIV_SOURCE,
     CITATION_ACCEPTED,
     GITHUB_SOURCE,
+    MAX_ARXIV_COMMENTS_LENGTH,
+    MAX_ARXIV_DOI_LENGTH,
+    MAX_ARXIV_JOURNAL_REF_LENGTH,
+    MAX_ARXIV_SUMMARY_LENGTH,
+    MAX_ARXIV_TITLE_LENGTH,
+    MAX_DECLARATION_TEXT_LENGTH,
+    MAX_PROVIDER_JSON_COLLECTION_SIZE,
+    MAX_PROVIDER_JSON_STRING_LENGTH,
+    MAX_PROVIDER_RESPONSE_BYTES,
     SEMANTIC_SCHOLAR_SOURCE,
 )
 from quality.outcomes import (
@@ -26,6 +35,7 @@ from quality.outcomes import (
     canonical_repository_from_identity,
     classify_github_repository_response,
     classify_semantic_scholar_response,
+    is_valid_provider_timestamp,
     parse_github_declarations,
     parse_github_declarations_from_fields,
     parse_github_response_full_name,
@@ -55,6 +65,7 @@ from quality.storage import (
 from retention.retention import run_retention
 from storage.db import DatabaseNotInitializedError, conn, write_tx
 from storage.migrate import (
+    MigrationError,
     _build_reference_db,
     _validate_target_schema,
     initialize_database,
@@ -6160,5 +6171,712 @@ def test_deeply_nested_json_classifies_malformed_and_other_sources_commit(
         assert ev_after["citation_count"]["count"] == 4
         assert ev_after["repositories"][0]["current"] is True
         assert ev_after["repositories"][0]["stars"] == 8
+    finally:
+        c.close()
+
+
+def _quality_state_snapshot(c: sqlite3.Connection) -> tuple[Any, ...]:
+    def rows(sql: str) -> list[tuple[Any, ...]]:
+        return [tuple(row) for row in c.execute(sql).fetchall()]
+
+    return (
+        rows("SELECT revision, publication_token FROM quality_state WHERE id=1"),
+        rows("SELECT * FROM quality_provider_state ORDER BY provider"),
+        rows("SELECT * FROM quality_provider_attempts ORDER BY provider, fetch_token"),
+        rows("SELECT * FROM quality_repository_attempt_events ORDER BY event_id"),
+        rows("SELECT * FROM quality_repository_attempts ORDER BY repo_key"),
+        rows("SELECT * FROM quality_repository_observations ORDER BY observation_id"),
+        rows("SELECT * FROM quality_repository_association_events ORDER BY association_id, event_id"),
+        rows("SELECT * FROM quality_repository_association_observations ORDER BY association_id, observation_id"),
+    )
+
+
+def test_schema_v5_fresh_v1_upgrade_and_fail_closed_unknown_versions(
+    isolated_env: dict[str, Path], tmp_path: Path
+) -> None:
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    c = conn(db_path=db_path, store_dir=store_dir)
+    ref = _build_reference_db()
+    try:
+        assert (
+            c.execute(
+                "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+            ).fetchone()[0]
+            == TARGET_SCHEMA_VERSION
+            == "5"
+        )
+        assert _validate_target_schema(c, ref) == []
+        _seed_paper(c, "2612.90101")
+    finally:
+        c.close()
+
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.execute("PRAGMA foreign_keys=OFF")
+        for name in (
+            "quality_repository_association_events",
+            "quality_repository_association_observations",
+            "quality_repository_attempt_events",
+            "quality_repository_associations",
+            "quality_repository_declarations",
+            "quality_repository_attempts",
+            "quality_repository_observations",
+            "quality_citation_attempts",
+            "quality_citation_observations",
+            "quality_arxiv_metadata_attempts",
+            "quality_arxiv_metadata_observations",
+            "quality_provider_attempts",
+            "quality_provider_state",
+            "quality_state",
+        ):
+            raw.execute(f"DROP TABLE {name}")
+        raw.execute("UPDATE schema_meta SET value='1' WHERE key='target_schema_version'")
+        raw.commit()
+    finally:
+        raw.close()
+
+    report = initialize_database(db_path=db_path, store_dir=store_dir)
+    assert report.actions["quality_state"] == "CREATE"
+    assert report.actions["quality_repository_associations"] == "CREATE"
+    c = conn(db_path=db_path, store_dir=store_dir)
+    ref = _build_reference_db()
+    try:
+        assert _validate_target_schema(c, ref) == []
+        assert (
+            c.execute(
+                "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+            ).fetchone()[0]
+            == "5"
+        )
+        assert c.execute(
+            "SELECT COUNT(*) FROM papers WHERE arxiv_id='2612.90101'"
+        ).fetchone()[0] == 1
+        assert c.execute(
+            "SELECT COUNT(*) FROM paper_versions WHERE arxiv_id='2612.90101'"
+        ).fetchone()[0] == 1
+    finally:
+        ref.close()
+        c.close()
+    rerun = initialize_database(db_path=db_path, store_dir=store_dir)
+    assert all(action == "UNCHANGED" for action in rerun.actions.values())
+
+    # Unknown/corrupt versions fail closed before changing schema or data.
+    unknown_store = tmp_path / "unknown_version"
+    unknown_db = unknown_store / "store.sqlite3"
+    initialize_database(db_path=unknown_db, store_dir=unknown_store)
+    raw = sqlite3.connect(str(unknown_db))
+    try:
+        raw.execute("PRAGMA foreign_keys=OFF")
+        raw.execute("DROP INDEX idx_papers_date")
+        raw.execute("UPDATE schema_meta SET value='99' WHERE key='target_schema_version'")
+        raw.commit()
+    finally:
+        raw.close()
+    with pytest.raises(MigrationError, match="Unsupported or corrupt schema version"):
+        initialize_database(db_path=unknown_db, store_dir=unknown_store)
+    check = sqlite3.connect(str(unknown_db))
+    try:
+        assert (
+            check.execute(
+                "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+            ).fetchone()[0]
+            == "99"
+        )
+        assert check.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_papers_date'"
+        ).fetchone() is None
+    finally:
+        check.close()
+
+    corrupt_store = tmp_path / "corrupt_schema_meta"
+    corrupt_db = corrupt_store / "store.sqlite3"
+    corrupt_store.mkdir(parents=True)
+    raw = sqlite3.connect(str(corrupt_db))
+    try:
+        raw.execute("CREATE TABLE schema_meta (key TEXT PRIMARY KEY)")
+        raw.commit()
+    finally:
+        raw.close()
+    with pytest.raises(MigrationError, match="Schema metadata is unreadable"):
+        initialize_database(db_path=corrupt_db, store_dir=corrupt_store)
+    check = sqlite3.connect(str(corrupt_db))
+    try:
+        assert check.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+        ).fetchone()[0] == 1
+    finally:
+        check.close()
+
+
+def test_conflicting_repository_replays_do_not_mutate_provider_target_or_publication(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        policy = FreshnessPolicy(
+            arxiv_metadata_freshness_ms=10_000_000,
+            repository_freshness_ms=10_000_000,
+            transient_retry_ms=5_000,
+            rate_limit_pause_ms=30_000,
+        )
+        _seed_paper(c, "2612.90201")
+        _seed_paper(c, "2612.90202")
+        _record_meta(
+            c,
+            arxiv_id="2612.90201",
+            version=1,
+            now_ms=NOW + 1,
+            comments="Code: https://github.com/Conflict/One",
+        )
+        _record_meta(
+            c,
+            arxiv_id="2612.90202",
+            version=1,
+            now_ms=NOW + 2,
+            comments="Code: https://github.com/Pause/Repo",
+        )
+        decl_one, assoc_one = _binding_ids(c, "2612.90201", "conflict/one")
+        decl_two, assoc_two = _binding_ids(c, "2612.90202", "pause/repo")
+
+        # Success first, then conflicting transient/malformed/paused/success-payload replays.
+        token_success = allocate_fetch_token(c, NOW + 10)
+        success = commit_repository_outcome(
+            c,
+            repo_key="Conflict/One",
+            outcome=classify_github_repository_response(
+                _gh_ok("Conflict/One", stargazers_count=7), "Conflict/One"
+            ),
+            now_ms=NOW + 11,
+            fetch_token=token_success,
+            declaration_id=decl_one,
+            association_id=assoc_one,
+            policy=policy,
+        )
+        assert success.accepted is True
+        snapshot = _quality_state_snapshot(c)
+        conflicts = (
+            classify_github_repository_response(
+                ProviderResponse(status=503, headers={"Retry-After": "30"}),
+                "Conflict/One",
+            ),
+            classify_github_repository_response(
+                _gh_ok("Conflict/One", pushed_at="yesterday"), "Conflict/One"
+            ),
+            classify_github_repository_response(
+                ProviderResponse(status=429, headers={"Retry-After": "30"}),
+                "Conflict/One",
+            ),
+            classify_github_repository_response(
+                ProviderResponse(status=401, body={"message": "Bad credentials"}),
+                "Conflict/One",
+            ),
+            classify_github_repository_response(
+                _gh_ok("Conflict/One", stargazers_count=99), "Conflict/One"
+            ),
+        )
+        for outcome in conflicts:
+            result = commit_repository_outcome(
+                c,
+                repo_key="Conflict/One",
+                outcome=outcome,
+                now_ms=NOW + 12,
+                fetch_token=token_success,
+                declaration_id=decl_one,
+                association_id=assoc_one,
+                policy=policy,
+            )
+            assert result.accepted is False, outcome.outcome
+            assert result.outcome == "conflicting_replay", outcome.outcome
+            assert _quality_state_snapshot(c) == snapshot
+        exact_replay = classify_github_repository_response(
+            _gh_ok("Conflict/One", stargazers_count=7), "Conflict/One"
+        )
+        replay_result = commit_repository_outcome(
+            c,
+            repo_key="Conflict/One",
+            outcome=exact_replay,
+            now_ms=NOW + 13,
+            fetch_token=token_success,
+            declaration_id=decl_one,
+            association_id=assoc_one,
+            policy=policy,
+        )
+        assert replay_result.accepted is False and replay_result.duplicate is True
+        assert _quality_state_snapshot(c) == snapshot
+
+        # Paused provider first, then a success under the same token is rejected untouched.
+        token_rate = allocate_fetch_token(c, NOW + 20)
+        rate_outcome = classify_github_repository_response(
+            ProviderResponse(status=429, headers={"Retry-After": "30"}),
+            "Pause/Repo",
+        )
+        assert rate_outcome.outcome == "rate_limited"
+        paused = commit_repository_outcome(
+            c,
+            repo_key="Pause/Repo",
+            outcome=rate_outcome,
+            now_ms=NOW + 21,
+            fetch_token=token_rate,
+            declaration_id=decl_two,
+            association_id=assoc_two,
+            policy=policy,
+        )
+        assert paused.accepted is False
+        assert provider_wait_until(c, GITHUB_SOURCE) == NOW + 21 + 30_000
+        snapshot = _quality_state_snapshot(c)
+        reverse_success = commit_repository_outcome(
+            c,
+            repo_key="Pause/Repo",
+            outcome=classify_github_repository_response(
+                _gh_ok("Pause/Repo", stargazers_count=3), "Pause/Repo"
+            ),
+            now_ms=NOW + 22,
+            fetch_token=token_rate,
+            declaration_id=decl_two,
+            association_id=assoc_two,
+            policy=policy,
+        )
+        assert reverse_success.accepted is False
+        assert reverse_success.outcome == "conflicting_replay"
+        assert _quality_state_snapshot(c) == snapshot
+        assert list_repository_observations(c, "pause/repo") == []
+        assert get_repository_attempt(c, "pause/repo") is None
+
+        # A distinct token still commits and restores eligibility.
+        restored = commit_repository_outcome(
+            c,
+            repo_key="Pause/Repo",
+            outcome=classify_github_repository_response(
+                _gh_ok("Pause/Repo", stargazers_count=3), "Pause/Repo"
+            ),
+            now_ms=NOW + 23,
+            fetch_token=allocate_fetch_token(c, NOW + 22),
+            declaration_id=decl_two,
+            association_id=assoc_two,
+            policy=policy,
+        )
+        assert restored.accepted is True
+    finally:
+        c.close()
+
+
+def test_commit_boundary_enforces_request_and_returned_identities(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        policy = FreshnessPolicy(
+            arxiv_metadata_freshness_ms=10_000_000,
+            repository_freshness_ms=10_000_000,
+            transient_retry_ms=5_000,
+        )
+        _seed_paper(c, "2612.90301")
+        _seed_paper(c, "2612.90302")
+        _record_meta(
+            c,
+            arxiv_id="2612.90301",
+            version=1,
+            now_ms=NOW + 1,
+            comments="Code: https://github.com/Demo/Project",
+        )
+        decl_id, assoc_id = _binding_ids(c, "2612.90301", "demo/project")
+        typed_token = allocate_fetch_token(c, NOW + 9)
+        snapshot = _quality_state_snapshot(c)
+
+        good_repo_outcome = classify_github_repository_response(
+            _gh_ok("Demo/Project", stargazers_count=4), "Demo/Project"
+        )
+        for bad_returned in (None, "", "other/project"):
+            typed = SourceOutcome(
+                outcome="accessible",
+                accepted=True,
+                requested_repo="demo/project",
+                returned_repo=bad_returned,
+                facts=good_repo_outcome.facts,
+            )
+            rejected = commit_repository_outcome(
+                c,
+                repo_key="Demo/Project",
+                outcome=typed,
+                now_ms=NOW + 10,
+                fetch_token=typed_token,
+                declaration_id=decl_id,
+                association_id=assoc_id,
+                policy=policy,
+            )
+            assert rejected.accepted is False
+            assert rejected.outcome == "identity_mismatch"
+            assert rejected.details["reason"] == "returned_identity_mismatch"
+        assert _quality_state_snapshot(c) == snapshot
+
+        # Missing request identity still carries provider timing, never target mutation.
+        typed_transient = SourceOutcome(
+            outcome="server_error", reason="http_503", retry_after_ms=5_000
+        )
+        transient_token = allocate_fetch_token(c, NOW + 19)
+        pub_before = c.execute(
+            "SELECT publication_token FROM quality_state WHERE id=1"
+        ).fetchone()[0]
+        transient_commit = commit_repository_outcome(
+            c,
+            repo_key="Demo/Project",
+            outcome=typed_transient,
+            now_ms=NOW + 20,
+            fetch_token=transient_token,
+            declaration_id=decl_id,
+            association_id=assoc_id,
+            policy=policy,
+        )
+        assert transient_commit.accepted is False
+        assert get_provider_state(c, GITHUB_SOURCE) is not None
+        assert get_provider_state(c, GITHUB_SOURCE).health == "degraded"
+        assert get_repository_attempt(c, "demo/project") is None
+        assert list_repository_observations(c, "demo/project") == []
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_attempt_events WHERE repo_key='demo/project'"
+        ).fetchone()[0] == 0
+        assert c.execute(
+            "SELECT publication_token FROM quality_state WHERE id=1"
+        ).fetchone()[0] == pub_before
+
+        citation_token = allocate_fetch_token(c, NOW + 29)
+        citation_transient = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90302",
+            outcome=SourceOutcome(
+                outcome="server_error", reason="http_503", retry_after_ms=5_000
+            ),
+            now_ms=NOW + 30,
+            fetch_token=citation_token,
+            policy=policy,
+        )
+        assert citation_transient.accepted is False
+        assert get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE).health == "degraded"
+        assert get_citation_attempt(c, "2612.90302") is None
+        assert list_citation_observations(c, "2612.90302") == []
+        assert c.execute(
+            "SELECT publication_token FROM quality_state WHERE id=1"
+        ).fetchone()[0] == pub_before
+
+        ss_state = get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE)
+        returned_token = allocate_fetch_token(c, NOW + 39)
+        returned_mismatch = SourceOutcome(
+            outcome=CITATION_ACCEPTED,
+            accepted=True,
+            value=5,
+            requested_arxiv_id="2612.90302",
+            returned_arxiv_id="2612.99999",
+        )
+        rejected_citation = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90302",
+            outcome=returned_mismatch,
+            now_ms=NOW + 40,
+            fetch_token=returned_token,
+            policy=policy,
+        )
+        assert rejected_citation.accepted is False
+        assert rejected_citation.outcome == "identity_mismatch"
+        assert rejected_citation.details["reason"] == "returned_identity_mismatch"
+        assert get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE) == ss_state
+        assert list_citation_observations(c, "2612.90302") == []
+        assert get_citation_attempt(c, "2612.90302") is None
+    finally:
+        c.close()
+
+
+def test_publication_question_uri_span_timestamp_and_403_fixtures(
+    isolated_env: dict[str, Path],
+) -> None:
+    for comments in (
+        "Accepted at MLSys?",
+        "Published online code and datasets.",
+        "To appear in ExampleConf?",
+        "Published online tools and benchmarks.",
+    ):
+        assert comments_contain_publication_statement(comments) is False, comments
+    for comments in (
+        "Accepted at MLSys 2026.",
+        "Our paper was accepted at MLSys 2026.",
+        "To appear in CVPR 2026.",
+        "Published online in Nature 2026.",
+        "Accepted at MLSys 2026? We will see.",  # second sentence is not a publication claim
+    ):
+        expected = comments != "Accepted at MLSys 2026? We will see."
+        assert comments_contain_publication_statement(comments) is expected, comments
+
+    for text in (
+        "Code: data:text/plain,(github.com/demo/project)",
+        "Code: data:text/plain,(https://github.com/demo/project)",
+        "Code: mailto:user@example.com?cc=github.com/demo/project",
+        "Code: ftp://host.example/github.com/demo/project",
+    ):
+        assert parse_github_declarations(text) == (), text
+    assert [d.key for d in parse_github_declarations(
+        "Code: data:text/plain,(github.com/demo/project) real github.com/Demo/Project."
+    )] == ["demo/project"]
+    assert [d.key for d in parse_github_declarations(
+        "Code:https://github.com/Demo/Project"
+    )] == ["demo/project"]
+
+    for bad_timestamp in (
+        "2026-12-01T12:00:00+00:99",
+        "2026-12-01T12:00:00-12:60",
+        "2026-12-01T12:00:00+24:00",
+        "2026-12-01X12:00:00Z",
+        "yesterday",
+    ):
+        assert is_valid_provider_timestamp(bad_timestamp) is False, bad_timestamp
+        malformed = classify_github_repository_response(
+            _gh_ok("Demo/Project", pushed_at=bad_timestamp), "Demo/Project"
+        )
+        assert malformed.outcome == "malformed"
+        assert malformed.reason == "invalid_pushed_at"
+    for good_timestamp in (
+        "2026-12-01T12:00:00Z",
+        "2026-12-01T12:00:00.123Z",
+        "2026-12-01T12:00:00+14:00",
+        "2026-12-01T12:00:00-05:30",
+    ):
+        assert is_valid_provider_timestamp(good_timestamp) is True, good_timestamp
+    good_gh = classify_github_repository_response(
+        _gh_ok("Demo/Project", pushed_at="2026-12-01T12:00:00+14:00"),
+        "Demo/Project",
+    )
+    assert good_gh.outcome == "accessible"
+    assert good_gh.facts["pushed_at"] == "2026-12-01T12:00:00+14:00"
+
+    c = _validated_store(isolated_env)
+    try:
+        policy = FreshnessPolicy(
+            arxiv_metadata_freshness_ms=10_000_000,
+            repository_freshness_ms=10_000_000,
+            auth_pause_ms=60_000,
+            rate_limit_pause_ms=1_000,
+        )
+        _seed_paper(c, "2612.90401")
+        _seed_paper(c, "2612.90402")
+        _record_meta(
+            c,
+            arxiv_id="2612.90401",
+            version=1,
+            now_ms=NOW + 1,
+            comments="Accepted at MLSys?",
+        )
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.90401", version=1, now_ms=NOW + 2, policy=policy
+        )
+        assert ev["recorded_publication"]["current"] is False
+        assert ev["recorded_publication"]["unavailable_reason"] == "no_recorded_publication_info"
+        assert ev["recorded_publication"]["comments"] == "Accepted at MLSys?"
+        _record_meta(
+            c,
+            arxiv_id="2612.90401",
+            version=1,
+            now_ms=NOW + 3,
+            comments="Published online code and datasets.",
+        )
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.90401", version=1, now_ms=NOW + 4, policy=policy
+        )
+        assert ev["recorded_publication"]["current"] is False
+        _record_meta(
+            c,
+            arxiv_id="2612.90401",
+            version=1,
+            now_ms=NOW + 5,
+            comments="Code: data:text/plain,(github.com/demo/project)",
+        )
+        ev = project_paper_evidence(
+            c, arxiv_id="2612.90401", version=1, now_ms=NOW + 6, policy=policy
+        )
+        assert ev["repositories"] == []
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_repository_declarations WHERE arxiv_id='2612.90401'"
+        ).fetchone()[0] == 0
+
+        auth = classify_semantic_scholar_response(
+            ProviderResponse(
+                status=403,
+                headers={"Retry-After": "10", "X-RateLimit-Remaining": "0"},
+                body={"error": "Your API key is invalid. Quota information is unavailable."},
+            ),
+            "2612.90402",
+            now_ms=NOW,
+        )
+        assert auth.outcome == "authorization_failure"
+        assert auth.authorization_failure is True and auth.rate_limited is False
+        assert auth.retry_after_ms == 10_000
+        auth_commit = commit_citation_outcome(
+            c,
+            arxiv_id="2612.90402",
+            outcome=auth,
+            now_ms=NOW + 10,
+            fetch_token=allocate_fetch_token(c, NOW + 9),
+            policy=policy,
+        )
+        assert auth_commit.accepted is False
+        state = get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE)
+        assert state.health == "paused"
+        assert state.last_outcome == "authorization_failure"
+        assert state.paused_until == NOW + 10 + 10_000
+        assert get_citation_attempt(c, "2612.90402") is None
+        assert list_citation_observations(c, "2612.90402") == []
+    finally:
+        c.close()
+
+
+def test_bounded_metadata_and_provider_payload_limits(
+    isolated_env: dict[str, Path],
+) -> None:
+    c = _validated_store(isolated_env)
+    try:
+        _seed_paper(c, "2612.90501")
+        _record_meta(
+            c,
+            arxiv_id="2612.90501",
+            version=1,
+            now_ms=NOW + 1,
+            comments="Code: https://github.com/Demo/Project",
+        )
+        decl_id, assoc_id = _binding_ids(c, "2612.90501", "demo/project")
+        before = c.execute(
+            "SELECT revision, publication_token FROM quality_state WHERE id=1"
+        ).fetchone()
+        obs_before = c.execute(
+            "SELECT COUNT(*) FROM quality_arxiv_metadata_observations"
+        ).fetchone()[0]
+        cases = (
+            ("comments", "x" * (MAX_ARXIV_COMMENTS_LENGTH + 1), "text_too_long"),
+            ("journal_ref", "x" * (MAX_ARXIV_JOURNAL_REF_LENGTH + 1), "text_too_long"),
+            ("doi", "x" * (MAX_ARXIV_DOI_LENGTH + 1), "text_too_long"),
+            ("summary", "x" * (MAX_ARXIV_SUMMARY_LENGTH + 1), "text_too_long"),
+            ("title", "x" * (MAX_ARXIV_TITLE_LENGTH + 1), "text_too_long"),
+            ("comments", "ok\x00bad", "invalid_text_control"),
+            ("comments", "ok\ud800", "invalid_text_encoding"),
+            ("comments", 123, "invalid_text_type"),
+        )
+        for field_name, value, reason in cases:
+            rejected = _record_meta(
+                c,
+                arxiv_id="2612.90501",
+                version=1,
+                now_ms=NOW + 2,
+                **{field_name: value},
+            )
+            assert rejected.accepted is False
+            assert rejected.outcome == "invalid_input"
+            assert rejected.details["field"] == field_name
+            assert rejected.details["reason"] == reason
+            after = c.execute(
+                "SELECT revision, publication_token FROM quality_state WHERE id=1"
+            ).fetchone()
+            assert after == before
+            assert c.execute(
+                "SELECT COUNT(*) FROM quality_arxiv_metadata_observations"
+            ).fetchone()[0] == obs_before
+        boundary = _record_meta(
+            c,
+            arxiv_id="2612.90501",
+            version=1,
+            now_ms=NOW + 3,
+            comments="a" * MAX_ARXIV_COMMENTS_LENGTH,
+        )
+        assert boundary.accepted is True
+        assert len(
+            list_arxiv_metadata_observations(c, "2612.90501", 1)[0].comments or ""
+        ) == MAX_ARXIV_COMMENTS_LENGTH
+
+        assert parse_github_declarations(
+            " ".join(f"https://github.com/owner{i}/repo" for i in range(33))
+        ) == ()
+        assert parse_github_declarations(
+            "x" * (MAX_DECLARATION_TEXT_LENGTH + 1)
+        ) == ()
+        assert parse_github_declarations(
+            "https://github.com/demo/project/" + "a" * 2048
+        ) == ()
+
+        huge_body = (
+            '{"externalIds":{"ArXiv":"2612.90501"},"citationCount":1}'
+            + " " * MAX_PROVIDER_RESPONSE_BYTES
+        )
+        assert classify_semantic_scholar_response(
+            ProviderResponse(status=200, text=huge_body), "2612.90501"
+        ).outcome == "malformed"
+        huge_string = classify_semantic_scholar_response(
+            ProviderResponse(
+                status=200,
+                body={
+                    "externalIds": {"ArXiv": "2612.90501"},
+                    "citationCount": 1,
+                    "extra": "x" * (MAX_PROVIDER_JSON_STRING_LENGTH + 1),
+                },
+            ),
+            "2612.90501",
+        )
+        assert huge_string.outcome == "malformed"
+        huge_collection = classify_semantic_scholar_response(
+            ProviderResponse(
+                status=200,
+                body={
+                    "externalIds": {"ArXiv": "2612.90501"},
+                    "citationCount": 1,
+                    "extra": [0] * (MAX_PROVIDER_JSON_COLLECTION_SIZE + 1),
+                },
+            ),
+            "2612.90501",
+        )
+        assert huge_collection.outcome == "malformed"
+        nonfinite = classify_semantic_scholar_response(
+            ProviderResponse(
+                status=200,
+                body={
+                    "externalIds": {"ArXiv": "2612.90501"},
+                    "citationCount": 1,
+                    "extra": float("inf"),
+                },
+            ),
+            "2612.90501",
+        )
+        assert nonfinite.outcome == "malformed"
+        huge_number = classify_semantic_scholar_response(
+            ProviderResponse(
+                status=200,
+                body={
+                    "externalIds": {"ArXiv": "2612.90501"},
+                    "citationCount": 1,
+                    "extra": 10**100,
+                },
+            ),
+            "2612.90501",
+        )
+        assert huge_number.outcome == "malformed"
+        huge_gh = classify_github_repository_response(
+            ProviderResponse(
+                status=200,
+                body={
+                    "full_name": "Demo/Project",
+                    "private": False,
+                    "archived": False,
+                    "extra": "x" * (MAX_PROVIDER_JSON_STRING_LENGTH + 1),
+                },
+            ),
+            "Demo/Project",
+        )
+        assert huge_gh.outcome == "malformed"
+        for outcome in (huge_string, huge_collection, nonfinite, huge_gh):
+            commit_repository_outcome(
+                c,
+                repo_key="Demo/Project",
+                outcome=outcome,
+                now_ms=NOW + 20,
+                fetch_token=allocate_fetch_token(c, NOW + 19),
+                declaration_id=decl_id,
+                association_id=assoc_id,
+            )
+            assert list_repository_observations(c, "demo/project") == []
     finally:
         c.close()

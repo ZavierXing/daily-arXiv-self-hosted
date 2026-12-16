@@ -15,6 +15,19 @@ from urllib.parse import urlparse
 from storage.schema import parse_json_strict
 
 from quality.models import (
+    MAX_ARXIV_ID_LENGTH,
+    MAX_ARXIV_VERSION_DIGITS,
+    MAX_DECLARATION_TEXT_LENGTH,
+    MAX_DECLARED_REPOSITORIES,
+    MAX_GITHUB_DECLARATION_URL_LENGTH,
+    MAX_GITHUB_REDIRECT_URL_LENGTH,
+    MAX_PROVIDER_JSON_ABS_NUMBER,
+    MAX_PROVIDER_JSON_COLLECTION_SIZE,
+    MAX_PROVIDER_JSON_DEPTH,
+    MAX_PROVIDER_JSON_NODES,
+    MAX_PROVIDER_JSON_STRING_LENGTH,
+    MAX_PROVIDER_RESPONSE_BYTES,
+    MAX_PROVIDER_TIMESTAMP_LENGTH,
     CITATION_ACCEPTED,
     CITATION_CONFLICTING_ID,
     CITATION_MATCHED_WITHOUT_COUNT,
@@ -53,7 +66,8 @@ _HEADER_SAFE_RE = re.compile(r"[^A-Za-z0-9-]")
 _URL_TRAILING_PUNCTUATION = ".,:!?)]}>'\"`"
 _MAX_WAIT_MS = 365 * 24 * 60 * 60 * 1000
 _ISO_TIMESTAMP_RE = re.compile(
-    r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})\Z"
+    r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?"
+    r"(?:Z|(?P<sign>[+-])(?P<offset_hour>\d{2}):(?P<offset_minute>\d{2}))\Z"
 )
 _QUOTA_TEXT_MARKERS = (
     "rate limit exceeded",
@@ -78,9 +92,25 @@ _AUTH_TEXT_MARKERS = (
     "unauthorized",
     "authentication failed",
     "invalid credentials",
+    "bad credentials",
+    "not authorized",
 )
-_ANY_URL_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9+._-])[a-z][a-z0-9+.-]*://[^\s<>'\"`]+"
+_AUTH_TEXT_RE = re.compile(
+    r"(?i)(?:"
+    r"\bapi[_\s-]?key\b[^.\n]{0,40}\b(?:invalid|expired|revoked|missing|required)\b"
+    r"|\b(?:invalid|expired|revoked|missing)\b[^.\n]{0,20}\bapi[_\s-]?key\b"
+    r"|\binvalid[_\s-]?key\b"
+    r"|\binvalid\s+token\b"
+    r")"
+)
+# Any scheme URI token (including data:, mailto:, ftp:) is claimed as a whole so a
+# GitHub-looking path inside a non-HTTP URI can never be extracted as a declaration.
+# An authority URI is still recognized when a prose label directly precedes it (Code:https://).
+_ANY_URI_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9+._-])(?:"
+    r"[a-z][a-z0-9+.-]*://"
+    r"|[a-z][a-z0-9+.-]*:(?!//|https?://)"
+    r")[^\s<>'\"`]+"
 )
 
 
@@ -130,7 +160,7 @@ def parse_provider_arxiv_id(
     """Parse a provider-returned arXiv identifier, rejecting free-form URLs."""
     if not isinstance(raw, str):
         return None
-    if len(raw) > 128:
+    if len(raw) > MAX_ARXIV_ID_LENGTH:
         return None
     value = raw.strip()
     if not value or "://" in value or any(ch.isspace() for ch in value):
@@ -139,7 +169,7 @@ def parse_provider_arxiv_id(
     if match is not None:
         base = match.group("base")
         version_text = match.group("version")
-        if len(version_text) > 9:
+        if len(version_text) > MAX_ARXIV_VERSION_DIGITS:
             return None
         version = int(version_text)
         if version < 1:
@@ -181,14 +211,24 @@ def _header_value(headers: Mapping[str, Any], name: str) -> str | None:
 
 def is_valid_provider_timestamp(value: Any) -> bool:
     """Validate an optional provider timestamp as UTF-8-representable ISO-8601 time."""
-    if not isinstance(value, str) or not value or len(value) > 64:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > MAX_PROVIDER_TIMESTAMP_LENGTH
+    ):
         return False
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
         return False
-    if not _ISO_TIMESTAMP_RE.match(value):
+    match = _ISO_TIMESTAMP_RE.match(value)
+    if match is None:
         return False
+    offset_hour = match.group("offset_hour")
+    offset_minute = match.group("offset_minute")
+    if offset_hour is not None:
+        if int(offset_hour) > 23 or int(offset_minute) > 59:
+            return False
     normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
         parsed = datetime.fromisoformat(normalized)
@@ -242,26 +282,33 @@ def _parse_wait_ms(response: ProviderResponse, *, now_ms: int | None = None) -> 
 
 
 def _response_text(response: ProviderResponse) -> str:
+    text = ""
     if response.text is not None:
-        return str(response.text)
-    if response.body is not None:
+        text = str(response.text)
+    elif response.body is not None:
         if isinstance(response.body, (dict, list)):
             try:
-                return json.dumps(response.body, ensure_ascii=False)
+                _validate_bounded_json_value(response.body)
+                text = json.dumps(response.body, ensure_ascii=False)
             except (TypeError, ValueError, RecursionError):
                 return ""
-        if isinstance(response.body, bytes):
+        elif isinstance(response.body, bytes):
             try:
-                return response.body.decode("utf-8")
+                text = response.body[: MAX_PROVIDER_RESPONSE_BYTES + 1].decode(
+                    "utf-8", errors="ignore"
+                )
             except UnicodeDecodeError:
                 return ""
-        return str(response.body)
-    return ""
+        else:
+            text = str(response.body)
+    return text[: MAX_PROVIDER_RESPONSE_BYTES + 1]
 
 
 def _looks_like_auth_failure(response: ProviderResponse) -> bool:
     lowered = _response_text(response).lower()
-    return any(marker in lowered for marker in _AUTH_TEXT_MARKERS)
+    return any(marker in lowered for marker in _AUTH_TEXT_MARKERS) or bool(
+        _AUTH_TEXT_RE.search(lowered)
+    )
 
 
 def _looks_like_rate_limit(response: ProviderResponse) -> bool:
@@ -272,41 +319,68 @@ def _looks_like_rate_limit(response: ProviderResponse) -> bool:
     return any(marker in lowered for marker in _QUOTA_TEXT_MARKERS)
 
 
-_MAX_JSON_DEPTH = 64
-
-
-def _bounded_json_depth(value: Any) -> bool:
+def _validate_bounded_json_value(value: Any) -> None:
     stack: list[tuple[Any, int]] = [(value, 1)]
+    node_count = 0
     while stack:
         current, depth = stack.pop()
-        if depth > _MAX_JSON_DEPTH:
-            return False
+        node_count += 1
+        if depth > MAX_PROVIDER_JSON_DEPTH:
+            raise ValueError("JSON body nesting is too deep")
+        if node_count > MAX_PROVIDER_JSON_NODES:
+            raise ValueError("JSON body has too many values")
         if isinstance(current, dict):
-            stack.extend((item, depth + 1) for item in current.values())
-        elif isinstance(current, list):
+            if len(current) > MAX_PROVIDER_JSON_COLLECTION_SIZE:
+                raise ValueError("JSON body object is too large")
+            for key, item in current.items():
+                if not isinstance(key, str):
+                    raise ValueError("JSON object key is not a string")
+                if len(key) > MAX_PROVIDER_JSON_STRING_LENGTH:
+                    raise ValueError("JSON object key is too long")
+                stack.append((item, depth + 1))
+        elif isinstance(current, (list, tuple)):
+            if len(current) > MAX_PROVIDER_JSON_COLLECTION_SIZE:
+                raise ValueError("JSON body array is too large")
             stack.extend((item, depth + 1) for item in current)
-    return True
+        elif isinstance(current, str):
+            if len(current) > MAX_PROVIDER_JSON_STRING_LENGTH:
+                raise ValueError("JSON string value is too long")
+        elif isinstance(current, bool):
+            pass
+        elif isinstance(current, int):
+            if abs(current) > MAX_PROVIDER_JSON_ABS_NUMBER:
+                raise ValueError("JSON number is out of range")
+        elif isinstance(current, float):
+            if not math.isfinite(current):
+                raise ValueError("JSON number is not finite")
+            if abs(current) > MAX_PROVIDER_JSON_ABS_NUMBER:
+                raise ValueError("JSON number is out of range")
+        elif current is not None:
+            raise ValueError("JSON value has an unsupported type")
 
 
 def _response_json_object(response: ProviderResponse) -> dict[str, Any]:
-    if isinstance(response.body, dict):
-        if not _bounded_json_depth(response.body):
-            raise ValueError("JSON body nesting is too deep")
-        return response.body
-    raw: str | None = None
     if isinstance(response.body, str):
-        raw = response.body
+        if len(response.body) > MAX_PROVIDER_RESPONSE_BYTES:
+            raise ValueError("Response body exceeds the byte limit")
+        raw: str = response.body
     elif isinstance(response.body, bytes):
+        if len(response.body) > MAX_PROVIDER_RESPONSE_BYTES:
+            raise ValueError("Response body exceeds the byte limit")
         raw = response.body.decode("utf-8", errors="strict")
+    elif isinstance(response.body, dict):
+        _validate_bounded_json_value(response.body)
+        return response.body
     elif response.text is not None:
+        if len(response.text) > MAX_PROVIDER_RESPONSE_BYTES:
+            raise ValueError("Response body exceeds the byte limit")
         raw = response.text
-    if raw is None:
+    else:
         raise ValueError("Missing JSON body")
     parsed = parse_json_strict(raw)
     if not isinstance(parsed, dict):
         raise ValueError("JSON body is not an object")
-    if not _bounded_json_depth(parsed):
-        raise ValueError("JSON body nesting is too deep")
+    _validate_bounded_json_value(parsed)
     return parsed
 
 
@@ -571,8 +645,10 @@ def _parse_url_authority(
 
 
 def _repository_from_declaration_url(token: str) -> CanonicalRepository | None:
+    if len(token) > MAX_GITHUB_DECLARATION_URL_LENGTH:
+        return None
     value = _strip_url_token(token)
-    if not value:
+    if not value or len(value) > MAX_GITHUB_DECLARATION_URL_LENGTH:
         return None
     if ";" in value:
         return None
@@ -619,38 +695,51 @@ def parse_github_declarations(text: str | None) -> tuple[CanonicalRepository, ..
     if not text:
         return ()
     source = str(text)
+    if len(source) > MAX_DECLARATION_TEXT_LENGTH:
+        return ()
     candidates: list[tuple[int, CanonicalRepository]] = []
-    url_spans: list[tuple[int, int]] = []
-    for match in _ANY_URL_RE.finditer(source):
+    uri_spans: list[tuple[int, int]] = []
+    for match in _ANY_URI_RE.finditer(source):
         start, end = match.span()
-        if any(lo <= start < hi for lo, hi in url_spans):
+        if any(lo <= start < hi for lo, hi in uri_spans):
             continue
-        url_spans.append((start, end))
+        uri_spans.append((start, end))
         token = match.group(0)
         if re.match(r"(?i)^https?://", token):
             repository = _repository_from_declaration_url(token)
             if repository is not None:
                 candidates.append((start, repository))
+                if len(candidates) > MAX_DECLARED_REPOSITORIES:
+                    return ()
     for match in _GITHUB_BARE_URL_RE.finditer(source):
         start = match.start()
-        if any(lo <= start < hi for lo, hi in url_spans):
+        if any(lo <= start < hi for lo, hi in uri_spans):
             continue
         repository = _repository_from_declaration_url(match.group(0))
         if repository is not None:
             candidates.append((start, repository))
+            if len(candidates) > MAX_DECLARED_REPOSITORIES:
+                return ()
     found: dict[str, CanonicalRepository] = {}
     for _start, repository in sorted(candidates, key=lambda item: item[0]):
         if repository.key not in found:
             found[repository.key] = repository
+            if len(found) > MAX_DECLARED_REPOSITORIES:
+                return ()
     return tuple(found.values())
 
 
 def parse_github_declarations_from_fields(*texts: str | None) -> tuple[CanonicalRepository, ...]:
     """Extract declarations in deterministic order across metadata text fields."""
     combined: list[str] = []
+    total_length = 0
     for text in texts:
         if text:
-            combined.append(str(text))
+            value = str(text)
+            total_length += len(value) + (1 if combined else 0)
+            if total_length > MAX_DECLARATION_TEXT_LENGTH:
+                return ()
+            combined.append(value)
     return parse_github_declarations("\n".join(combined))
 
 
@@ -667,6 +756,8 @@ def parse_github_response_full_name(raw: Any) -> CanonicalRepository | None:
 
 
 def _exact_github_url_segments(raw_url: str) -> list[str] | None:
+    if len(raw_url) > MAX_GITHUB_REDIRECT_URL_LENGTH:
+        return None
     if ";" in raw_url:
         return None
     authority = _parse_url_authority(raw_url)
@@ -745,6 +836,8 @@ def _validate_github_api_redirect(
     if not isinstance(location, str) or not location.strip():
         return None, None
     raw_location = location.strip()
+    if len(raw_location) > MAX_GITHUB_REDIRECT_URL_LENGTH:
+        return None, None
     authority = _parse_url_authority(raw_location)
     if authority is None:
         return None, None

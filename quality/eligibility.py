@@ -12,6 +12,7 @@ from quality.models import (
     ArxivMetadataObservation,
     CitationAttempt,
     CitationObservation,
+    MAX_ARXIV_COMMENTS_LENGTH,
     PROVIDER_AUTH_FAILURE,
     PROVIDER_RATE_LIMITED,
     PROVIDER_TIMEOUT,
@@ -32,7 +33,7 @@ DAY_MS = 24 * 60 * 60 * 1000
 HOUR_MS = 60 * 60 * 1000
 MINUTE_MS = 60 * 1000
 
-_CLAUSE_SPLIT_RE = re.compile(r"[.!?;]+")
+_CLAUSE_RE = re.compile(r"[^.!?;]+[.!?;]?")
 _PENDING_OR_NEGATED_RE = re.compile(
     r"(?i)(?:"
     r"\b(?:not|never|no\s+longer)\b[^.;!?]{0,30}\b(?:accepted|published|appears?|in\s+press)\b"
@@ -54,15 +55,17 @@ _SUBJECT_ACCEPT_RE = re.compile(
     r"(?:recently\s+|now\s+|officially\s+)?accepted\b\s*"
     + _ACCEPT_TAIL_PATTERN
 )
+_VENUE_PREPOSITION = r"(?:in|at|by|as)"
 _STANDALONE_PUBLICATION_RE = re.compile(
-    r"(?i)^\s*(?:to\s+appear|will\s+appear|appears?|to\s+be\s+published|"
-    r"published)\s+(?:in|at|by|as|online)\b|^\s*in\s+press\b"
+    rf"(?i)^\s*(?:to\s+appear|will\s+appear|appears?|to\s+be\s+published|"
+    rf"published)\s+(?:{_VENUE_PREPOSITION}\b|online\s+{_VENUE_PREPOSITION}\b)"
+    r"|^\s*in\s+press\b"
 )
 _SUBJECT_PUBLICATION_RE = re.compile(
     rf"(?i)^\s*{_PAPER_SUBJECT_PATTERN}\s+"
     r"(?:(?:has|have|was|is|were|will|will\s+be|to\s+be)\s+)?(?:been\s+)?"
-    r"(?:to\s+appear|will\s+appear|appears?|published)\s+"
-    r"(?:in|at|by|as|online)\b|^\s*"
+    rf"(?:to\s+appear|will\s+appear|appears?|published)\s+"
+    rf"(?:{_VENUE_PREPOSITION}\b|online\s+{_VENUE_PREPOSITION}\b)|^\s*"
     + _PAPER_SUBJECT_PATTERN
     + r"\s+(?:is\s+|was\s+)?in\s+press\b"
 )
@@ -72,17 +75,26 @@ def comment_contains_publication_statement(comments: str | None) -> bool:
     if not comments:
         return False
     text = str(comments)
-    for raw_clause in _CLAUSE_SPLIT_RE.split(text):
-        clause = raw_clause.strip()
+    if len(text) > MAX_ARXIV_COMMENTS_LENGTH:
+        return False
+    for match in _CLAUSE_RE.finditer(text):
+        raw_clause = match.group(0)
+        stripped = raw_clause.strip()
+        if not stripped:
+            continue
+        # A question mark keeps the clause interrogative and never affirmative.
+        if "?" in raw_clause:
+            continue
+        clause = stripped.rstrip(".!?;").strip()
         if not clause:
             continue
         if _PENDING_OR_NEGATED_RE.search(clause):
             continue
         if (
-            _STANDALONE_ACCEPT_RE.match(clause)
-            or _SUBJECT_ACCEPT_RE.match(clause)
-            or _STANDALONE_PUBLICATION_RE.match(clause)
-            or _SUBJECT_PUBLICATION_RE.match(clause)
+            _STANDALONE_ACCEPT_RE.match(clause + ".")
+            or _SUBJECT_ACCEPT_RE.match(clause + ".")
+            or _STANDALONE_PUBLICATION_RE.match(clause + ".")
+            or _SUBJECT_PUBLICATION_RE.match(clause + ".")
         ):
             return True
     return False

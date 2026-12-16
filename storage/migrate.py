@@ -29,6 +29,12 @@ class MigrationError(RuntimeError):
     """Raised when schema migration or pre-commit validation fails."""
 
 
+# Released baseline is schema version 1 and the current canonical target is version 5.
+# Legacy version "0" is the historical migration sentinel used by older stores/tests;
+# unreleased intermediate versions 2-4 remain advisory for existing upgrade coverage.
+_KNOWN_SCHEMA_VERSIONS = frozenset({"0", "1", "2", "3", "4", "5"})
+
+
 class _MigrationCursor(sqlite3.Cursor):
     """Cursor that forbids implicit-COMMIT executescript() inside active migration transactions."""
 
@@ -1431,11 +1437,23 @@ def initialize_database(
                 previous_version: str | None = None
 
                 if "schema_meta" in existing:
-                    ver_row = c.execute(
-                        "SELECT value FROM schema_meta WHERE key='target_schema_version'"
-                    ).fetchone()
+                    try:
+                        ver_row = c.execute(
+                            "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+                        ).fetchone()
+                    except sqlite3.Error as exc:
+                        raise MigrationError(
+                            "Schema metadata is unreadable; refusing to migrate"
+                        ) from exc
                     if ver_row is not None:
                         previous_version = str(ver_row["value"])
+                    if (
+                        previous_version is not None
+                        and previous_version not in _KNOWN_SCHEMA_VERSIONS
+                    ):
+                        raise MigrationError(
+                            f"Unsupported or corrupt schema version: {previous_version!r}"
+                        )
                     if (
                         ver_row
                         and ver_row["value"] == TARGET_SCHEMA_VERSION
