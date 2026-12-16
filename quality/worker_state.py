@@ -36,6 +36,7 @@ from quality.storage import (
     provider_wait_until,
     record_provider_failure,
 )
+from quality.worker_sender import defer_sigalrm as _defer_sigalrm
 from quality.targets import (
     MAX_TARGET_SET_SIZE,
     TARGET_JOB_CITATION,
@@ -405,31 +406,6 @@ class WorkerFetchResult:
     completed_bindings: tuple[tuple[int, str], ...] | None = None
 
 
-@contextmanager
-def _defer_sigalrm() -> Iterator[None]:
-    import signal
-    import threading
-
-    if (
-        threading.current_thread() is not threading.main_thread()
-        or not hasattr(signal, "pthread_sigmask")
-        or not hasattr(signal, "sigtimedwait")
-        or not hasattr(signal, "SIGALRM")
-    ):
-        yield
-        return
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
-    try:
-        yield
-    finally:
-        try:
-            while signal.sigtimedwait({signal.SIGALRM}, 0) is not None:
-                pass
-        except (InterruptedError, OSError):
-            pass
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-
-
 @dataclass(frozen=True)
 class WorkerContext:
     run_id: str
@@ -673,10 +649,10 @@ class WorkerContext:
                 )
                 return False
             final_ms = int(self._clock())
-            if (
-                final_ms >= int(started.lease_expires_at_ms)
-                or time.monotonic() >= deadline_mono
-                or not _dispatch_grant_allowed(
+            final_allowed = (
+                final_ms < int(started.lease_expires_at_ms)
+                and time.monotonic() < deadline_mono
+                and _dispatch_grant_allowed(
                     self._conn,
                     run_id=self.run_id,
                     work_id=self.item.work_id,
@@ -687,6 +663,14 @@ class WorkerContext:
                     now_ms=final_ms,
                     policy=self._policy,
                 )
+            )
+            # Sample both clocks again after the final persisted admission read:
+            # a delayed SQLite/state check may consume the remaining lease.
+            after_ms = int(self._clock())
+            if (
+                not final_allowed
+                or after_ms >= int(started.lease_expires_at_ms)
+                or time.monotonic() >= deadline_mono
             ):
                 # The request was never handed to the handler; refund its reservation.
                 _revoke_worker_send(
@@ -696,7 +680,7 @@ class WorkerContext:
                     owner_id=self.owner_id,
                     lease_token=self.lease_token,
                     token=started.token,
-                    now_ms=final_ms,
+                    now_ms=after_ms,
                     allow_started=True,
                 )
                 return False
@@ -705,6 +689,29 @@ class WorkerContext:
             self._send_state.setdefault("send_tokens", []).append(int(started.token))
             self._send_state.setdefault("grants", []).append(started)
             return True
+
+    def run_sender(
+        self,
+        sender: Callable[[], Any],
+        provider: str | None = None,
+        *,
+        binding: tuple[int, str] | list[Any] | None = None,
+        association_id: int | None = None,
+        repo_key: str | None = None,
+        operation_deadline_mono: float | None = None,
+    ) -> Any:
+        """Admit one send, then run a transport-like sender in a reaped child."""
+        from quality.worker_sender import supervised_context_sender
+
+        return supervised_context_sender(
+            self,
+            sender,
+            provider,
+            binding=binding,
+            association_id=association_id,
+            repo_key=repo_key,
+            operation_deadline_mono=operation_deadline_mono,
+        )
 
 @dataclass(frozen=True)
 class WorkerRunResult:

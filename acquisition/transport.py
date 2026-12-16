@@ -6,6 +6,7 @@ import errno
 import functools
 import http.client
 import json
+import math
 import os
 import pickle
 import re
@@ -621,10 +622,16 @@ def _child_exchange(
     timeout_seconds: float,
     effective_limit: int,
     write_fd: int,
+    *,
+    deadline_mono: float | None = None,
 ) -> None:
     connection = None
     response = None
-    deadline = time.monotonic() + max(0.001, timeout_seconds)
+    deadline = (
+        float(deadline_mono)
+        if deadline_mono is not None
+        else time.monotonic() + max(0.001, timeout_seconds)
+    )
     try:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -798,6 +805,7 @@ def https_transport(
     allowed_max_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
     monotonic: Callable[[], float] | None = None,
     inherited_lock_fds: tuple[int, ...] = (),
+    deadline_mono: float | None = None,
 ) -> HttpResponse:
     """Send one restricted GET with a hard child-process deadline and byte cap."""
     if (
@@ -826,12 +834,30 @@ def https_transport(
         timeout_int = int(timeout_ms)
     except (TypeError, ValueError):
         return HttpResponse(status=None, error_class="network_error")
-    if timeout_int <= 0:
+    if timeout_int <= 0 and deadline_mono is None:
         return HttpResponse(status=None, error_class="timeout")
-    timeout_seconds = timeout_int / 1000.0
+    timeout_seconds = max(0.0, timeout_int / 1000.0)
     mono = monotonic if monotonic is not None else time.monotonic
-    real_deadline = time.monotonic() + timeout_seconds
-    logical_deadline = mono() + timeout_seconds
+    if deadline_mono is not None:
+        try:
+            absolute_deadline = float(deadline_mono)
+        except (TypeError, ValueError):
+            return HttpResponse(status=None, error_class="network_error")
+        if not math.isfinite(absolute_deadline):
+            return HttpResponse(status=None, error_class="network_error")
+        remaining = absolute_deadline - time.monotonic()
+        if remaining <= 0:
+            return HttpResponse(status=None, error_class="timeout")
+        timeout_seconds = min(timeout_seconds, remaining)
+        real_deadline = absolute_deadline
+        logical_deadline = min(
+            mono() + max(0.0, remaining), absolute_deadline
+        )
+    else:
+        if timeout_seconds <= 0:
+            return HttpResponse(status=None, error_class="timeout")
+        real_deadline = time.monotonic() + timeout_seconds
+        logical_deadline = mono() + timeout_seconds
     try:
         read_fd, write_fd = os.pipe()
     except OSError:
@@ -851,7 +877,13 @@ def https_transport(
             _close_inherited_store_descriptors(
                 {write_fd, *inherited_lock_fds}
             )
-            _child_exchange(request, timeout_seconds, effective_limit, write_fd)
+            _child_exchange(
+                request,
+                timeout_seconds,
+                effective_limit,
+                write_fd,
+                deadline_mono=real_deadline if deadline_mono is not None else None,
+            )
         except BaseException:
             pass
         finally:

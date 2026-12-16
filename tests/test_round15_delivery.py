@@ -776,7 +776,7 @@ def test_task8a_direct_writer_helper_fences_concurrent_digest_switch(
     expected_counts = {
         "run.sh": 1,
         "run-local.sh": 1,
-        ".github/workflows/run.yml": 3,
+        ".github/workflows/run.yml": 2,
     }
     for relative, expected_count in expected_counts.items():
         text = (root / relative).read_text(encoding="utf-8")

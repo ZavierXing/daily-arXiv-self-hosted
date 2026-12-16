@@ -37,6 +37,7 @@ class DeliveryError(RuntimeError):
 class ActiveManifest:
     format: str
     digest: dict[str, Any] | None
+    raw: bytes | None = None
 
 
 def _sha256_hex(payload: bytes) -> str:
@@ -98,11 +99,16 @@ def _read_manifest_bytes_bounded(file_list_path: Path) -> bytes:
     return raw
 
 
+def read_bounded_manifest_bytes(file_list_path: Path) -> bytes:
+    """Read the active manifest with the wire-size limit applied before allocation."""
+    return _read_manifest_bytes_bounded(Path(file_list_path))
+
+
 def detect_active_manifest(file_list_path: Path) -> ActiveManifest:
     """Resolve the active manifest format from file-list.txt under publish lock."""
     _ensure_regular_or_absent(file_list_path)
     if not file_list_path.exists():
-        return ActiveManifest(format="plaintext", digest=None)
+        return ActiveManifest(format="plaintext", digest=None, raw=b"")
     raw = _read_manifest_bytes_bounded(file_list_path)
     try:
         text = raw.decode("utf-8", errors="strict")
@@ -115,26 +121,51 @@ def detect_active_manifest(file_list_path: Path) -> ActiveManifest:
             manifest = parse_digest_manifest(raw)
         except ManifestError as exc:
             raise DeliveryError("invalid digest manifest") from exc
-        return ActiveManifest(format="digest", digest=manifest)
-    return ActiveManifest(format="plaintext", digest=None)
+        return ActiveManifest(format="digest", digest=manifest, raw=raw)
+    return ActiveManifest(format="plaintext", digest=None, raw=raw)
 
 
 def digest_manifest_bytes(manifest: Mapping[str, Any]) -> bytes:
-    """Serialize a validated digest manifest deterministically as UTF-8 bytes."""
+    """Serialize once and validate the exact emitted wire bytes."""
     try:
         normalized = validate_digest_manifest(dict(manifest))
+        payload = (
+            json.dumps(
+                normalized,
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+    except (ManifestError, TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise DeliveryError("invalid digest manifest") from exc
+    if len(payload) > MAX_MANIFEST_JSON_BYTES:
+        raise DeliveryError("invalid digest manifest")
+    try:
+        parse_digest_manifest(payload)
     except ManifestError as exc:
         raise DeliveryError("invalid digest manifest") from exc
-    return (
-        json.dumps(
-            normalized,
-            ensure_ascii=False,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        + "\n"
-    ).encode("utf-8")
+    return payload
+
+
+def manifest_bytes_sha256(payload: bytes) -> str:
+    return _sha256_hex(payload)
+
+
+def active_manifest_identity(
+    file_list_path: str | os.PathLike[str], active: ActiveManifest
+) -> str:
+    """Return the stable identity for comparing persisted retirement intents."""
+    if active.format == "digest":
+        if active.digest is None:
+            raise DeliveryError("invalid digest manifest")
+        return _sha256_hex(digest_manifest_bytes(active.digest))
+    if active.raw is not None:
+        return _sha256_hex(active.raw)
+    raw = read_bounded_manifest_bytes(Path(file_list_path))
+    return _sha256_hex(raw)
 
 
 def build_digest_manifest(
@@ -216,9 +247,12 @@ def build_digest_manifest(
         elif not replace_all and "evidence_digest" in active_entry:
             entry_out["evidence_digest"] = active_entry["evidence_digest"]
         next_dates[date_str] = entry_out
-    return validate_digest_manifest(
-        {"schema_version": 1, "dates": next_dates}
-    )
+    try:
+        return validate_digest_manifest(
+            {"schema_version": 1, "dates": next_dates}
+        )
+    except ManifestError as exc:
+        raise DeliveryError("invalid digest manifest") from exc
 
 
 def referenced_digests(manifest: Mapping[str, Any] | None) -> set[str]:
@@ -389,6 +423,185 @@ def reconcile_object_tracking(
         _save_unreferenced_map(conn, tracked)
 
 
+OBJECT_RETIREMENT_INTENT_KEY = "quality_object_retirement_intent_v1"
+OBJECT_INTENT_VERSION = 1
+
+
+def _load_object_intent(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT value FROM schema_meta WHERE key=?",
+        (OBJECT_RETIREMENT_INTENT_KEY,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = parse_json_strict(str(row["value"]))
+    except Exception as exc:
+        raise DeliveryError("corrupt object retirement intent") from exc
+    if not isinstance(payload, dict) or set(payload.keys()) != {
+        "version",
+        "old_manifest_sha256",
+        "new_manifest_sha256",
+        "old_refs",
+        "new_refs",
+        "retired_digests",
+    } or payload.get("version") != OBJECT_INTENT_VERSION:
+        raise DeliveryError("corrupt object retirement intent")
+    for key in ("old_manifest_sha256", "new_manifest_sha256"):
+        value = payload.get(key)
+        if not _is_digest(value):
+            raise DeliveryError("corrupt object retirement intent")
+    result: dict[str, Any] = {
+        "version": OBJECT_INTENT_VERSION,
+        "old_manifest_sha256": str(payload["old_manifest_sha256"]),
+        "new_manifest_sha256": str(payload["new_manifest_sha256"]),
+    }
+    for key in ("old_refs", "new_refs", "retired_digests"):
+        values = payload.get(key)
+        if not isinstance(values, list) or any(not _is_digest(v) for v in values):
+            raise DeliveryError("corrupt object retirement intent")
+        result[key] = sorted({str(v) for v in values})
+    return result
+
+
+def _delete_object_intent(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "DELETE FROM schema_meta WHERE key=?", (OBJECT_RETIREMENT_INTENT_KEY,)
+    )
+
+
+def _save_object_intent(conn: sqlite3.Connection, intent: Mapping[str, Any]) -> None:
+    conn.execute(
+        """INSERT INTO schema_meta(key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+        (OBJECT_RETIREMENT_INTENT_KEY, json.dumps(dict(intent), sort_keys=True)),
+    )
+
+
+def begin_object_retirement(
+    conn: sqlite3.Connection,
+    *,
+    old_manifest: Mapping[str, Any] | None,
+    new_manifest: Mapping[str, Any] | None,
+    old_manifest_sha256: str,
+    new_manifest_sha256: str,
+) -> None:
+    """Persist manifest identities and retirement intent before replacement."""
+    if not _is_digest(old_manifest_sha256) or not _is_digest(new_manifest_sha256):
+        raise DeliveryError("invalid manifest identity")
+    old_ref = referenced_digests(old_manifest)
+    new_ref = referenced_digests(new_manifest)
+    tracked = _load_unreferenced_map(conn)
+    changed = False
+    for digest in sorted(new_ref):
+        if digest in tracked:
+            del tracked[digest]
+            changed = True
+    if changed:
+        _save_unreferenced_map(conn, tracked)
+    intent = {
+        "version": OBJECT_INTENT_VERSION,
+        "old_manifest_sha256": old_manifest_sha256,
+        "new_manifest_sha256": new_manifest_sha256,
+        "old_refs": sorted(old_ref),
+        "new_refs": sorted(new_ref),
+        "retired_digests": sorted(old_ref - new_ref),
+    }
+    _save_object_intent(conn, intent)
+
+
+def finalize_object_retirement(
+    conn: sqlite3.Connection,
+    *,
+    new_manifest: Mapping[str, Any] | None,
+    new_manifest_sha256: str,
+    now_ms: int,
+) -> bool:
+    """Finalize retirement timestamps after the replacement and directory sync."""
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise DeliveryError("object tracking time must be a non-negative integer")
+    intent = _load_object_intent(conn)
+    if intent is None:
+        return False
+    if intent["new_manifest_sha256"] != new_manifest_sha256:
+        raise DeliveryError("object retirement intent does not match replacement")
+    new_ref = referenced_digests(new_manifest)
+    tracked = _load_unreferenced_map(conn)
+    changed = False
+    for digest in sorted(new_ref):
+        if digest in tracked:
+            del tracked[digest]
+            changed = True
+    for digest in intent["retired_digests"]:
+        if digest in new_ref:
+            continue
+        if tracked.get(digest) != int(now_ms):
+            tracked[digest] = int(now_ms)
+            changed = True
+    if changed:
+        _save_unreferenced_map(conn, tracked)
+    _delete_object_intent(conn)
+    return True
+
+
+def resolve_object_retirement(
+    conn: sqlite3.Connection,
+    *,
+    data_dir: str | os.PathLike[str],
+    active_manifest_identity: str,
+    manifest: Mapping[str, Any] | None,
+    now_ms: int,
+) -> bool:
+    """Resolve an interrupted replacement intent against the active manifest."""
+    if not _is_digest(active_manifest_identity):
+        raise DeliveryError("invalid active manifest identity")
+    intent = _load_object_intent(conn)
+    if intent is None:
+        return False
+    if intent["new_manifest_sha256"] == active_manifest_identity:
+        finalize_object_retirement(
+            conn,
+            new_manifest=manifest,
+            new_manifest_sha256=active_manifest_identity,
+            now_ms=now_ms,
+        )
+    else:
+        _delete_object_intent(conn)
+    reconcile_object_tracking(
+        conn,
+        data_dir=data_dir,
+        manifest=manifest,
+        now_ms=now_ms,
+    )
+    return True
+
+
+def sync_manifest_object_state(
+    conn: sqlite3.Connection,
+    *,
+    data_dir: str | os.PathLike[str],
+    file_list_path: str | os.PathLike[str],
+    active: ActiveManifest,
+    now_ms: int,
+) -> None:
+    """Resolve interrupted retirement intent and reconcile object tracking."""
+    identity = active_manifest_identity(file_list_path, active)
+    manifest = active.digest if active.format == "digest" else None
+    resolve_object_retirement(
+        conn,
+        data_dir=data_dir,
+        active_manifest_identity=identity,
+        manifest=manifest,
+        now_ms=now_ms,
+    )
+    reconcile_object_tracking(
+        conn,
+        data_dir=data_dir,
+        manifest=manifest,
+        now_ms=now_ms,
+    )
+
+
 def _load_unreferenced_map(conn: sqlite3.Connection) -> dict[str, int]:
     row = conn.execute(
         "SELECT value FROM schema_meta WHERE key=?", (UNREFERENCED_OBJECTS_KEY,)
@@ -474,6 +687,13 @@ def prune_unreferenced_objects(
     if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
         raise DeliveryError("object prune time must be a non-negative integer")
     active = detect_active_manifest(Path(file_list_path))
+    resolve_object_retirement(
+        conn,
+        data_dir=data_dir,
+        active_manifest_identity=active_manifest_identity(file_list_path, active),
+        manifest=active.digest if active.format == "digest" else None,
+        now_ms=now_ms,
+    )
     if active.format != "digest" or active.digest is None:
         return []
     referenced = referenced_digests(active.digest)
@@ -517,11 +737,19 @@ __all__ = [
     "detect_active_manifest",
     "digest_manifest_bytes",
     "install_object",
+    "OBJECT_RETIREMENT_INTENT_KEY",
+    "active_manifest_identity",
+    "begin_object_retirement",
+    "finalize_object_retirement",
+    "manifest_bytes_sha256",
     "object_path",
     "prune_unreferenced_objects",
+    "read_bounded_manifest_bytes",
     "read_object_bytes",
     "reconcile_object_tracking",
     "referenced_digests",
+    "resolve_object_retirement",
+    "sync_manifest_object_state",
     "sync_objects_dir",
     "update_unreferenced_objects",
     "verify_manifest_objects",

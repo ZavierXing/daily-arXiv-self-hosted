@@ -33,7 +33,7 @@ from publisher.delivery import (
     DeliveryError,
     detect_active_manifest,
     prune_unreferenced_objects,
-    reconcile_object_tracking,
+    sync_manifest_object_state,
     verify_manifest_objects,
 )
 from publisher.publisher import rebuild_all_from_db, validate_existing_managed_jsonl
@@ -796,14 +796,11 @@ def run_retention(
                             )
                         else:
                             validate_existing_managed_jsonl(resolved_data_dir)
-                        reconcile_object_tracking(
+                        sync_manifest_object_state(
                             c,
                             data_dir=resolved_data_dir,
-                            manifest=(
-                                active_manifest.digest
-                                if active_manifest.format == "digest"
-                                else None
-                            ),
+                            file_list_path=file_list_path,
+                            active=active_manifest,
                             now_ms=now_ms,
                         )
                     except Exception as exc:
