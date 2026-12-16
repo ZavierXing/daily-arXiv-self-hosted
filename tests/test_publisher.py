@@ -37,7 +37,7 @@ from storage.config import (
     ConfigError,
     prepend_publish_legacy_profile,
 )
-from storage.db import conn, write_tx
+from storage.db import conn, read_tx, write_tx
 from storage.legacy_import import import_legacy_jsonl
 from storage.migrate import initialize_database
 from storage.schema import dumps_json_strict
@@ -1003,3 +1003,108 @@ def test_shared_selection_and_target_resolution_contract(
         assert "\n".join(c.iterdump()) == dump_before
     finally:
         c.close()
+
+
+def test_explicit_target_resolution_uses_one_snapshot_across_connections(
+    isolated_env: dict[str, Path],
+) -> None:
+    db_path = isolated_env["db_path"]
+    store_dir = isolated_env["store_dir"]
+    initialize_database(db_path=db_path, store_dir=store_dir)
+    c1 = conn(db_path=db_path, store_dir=store_dir)
+    c2 = conn(db_path=db_path, store_dir=store_dir)
+    try:
+        now0 = 1_765_200_000_000
+
+        def seed_displayed(aid: str) -> None:
+            _seed_versioned_paper(
+                c1, aid, paper_date="2026-12-01", version=1, now_ms=now0
+            )
+            with write_tx(c1):
+                c1.execute(
+                    """INSERT INTO analysis_results (
+                           arxiv_id, version, analysis_profile, input_hash,
+                           prompt_version, decision, relevance, payload_json,
+                           created_at, updated_at
+                       ) VALUES (?, 1, 'prof_curr', ?, 'v1', 'INCLUDE', 8, ?, ?, ?)""",
+                    (
+                        aid,
+                        f"ih_{aid}",
+                        dumps_json_strict(
+                            {
+                                "tldr": "t",
+                                "motivation": "m",
+                                "method": "me",
+                                "result": "r",
+                                "conclusion": "c",
+                            }
+                        ),
+                        now0,
+                        now0,
+                    ),
+                )
+
+        def delete_paper(aid: str) -> None:
+            with write_tx(c2):
+                c2.execute("DELETE FROM paper_versions WHERE arxiv_id=?", (aid,))
+                c2.execute("DELETE FROM papers WHERE arxiv_id=?", (aid,))
+
+        context = resolve_selection_context(
+            current_profile="prof_curr",
+            legacy_profiles=[LEGACY_IMPORT_PROFILE],
+            decisions=("INCLUDE", "UNCERTAIN"),
+            excluded_categories=(),
+        )
+
+        # Delete from a second connection just before the display-selection SELECT;
+        # the resolver's one read snapshot still returns displayed.
+        for aid, resolver in (
+            (
+                "2612.62001",
+                lambda a: resolve_paper_target(c1, a, context),
+            ),
+            (
+                "2612.62002",
+                lambda a: resolve_version_target(c1, a, 1, context),
+            ),
+        ):
+            seed_displayed(aid)
+            triggered = {"done": False}
+
+            def trace(sql: str, *, _aid: str = aid) -> None:
+                if not triggered["done"] and "WITH candidates AS" in sql:
+                    triggered["done"] = True
+                    delete_paper(_aid)
+
+            c1.set_trace_callback(trace)
+            try:
+                resolution = resolver(aid)
+            finally:
+                c1.set_trace_callback(None)
+            assert triggered["done"] is True
+            assert resolution.outcome == "displayed"
+            assert resolution.paper_exists is True
+            assert resolution.displayed_version == 1
+            assert resolution.displayed_record is not None
+            dump_after_resolution = "\n".join(c2.iterdump())
+            fresh = resolver(aid)
+            assert fresh.outcome == "missing_paper"
+            assert fresh.paper_exists is False
+            assert "\n".join(c2.iterdump()) == dump_after_resolution
+
+        # A caller-owned read transaction snapshot is honored without nested BEGIN.
+        seed_displayed("2612.62003")
+        with read_tx(c1):
+            assert c1.execute(
+                "SELECT 1 FROM papers WHERE arxiv_id='2612.62003'"
+            ).fetchone() is not None
+            delete_paper("2612.62003")
+            inside = resolve_paper_target(c1, "2612.62003", context)
+            inside_version = resolve_version_target(c1, "2612.62003", 1, context)
+            assert inside.outcome == "displayed"
+            assert inside_version.outcome == "displayed"
+        assert resolve_paper_target(c1, "2612.62003", context).outcome == "missing_paper"
+        assert resolve_version_target(c1, "2612.62003", 1, context).outcome == "missing_paper"
+    finally:
+        c1.close()
+        c2.close()

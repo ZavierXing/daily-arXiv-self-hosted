@@ -7338,6 +7338,8 @@ def test_question_and_non_paper_comments_never_project_publication_claims(
         "Accepted by Alice.",
         "Accepted at our department in 2026.",
         "Accepted for inclusion in the 2026 planning packet.",
+        "Accepted at our HR department.",
+        "Accepted by our science department.",
     )
     true_comments = (
         "Accepted at MLSys 2026.",

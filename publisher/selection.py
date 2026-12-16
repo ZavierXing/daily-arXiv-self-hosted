@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator, Sequence
 
@@ -14,6 +15,7 @@ from storage.config import (
     get_analysis_profile,
     get_publish_legacy_profiles,
 )
+from storage.db import read_tx
 
 PUBLISH_DECISION_SET = frozenset({"INCLUDE", "UNCERTAIN", "EXCLUDE"})
 _CATEGORY_RE = re.compile(r"\A[A-Za-z0-9-]+\.[A-Za-z0-9-]+\Z")
@@ -356,12 +358,21 @@ def _resolution_for_displayed(
     )
 
 
-def resolve_paper_target(
+@contextmanager
+def _read_snapshot(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Use one read snapshot across retention, version, and display checks."""
+    if conn.in_transaction:
+        yield conn
+        return
+    with read_tx(conn):
+        yield conn
+
+
+def _resolve_paper_target_in_snapshot(
     conn: sqlite3.Connection,
     arxiv_id: str,
     context: SelectionContext,
 ) -> TargetResolution:
-    """Resolve an explicit retained paper id through the shared display selector."""
     paper = _retained_paper(conn, arxiv_id)
     if paper is None:
         return TargetResolution(
@@ -404,13 +415,22 @@ def resolve_paper_target(
     )
 
 
-def resolve_version_target(
+def resolve_paper_target(
+    conn: sqlite3.Connection,
+    arxiv_id: str,
+    context: SelectionContext,
+) -> TargetResolution:
+    """Resolve an explicit retained paper id from one consistent read snapshot."""
+    with _read_snapshot(conn):
+        return _resolve_paper_target_in_snapshot(conn, arxiv_id, context)
+
+
+def _resolve_version_target_in_snapshot(
     conn: sqlite3.Connection,
     arxiv_id: str,
     version: int,
     context: SelectionContext,
 ) -> TargetResolution:
-    """Resolve an explicit retained paper version through the shared selector."""
     if isinstance(version, bool) or not isinstance(version, int) or version < 0:
         raise ValueError(f"version must be a non-negative integer, got {version!r}")
     paper = _retained_paper(conn, arxiv_id)
@@ -477,6 +497,19 @@ def resolve_version_target(
         paper_scoped=True,
         version_scoped=arxiv_version is not None,
     )
+
+
+def resolve_version_target(
+    conn: sqlite3.Connection,
+    arxiv_id: str,
+    version: int,
+    context: SelectionContext,
+) -> TargetResolution:
+    """Resolve an explicit retained paper version from one consistent read snapshot."""
+    if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+        raise ValueError(f"version must be a non-negative integer, got {version!r}")
+    with _read_snapshot(conn):
+        return _resolve_version_target_in_snapshot(conn, arxiv_id, version, context)
 
 
 def resolve_target(

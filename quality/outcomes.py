@@ -142,6 +142,7 @@ _ALLOWED_REASON_CODES: dict[str, frozenset[str]] = {
             "invalid_stars",
             "invalid_forks",
             "invalid_pushed_at",
+            "response_too_large",
         }
     ),
     "protocol_error": frozenset({"protocol_error"}),
