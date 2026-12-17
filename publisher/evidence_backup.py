@@ -283,6 +283,7 @@ def _verify_plaintext_backup(
     backup_dir: Path, raw: bytes, files: Mapping[str, str]
 ) -> list[str]:
     names = _plaintext_manifest_names(raw)
+    dates: set[str] = set()
     for name in names:
         rel = f"data/{name}"
         if rel not in files:
@@ -299,8 +300,6 @@ def _verify_plaintext_backup(
             name,
             f"backup summary {name}",
         )
-    dates: set[str] = set()
-    for name in names:
         match = _PLAINTEXT_NAME_RE.match(name)
         if match is not None:
             dates.add(match.group("date"))
@@ -320,9 +319,16 @@ def _verify_plaintext_backup(
     return names
 
 
-def _validate_file_list(raw: bytes) -> list[str]:
-    names = _plaintext_manifest_names(raw)
-    return names
+def _publication_counts(files: Mapping[str, Any]) -> tuple[int, int]:
+    summary_count = sum(
+        1
+        for rel in files
+        if rel.startswith("data/")
+        and not rel.startswith("data/objects/")
+        and rel.endswith(".jsonl")
+    )
+    object_count = sum(1 for rel in files if rel.startswith("data/objects/"))
+    return summary_count, object_count
 
 
 def _backup_file_entries(stage: Path) -> dict[str, str]:
@@ -574,6 +580,7 @@ def backup_publication(
             os.replace(stage, destination)
             stage = None
             _fsync_dir(destination.parent)
+            summary_count, object_count = _publication_counts(files)
             return {
                 "ok": True,
                 "backup_dir": str(destination),
@@ -581,16 +588,8 @@ def backup_publication(
                 "manifest_sha256": metadata["manifest_sha256"],
                 "store_sha256": metadata["store_sha256"],
                 "file_count": len(files),
-                "object_count": sum(
-                    1 for rel in files if rel.startswith("data/objects/")
-                ),
-                "summary_count": sum(
-                    1
-                    for rel in files
-                    if rel.startswith("data/")
-                    and not rel.startswith("data/objects/")
-                    and rel.endswith(".jsonl")
-                ),
+                "object_count": object_count,
+                "summary_count": summary_count,
             }
     except (BackupError, LockAcquisitionError, DeliveryError, OSError) as exc:
         if isinstance(exc, BackupError):
@@ -623,22 +622,15 @@ def _restore_report(
     meta: Mapping[str, Any], *, manifest_sha: str, store_sha: str
 ) -> dict[str, Any]:
     files = meta["files"]
+    summary_count, object_count = _publication_counts(files)
     return {
         "ok": True,
         "manifest_format": meta["manifest_format"],
         "manifest_sha256": manifest_sha,
         "store_sha256": store_sha,
         "file_count": len(files),
-        "summary_count": sum(
-            1
-            for rel in files
-            if rel.startswith("data/")
-            and not rel.startswith("data/objects/")
-            and rel.endswith(".jsonl")
-        ),
-        "object_count": sum(
-            1 for rel in files if rel.startswith("data/objects/")
-        ),
+        "summary_count": summary_count,
+        "object_count": object_count,
     }
 
 

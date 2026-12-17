@@ -1327,7 +1327,7 @@ def _select_for_collection_locked(
         elif state is None or state.get("selector_id") != selector_id:
             cursor_page = None
             limit = MAX_TARGET_SET_SIZE
-        elif not has_more and not resumed_ids:
+        elif not has_more:
             # With no unfinished family work, start a fresh full page so changes
             # earlier in the stable order are captured. While retries are pending,
             # continue past the last captured cursor to find newly displayed
@@ -1353,16 +1353,13 @@ def _select_for_collection_locked(
                 paper_date=selector.get("paper_date"),
             )
         page_nonempty = bool(page_targets.targets)
+        cursor = new_cursor
+        has_more = new_has_more
         if not resumed_ids or page_nonempty:
             fresh_target_set = page_targets
             fresh_run_id, allocated_new = _allocate_fresh_run_id(
                 conn, config.run_id, now_ms
             )
-            cursor = new_cursor
-            has_more = new_has_more
-        else:
-            cursor = new_cursor
-            has_more = new_has_more
         save_selection_progress(
             conn,
             family=family,
@@ -1487,7 +1484,7 @@ def run_quality_collection(
             run_order.append(run_id)
     states: list[Any] = []
     run_results: list[Any] = []
-    executed_run_ids: set[str] = set()
+    executed_count = 0
     remaining_claims = max(1, int(effective.max_claims))
     pass_remaining = {
         provider: int(limit) for provider, limit in effective.budgets.items()
@@ -1537,11 +1534,9 @@ def run_quality_collection(
             )
         run_results.append(result)
         states.append(inspect_worker_run(conn, run_id))
-        executed_run_ids.add(run_id)
+        executed_count += 1
         remaining_claims -= int(result.claimed_count)
-    for run_id in run_order:
-        if run_id in executed_run_ids:
-            continue
+    for run_id in run_order[executed_count:]:
         states.append(inspect_worker_run(conn, run_id))
     if not states:
         primary = fresh_run_id or (resumed_ids[0] if resumed_ids else effective.run_id)
