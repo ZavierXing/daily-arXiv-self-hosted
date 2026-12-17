@@ -579,6 +579,20 @@ def _unavailable_outcome(
     )
 
 
+def _positive_int_ms(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return int(value)
+    return None
+
+
+def _positive_wait_ms(value: Any, fallback: int) -> int:
+    positive = _positive_int_ms(value)
+    if positive is not None:
+        return positive
+    fallback_ms = int(fallback)
+    return fallback_ms if fallback_ms > 0 else 1
+
+
 def _settlement_result(
     *,
     ctx: Any,
@@ -655,6 +669,10 @@ def _citation_result(
         )
     if outcome_name in PROVIDER_FAILURE_OUTCOMES:
         retry_after = source.retry_after_ms
+        if outcome_name == PROVIDER_RATE_LIMITED:
+            retry_after = _positive_wait_ms(
+                retry_after, ctx.policy.rate_limit_pause_ms
+            )
         settlement = WorkerSettlement(
             fetch_token=token,
             received_at_ms=received,
@@ -791,14 +809,10 @@ def _arxiv_result(
                 retry_after_ms=int(config.retry_delay_ms),
             )
         settlement_token = int(settlement_token)
-        retry_after_raw = result.get("retry_after_ms")
-        if isinstance(retry_after_raw, bool) or not isinstance(retry_after_raw, int) or retry_after_raw < 0:
-            retry_after_raw = None
+        retry_after_positive = _positive_int_ms(result.get("retry_after_ms"))
         if status == "rate_limited":
-            retry_after = (
-                int(retry_after_raw)
-                if retry_after_raw is not None
-                else int(config.arxiv_config.cooldown_429_ms)
+            retry_after = _positive_wait_ms(
+                retry_after_positive, config.arxiv_config.cooldown_429_ms
             )
             error_class = _safe_error_class(result.get("error_class") or PROVIDER_RATE_LIMITED, "rate_limited")
             settlement = WorkerSettlement(
@@ -814,23 +828,23 @@ def _arxiv_result(
                 provider_outcome=PROVIDER_RATE_LIMITED,
                 error_class=error_class, retry_after_ms=retry_after,
             )
-        retry_after = (
-            int(retry_after_raw)
-            if retry_after_raw is not None
-            else int(config.retry_delay_ms)
-        )
         error_class = _safe_error_class(result.get("error_class") or PROVIDER_SERVER_ERROR, "server_error")
         settlement = WorkerSettlement(
             fetch_token=settlement_token,
             received_at_ms=received,
             outcome=PROVIDER_SERVER_ERROR,
             error_class=error_class,
-            retry_after_ms=retry_after,
+            retry_after_ms=retry_after_positive,
         )
         return _settlement_result(
             ctx=ctx, token=settlement_token, received_at_ms=received,
             settlement=settlement, outcome=WORK_OUTCOME_RETRYABLE,
-            error_class=error_class, retry_after_ms=retry_after,
+            error_class=error_class,
+            retry_after_ms=(
+                retry_after_positive
+                if retry_after_positive is not None
+                else int(config.retry_delay_ms)
+            ),
         )
     settlement_token = _result_settlement_token(result, gate) or token
     error_class = _safe_error_class(
@@ -917,6 +931,10 @@ def _repository_result(
         )
     if outcome_name in PROVIDER_FAILURE_OUTCOMES:
         retry_after = source.retry_after_ms
+        if outcome_name == PROVIDER_RATE_LIMITED:
+            retry_after = _positive_wait_ms(
+                retry_after, ctx.policy.rate_limit_pause_ms
+            )
         settlement = WorkerSettlement(
             fetch_token=token,
             received_at_ms=received,
@@ -1232,7 +1250,9 @@ def _select_for_collection_locked(
         selector = dict(selection.selector)
         selector_id = selection.selector_id
         state = selection.state
-        unfinished = []
+        unfinished = family_unfinished_runs(
+            conn, family=family, selector_id=selector_id
+        )
     resumed_ids: list[str] = []
     for run_state in unfinished:
         run_id = _successor_if_budget_exhausted(

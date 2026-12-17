@@ -221,13 +221,12 @@ def fetch_exact_arxiv_versions(
                 int(retry_after_raw)
                 if isinstance(retry_after_raw, int)
                 and not isinstance(retry_after_raw, bool)
-                and retry_after_raw >= 0
+                and retry_after_raw > 0
                 else None
             )
             if status_code == 429 or (
                 status_code == 503
                 and retry_after_ms is not None
-                and retry_after_ms > 0
             ):
                 result_status = "rate_limited"
                 error_class = "rate_limited"

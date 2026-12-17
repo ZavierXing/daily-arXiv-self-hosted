@@ -23,6 +23,7 @@ from quality.collector import (
 )
 from quality.collector_report import provider_snapshot
 from quality.collector_schedule import load_family_state
+from quality.eligibility import DEFAULT_FRESHNESS_POLICY
 from quality.models import (
     GITHUB_SOURCE,
     SEMANTIC_SCHOLAR_SOURCE,
@@ -30,7 +31,7 @@ from quality.models import (
 from quality.storage import get_provider_state
 from quality.targets import load_target_set
 from quality.worker import SOURCE_ARXIV, SOURCE_CITATION, SOURCE_REPOSITORY, inspect_worker_run
-from quality.worker_state import WORKER_NAMESPACE
+from quality.worker_state import WORKER_NAMESPACE, WORK_STATUS_TERMINAL
 from tests.test_arxiv_attempts import _client_with_adapter
 from tests.test_round21_collector import (
     _github_ok,
@@ -560,3 +561,263 @@ def test_arxiv_429_retry_after_pauses_provider_and_no_declared_repo_bucket(
         assert jobs[SOURCE_ARXIV]["last_outcome"] == "accepted"
     finally:
         c2.close()
+
+def test_arxiv_http_500_without_retry_after_uses_policy_transient_retry(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(isolated_env["root"], "arxiv_500_no_retry", isolated_env["focus_file"])
+    c = _init_store(env)
+    try:
+        aid = "2612.99001"
+        _seed_versioned_paper(c, aid, version=1, now_ms=1_765_200_000_000)
+        _add_analysis(c, aid, 1, relevance=9, now_ms=1_765_200_000_001)
+        clock = [1_765_200_000_010]
+        client, adapter = _client_with_adapter(lambda url: (500, b"server error", {}))
+        config = _base_config("arxiv_500_no_retry", citation=0, arxiv=3, repo=0)
+        report = run_quality_collection(
+            c,
+            config=config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports={},
+            arxiv_client=client,
+            clock_ms=lambda: clock[0],
+        )
+        assert len(adapter.urls) == 1
+        provider = get_provider_state(c, "arxiv")
+        expected_retry = clock[0] + DEFAULT_FRESHNESS_POLICY.transient_retry_ms
+        assert provider is not None
+        assert provider.health == "degraded"
+        assert provider.retry_at == expected_retry
+        assert provider.retry_at > clock[0]
+        states = {p["provider"]: p for p in report["provider_states"]}
+        assert states["arxiv"]["status"] == "degraded"
+        assert report["provider_health"]["arxiv"] == "degraded"
+        arxiv_job = next(
+            j
+            for t in report["targets"]
+            for j in t["jobs"]
+            if j["source"] == SOURCE_ARXIV
+        )
+        assert arxiv_job["next_retry_at"] is not None
+        assert arxiv_job["next_retry_at"] > clock[0]
+        state = inspect_worker_run(c, report["run_id"])
+        arxiv_item = next(item for item in state.items if item.source == SOURCE_ARXIV)
+        assert arxiv_item.next_retry_at is not None
+        assert arxiv_item.next_retry_at > clock[0]
+        assert state.budgets["arxiv"].used == 1
+    finally:
+        c.close()
+
+
+def test_arxiv_429_retry_after_zero_pauses_provider_without_tight_loop(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(isolated_env["root"], "arxiv_429_zero", isolated_env["focus_file"])
+    c = _init_store(env)
+    try:
+        aid = "2612.99101"
+        _seed_versioned_paper(c, aid, version=1, now_ms=1_765_200_000_000)
+        _add_analysis(c, aid, 1, relevance=9, now_ms=1_765_200_000_001)
+        clock = [1_765_200_000_010]
+        client, adapter = _client_with_adapter(
+            lambda url: (429, b"", {"Retry-After": "0"})
+        )
+        config = _base_config("arxiv_429_zero", citation=0, arxiv=3, repo=0)
+        report = run_quality_collection(
+            c,
+            config=config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports={},
+            arxiv_client=client,
+            clock_ms=lambda: clock[0],
+        )
+        assert len(adapter.urls) == 1
+        expected_pause = clock[0] + int(config.arxiv_config.cooldown_429_ms)
+        assert expected_pause > clock[0]
+        state = inspect_worker_run(c, report["run_id"])
+        assert state.budgets["arxiv"].used == 1
+        provider = get_provider_state(c, "arxiv")
+        assert provider is not None
+        assert provider.health == "paused"
+        assert provider.paused_until == expected_pause
+        states = {p["provider"]: p for p in report["provider_states"]}
+        assert states["arxiv"]["status"] == "paused"
+        assert states["arxiv"]["paused_until"] == expected_pause
+        assert "arxiv" in {p["provider"] for p in report["provider_pauses"]}
+        assert "arxiv" in {w["provider"] for w in report["waits"]}
+        arxiv_job = next(
+            j
+            for t in report["targets"]
+            for j in t["jobs"]
+            if j["source"] == SOURCE_ARXIV
+        )
+        assert arxiv_job["next_retry_at"] is not None
+        assert arxiv_job["next_retry_at"] > clock[0]
+    finally:
+        c.close()
+
+
+def test_semantic_429_retry_after_zero_pauses_provider_without_tight_loop(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(isolated_env["root"], "semantic_429_zero", isolated_env["focus_file"])
+    c = _init_store(env)
+    try:
+        aid = "2612.99201"
+        _seed_versioned_paper(c, aid, version=1, now_ms=1_765_200_000_000)
+        _add_analysis(c, aid, 1, relevance=9, now_ms=1_765_200_000_001)
+        clock = [1_765_200_000_010]
+        requests: list[str] = []
+
+        def semantic_transport(request: Any, timeout_ms: int) -> HttpResponse:
+            requests.append(request.path)
+            return HttpResponse(
+                status=429, headers={"Retry-After": "0"}, body=b"{}"
+            )
+
+        config = _base_config("semantic_429_zero", citation=3, arxiv=0, repo=0)
+        report = run_quality_collection(
+            c,
+            config=config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports={SEMANTIC_SCHOLAR_SOURCE: semantic_transport},
+            clock_ms=lambda: clock[0],
+        )
+        assert len(requests) == 1
+        expected_pause = clock[0] + int(
+            DEFAULT_FRESHNESS_POLICY.rate_limit_pause_ms
+        )
+        assert expected_pause > clock[0]
+        state = inspect_worker_run(c, report["run_id"])
+        assert state.budgets[SEMANTIC_SCHOLAR_SOURCE].used == 1
+        provider = get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE)
+        assert provider is not None
+        assert provider.health == "paused"
+        assert provider.paused_until == expected_pause
+        states = {p["provider"]: p for p in report["provider_states"]}
+        assert states[SEMANTIC_SCHOLAR_SOURCE]["status"] == "paused"
+        assert states[SEMANTIC_SCHOLAR_SOURCE]["paused_until"] == expected_pause
+        assert SEMANTIC_SCHOLAR_SOURCE in {
+            p["provider"] for p in report["provider_pauses"]
+        }
+        assert SEMANTIC_SCHOLAR_SOURCE in {
+            w["provider"] for w in report["waits"]
+        }
+        citation_job = next(
+            j
+            for t in report["targets"]
+            for j in t["jobs"]
+            if j["source"] == SOURCE_CITATION
+        )
+        assert citation_job["next_retry_at"] is not None
+        assert citation_job["next_retry_at"] > clock[0]
+    finally:
+        c.close()
+
+
+def test_date_reset_resumes_existing_unfinished_default_selector_run(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(isolated_env["root"], "date_resume_unfinished", isolated_env["focus_file"])
+    c = _init_store(env)
+    try:
+        aid1, aid2 = "2612.99301", "2612.99302"
+        _seed_versioned_paper(
+            c, aid1, version=1, paper_date="2026-12-01", now_ms=1_765_200_000_000
+        )
+        _add_analysis(c, aid1, 1, relevance=9, now_ms=1_765_200_000_001)
+        _seed_versioned_paper(
+            c, aid2, version=1, paper_date="2026-12-02", now_ms=1_765_200_000_000
+        )
+        _add_analysis(c, aid2, 1, relevance=8, now_ms=1_765_200_000_002)
+
+        monkeypatch.setattr(
+            collector_module.arxiv_backfill,
+            "fetch_exact_arxiv_version",
+            lambda conn, arxiv_id, version, **kw: _matched_arxiv_result(
+                arxiv_id, version, kw, comments="Accepted at MLSys 2026."
+            ),
+        )
+
+        def semantic_transport(request: Any, timeout_ms: int) -> HttpResponse:
+            base = request.path.split("paper/arXiv:", 1)[1].split("?", 1)[0]
+            return _semantic_ok(base, 2)
+
+        transports = {
+            SEMANTIC_SCHOLAR_SOURCE: semantic_transport,
+            GITHUB_SOURCE: lambda request, timeout_ms: _github_ok(),
+        }
+        clock = [1_765_200_000_010]
+        first_config = _base_config(
+            "date_resume_unfinished", citation=10, arxiv=10, repo=10
+        )
+        first_config.max_claims = 1
+        first = run_quality_collection(
+            c,
+            config=first_config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports=transports,
+            clock_ms=lambda: clock[0],
+        )
+        assert first["run_id"] == "date_resume_unfinished"
+        assert first["resumed_target_set"] is False
+        first_state = inspect_worker_run(c, first["run_id"])
+        assert any(
+            item.status != WORK_STATUS_TERMINAL for item in first_state.items
+        )
+
+        clock[0] += 60_000
+        dated_config = _base_config(
+            "date_resume_unfinished", citation=10, arxiv=10, repo=10
+        )
+        dated = run_quality_collection(
+            c,
+            config=dated_config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports=transports,
+            paper_date="2026-12-01",
+            clock_ms=lambda: clock[0],
+        )
+        assert dated["selector"]["paper_date"] == "2026-12-01"
+        assert {t["arxiv_id"] for t in dated["targets"]} == {aid1}
+        assert dated["run_id"] != first["run_id"]
+        dated_state = inspect_worker_run(c, dated["run_id"])
+        assert all(
+            item.status == WORK_STATUS_TERMINAL for item in dated_state.items
+        )
+
+        clock[0] += 60_000
+        default_config = _base_config(
+            "date_resume_unfinished", citation=10, arxiv=10, repo=10
+        )
+        default = run_quality_collection(
+            c,
+            config=default_config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports=transports,
+            clock_ms=lambda: clock[0],
+        )
+        assert default["selector"]["paper_date"] is None
+        assert default["resumed_target_set"] is True
+        assert any(
+            run["run_id"] == first["run_id"] for run in default["runs"]
+        )
+        assert {aid1, aid2}.issubset(
+            {target["arxiv_id"] for target in default["targets"]}
+        )
+    finally:
+        c.close()

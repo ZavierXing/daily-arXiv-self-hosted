@@ -533,11 +533,9 @@ def _persist_settlements(
     for grant, settlement, prepared in validated:
         outcome = settlement.outcome
         error_class = settlement.error_class or fallback_error
-        retry_after = (
-            settlement.retry_after_ms
-            if settlement.retry_after_ms is not None
-            else fallback_retry_after
-        )
+        retry_after = settlement.retry_after_ms
+        if retry_after is None and outcome not in PROVIDER_FAILURE_OUTCOMES:
+            retry_after = fallback_retry_after
         next_retry = (
             settlement.next_retry_at
             if settlement.next_retry_at is not None

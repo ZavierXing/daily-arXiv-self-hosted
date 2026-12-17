@@ -248,6 +248,12 @@
     var returnedBacked = (hasReturned && returnedOk) || history.some(function (h) {
       return h.count === count && h.observedAt === observedAt;
     });
+    var unbackedCount = count !== null && !returnedBacked;
+    if (unbackedCount) count = null;
+    if (!returnedBacked && history.length === 0) {
+      observedAt = null;
+      deadline = null;
+    }
     var validCurrent = envelopeOk && claimedCurrent && count !== null &&
       observedAt !== null && deadline !== null && deadline > observedAt &&
       returnedBacked;
@@ -259,17 +265,16 @@
       observedAt = null;
       deadline = null;
     } else if (!validCurrent) {
-      if (claimedCurrent && count === null) reason = reason || 'matched_without_count';
+      if (claimedCurrent && unbackedCount) reason = reason || 'missing_returned_id';
+      else if (claimedCurrent && count === null) reason = reason || 'matched_without_count';
       else if (claimedCurrent && observedAt === null) reason = 'observation_missing';
       else if (claimedCurrent && (deadline === null || deadline <= observedAt)) reason = 'freshness_unknown';
-      else if (claimedCurrent && !returnedBacked) {
-        reason = reason || 'missing_returned_id';
-        count = null;
-      }
+      else if (claimedCurrent && !returnedBacked) reason = reason || 'missing_returned_id';
       else if (claimedCurrent) reason = reason || 'unavailable';
       else if (state === 'current' && raw.current !== false) reason = reason || 'invalid_evidence_field';
       else if (!reason) reason = 'unavailable';
     }
+    if (claimedCurrent && !validCurrent) state = 'unavailable';
     return {
       state: state,
       current: validCurrent,
@@ -376,8 +381,16 @@
         reason = state === 'stale' ? 'freshness_expired' : 'unavailable';
       }
     }
-    var valid = envelopeOk && stateConsistent &&
-      (!currentFlag || (hasSupporting && identityProvenance === 'verified_exact'));
+    if (currentFlag && !current) {
+      state = 'unavailable';
+      if (
+        observedAt === null || deadline === null || deadline <= observedAt
+      ) {
+        observedAt = null;
+        deadline = null;
+      }
+    }
+    var valid = envelopeOk && stateConsistent && (!currentFlag || current);
     return {
       present: true,
       valid: valid,
@@ -908,11 +921,18 @@
         else reason = 'no_declared_repository';
       }
     }
+    var aggregateState = 'unavailable';
+    if (eligibleEntries.length) aggregateState = 'current';
+    else if (hasInaccessible) aggregateState = 'inaccessible';
+    else if (allEntriesInvalid) aggregateState = 'unavailable';
+    else if (status && status.state && status.state !== 'current') {
+      aggregateState = status.state;
+    }
     return {
       eligible: eligibleEntries.length > 0,
       current: eligibleEntries.length > 0,
       reason: reason,
-      state: eligibleEntries.length ? 'current' : (hasInaccessible ? 'inaccessible' : (allEntriesInvalid ? 'unavailable' : (status ? status.state : 'unavailable'))),
+      state: aggregateState,
       entries: evaluated,
       eligibleEntries: eligibleEntries,
       history: history,

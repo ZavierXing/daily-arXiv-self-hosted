@@ -1105,19 +1105,19 @@ class ArxivAttemptSession:
             if status == 429:
                 cooldown_ms = (
                     retry_ms
-                    if retry_ms is not None
+                    if retry_ms is not None and retry_ms > 0
                     else self.config.cooldown_429_ms
                 )
             elif status == 503:
                 cooldown_ms = (
                     retry_ms
-                    if retry_ms is not None
+                    if retry_ms is not None and retry_ms > 0
                     else self.config.cooldown_503_ms
                 )
-            elif retry_ms is not None and status >= 400:
+            elif retry_ms is not None and retry_ms > 0 and status >= 400:
                 cooldown_ms = retry_ms
         cooldown_ms = min(max(0, cooldown_ms), self.config.max_retry_after_ms)
-        self.last_cooldown_ms = int(cooldown_ms)
+        self.last_cooldown_ms = int(cooldown_ms) if cooldown_ms > 0 else None
         cooldown_until_ms = (
             state_receipt_ms + cooldown_ms if cooldown_ms else 0
         )

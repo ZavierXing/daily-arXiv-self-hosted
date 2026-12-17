@@ -458,6 +458,64 @@ function buildScenario(locale) {
     expectedBadges: ['citations', 'publication']
   });
 
+  // 25: stale citation with mismatched-only history must not render count 7777.
+  add({
+    base: '2612.75025', relevance: -4, noCitationBacking: true,
+    titles: { English: 'Cit Stale Unbacked Count', Chinese: '过期引用未背书计数' },
+    citation: validCitation(7777, {
+      state: 'stale', current: false,
+      history: [{ scope: 'paper', count: 7777, observed_at: now - 1000, freshness_deadline: now + 86400000, source: 'semantic_scholar', returned_arxiv_id: '2612.99999' }]
+    }),
+    versionEntry: versionEntry('2612.75025', 1, { publication: validPub('Valid Publication 25') }),
+    expectedBadges: ['publication']
+  });
+  // 26: current citation with invalid deadline and mismatched-only history.
+  add({
+    base: '2612.75026', relevance: -5, noCitationBacking: true,
+    titles: { English: 'Cit Current Bad Deadline', Chinese: '当前引用截止时间无效' },
+    citation: validCitation(8888, {
+      observed_at: now - 5000, freshness_deadline: now - 6000,
+      history: [{ scope: 'paper', count: 8888, observed_at: now - 5000, freshness_deadline: now - 6000, source: 'semantic_scholar', returned_arxiv_id: '2612.99998' }]
+    }),
+    versionEntry: versionEntry('2612.75026', 1, { publication: validPub('Valid Publication 26') }),
+    expectedBadges: ['publication']
+  });
+  // 27: unbacked current citation with no history.
+  add({
+    base: '2612.75027', relevance: -6, noCitationBacking: true,
+    titles: { English: 'Cit Unbacked Current', Chinese: '未背书当前引用' },
+    citation: validCitation(9999),
+    versionEntry: versionEntry('2612.75027', 1, { publication: validPub('Valid Publication 27') }),
+    expectedBadges: ['publication']
+  });
+  // 28: current publication with deadline before observation.
+  add({
+    base: '2612.75028', relevance: -7,
+    titles: { English: 'Pub Bad Deadline Current', Chinese: '当前发表截止时间无效' },
+    citation: validCitation(28),
+    versionEntry: versionEntry('2612.75028', 1, {
+      publication: validPub('Hidden Bad Deadline Publication 28', {
+        observed_at: now - 5000, freshness_deadline: now - 6000
+      })
+    }),
+    expectedBadges: ['citations']
+  });
+  // 29: empty repositories cannot inherit repository_status current.
+  add({
+    base: '2612.75029', relevance: -8,
+    titles: { English: 'Repo Empty Current Status', Chinese: '仓库空列表当前状态' },
+    citation: validCitation(29),
+    versionEntry: versionEntry('2612.75029', 1, {
+      publication: validPub('Valid Publication 29'),
+      repositories: [],
+      repository_status: {
+        scope: 'version', source: 'github', version: 1,
+        state: 'current', current: true, reason: null, declaration_history: []
+      }
+    }),
+    expectedBadges: ['citations', 'publication']
+  });
+
   const evidenceText = JSON.stringify({
     schema_version: 1, rule_version: 1, rule_name: 'eligibility_v1', as_of: now, date: DATE,
     citations, versions, version_evidence: versions, members, locales, locale_rows: { English: [], Chinese: [] }, counts: {}
@@ -517,7 +575,8 @@ function texts(locale) {
       freshnessUnknown: 'the observation has no freshness deadline',
       freshnessExpired: 'the observation is past its freshness deadline',
       noPublication: 'no recorded publication information',
-    missingReturnedId: 'provider response omitted the returned identifier',
+      noDeployedRepo: 'no repository is declared for this version',
+      missingReturnedId: 'provider response omitted the returned identifier',
       unverifiedDeclaration: 'repository declaration provenance is unverified',
       identityMismatch: 'does not match its approved canonical GitHub identity',
       inaccessible: 'the repository is definitively inaccessible',
@@ -535,6 +594,7 @@ function texts(locale) {
     freshnessUnknown: '观测没有新鲜期截止时间',
     freshnessExpired: '观测已超过新鲜期',
     noPublication: '没有记录的发表信息',
+    noDeployedRepo: '该版本未声明仓库',
     missingReturnedId: '提供方响应缺少返回标识',
     unverifiedDeclaration: '仓库声明来源未验证',
     identityMismatch: '仓库声明与其批准的 GitHub 规范标识不一致',
@@ -543,6 +603,23 @@ function texts(locale) {
     declarationHistory: '声明历史',
     stars: '星标：'
   };
+}
+
+function probeEvidence(h, locale, base, citation, versionEntry, now) {
+  const sidecar = {
+    schema_version: 1, rule_version: 1, rule_name: 'eligibility_v1',
+    as_of: now, date: DATE,
+    citations: { [base]: citation },
+    versions: { [base + '@1']: versionEntry },
+    version_evidence: { [base + '@1']: versionEntry },
+    members: {}, locales: {}, locale_rows: { English: [], Chinese: [] }, counts: {}
+  };
+  const paper = row(base, 'probe', {});
+  const prepared = h.sandbox.Evidence.prepare(paper, paper, {
+    evidence: sidecar, language: locale, format: 'digest',
+    date: DATE, provenance: 'db_published'
+  });
+  return h.sandbox.Evidence.evaluate({ evidenceData: prepared }, now);
 }
 
 async function runLocale(locale) {
@@ -726,6 +803,123 @@ async function runLocale(locale) {
   assert.ok(!d.textContent.includes(t.stars + '9999'));
   assert.ok(!d.textContent.includes(t.inaccessible));
   assert.strictEqual(d.querySelectorAll('a').length, 0);
+  closeModal(h);
+
+  // Unbacked non-current/bad-deadline citation counts never render, and
+  // rejected current claims evaluate unavailable without leaking dates.
+  const probeNow = Date.now();
+  const probePub = (base, comments, opts) => pub(Object.assign({ now: probeNow, comments }, opts || {}));
+  d = await open('2612.75025');
+  {
+    const block = d.querySelector('[data-evidence="citations"]');
+    assert.ok(!d.textContent.includes('7777'));
+    assert.strictEqual(block.querySelectorAll('.evidence-time').length, 0);
+    assert.ok(d.textContent.includes('Valid Publication 25'));
+    assert.strictEqual(d.querySelectorAll('a').length, 0);
+    const probed = probeEvidence(h, locale, '2612.75025',
+      cit({
+        now: probeNow, state: 'stale', current: false, count: 7777,
+        history: [{ scope: 'paper', count: 7777, observed_at: probeNow - 1000, freshness_deadline: probeNow + 86400000, source: 'semantic_scholar', returned_arxiv_id: '2612.99999' }]
+      }),
+      versionEntry('2612.75025', 1, { publication: probePub('2612.75025', 'Valid Publication 25') }),
+      probeNow
+    );
+    assert.strictEqual(probed.citation.state, 'stale');
+    assert.strictEqual(probed.citation.current, false);
+    assert.strictEqual(probed.citation.count, null);
+    assert.strictEqual(probed.citation.observedAt, null);
+    assert.strictEqual(probed.citation.freshnessDeadline, null);
+  }
+  closeModal(h);
+
+  d = await open('2612.75026');
+  {
+    const block = d.querySelector('[data-evidence="citations"]');
+    assert.ok(!d.textContent.includes('8888'));
+    assert.strictEqual(block.querySelectorAll('.evidence-time').length, 0);
+    assert.strictEqual(block.querySelector('[data-state]').getAttribute('data-state'), 'unavailable');
+    assert.ok(d.textContent.includes('Valid Publication 26'));
+    const probed = probeEvidence(h, locale, '2612.75026',
+      cit({
+        now: probeNow, count: 8888,
+        observed_at: probeNow - 5000, freshness_deadline: probeNow - 6000,
+        history: [{ scope: 'paper', count: 8888, observed_at: probeNow - 5000, freshness_deadline: probeNow - 6000, source: 'semantic_scholar', returned_arxiv_id: '2612.99998' }]
+      }),
+      versionEntry('2612.75026', 1, { publication: probePub('2612.75026', 'Valid Publication 26') }),
+      probeNow
+    );
+    assert.strictEqual(probed.citation.state, 'unavailable');
+    assert.strictEqual(probed.citation.current, false);
+    assert.strictEqual(probed.citation.count, null);
+    assert.strictEqual(probed.citation.observedAt, null);
+    assert.strictEqual(probed.citation.freshnessDeadline, null);
+  }
+  closeModal(h);
+
+  d = await open('2612.75027');
+  {
+    const block = d.querySelector('[data-evidence="citations"]');
+    assert.ok(!d.textContent.includes('9999'));
+    assert.strictEqual(block.querySelectorAll('.evidence-time').length, 0);
+    assert.strictEqual(block.querySelector('[data-state]').getAttribute('data-state'), 'unavailable');
+    assert.ok(d.textContent.includes('Valid Publication 27'));
+    const probed = probeEvidence(h, locale, '2612.75027',
+      cit({ now: probeNow, count: 9999 }),
+      versionEntry('2612.75027', 1, { publication: probePub('2612.75027', 'Valid Publication 27') }),
+      probeNow
+    );
+    assert.strictEqual(probed.citation.state, 'unavailable');
+    assert.strictEqual(probed.citation.current, false);
+    assert.strictEqual(probed.citation.count, null);
+    assert.strictEqual(probed.citation.observedAt, null);
+    assert.strictEqual(probed.citation.freshnessDeadline, null);
+  }
+  closeModal(h);
+
+  d = await open('2612.75028');
+  {
+    const block = d.querySelector('[data-evidence="publication"]');
+    assert.ok(block.textContent.includes(t.freshnessUnknown));
+    assert.ok(!d.textContent.includes('Hidden Bad Deadline Publication 28'));
+    assert.strictEqual(block.querySelectorAll('.evidence-time').length, 0);
+    assert.strictEqual(block.querySelector('[data-state]').getAttribute('data-state'), 'unavailable');
+    assert.strictEqual(d.querySelectorAll('a').length, 0);
+    const probed = probeEvidence(h, locale, '2612.75028',
+      cit({ now: probeNow, count: 28 }),
+      versionEntry('2612.75028', 1, {
+        publication: pub({ now: probeNow, comments: 'Hidden Bad Deadline Publication 28', observed_at: probeNow - 5000, freshness_deadline: probeNow - 6000 })
+      }),
+      probeNow
+    );
+    assert.strictEqual(probed.publication.state, 'unavailable');
+    assert.strictEqual(probed.publication.current, false);
+    assert.strictEqual(probed.publication.observedAt, null);
+    assert.strictEqual(probed.publication.freshnessDeadline, null);
+    assert.strictEqual(probed.publication.comments, null);
+  }
+  closeModal(h);
+
+  d = await open('2612.75029');
+  {
+    const block = d.querySelector('[data-evidence="repositories"]');
+    assert.ok(block.textContent.includes(t.noDeployedRepo));
+    assert.strictEqual(block.querySelectorAll('.evidence-time').length, 0);
+    assert.strictEqual(block.querySelector('[data-state]').getAttribute('data-state'), 'unavailable');
+    assert.strictEqual(d.querySelectorAll('a').length, 0);
+    const probed = probeEvidence(h, locale, '2612.75029',
+      cit({ now: probeNow, count: 29 }),
+      versionEntry('2612.75029', 1, {
+        publication: probePub('2612.75029', 'Valid Publication 29'),
+        repositories: [],
+        repository_status: { scope: 'version', source: 'github', version: 1, state: 'current', current: true, reason: null, declaration_history: [] }
+      }),
+      probeNow
+    );
+    assert.strictEqual(probed.repository.state, 'unavailable');
+    assert.strictEqual(probed.repository.eligible, false);
+    assert.strictEqual(probed.repository.current, false);
+    assert.strictEqual(probed.repository.entries.length, 0);
+  }
   closeModal(h);
 }
 
