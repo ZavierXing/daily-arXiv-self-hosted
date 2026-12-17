@@ -1341,6 +1341,17 @@ def _select_for_collection_locked(
             limit=limit,
             paper_date=selector.get("paper_date"),
         )
+        if resumed_ids and cursor_page is not None and not page_targets.targets:
+            # Bounded wraparound: one or more unfinished runs keep the fresh
+            # share active. Once the forward cursor reaches the end, restart at
+            # the head so newly added higher-ranked records are not skipped.
+            page_targets, new_cursor, new_has_more = page_displayed_targets(
+                conn,
+                context,
+                cursor=None,
+                limit=DEFAULT_FRESH_SHARE,
+                paper_date=selector.get("paper_date"),
+            )
         page_nonempty = bool(page_targets.targets)
         if not resumed_ids or page_nonempty:
             fresh_target_set = page_targets
@@ -1476,6 +1487,7 @@ def run_quality_collection(
             run_order.append(run_id)
     states: list[Any] = []
     run_results: list[Any] = []
+    executed_run_ids: set[str] = set()
     remaining_claims = max(1, int(effective.max_claims))
     pass_remaining = {
         provider: int(limit) for provider, limit in effective.budgets.items()
@@ -1525,7 +1537,12 @@ def run_quality_collection(
             )
         run_results.append(result)
         states.append(inspect_worker_run(conn, run_id))
+        executed_run_ids.add(run_id)
         remaining_claims -= int(result.claimed_count)
+    for run_id in run_order:
+        if run_id in executed_run_ids:
+            continue
+        states.append(inspect_worker_run(conn, run_id))
     if not states:
         primary = fresh_run_id or (resumed_ids[0] if resumed_ids else effective.run_id)
         try:

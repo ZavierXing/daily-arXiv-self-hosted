@@ -382,3 +382,39 @@ def test_nginx_template_and_round21_docs_example_controls() -> None:
     assert "Pre-swap failure" in runbook and "Post-swap failure" in runbook
     assert "publish.lock" in runbook
     assert "detect_active_manifest" in runbook
+
+def test_rollout_runbook_resolves_backup_paths_and_probes_authenticated_object() -> None:
+    import re
+
+    text = (REPO_ROOT / "docs" / "rollout-runbook.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"```bash\n(.*?)```", text, re.S)
+    backup_block = next(
+        block for block in blocks if "scripts/evidence-backup.sh backup" in block
+    )
+    restore_block = next(
+        block for block in blocks if "scripts/evidence-backup.sh restore" in block
+    )
+    for block in (backup_block, restore_block):
+        assert '--store-dir "$(./scripts/check-env.sh' not in block
+        assert '--data-dir "$(./scripts/check-env.sh' not in block
+        assert '--assets-dir "$(./scripts/check-env.sh' not in block
+        assert 'STORE_DIR="$(./scripts/check-env.sh' in block
+        assert 'DATA_DIR="$(./scripts/check-env.sh' in block
+        assert 'ASSETS_DIR="$(./scripts/check-env.sh' in block
+        assert 'test -n "$STORE_DIR"' in block
+        assert 'test -n "$DATA_DIR"' in block
+        assert 'test -n "$ASSETS_DIR"' in block
+        assert '--store-dir "$STORE_DIR"' in block
+        assert '--data-dir "$DATA_DIR"' in block
+        assert '--assets-dir "$ASSETS_DIR"' in block
+    cache_block = next(
+        block
+        for block in blocks
+        if "cache-control" in block and "/data/objects/$DIGEST" in block
+    )
+    assert "header-probe" not in cache_block
+    assert 'MANIFEST="$ASSETS_DIR/file-list.txt"' in cache_block
+    assert 'test -f "$MANIFEST"' in cache_block
+    assert 'test -f "$DATA_DIR/objects/$DIGEST"' in cache_block
+    assert '--user "$WEB_AUTH"' in cache_block
+    assert '"$WEB_URL/data/objects/$DIGEST"' in cache_block

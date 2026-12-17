@@ -88,10 +88,12 @@ def _seed_plaintext(env: dict[str, Path], marker: str = "plain-store") -> dict[s
     _make_store(env, marker)
     data = env["data_dir"]
     assets = env["assets_dir"]
-    en = ('{"id":"2612.99001","summary":"English backed up ✓"}\n').encode("utf-8")
-    zh = ('{"id":"2612.99001","summary":"中文摘要与历史必须完整保留"}\n').encode(
-        "utf-8"
-    )
+    en = (
+        '{"id":"2612.99001","categories":["cs.LG"],"summary":"English backed up ✓"}\n'
+    ).encode("utf-8")
+    zh = (
+        '{"id":"2612.99001","categories":["cs.LG"],"summary":"中文摘要与历史必须完整保留"}\n'
+    ).encode("utf-8")
     evidence = b'{"schema_version":1,"members":{}}\n'
     names = [
         f"{DATE}_AI_enhanced_English.jsonl",

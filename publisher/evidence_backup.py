@@ -26,6 +26,11 @@ from publisher.delivery import (
     verify_manifest_objects,
 )
 from storage.db import write_tx
+from storage.jsonl import (
+    StrictJsonlError,
+    iter_jsonl_file_lines,
+    validate_and_parse_historical_line,
+)
 from storage.locks import LockAcquisitionError, file_lock
 from storage.schema import is_valid_date_str, parse_json_strict
 
@@ -81,6 +86,35 @@ def _read_file(path: Path, description: str, *, max_bytes: int | None = None) ->
         return path.read_bytes()
     except OSError as exc:
         raise BackupError(f"cannot read {description}: {path}") from exc
+
+
+def _validate_managed_jsonl(path: Path, name: str, description: str) -> None:
+    match = _PLAINTEXT_NAME_RE.match(name)
+    file_date = match.group("date") if match is not None else None
+    try:
+        for line_no, raw_line in iter_jsonl_file_lines(path):
+            validate_and_parse_historical_line(
+                raw_line,
+                path,
+                line_no,
+                file_date=file_date,
+            )
+    except StrictJsonlError as exc:
+        raise BackupError(f"{description} is not valid managed JSONL: {exc}") from exc
+    except OSError as exc:
+        raise BackupError(f"cannot validate {description}: {exc}") from exc
+
+
+def _ensure_restore_directory(path: Path, description: str, *, mode: int) -> None:
+    if path.exists():
+        if not path.is_dir():
+            raise BackupError(f"{description} is not a directory: {path}")
+        return
+    try:
+        path.mkdir(mode=mode, parents=True)
+        os.chmod(path, mode)
+    except OSError as exc:
+        raise BackupError(f"cannot create {description}: {exc}") from exc
 
 
 def _write_new_file(path: Path, payload: bytes, *, mode: int = 0o644) -> None:
@@ -200,6 +234,7 @@ def _sqlite_snapshot(src_db: Path, dst_path: Path) -> None:
     if not src_db.is_file() or src_db.is_symlink():
         raise BackupError(f"store database is missing or unsafe: {src_db}")
     dst_path.parent.mkdir(parents=True, exist_ok=True)
+    created_dst = not dst_path.exists()
     src = None
     dst = None
     try:
@@ -216,6 +251,11 @@ def _sqlite_snapshot(src_db: Path, dst_path: Path) -> None:
         with open(dst_path, "rb") as handle:
             os.fsync(handle.fileno())
     except (sqlite3.Error, OSError) as exc:
+        if created_dst:
+            try:
+                dst_path.unlink()
+            except OSError:
+                pass
         raise BackupError(f"cannot capture SQLite snapshot: {exc}") from exc
     finally:
         if dst is not None:
@@ -254,6 +294,11 @@ def _verify_plaintext_backup(
             payload.decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
             raise BackupError(f"backup summary is not valid UTF-8: {name}") from exc
+        _validate_managed_jsonl(
+            backup_dir / rel,
+            name,
+            f"backup summary {name}",
+        )
     dates: set[str] = set()
     for name in names:
         match = _PLAINTEXT_NAME_RE.match(name)
@@ -448,6 +493,7 @@ def backup_publication(
             )
             os.chmod(stage, 0o700)
             manifest_path = assets / "file-list.txt"
+            _ensure_regular_file(manifest_path, "active publication manifest")
             active = detect_active_manifest(manifest_path)
             manifest_raw = active.raw or b""
             if active.format == "digest":
@@ -489,6 +535,11 @@ def backup_publication(
                     except UnicodeDecodeError as exc:
                         raise BackupError(f"live summary is not valid UTF-8: {name}") from exc
                     _write_new_file(stage_data / name, payload)
+                    _validate_managed_jsonl(
+                        stage_data / name,
+                        name,
+                        f"live summary {name}",
+                    )
                     match = _PLAINTEXT_NAME_RE.match(name)
                     if match is not None:
                         dates.add(match.group("date"))
@@ -620,9 +671,11 @@ def restore_publication(
     rollback: Path | None = None
     manifest_swapped = False
     swap_flag = [False]
+    store_replaced = [False]
     created_objects: list[Path] = []
     replaced_files: list[tuple[Path, Path | None]] = []
-    replaced_store = False
+    rollback_db_saved = False
+    preserve_stage = False
     try:
         try:
             if not store.exists():
@@ -633,8 +686,12 @@ def restore_publication(
         try:
             with file_lock("publish", store_dir=store, timeout=lock_timeout):
                 try:
-                    data.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    assets.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    _ensure_restore_directory(
+                        data, "data directory", mode=0o755
+                    )
+                    _ensure_restore_directory(
+                        assets, "assets directory", mode=0o755
+                    )
                     stage = Path(
                         tempfile.mkdtemp(
                             prefix=".evidence-restore-stage-", dir=str(store.parent)
@@ -686,6 +743,8 @@ def restore_publication(
                     live_db = store / "store.sqlite3"
                     if live_db.exists():
                         _sqlite_snapshot(live_db, rollback / "store.sqlite3")
+                        _verify_sqlite_file(rollback / "store.sqlite3")
+                        rollback_db_saved = True
                     live_manifest = assets / "file-list.txt"
                     old_manifest = (
                         _read_file(live_manifest, "live manifest")
@@ -701,7 +760,7 @@ def restore_publication(
                     for rel in mutable_relatives:
                         live_path = data / Path(rel).relative_to("data")
                         if live_path.exists():
-                            saved = rollback / "data" / rel
+                            saved = rollback / rel
                             saved.parent.mkdir(parents=True, exist_ok=True)
                             _write_new_file(
                                 saved,
@@ -726,7 +785,7 @@ def restore_publication(
                             live_sidecar = data / f"{date_str}_AI_enhanced_Evidence.json"
                             if not live_sidecar.exists():
                                 continue
-                            saved_sidecar = rollback / "data" / sidecar_rel
+                            saved_sidecar = rollback / sidecar_rel
                             saved_sidecar.parent.mkdir(parents=True, exist_ok=True)
                             _write_new_file(
                                 saved_sidecar,
@@ -758,8 +817,18 @@ def restore_publication(
                         for rel in sorted(mutable_relatives):
                             live_path = data / Path(rel).relative_to("data")
                             payload = _read_file(stage / rel, f"staged mutable {rel}")
-                            _atomic_write(live_path, payload)
-                            replaced_files.append((live_path, old_mutable.get(rel)))
+
+                            def _register_replaced(
+                                path: Path = live_path,
+                                saved: Path | None = old_mutable.get(rel),
+                            ) -> None:
+                                replaced_files.append((path, saved))
+
+                            _atomic_write(
+                                live_path,
+                                payload,
+                                on_replaced=_register_replaced,
+                            )
                         for live_sidecar, saved_sidecar in stale_sidecars:
                             try:
                                 live_sidecar.unlink()
@@ -770,8 +839,12 @@ def restore_publication(
                     store_payload = _read_file(staged_meta, "staged store database")
                     if _sha256(store_payload) != meta["store_sha256"]:
                         raise BackupError("staged store checksum mismatch")
-                    _atomic_write(live_db, store_payload, mode=0o600)
-                    replaced_store = True
+                    _atomic_write(
+                        live_db,
+                        store_payload,
+                        mode=0o600,
+                        on_replaced=lambda: store_replaced.__setitem__(0, True),
+                    )
                     for sidecar_suffix in ("-wal", "-shm"):
                         try:
                             os.unlink(str(live_db) + sidecar_suffix)
@@ -836,26 +909,37 @@ def restore_publication(
                     )
                 except BaseException as exc:
                     swapped_now = bool(manifest_swapped or swap_flag[0])
+                    rollback_errors: list[str] = []
                     if not swapped_now and rollback is not None and stage is not None:
                         # Pre-swap failure: restore previously live store and mutable files
-                        # while still holding publish.lock.
-                        try:
-                            live_db = store / "store.sqlite3"
-                            saved_db = rollback / "store.sqlite3"
-                            if saved_db.is_file():
-                                _atomic_write(
-                                    live_db,
-                                    _read_file(saved_db, "rollback store"),
-                                    mode=0o600,
-                                )
+                        # while still holding publish.lock. Attempt every recovery step so
+                        # one failure does not abandon later files.
+                        live_db = store / "store.sqlite3"
+                        saved_db = rollback / "store.sqlite3"
+                        if store_replaced[0]:
+                            try:
+                                if rollback_db_saved:
+                                    _atomic_write(
+                                        live_db,
+                                        _read_file(saved_db, "rollback store"),
+                                        mode=0o600,
+                                    )
+                                else:
+                                    try:
+                                        live_db.unlink()
+                                    except FileNotFoundError:
+                                        pass
                                 for suffix in ("-wal", "-shm"):
                                     try:
                                         os.unlink(str(live_db) + suffix)
                                     except FileNotFoundError:
                                         pass
-                            elif replaced_store and live_db.exists():
-                                live_db.unlink()
-                            for live_path, saved in reversed(replaced_files):
+                            except BaseException as rollback_exc:
+                                rollback_errors.append(
+                                    f"store rollback failed: {rollback_exc}"
+                                )
+                        for live_path, saved in reversed(replaced_files):
+                            try:
                                 if saved is not None and saved.is_file():
                                     _atomic_write(
                                         live_path,
@@ -866,13 +950,27 @@ def restore_publication(
                                         live_path.unlink()
                                     except FileNotFoundError:
                                         pass
-                            for path in created_objects:
-                                try:
-                                    path.unlink()
-                                except FileNotFoundError:
-                                    pass
-                        except Exception:
-                            pass
+                            except BaseException as rollback_exc:
+                                rollback_errors.append(
+                                    f"{live_path} rollback failed: {rollback_exc}"
+                                )
+                        for path in created_objects:
+                            try:
+                                path.unlink()
+                            except FileNotFoundError:
+                                pass
+                            except BaseException as rollback_exc:
+                                rollback_errors.append(
+                                    f"{path} rollback failed: {rollback_exc}"
+                                )
+                    if rollback_errors:
+                        preserve_stage = True
+                        raise BackupError(
+                            "incomplete rollback after restore failure; recovery "
+                            f"directory preserved at {rollback}: "
+                            + "; ".join(rollback_errors)
+                            + f"; original error: {exc}"
+                        ) from exc
                     if isinstance(exc, BackupError):
                         raise
                     if swapped_now and not manifest_swapped:
@@ -885,7 +983,7 @@ def restore_publication(
         except LockAcquisitionError as exc:
             raise BackupError(str(exc)) from exc
     finally:
-        if stage is not None:
+        if stage is not None and not preserve_stage:
             try:
                 shutil.rmtree(stage)
             except OSError:

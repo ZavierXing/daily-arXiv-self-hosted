@@ -740,10 +740,18 @@ services, resume jobs, and the optional collector before running it:
 ```bash
 set -euo pipefail
 BACKUP="$(mktemp -d /tmp/arxiv-evidence-backup.XXXXXX)"
+# Resolve each path in a separate checked assignment so preflight failure
+# exits under set -e instead of passing empty arguments to the helper.
+STORE_DIR="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_store_dir; print(get_store_dir())')"
+DATA_DIR="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')"
+ASSETS_DIR="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
+test -n "$STORE_DIR"
+test -n "$DATA_DIR"
+test -n "$ASSETS_DIR"
 ./scripts/evidence-backup.sh backup \
-  --store-dir "$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_store_dir; print(get_store_dir())')" \
-  --data-dir "$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')" \
-  --assets-dir "$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')" \
+  --store-dir "$STORE_DIR" \
+  --data-dir "$DATA_DIR" \
+  --assets-dir "$ASSETS_DIR" \
   --backup-dir "$BACKUP"
 ```
 
@@ -758,20 +766,7 @@ refuses an overlapping or non-empty destination.
    and digest manifests first, without changing the manifest; verify both papers
    and statistics pages render the current plaintext dates and preserved Chinese
    snapshots before activation.
-2. Verify the actual immutable/no-cache cache headers on both server
-   configurations before enabling the reader (Caddy host and nginx template):
-   ```bash
-   set -euo pipefail
-   DIGEST="$(./scripts/check-env.sh .venv/bin/python -c 'import hashlib; print(hashlib.sha256(b"header-probe").hexdigest())')"
-   # After cutover/deploy, probe a referenced object and the manifest on each
-   # listening web endpoint (container nginx and host Caddy):
-   curl -fsSI "http://127.0.0.1:8088/data/objects/$DIGEST" | grep -i '^cache-control:.*immutable'
-   curl -fsSI "http://127.0.0.1:8088/assets/file-list.txt" | grep -i '^cache-control:.*no-cache'
-   ```
-   `deploy/Caddyfile.host` and `deploy/web.conf.template` must both return
-   `public, max-age=31536000, immutable` for `/data/objects/*` and `no-cache`
-   for mutable `/data/*` files and the manifest.
-3. Run the explicit coordinated cutover under the shared publication lock. It
+2. Run the explicit coordinated cutover under the shared publication lock. It
    materializes current dates, untouched dates, and preserved Chinese snapshots
    into content-addressed objects and atomically replaces the manifest as the
    single format switch. A failed command must leave the legacy manifest and
@@ -781,6 +776,32 @@ refuses an overlapping or non-empty destination.
    ./scripts/check-env.sh .venv/bin/python -m publisher.publisher --cutover-digest
    ./scripts/check-env.sh .venv/bin/python -c 'import json,sys; from pathlib import Path; payload=json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")); assert payload.get("schema_version")==1 and isinstance(payload.get("dates"),dict); print("digest manifest active; dates:", sorted(payload["dates"]))' "$SRC_ASSETS/file-list.txt"
    ```
+3. After cutover, verify the actual immutable/no-cache cache headers on both
+   server configurations before enabling the reader (Caddy host and nginx
+   template). Probe an object that the active digest manifest actually
+   references, through the deployment's basic-auth endpoint. Set `WEB_URL`
+   (default `http://127.0.0.1:8088`) and `WEB_AUTH` (for the supplied
+   Caddyfile host, `zavier:<password>`); the script fails before curl if the
+   manifest has no referenced object or the object is missing locally:
+   ```bash
+   set -euo pipefail
+   ASSETS_DIR="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
+   DATA_DIR="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')"
+   test -n "$ASSETS_DIR"
+   test -n "$DATA_DIR"
+   MANIFEST="$ASSETS_DIR/file-list.txt"
+   test -f "$MANIFEST"
+   DIGEST="$(.venv/bin/python -c 'import json,sys; from pathlib import Path; payload=json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")); dates=payload.get("dates"); assert payload.get("schema_version")==1 and isinstance(dates,dict), "active manifest is not a digest manifest"; candidates=[d for date_key in sorted(dates, reverse=True) for entry in [dates[date_key] or {}] for d in [*[((entry.get("summaries") or {}).get(locale) or {}).get("digest") for locale in ("English","Chinese")], entry.get("evidence_digest")] if isinstance(d,str) and len(d)==64]; assert candidates, "digest manifest has no referenced objects"; print(candidates[0])' "$MANIFEST")"
+   test -n "$DIGEST"
+   test -f "$DATA_DIR/objects/$DIGEST"
+   : "${WEB_URL:=http://127.0.0.1:8088}"
+   : "${WEB_AUTH:?set WEB_AUTH=user:password for the authenticated web endpoint}"
+   curl -fsSI --user "$WEB_AUTH" "$WEB_URL/assets/file-list.txt" | grep -i '^cache-control:.*no-cache'
+   curl -fsSI --user "$WEB_AUTH" "$WEB_URL/data/objects/$DIGEST" | grep -i '^cache-control:.*immutable'
+   ```
+   `deploy/Caddyfile.host` and `deploy/web.conf.template` must both return
+   `public, max-age=31536000, immutable` for `/data/objects/*` and `no-cache`
+   for mutable `/data/*` files and the manifest.
 4. Exercise the bilingual pages against both the deployed reader and the
    manifest before and after activation. The first papers/statistics load must
    resolve summary and evidence objects from one manifest snapshot; preserved
@@ -804,11 +825,20 @@ It then rechecks every manifest reference:
 
 ```bash
 set -euo pipefail
+# Resolve and validate each path in a separate checked assignment before
+# invoking restore. If preflight fails, set -e exits here and no empty
+# argument can fall back to the repository's default directories.
+STORE_DIR="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_store_dir; print(get_store_dir())')"
+DATA_DIR="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')"
+ASSETS_DIR="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
+test -n "$STORE_DIR"
+test -n "$DATA_DIR"
+test -n "$ASSETS_DIR"
 ./scripts/evidence-backup.sh restore \
   --backup-dir "$BACKUP" \
-  --store-dir "$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_store_dir; print(get_store_dir())')" \
-  --data-dir "$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')" \
-  --assets-dir "$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
+  --store-dir "$STORE_DIR" \
+  --data-dir "$DATA_DIR" \
+  --assets-dir "$ASSETS_DIR"
 ./scripts/check-env.sh
 systemctl --user start arxiv-publisher.timer arxiv-producer.timer arxiv-consumer.timer arxiv-consumer-boot.timer arxiv-consumer-scheduler.timer arxiv-retention.timer
 ```
@@ -820,7 +850,10 @@ broadening the rollout. Separate failure recovery:
 - **Pre-swap failure** (validation, staging, store/data install, or manifest
   replacement before visibility): the old manifest remains active; the helper
   rolls back mutable files and the store snapshot and removes newly installed
-  unreferenced objects, so retry after fixing the fault.
+  unreferenced objects, so retry after fixing the fault. If any rollback step
+  fails, the command reports incomplete rollback and preserves the recovery
+  directory under the restore stage path instead of deleting it; recover the
+  named files/DB from that directory before retrying.
 - **Post-swap failure** (anything after the manifest became visible): the
   restored manifest/data store is already the active consistent state; do not
   blindly recopy the old manifest over it. Re-run verification or retry restore

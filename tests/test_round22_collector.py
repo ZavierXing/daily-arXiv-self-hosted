@@ -1655,3 +1655,140 @@ def test_multi_repository_collection_succeeds_in_worker_thread(
             reopened.close()
     finally:
         c.close()
+
+def test_displayed_cursor_wraps_to_new_same_date_higher_relevance_paper(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(
+        isolated_env["root"], "cursor_wraparound", isolated_env["focus_file"]
+    )
+    c = _init_store(env)
+    try:
+        old_aid = "2612.99901"
+        new_aid = "2612.99902"
+        _seed_versioned_paper(
+            c, old_aid, version=1, paper_date="2026-12-01", now_ms=1_765_200_000_000
+        )
+        _add_analysis(c, old_aid, 1, relevance=3, now_ms=1_765_200_000_001)
+        clock = [1_765_200_000_010]
+        requests: list[str] = []
+
+        def semantic_transport(request: Any, timeout_ms: int) -> HttpResponse:
+            base = request.path.split("paper/arXiv:", 1)[1].split("?", 1)[0]
+            requests.append(base)
+            return _semantic_ok(base, 4)
+
+        config = _base_config("cursor_wraparound", citation=3, arxiv=0, repo=0)
+        first = run_quality_collection(
+            c,
+            config=config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports={SEMANTIC_SCHOLAR_SOURCE: semantic_transport},
+            clock_ms=lambda: clock[0],
+        )
+        assert requests == [old_aid]
+        assert first["resumed_target_set"] is False
+        family_state = load_family_state(c, "cursor_wraparound")
+        assert family_state is not None and family_state["cursor"] is not None
+
+        # Same publication date but much higher relevance sorts before the
+        # stored cursor, while zero arXiv budget keeps the old run unfinished.
+        _seed_versioned_paper(
+            c, new_aid, version=1, paper_date="2026-12-01", now_ms=1_765_200_000_000
+        )
+        _add_analysis(c, new_aid, 1, relevance=9, now_ms=1_765_200_000_002)
+        requests.clear()
+        clock[0] += 120_000
+        second = run_quality_collection(
+            c,
+            config=config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports={SEMANTIC_SCHOLAR_SOURCE: semantic_transport},
+            clock_ms=lambda: clock[0],
+        )
+        assert second["resumed_target_set"] is True
+        assert new_aid in requests
+        assert requests == [new_aid]
+        new_target = next(
+            target
+            for target in second["targets"]
+            if target["arxiv_id"] == new_aid
+        )
+        new_jobs = {job["source"]: job for job in new_target["jobs"]}
+        assert new_jobs[SOURCE_CITATION]["last_outcome"] == "accepted"
+    finally:
+        c.close()
+
+
+def test_report_includes_unexecuted_resumed_run_when_claim_limit_reached(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(
+        isolated_env["root"], "claim_limit_report", isolated_env["focus_file"]
+    )
+    c = _init_store(env)
+    try:
+        old_aid = "2612.99911"
+        new_aid = "2612.99912"
+        _seed_versioned_paper(
+            c, old_aid, version=1, paper_date="2026-12-01", now_ms=1_765_200_000_000
+        )
+        _add_analysis(c, old_aid, 1, relevance=5, now_ms=1_765_200_000_001)
+        clock = [1_765_200_000_010]
+        requests: list[str] = []
+
+        def semantic_transport(request: Any, timeout_ms: int) -> HttpResponse:
+            base = request.path.split("paper/arXiv:", 1)[1].split("?", 1)[0]
+            requests.append(base)
+            return _semantic_ok(base, 2)
+
+        first_config = _base_config(
+            "claim_limit_report", citation=2, arxiv=0, repo=0
+        )
+        first = run_quality_collection(
+            c,
+            config=first_config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports={SEMANTIC_SCHOLAR_SOURCE: semantic_transport},
+            clock_ms=lambda: clock[0],
+        )
+        assert requests == [old_aid]
+        assert first["run_id"] == "claim_limit_report"
+
+        _seed_versioned_paper(
+            c, new_aid, version=1, paper_date="2026-12-02", now_ms=1_765_200_000_000
+        )
+        _add_analysis(c, new_aid, 1, relevance=9, now_ms=1_765_200_000_002)
+        requests.clear()
+        clock[0] += 120_000
+        second_config = _base_config(
+            "claim_limit_report", citation=2, arxiv=0, repo=0
+        )
+        second_config.max_claims = 1
+        second = run_quality_collection(
+            c,
+            config=second_config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports={SEMANTIC_SCHOLAR_SOURCE: semantic_transport},
+            clock_ms=lambda: clock[0],
+        )
+        assert requests == [new_aid]
+        assert second["run"]["claimed_count"] == 1
+        assert second["resumed_target_set"] is True
+        run_ids = [run["run_id"] for run in second["runs"]]
+        assert len(run_ids) == 2
+        assert len(set(run_ids)) == 2
+        assert second["backlog"]["work_count"] == sum(
+            int(run["work_count"]) for run in second["runs"]
+        )
+        assert second["backlog"]["remaining_items"] > 1
+    finally:
+        c.close()
