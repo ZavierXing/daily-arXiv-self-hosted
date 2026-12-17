@@ -1126,7 +1126,7 @@ def test_schema_v5_released_v1_upgrade_and_fail_closed_markers(
         ref.close()
         fresh.close()
 
-    # Positive released-v1 fixture is built from the released 23d8bcf DDL, not by
+    # Positive released-v1 fixture is built from the checked-in released v1 DDL, not by
     # downgrading a v5 database, and preserves seeded released data through upgrade.
     v1_store = tmp_path / "released_v1"
     v1_db = _create_released_v1_store(v1_store, tmp_path, marker="1", seed=True)

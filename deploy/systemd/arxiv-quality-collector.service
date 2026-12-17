@@ -1,0 +1,13 @@
+# Disabled by default: scripts/quality-collector-wrapper.sh exits unless
+# QUALITY_COLLECTOR_ENABLED=1 is set in the validated service environment.
+[Unit]
+Description=Daily arXiv Independent Quality Evidence Collector
+
+[Service]
+Type=oneshot
+Slice=daily-arxiv.slice
+WorkingDirectory=%h/daily-arXiv-self-hosted
+EnvironmentFile=-%h/daily-arXiv-self-hosted/.env.local
+TimeoutStartSec=30min
+ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh
+ExecStart=%h/daily-arXiv-self-hosted/scripts/quality-collector-wrapper.sh --once

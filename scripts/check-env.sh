@@ -218,6 +218,15 @@ for key in "${!ENV_MAP[@]}"; do
         *) CHILD_ENV+=("$key=${ENV_MAP[$key]}") ;;
     esac
 done
+# Validate independent quality collector settings/credentials without network.
+# Disabled is the default and performs no collection; malformed values still fail.
+if ! (cd "$ROOT" && env "${CHILD_ENV[@]}" "$PY_BIN" -c '
+from quality.collector import CollectorConfig
+CollectorConfig.from_env()
+') 2>/dev/null; then
+    echo "ERROR: quality collector configuration validation failed" >&2
+    exit 1
+fi
 if command -v timeout >/dev/null 2>&1; then
     CLI_PROBE=(timeout 30 "$CLI_PATH" --version)
 else

@@ -683,3 +683,137 @@ journalctl --user -u 'arxiv-*' --since '24 hours ago' --no-pager | tail -n 100
 Record the baseline immediately after enabling the timers, then repeat at 24 hours
 and 7 days. The rollout passes only when `oom_kill` stays `0` at every sample,
 swap does not grow, and `CODEX_MAX_CONCURRENT=1` is still set.
+
+## 6. Quality Evidence Digest Rollout, Backup and Rollback
+
+Quality evidence is delivered as immutable digest objects referenced by the
+manifest (`assets/file-list.txt`). Plaintext remains (and must remain) the active
+format until the dual-format reader is deployed and an explicit coordinated
+cutover succeeds. The collector service/timer is disabled by default; enable it
+only by setting `QUALITY_COLLECTOR_ENABLED=1` in the validated service
+environment, and disable it at any time without affecting core publication:
+
+```bash
+./scripts/check-env.sh
+# Validate enabling explicitly (the wrapper exits disabled unless this is true):
+#   QUALITY_COLLECTOR_ENABLED=1
+systemctl --user enable --now arxiv-quality-collector.timer
+# Pause/disable collection without changing publication:
+systemctl --user disable --now arxiv-quality-collector.timer
+```
+
+### 6.1 Pin and verify database, manifest, and referenced objects
+
+Take an immutable backup of the store database, the current manifest bytes, and
+every content-addressed object it references. Verify each referenced object's
+SHA-256 before any cutover or writer restart:
+
+```bash
+set -euo pipefail
+STAGE="$(mktemp -d /tmp/arxiv-evidence-stage.XXXXXX)"
+BACKUP="$(mktemp -d /tmp/arxiv-evidence-backup.XXXXXX)"
+chmod 700 "$STAGE" "$BACKUP"
+SRC_STORE="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_store_dir; print(get_store_dir())')"
+SRC_DATA="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')"
+SRC_ASSETS="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
+./scripts/check-env.sh .venv/bin/python - "$SRC_STORE/store.sqlite3" "$BACKUP/store.sqlite3" <<'PY'
+import sqlite3, sys
+src = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+dst = sqlite3.connect(sys.argv[2])
+with dst:
+    src.backup(dst)
+src.close(); dst.close()
+PY
+chmod 600 "$BACKUP/store.sqlite3"
+cp -a "$SRC_ASSETS/file-list.txt" "$BACKUP/file-list.txt"
+if [ -d "$SRC_DATA/objects" ]; then
+  cp -a "$SRC_DATA/objects" "$BACKUP/objects"
+fi
+./scripts/check-env.sh .venv/bin/python - "$BACKUP/file-list.txt" "$BACKUP/objects" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+objects = Path(sys.argv[2])
+if "digest" not in json.dumps(manifest) and "objects" not in json.dumps(manifest):
+    print("plaintext manifest pinned; no digest objects to verify yet")
+else:
+    dates = manifest.get("dates", {})
+    for date, entry in dates.items():
+        digests = []
+        for meta in entry.get("summaries", {}).values():
+            digests.append(meta["digest"])
+        if entry.get("evidence_digest"):
+            digests.append(entry["evidence_digest"])
+        for digest in digests:
+            data = (objects / digest).read_bytes()
+            actual = hashlib.sha256(data).hexdigest()
+            if actual != digest:
+                raise SystemExit(f"digest mismatch for {date}: {digest} != {actual}")
+            print(f"verified {date} object {digest}")
+PY
+```
+
+### 6.2 Deploy the dual-format reader, then cut over once
+
+1. Deploy refreshed static shell/JS/CSS assets that understand both plaintext
+   and digest manifests first, without changing the manifest; verify both pages
+   render the current plaintext dates and preserved Chinese snapshots.
+2. Run the explicit coordinated cutover under the shared publication lock. It
+   materializes current dates, untouched dates, and preserved Chinese snapshots
+   into content-addressed objects and atomically replaces the manifest as the
+   single format switch. A failed command must leave the legacy manifest and
+   files readable and must not clear dirty work:
+   ```bash
+   set -euo pipefail
+   ./scripts/check-env.sh .venv/bin/python -m publisher.publisher --cutover-digest
+   ./scripts/check-env.sh .venv/bin/python - "$SRC_ASSETS/file-list.txt" <<'PY'
+   import json, sys
+   from pathlib import Path
+   payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+   assert payload.get("schema_version") == 1 and isinstance(payload.get("dates"), dict)
+   print("digest manifest active; dates:", sorted(payload["dates"]))
+   PY
+   ```
+3. Exercise the bilingual pages against both the deployed reader and the
+   manifest. The first papers/statistics load must resolve summary and evidence
+   objects from one manifest snapshot; record pilot coverage from the collector
+   report (`targets`, `backlog`, `stale_coverage`, `waits`, `provider_pauses`).
+   Require zero per-target insertions, bounded retry/backlog state, no exposed
+   credentials, and no LLM or paper-body requests in provider traces.
+
+### 6.3 Rollback: restore verified objects before the manifest
+
+Never replace the manifest with one that references missing or unverified
+objects. Stop writers, restore verified objects first, then restore the pinned
+manifest bytes (or database plus manifest consistently), and verify every
+reference again before restarting publication and readers:
+
+```bash
+set -euo pipefail
+systemctl --user stop arxiv-producer.timer arxiv-consumer.timer arxiv-consumer-boot.timer arxiv-consumer-scheduler.timer arxiv-publisher.timer arxiv-retention.timer arxiv-quality-collector.timer
+if [ -d "$BACKUP/objects" ]; then
+  mkdir -p "$SRC_DATA/objects"
+  cp -a "$BACKUP/objects/." "$SRC_DATA/objects/"
+fi
+./scripts/check-env.sh .venv/bin/python - "$BACKUP/file-list.txt" "$SRC_DATA/objects" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+root = Path(sys.argv[2])
+for date, entry in manifest.get("dates", {}).items():
+    for meta in entry.get("summaries", {}).values():
+        data = (root / meta["digest"]).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == meta["digest"], date
+    if entry.get("evidence_digest"):
+        data = (root / entry["evidence_digest"]).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == entry["evidence_digest"], date
+PY
+cp -a "$BACKUP/file-list.txt" "$SRC_ASSETS/file-list.txt"
+# Restore database only when rolling back store state as well; then verify preflight:
+./scripts/check-env.sh
+systemctl --user start arxiv-publisher.timer arxiv-producer.timer arxiv-consumer.timer arxiv-consumer-boot.timer arxiv-consumer-scheduler.timer arxiv-retention.timer
+```
+
+Report pilot coverage and rollback verification (manifest digest, verified object
+count, stale/backlog/wait/pause counts, and bilingual page checks) before
+broadening the rollout.

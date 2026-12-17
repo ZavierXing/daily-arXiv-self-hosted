@@ -737,12 +737,32 @@
     return 'evidence_unavailable';
   }
 
-  function refreshNeeded(cause) {
+  function refreshNeeded(cause, fallbackEntry) {
     var err = new Error('manifest refresh required');
     err.needsRefresh = true;
     err.missingObject = true;
     err.cause = cause;
+    err.fallbackEntry = fallbackEntry || null;
     return err;
+  }
+
+  function makeResolvedEntry(date, snapshot, language, want, text, tv, evObject, evText, evReason, summaryDigest, evDigest, provenance) {
+    return {
+      date: date,
+      dateStr: date,
+      language: language,
+      want: want,
+      text: text,
+      evidence: evObject,
+      evidenceText: evText,
+      evidenceUnavailable: evObject === null,
+      evidenceUnavailableReason: evObject === null ? evReason : null,
+      format: snapshot.format,
+      summaryDigest: summaryDigest,
+      evidenceDigest: evDigest,
+      provenance: provenance,
+      snapshotRevision: snapshot.revision
+    };
   }
 
   /* ---------------- 日期解析(单一快照) ---------------- */
@@ -786,28 +806,21 @@
             evObject = parsedEv.value;
           }
         } catch (err2) {
-          if (err2 && err2.missingObject && allowRefresh) throw refreshNeeded(err2);
           evReason = evidenceErrorReason(err2);
+          if (err2 && err2.missingObject && allowRefresh) {
+            throw refreshNeeded(err2, makeResolvedEntry(
+              date, snapshot, language, want, summaryText, null,
+              null, null, evReason, summaryDigest, evDigest, provenance
+            ));
+          }
         }
       } else {
         evReason = 'evidence_not_published';
       }
-      return {
-        date: date,
-        dateStr: date,
-        language: language,
-        want: want,
-        text: summaryText,
-        evidence: evObject,
-        evidenceText: evText,
-        evidenceUnavailable: evObject === null,
-        evidenceUnavailableReason: evObject === null ? evReason : null,
-        format: snapshot.format,
-        summaryDigest: summaryDigest,
-        evidenceDigest: evDigest,
-        provenance: provenance,
-        snapshotRevision: snapshot.revision
-      };
+      return makeResolvedEntry(
+        date, snapshot, language, want, summaryText, null,
+        evObject, evText, evReason, summaryDigest, evDigest, provenance
+      );
     }
 
     var config = global.DATA_CONFIG || { getDataUrl: function (p) { return p; } };
@@ -830,25 +843,18 @@
         evObject = parsedMutable.value;
       }
     } catch (err4) {
-      if (err4 && err4.missingObject && allowRefresh) throw refreshNeeded(err4);
       evReason = evidenceErrorReason(err4);
+      if (err4 && err4.missingObject && allowRefresh) {
+        throw refreshNeeded(err4, makeResolvedEntry(
+          date, snapshot, language, want, summaryBytes, null,
+          null, null, evReason, null, null, null
+        ));
+      }
     }
-    return {
-      date: date,
-      dateStr: date,
-      language: language,
-      want: want,
-      text: summaryBytes,
-      evidence: evObject,
-      evidenceText: evText,
-      evidenceUnavailable: evObject === null,
-      evidenceUnavailableReason: evObject === null ? evReason : null,
-      format: snapshot.format,
-      summaryDigest: null,
-      evidenceDigest: null,
-      provenance: null,
-      snapshotRevision: snapshot.revision
-    };
+    return makeResolvedEntry(
+      date, snapshot, language, want, summaryBytes, null,
+      evObject, evText, evReason, null, null, null
+    );
   }
 
   async function resolveRangeAttempt(dates, snapshot, allowRefresh) {
@@ -858,7 +864,10 @@
         return { ok: true, date: date, entry: entry };
       } catch (err) {
         if (err && err.needsRefresh) {
-          return { ok: false, date: date, needsRefresh: true, error: err.cause || err };
+          return {
+            ok: false, date: date, needsRefresh: true,
+            error: err.cause || err, fallback: err.fallbackEntry || null
+          };
         }
         console.warn('[store] ' + date + ' 跳过:', err && err.message);
         return { ok: false, date: date, error: err };
@@ -879,12 +888,29 @@
     var fullRange = sameDateList(requested, originalMembership);
     var result = await resolveRangeAttempt(requested, snapshotInput, true);
     var finalSnapshot = snapshotInput;
+    var refreshFailed = false;
     if (result.some(function (r) { return !r.ok && r.needsRefresh; })) {
-      finalSnapshot = await refreshSnapshotAfter(snapshotInput.revision);
-      var nextDates = fullRange
-        ? datesInSnapshot(finalSnapshot)
-        : requested.filter(function (d) { return finalSnapshot.dateLanguageMap.has(d); });
-      result = await resolveRangeAttempt(nextDates, finalSnapshot, false);
+      var refreshed = null;
+      try {
+        refreshed = await refreshSnapshotAfter(snapshotInput.revision);
+      } catch (refreshErr) {
+        refreshFailed = true;
+        console.warn('[store] manifest refresh failed; keeping verified summaries:', refreshErr && refreshErr.message);
+        result = result.map(function (r) {
+          if (r.ok) return r;
+          if (r.needsRefresh && r.fallback) {
+            return { ok: true, date: r.date, entry: r.fallback };
+          }
+          return r;
+        });
+      }
+      if (!refreshFailed && refreshed) {
+        finalSnapshot = refreshed;
+        var nextDates = fullRange
+          ? datesInSnapshot(finalSnapshot)
+          : requested.filter(function (d) { return finalSnapshot.dateLanguageMap.has(d); });
+        result = await resolveRangeAttempt(nextDates, finalSnapshot, false);
+      }
     }
     var out = [];
     result.forEach(function (r) {
@@ -897,6 +923,7 @@
     out.rangeStart = finalSnapshot.start;
     out.rangeEnd = finalSnapshot.end;
     out.refreshed = finalSnapshot.revision !== snapshotInput.revision;
+    out.refreshFailed = refreshFailed;
     return out;
   }
 
@@ -907,7 +934,13 @@
       return await resolveFromSnapshot(date, snapshot, true);
     } catch (err) {
       if (err && err.needsRefresh) {
-        var refreshed = await refreshSnapshotAfter(snapshot.revision);
+        var refreshed;
+        try {
+          refreshed = await refreshSnapshotAfter(snapshot.revision);
+        } catch (refreshErr) {
+          if (err.fallbackEntry) return err.fallbackEntry;
+          throw refreshErr;
+        }
         return resolveFromSnapshot(date, refreshed, false);
       }
       throw err;

@@ -246,13 +246,13 @@ def test_runbook_preflight_probes_service_manager_path(tmp_path: Path) -> None:
 
     store = tmp_path / "store"
     store.mkdir(mode=0o700)
-    cli, home = _make_codex_fixture(tmp_path)
-    cli.write_text("#!/bin/sh\nexec node --version\n", encoding="utf-8")
-    cli.chmod(0o755)
-    env_file = _write_env(tmp_path / "env", store, cli, home)
-
     shim_dir = tmp_path / "shim"
     shim_dir.mkdir()
+    cli, home = _make_codex_fixture(tmp_path)
+    script = "#!/bin/sh\ncase \"$PATH\" in\n" f"  {shim_dir}*) exec node --version ;;\n" "  *) echo service-node-unavailable >&2; exit 1 ;;\nesac\n"
+    cli.write_text(script, encoding="utf-8")
+    cli.chmod(0o755)
+    env_file = _write_env(tmp_path / "env", store, cli, home)
     node = shim_dir / "node"
     node.write_text("#!/bin/sh\necho v20.0.0\n", encoding="utf-8")
     node.chmod(0o755)

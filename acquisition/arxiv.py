@@ -539,9 +539,13 @@ class ArxivAttemptSession:
         state_clock_ms: Callable[[], int] | None = None,
         monotonic: Callable[[], float] | None = None,
         loopback_origin: str | tuple[str, str, int | None] | None = None,
+        token_supplier: Callable[[], int] | None = None,
     ) -> None:
         if mode not in ("producer", "backfill"):
             raise ValueError("mode must be 'producer' or 'backfill'")
+        if token_supplier is not None and not callable(token_supplier):
+            raise ValueError("token_supplier must be callable or None")
+        self.token_supplier = token_supplier
         self.client = client
         self.conn = conn
         self.store_dir = str(store_dir)
@@ -791,9 +795,20 @@ class ArxivAttemptSession:
                                                         raise ArxivAttemptTimeout(
                                                             "arXiv attempt deadline exceeded"
                                                         )
-                                                    token = allocate_fetch_token(
-                                                        self.conn, now_ms
-                                                    )
+                                                    if self.token_supplier is not None:
+                                                        token = self.token_supplier()
+                                                        if (
+                                                            isinstance(token, bool)
+                                                            or not isinstance(token, int)
+                                                            or token <= 0
+                                                        ):
+                                                            raise ArxivAttemptRejected(
+                                                                "invalid preauthorized fetch token"
+                                                            )
+                                                    else:
+                                                        token = allocate_fetch_token(
+                                                            self.conn, now_ms
+                                                        )
                                                     state[
                                                         "next_permitted_at_ms"
                                                     ] = now_ms + max(
@@ -1226,6 +1241,7 @@ def install_arxiv_attempt_session(
     state_clock_ms: Callable[[], int] | None = None,
     monotonic: Callable[[], float] | None = None,
     loopback_origin: str | tuple[str, str, int | None] | None = None,
+    token_supplier: Callable[[], int] | None = None,
 ) -> ArxivAttemptSession:
     controller = ArxivAttemptSession(
         client,
@@ -1238,6 +1254,7 @@ def install_arxiv_attempt_session(
         state_clock_ms=state_clock_ms,
         monotonic=monotonic,
         loopback_origin=loopback_origin,
+        token_supplier=token_supplier,
     )
     client._session.get = controller.get
     client._arxiv_attempt_session = controller
@@ -1257,6 +1274,7 @@ def arxiv_attempt_session(
     state_clock_ms: Callable[[], int] | None = None,
     monotonic: Callable[[], float] | None = None,
     loopback_origin: str | tuple[str, str, int | None] | None = None,
+    token_supplier: Callable[[], int] | None = None,
 ) -> Any:
     controller = install_arxiv_attempt_session(
         client,
@@ -1269,6 +1287,7 @@ def arxiv_attempt_session(
         state_clock_ms=state_clock_ms,
         monotonic=monotonic,
         loopback_origin=loopback_origin,
+        token_supplier=token_supplier,
     )
     try:
         yield controller

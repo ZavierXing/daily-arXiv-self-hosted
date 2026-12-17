@@ -39,8 +39,13 @@
 	@manifest path /manifest.webmanifest
 	header @manifest Content-Type application/manifest+json
 
+	# Mutable legacy files and the manifest always revalidate. Content-addressed
+	# digest objects are immutable and may be cached indefinitely by browsers.
 	@data path /data/*
 	header @data Cache-Control no-cache
+
+	@objects path /data/objects/*
+	header @objects Cache-Control "public, max-age=31536000, immutable"
 
 	@filelist path /assets/file-list.txt
 	header @filelist Cache-Control no-cache

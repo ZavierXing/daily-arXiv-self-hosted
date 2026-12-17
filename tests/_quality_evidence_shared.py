@@ -411,14 +411,13 @@ def _quality_state_snapshot(c: sqlite3.Connection) -> tuple[Any, ...]:
 
 
 def _released_v1_schema_tables(tmp_path: Path) -> tuple[Any, ...]:
-    baseline_src = subprocess.check_output(
-        ["git", "show", "23d8bcf:storage/schema.py"],
-        cwd=str(Path(__file__).resolve().parent.parent),
-        text=True,
+    del tmp_path
+    schema_path = (
+        Path(__file__).resolve().parent / "fixtures" / "released_v1_schema.py"
     )
-    schema_path = tmp_path / "released_v1_schema.py"
-    schema_path.write_text(baseline_src, encoding="utf-8")
-    spec = importlib.util.spec_from_file_location("released_v1_schema_fixture", schema_path)
+    spec = importlib.util.spec_from_file_location(
+        "released_v1_schema_fixture", schema_path
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module

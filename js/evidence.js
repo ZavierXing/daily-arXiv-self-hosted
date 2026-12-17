@@ -1,11 +1,9 @@
 /**
- * Locale-neutral evidence validation and time-aware eligibility (task9b).
+ * Locale-neutral evidence validation and time-aware eligibility.
  *
- * Evidence payloads are untrusted optional JSON: each section/field is
- * validated independently so malformed optional facts never remove a paper or
- * drop its valid summary. Identity mirrors the server projection: citations
- * join by bounded base arXiv ID, version facts only by the exact displayed
- * version. One predicate supplies card badges, details, and opt-in filters.
+ * Claims come only from the manifest-resolved date evidence payload. Optional
+ * nested fields are validated independently against the emitted eligibility
+ * contract so invalid facts never create badges/links or hide valid siblings.
  */
 (function (global) {
   'use strict';
@@ -17,6 +15,9 @@
   var MAX_DOI = 512;
   var MAX_DECLARED_URL = 2048;
   var BASE_AID_RE = /^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?\/\d{7})$/;
+  var REPO_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+  var REPO_NAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
+  var VALID_STATES = { current: true, stale: true, unavailable: true, inaccessible: true };
 
   function isObj(v) {
     return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -33,6 +34,57 @@
     var s = boundedString(v, max);
     return s && s.trim() ? s : null;
   }
+  function hasText(v, max) {
+    return typeof v === 'string' && v.length <= max && v.trim().length > 0;
+  }
+
+  function parseRepoIdentity(value, allowBare) {
+    if (typeof value !== 'string') return null;
+    var s = value.trim();
+    if (!s || s.length > MAX_DECLARED_URL || /[\u0000-\u0020<>"']/.test(s)) return null;
+    var owner = null, repo = null;
+    if (allowBare && s.indexOf('/') > 0 && s.indexOf('://') < 0 &&
+        !/^github\.com\//i.test(s) && !/^www\.github\.com\//i.test(s)) {
+      var parts = s.split('/');
+      if (parts.length !== 2) return null;
+      owner = parts[0];
+      repo = parts[1];
+    } else {
+      var raw = s;
+      if (!/^https?:\/\//i.test(raw)) raw = 'https://' + raw;
+      try {
+        var u = new URL(raw);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+        if (u.hostname.toLowerCase() !== 'github.com' && u.hostname.toLowerCase() !== 'www.github.com') return null;
+        if (u.port || u.username || u.password || u.search || u.hash) return null;
+        var segs = u.pathname.replace(/^\/+|\/+$/g, '').split('/');
+        if (segs.length !== 2) return null;
+        owner = decodeURIComponent(segs[0]);
+        repo = decodeURIComponent(segs[1]);
+      } catch (e) {
+        var m = /^https?:\/\/(?:www\.)?github\.com\/([^\/?#\s]+)\/([^\/?#\s]+)\/?$/i.exec(s);
+        if (!m) return null;
+        owner = m[1]; repo = m[2];
+      }
+      if (repo.toLowerCase().slice(-4) === '.git') repo = repo.slice(0, -4);
+    }
+    if (!owner || !repo || !REPO_OWNER_RE.test(owner) || !REPO_NAME_RE.test(repo) ||
+        repo === '.' || repo === '..' || repo.slice(-1) === '.') return null;
+    return {
+      key: (owner + '/' + repo).toLowerCase(),
+      url: 'https://github.com/' + owner + '/' + repo
+    };
+  }
+
+  function repoPair(repoKey, declaredUrl) {
+    var keyIdentity = parseRepoIdentity(repoKey, true);
+    if (!keyIdentity) return null;
+    var urlIdentity = parseRepoIdentity(declaredUrl, false);
+    if (!urlIdentity) return null;
+    if (keyIdentity.key !== urlIdentity.key) return null;
+    return urlIdentity;
+  }
+
   function safeHttpUrl(value) {
     if (typeof value !== 'string') return null;
     var s = value.trim();
@@ -48,18 +100,10 @@
         ? s : null;
     }
   }
+
   function approvedRepoUrl(value) {
-    var s = safeHttpUrl(value);
-    if (!s) return null;
-    try {
-      var u = new URL(s);
-      if (!/(^|\.)github\.com$/i.test(u.hostname)) return null;
-      if (!/^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/?$/.test(u.pathname)) return null;
-      return u.href;
-    } catch (e) {
-      if (!/^https?:\/\/(?:www\.)?github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/?$/i.test(s)) return null;
-      return s;
-    }
+    var identity = parseRepoIdentity(value, false);
+    return identity ? identity.url : null;
   }
 
   function parseVersionNumber(value) {
@@ -156,92 +200,185 @@
   function sanitizeCitation(raw) {
     if (!isObj(raw)) return null;
     var state = nonEmptyString(raw.state, 32) || 'unavailable';
-    var count = isNonNegInt(raw.count) ? raw.count : null;
+    if (!VALID_STATES[state]) return null;
+    if (raw.source !== undefined && raw.source !== 'semantic_scholar') return null;
     var history = [];
     if (Array.isArray(raw.history)) {
       raw.history.slice(0, 128).forEach(function (h) {
         if (!isObj(h)) return;
+        if (h.source !== undefined && h.source !== 'semantic_scholar') return;
+        if (h.scope !== undefined && h.scope !== 'paper') return;
+        var observed = isMs(h.observed_at) ? h.observed_at : null;
+        var deadline = isMs(h.freshness_deadline) ? h.freshness_deadline : null;
+        if (observed === null || deadline === null || deadline <= observed) return;
         var entry = {
           count: isNonNegInt(h.count) ? h.count : null,
-          observedAt: isMs(h.observed_at) ? h.observed_at : null,
-          freshnessDeadline: isMs(h.freshness_deadline) ? h.freshness_deadline : null,
+          observedAt: observed,
+          freshnessDeadline: deadline,
           source: nonEmptyString(h.source, 128),
           sourceVersion: boundedString(h.source_version, 128),
           returnedArxivId: boundedString(h.returned_arxiv_id, MAX_ID_LENGTH)
         };
-        if (entry.observedAt !== null || entry.count !== null) history.push(entry);
+        if (entry.count !== null) history.push(entry);
       });
+    }
+    var count = isNonNegInt(raw.count) ? raw.count : null;
+    var observedAt = isMs(raw.observed_at) ? raw.observed_at : null;
+    var deadline = isMs(raw.freshness_deadline) ? raw.freshness_deadline : null;
+    var claimedCurrent = raw.current === true && state === 'current';
+    var validCurrent = claimedCurrent && count !== null && observedAt !== null &&
+      deadline !== null && deadline > observedAt;
+    var reason = nonEmptyString(raw.unavailable_reason, 128) || nonEmptyString(raw.reason, 128);
+    if (!validCurrent) {
+      if (claimedCurrent && count === null) reason = reason || 'matched_without_count';
+      else if (claimedCurrent && observedAt === null) reason = 'observation_missing';
+      else if (claimedCurrent && (deadline === null || deadline <= observedAt)) reason = 'freshness_unknown';
+      else if (claimedCurrent) reason = reason || 'unavailable';
+      else if (state === 'current' && raw.current !== false) reason = reason || 'invalid_evidence_field';
+      else if (!reason) reason = 'unavailable';
     }
     return {
       state: state,
-      current: raw.current === true && state === 'current',
+      current: validCurrent,
       count: count,
-      observedAt: isMs(raw.observed_at) ? raw.observed_at : null,
-      freshnessDeadline: isMs(raw.freshness_deadline) ? raw.freshness_deadline : null,
-      reason: nonEmptyString(raw.unavailable_reason, 128) || nonEmptyString(raw.reason, 128),
+      observedAt: observedAt,
+      freshnessDeadline: deadline,
+      reason: validCurrent ? null : reason,
       latestAttempt: sanitizeAttempt(raw.latest_attempt),
       history: history,
       present: true
     };
   }
 
-  function sanitizePublication(raw) {
+  function sanitizePublicationHistory(rawList, expectedVersion) {
+    var history = [];
+    if (!Array.isArray(rawList)) return history;
+    rawList.slice(0, 128).forEach(function (h) {
+      if (!isObj(h)) return;
+      if (h.scope !== 'version' || h.source !== 'arxiv') return;
+      if (h.version !== undefined && parseVersionNumber(h.version) !== expectedVersion) return;
+      var observed = isMs(h.observed_at) ? h.observed_at : null;
+      var deadline = isMs(h.freshness_deadline) ? h.freshness_deadline : null;
+      if (observed === null || deadline === null || deadline <= observed) return;
+      var comments = hasText(h.comments, MAX_COMMENTS) ? h.comments : null;
+      var journalRef = hasText(h.journal_ref, MAX_JOURNAL_REF) ? h.journal_ref : null;
+      var doi = hasText(h.doi, MAX_DOI) ? h.doi : null;
+      if (!comments && !journalRef && !doi) return;
+      history.push({
+        observedAt: observed,
+        freshnessDeadline: deadline,
+        source: 'arxiv',
+        sourceVersion: boundedString(h.source_version, 128),
+        comments: comments,
+        journalRef: journalRef,
+        doi: doi
+      });
+    });
+    return history;
+  }
+
+  function sanitizePublication(raw, expectedVersion) {
     if (!isObj(raw)) {
       return {
-        present: false, state: 'unavailable', current: false, observedAt: null,
-        freshnessDeadline: null, reason: 'invalid_evidence_field', comments: null,
-        journalRef: null, doi: null, history: [], latestAttempt: null
+        present: false, valid: false, state: 'unavailable', current: false,
+        observedAt: null, freshnessDeadline: null, reason: 'invalid_evidence_field',
+        comments: null, journalRef: null, doi: null, history: [], latestAttempt: null
       };
     }
     var state = nonEmptyString(raw.state, 32) || 'unavailable';
-    var history = [];
-    if (Array.isArray(raw.history)) {
-      raw.history.slice(0, 128).forEach(function (h) {
-        if (!isObj(h)) return;
-        var entry = {
-          observedAt: isMs(h.observed_at) ? h.observed_at : null,
-          freshnessDeadline: isMs(h.freshness_deadline) ? h.freshness_deadline : null,
-          source: nonEmptyString(h.source, 128),
-          sourceVersion: boundedString(h.source_version, 128),
-          comments: boundedString(h.comments, MAX_COMMENTS),
-          journalRef: boundedString(h.journal_ref, MAX_JOURNAL_REF),
-          doi: boundedString(h.doi, MAX_DOI)
-        };
-        if (entry.observedAt !== null || entry.comments || entry.journalRef || entry.doi) history.push(entry);
-      });
+    var history = sanitizePublicationHistory(raw.history, expectedVersion);
+    var identityProvenance = raw.identity_provenance;
+    var provenanceOk = identityProvenance === undefined ||
+      identityProvenance === null ||
+      identityProvenance === 'verified_exact' ||
+      identityProvenance === 'legacy_unverified';
+    var envelopeOk = raw.scope === 'version' &&
+      raw.source === 'arxiv' &&
+      parseVersionNumber(raw.version) === expectedVersion &&
+      (raw.provenance === undefined || raw.provenance === 'arxiv_recorded_author_supplied') &&
+      provenanceOk &&
+      VALID_STATES[state] === true;
+    var currentFlag = raw.current === true;
+    var stateConsistent = (currentFlag && state === 'current') || (!currentFlag && state !== 'current');
+    var comments = hasText(raw.comments, MAX_COMMENTS) ? raw.comments : null;
+    var journalRef = hasText(raw.journal_ref, MAX_JOURNAL_REF) ? raw.journal_ref : null;
+    var doi = hasText(raw.doi, MAX_DOI) ? raw.doi : null;
+    var hasSupporting = !!(comments || journalRef || doi);
+    var observedAt = isMs(raw.observed_at) ? raw.observed_at : null;
+    var deadline = isMs(raw.freshness_deadline) ? raw.freshness_deadline : null;
+    var reason = nonEmptyString(raw.unavailable_reason, 128) || nonEmptyString(raw.reason, 128);
+    var current = false;
+    if (!envelopeOk || !stateConsistent) {
+      reason = 'invalid_evidence_field';
+      comments = journalRef = doi = null;
+    } else if (currentFlag) {
+      if (identityProvenance !== undefined &&
+          identityProvenance !== 'verified_exact') {
+        reason = 'unverified_version_provenance';
+      } else if (!hasSupporting) {
+        reason = 'no_recorded_publication_info';
+      } else if (observedAt === null) {
+        reason = 'observation_missing';
+      } else if (deadline === null || deadline <= observedAt) {
+        reason = 'freshness_unknown';
+      } else {
+        current = true;
+        reason = null;
+      }
+    } else if (!reason) {
+      if (identityProvenance === 'legacy_unverified') {
+        reason = 'unverified_version_provenance';
+      } else {
+        reason = state === 'stale' ? 'freshness_expired' : 'unavailable';
+      }
     }
+    var valid = envelopeOk && stateConsistent &&
+      (!currentFlag || (hasSupporting &&
+        (identityProvenance === undefined ||
+         identityProvenance === 'verified_exact')));
     return {
       present: true,
+      valid: valid,
       state: state,
-      current: raw.current === true && state === 'current',
-      observedAt: isMs(raw.observed_at) ? raw.observed_at : null,
-      freshnessDeadline: isMs(raw.freshness_deadline) ? raw.freshness_deadline : null,
-      reason: nonEmptyString(raw.unavailable_reason, 128) || nonEmptyString(raw.reason, 128),
-      comments: boundedString(raw.comments, MAX_COMMENTS),
-      journalRef: boundedString(raw.journal_ref, MAX_JOURNAL_REF),
-      doi: boundedString(raw.doi, MAX_DOI),
+      current: current,
+      observedAt: observedAt,
+      freshnessDeadline: deadline,
+      reason: reason,
+      comments: envelopeOk ? comments : null,
+      journalRef: envelopeOk ? journalRef : null,
+      doi: envelopeOk ? doi : null,
       latestAttempt: sanitizeAttempt(raw.latest_attempt),
       history: history
     };
   }
 
-  function sanitizeRepoObservation(raw) {
-    if (!isObj(raw)) return null;
-    var entry = {
-      observedAt: isMs(raw.observed_at) ? raw.observed_at : null,
-      freshnessDeadline: isMs(raw.freshness_deadline) ? raw.freshness_deadline : null,
-      archived: raw.archived === true,
-      stars: isNonNegInt(raw.stars) ? raw.stars : null,
-      forks: isNonNegInt(raw.forks) ? raw.forks : null,
-      pushedAt: typeof raw.pushed_at === 'string'
-        ? boundedString(raw.pushed_at, 64)
-        : (isMs(raw.pushed_at) ? raw.pushed_at : null),
-      source: nonEmptyString(raw.source, 128),
-      factsScope: boundedString(raw.facts_scope, 64),
-      factProvenance: boundedString(raw.fact_provenance, 64)
-    };
-    if (entry.observedAt === null && entry.stars === null && entry.forks === null) return null;
-    return entry;
+  function sanitizeRepoHistory(rawList) {
+    var history = [];
+    if (!Array.isArray(rawList)) return history;
+    rawList.slice(0, 128).forEach(function (h) {
+      if (!isObj(h)) return;
+      if (h.scope !== undefined && h.scope !== 'version') return;
+      if (h.source !== undefined && h.source !== 'github') return;
+      if (h.facts_scope !== undefined && h.facts_scope !== 'repository') return;
+      var observed = isMs(h.observed_at) ? h.observed_at : null;
+      var deadline = isMs(h.freshness_deadline) ? h.freshness_deadline : null;
+      if (observed === null || deadline === null || deadline <= observed) return;
+      var pushed = typeof h.pushed_at === 'string'
+        ? boundedString(h.pushed_at, 64)
+        : (isMs(h.pushed_at) ? h.pushed_at : null);
+      history.push({
+        observedAt: observed,
+        freshnessDeadline: deadline,
+        archived: h.archived === true,
+        stars: isNonNegInt(h.stars) ? h.stars : null,
+        forks: isNonNegInt(h.forks) ? h.forks : null,
+        pushedAt: pushed,
+        source: nonEmptyString(h.source, 128),
+        factsScope: boundedString(h.facts_scope, 64),
+        factProvenance: boundedString(h.fact_provenance, 64)
+      });
+    });
+    return history;
   }
 
   function sanitizeDeclarationHistory(raw) {
@@ -258,16 +395,10 @@
     };
   }
 
-  function sanitizeRepositoryEntry(raw) {
+  function sanitizeRepositoryEntry(raw, expectedVersion) {
     if (!isObj(raw)) return null;
     var state = nonEmptyString(raw.state, 32) || 'unavailable';
-    var history = [];
-    if (Array.isArray(raw.history)) {
-      raw.history.slice(0, 128).forEach(function (h) {
-        var obs = sanitizeRepoObservation(h);
-        if (obs) history.push(obs);
-      });
-    }
+    var history = sanitizeRepoHistory(raw.history);
     var declHistory = [];
     if (Array.isArray(raw.declaration_history)) {
       raw.declaration_history.slice(0, 128).forEach(function (h) {
@@ -275,32 +406,100 @@
         if (d) declHistory.push(d);
       });
     }
+    var declarationProvenance = raw.declaration_provenance;
+    var declarationProvenanceOk = declarationProvenance === undefined ||
+      declarationProvenance === null ||
+      declarationProvenance === 'verified_exact' ||
+      declarationProvenance === 'legacy_unverified';
+    var factProvenance = raw.fact_provenance;
+    var factProvenanceOk = factProvenance === undefined ||
+      factProvenance === null ||
+      factProvenance === 'verified_exact' ||
+      factProvenance === 'legacy_unverified';
+    var envelopeOk = raw.scope === 'version' &&
+      raw.source === 'github' &&
+      parseVersionNumber(raw.version) === expectedVersion &&
+      (raw.facts_scope === undefined || raw.facts_scope === 'repository') &&
+      declarationProvenanceOk &&
+      factProvenanceOk &&
+      VALID_STATES[state] === true;
+    var declarationCurrent = raw.declaration_state === 'current' &&
+      (declarationProvenance === undefined ||
+       declarationProvenance === 'verified_exact');
+    var declarationRemoved = raw.declaration_state === 'removed';
+    var identity = repoPair(raw.repo_key, raw.declared_url);
+    var observedAt = isMs(raw.observed_at) ? raw.observed_at : null;
+    var deadline = isMs(raw.freshness_deadline) ? raw.freshness_deadline : null;
+    var declarationObservedAt = isMs(raw.declaration_observed_at) ? raw.declaration_observed_at : null;
+    var declarationDeadline = isMs(raw.declaration_freshness_deadline) ? raw.declaration_freshness_deadline : null;
+    var currentFlag = raw.current === true;
+    var accessible = raw.accessible === true ? true : (raw.accessible === false ? false : null);
+    var reason = nonEmptyString(raw.unavailable_reason, 128) || nonEmptyString(raw.reason, 128);
+    var invalidReason = null;
+    var current = false;
+    if (!envelopeOk) {
+      invalidReason = 'invalid_evidence_field';
+    } else if (declarationRemoved) {
+      invalidReason = 'declaration_removed';
+    } else if (!declarationCurrent) {
+      invalidReason = raw.declaration_state === 'current'
+        ? 'unverified_declaration_provenance'
+        : 'invalid_evidence_field';
+    } else if (factProvenance === 'legacy_unverified') {
+      invalidReason = 'unverified_repository_facts';
+    } else if (!identity) {
+      invalidReason = 'repository_identity_mismatch';
+    } else if (currentFlag && state !== 'current') {
+      invalidReason = 'invalid_evidence_field';
+    } else if (!currentFlag && state === 'current') {
+      invalidReason = 'invalid_evidence_field';
+    } else if (currentFlag) {
+      if (accessible !== true) invalidReason = 'repository_inaccessible';
+      else if (observedAt === null || declarationObservedAt === null) invalidReason = 'observation_missing';
+      else if (deadline === null || deadline <= observedAt ||
+               declarationDeadline === null || declarationDeadline <= declarationObservedAt) {
+        invalidReason = 'freshness_unknown';
+      } else {
+        current = true;
+      }
+    } else if (!reason) {
+      reason = state === 'inaccessible' ? 'repository_inaccessible'
+        : (state === 'stale' ? 'freshness_expired' : 'repository_unavailable');
+    }
     return {
       repoKey: nonEmptyString(raw.repo_key, MAX_DECLARED_URL),
       declaredUrl: boundedString(raw.declared_url, MAX_DECLARED_URL),
+      approvedUrl: identity ? identity.url : null,
+      canonicalKey: identity ? identity.key : null,
+      validIdentity: !!identity,
+      declarationState: raw.declaration_state,
+      declarationProvenance: raw.declaration_provenance,
       state: state,
-      current: raw.current === true && state === 'current',
-      accessible: raw.accessible === true ? true : (raw.accessible === false ? false : null),
+      current: current,
+      accessible: accessible,
       archived: raw.archived === true,
       stars: isNonNegInt(raw.stars) ? raw.stars : null,
       forks: isNonNegInt(raw.forks) ? raw.forks : null,
       pushedAt: typeof raw.pushed_at === 'string'
         ? boundedString(raw.pushed_at, 64)
         : (isMs(raw.pushed_at) ? raw.pushed_at : null),
-      observedAt: isMs(raw.observed_at) ? raw.observed_at : null,
-      freshnessDeadline: isMs(raw.freshness_deadline) ? raw.freshness_deadline : null,
-      declarationObservedAt: isMs(raw.declaration_observed_at) ? raw.declaration_observed_at : null,
-      declarationFreshnessDeadline: isMs(raw.declaration_freshness_deadline)
-        ? raw.declaration_freshness_deadline : null,
-      reason: nonEmptyString(raw.unavailable_reason, 128) || nonEmptyString(raw.reason, 128),
+      observedAt: observedAt,
+      freshnessDeadline: deadline,
+      declarationObservedAt: declarationObservedAt,
+      declarationFreshnessDeadline: declarationDeadline,
+      reason: invalidReason || reason,
+      invalidReason: invalidReason,
       latestAttempt: sanitizeAttempt(raw.latest_attempt),
       history: history,
       declarationHistory: declHistory
     };
   }
 
-  function sanitizeRepositoryStatus(raw) {
+  function sanitizeRepositoryStatus(raw, expectedVersion) {
     if (!isObj(raw)) return null;
+    if (raw.scope !== undefined && raw.scope !== 'version') return null;
+    if (raw.source !== undefined && raw.source !== 'github') return null;
+    if (raw.version !== undefined && parseVersionNumber(raw.version) !== expectedVersion) return null;
     var history = [];
     var rawHistory = Array.isArray(raw.declaration_history)
       ? raw.declaration_history : raw.history;
@@ -321,16 +520,13 @@
 
   function sanitizeVersionEntry(raw, expectedBase, expectedVersion) {
     if (!isObj(raw)) return null;
-    if (typeof raw.arxiv_id === 'string' && raw.arxiv_id !== expectedBase) return null;
-    if (typeof raw.paper_id === 'string' && raw.paper_id !== expectedBase) return null;
-    if (raw.version !== undefined && raw.version !== null) {
-      var parsedVersion = parseVersionNumber(raw.version);
-      if (parsedVersion === null || parsedVersion !== expectedVersion) return null;
-    }
+    if (raw.scope !== 'version') return null;
+    if (raw.arxiv_id !== expectedBase || raw.paper_id !== expectedBase) return null;
+    if (parseVersionNumber(raw.version) !== expectedVersion) return null;
     var repos = [];
     if (Array.isArray(raw.repositories)) {
       raw.repositories.slice(0, 64).forEach(function (r) {
-        var entry = sanitizeRepositoryEntry(r);
+        var entry = sanitizeRepositoryEntry(r, expectedVersion);
         if (entry) repos.push(entry);
       });
     } else if (raw.repositories !== undefined && raw.repositories !== null) {
@@ -338,9 +534,9 @@
     }
     return {
       present: true,
-      publication: sanitizePublication(raw.recorded_publication),
+      publication: sanitizePublication(raw.recorded_publication, expectedVersion),
       repositories: repos,
-      repositoryStatus: sanitizeRepositoryStatus(raw.repository_status || raw.sources && raw.sources.github)
+      repositoryStatus: sanitizeRepositoryStatus(raw.repository_status, expectedVersion)
     };
   }
 
@@ -389,7 +585,6 @@
         if (!isObj(row)) return;
         if (row.arxiv_id !== base) return;
         if (rawId && typeof row.id === 'string' && row.id !== rawId) {
-          // Still allow base-only id matches when raw id carries a version suffix.
           var split = splitRawId(rawId);
           if (!(split.base === base && row.id === base)) return;
         }
@@ -418,10 +613,9 @@
     var rawId = raw && typeof raw.id === 'string' ? raw.id : (typeof paper.id === 'string' ? paper.id : '');
     var identity = decodeIdentity(rawId, suppliedVersionsFrom(raw));
     var sidecar = resolved && isObj(resolved.evidence) ? resolved.evidence : null;
-    var inline = raw && isObj(raw.evidence) ? raw.evidence : null;
     var evidenceReason = resolved && resolved.evidenceUnavailableReason
       ? String(resolved.evidenceUnavailableReason)
-      : (!sidecar && !inline ? 'evidence_not_published' : null);
+      : (!sidecar ? 'evidence_not_published' : null);
     var language = resolved && typeof resolved.language === 'string' ? resolved.language : null;
     var descriptor = findDescriptor(sidecar, language, identity.base, rawId,
       identity.version, identity.reason);
@@ -430,7 +624,6 @@
 
     var versionReason = null;
     var versionEntry = null;
-    var expectedKey = null;
     if (!identity.base) {
       versionReason = 'invalid_identity';
     } else if (identity.reason) {
@@ -440,7 +633,7 @@
     } else if (identity.version === 0) {
       versionReason = 'no_arxiv_version';
     } else {
-      expectedKey = identity.base + '@' + identity.version;
+      var expectedKey = identity.base + '@' + identity.version;
       if (descriptorMismatch) {
         versionReason = 'version_mismatch';
       } else if (descriptor && descriptor.versionAvailable === false) {
@@ -456,9 +649,6 @@
         if (sidecar && isObj(sidecar.version_evidence) && isObj(sidecar.version_evidence[expectedKey])) {
           candidates.push(sidecar.version_evidence[expectedKey]);
         }
-        if (inline && isObj(inline.versions) && isObj(inline.versions[expectedKey])) {
-          candidates.push(inline.versions[expectedKey]);
-        }
         for (var v = 0; v < candidates.length; v++) {
           var checked = sanitizeVersionEntry(candidates[v], identity.base, identity.version);
           if (checked) { versionEntry = checked; break; }
@@ -472,19 +662,20 @@
 
     var citation = null;
     if (identity.base) {
-      var citCandidates = [];
-      if (descriptor && isObj(descriptor.citations)) citCandidates.push(descriptor.citations);
-      if (sidecar && isObj(sidecar.citations)) citCandidates.push(sidecar.citations[identity.base]);
-      if (sidecar && isObj(sidecar.members) && isObj(sidecar.members[identity.base])) {
-        citCandidates.push(sidecar.members[identity.base].citations);
+      if (sidecar) {
+        var citCandidates = [];
+        if (descriptor && isObj(descriptor.citations)) citCandidates.push(descriptor.citations);
+        if (isObj(sidecar.citations)) citCandidates.push(sidecar.citations[identity.base]);
+        if (isObj(sidecar.members) && isObj(sidecar.members[identity.base])) {
+          citCandidates.push(sidecar.members[identity.base].citations);
+        }
+        citation = firstCitation(citCandidates);
       }
-      if (inline && isObj(inline.citations)) citCandidates.push(inline.citations[identity.base]);
-      citation = firstCitation(citCandidates);
       if (!citation) {
         citation = {
           present: false, state: 'unavailable', current: false, count: null,
           observedAt: null, freshnessDeadline: null,
-          reason: !sidecar && !inline ? (evidenceReason || 'evidence_not_published') : 'never_checked',
+          reason: !sidecar ? (evidenceReason || 'evidence_not_published') : 'never_checked',
           latestAttempt: null, history: []
         };
       }
@@ -531,7 +722,6 @@
       else if (cit.current && typeof cit.freshnessDeadline !== 'number') reason = 'freshness_unknown';
       else reason = cit.reason || 'unavailable';
     }
-    var next = eligible ? cit.freshnessDeadline : null;
     return {
       eligible: eligible,
       current: !!(cit && cit.current),
@@ -542,7 +732,7 @@
       freshnessDeadline: cit ? cit.freshnessDeadline : null,
       latestAttempt: cit ? cit.latestAttempt : null,
       history: cit ? cit.history : [],
-      nextDeadline: next,
+      nextDeadline: eligible ? cit.freshnessDeadline : null,
       present: !!(cit && cit.present)
     };
   }
@@ -556,23 +746,25 @@
         present: false
       };
     }
-    var eligible = !!(pub.current && typeof pub.freshnessDeadline === 'number' && now < pub.freshnessDeadline);
+    var eligible = !!(pub.valid && pub.current && pub.observedAt !== null &&
+      typeof pub.freshnessDeadline === 'number' && now < pub.freshnessDeadline);
     var reason = null;
     if (!eligible) {
-      if (pub.current && typeof pub.freshnessDeadline === 'number' && now >= pub.freshnessDeadline) reason = 'freshness_expired';
+      if (!pub.valid) reason = pub.reason || 'invalid_evidence_field';
+      else if (pub.current && typeof pub.freshnessDeadline === 'number' && now >= pub.freshnessDeadline) reason = 'freshness_expired';
       else if (pub.current && typeof pub.freshnessDeadline !== 'number') reason = 'freshness_unknown';
       else reason = pub.reason || 'no_recorded_publication_info';
     }
     return {
       eligible: eligible,
-      current: pub.current,
+      current: pub.current && !!pub.valid,
       reason: reason,
-      state: eligible ? 'current' : (pub.state || 'unavailable'),
+      state: eligible ? 'current' : (pub.valid && pub.state ? pub.state : 'unavailable'),
       observedAt: pub.observedAt,
       freshnessDeadline: pub.freshnessDeadline,
-      comments: pub.comments,
-      journalRef: pub.journalRef,
-      doi: pub.doi,
+      comments: pub.valid && eligible ? pub.comments : null,
+      journalRef: pub.valid && eligible ? pub.journalRef : null,
+      doi: pub.valid && eligible ? pub.doi : null,
       history: pub.history,
       nextDeadline: eligible ? pub.freshnessDeadline : null,
       present: true
@@ -592,27 +784,27 @@
     var nextDeadline = null;
     (versionEntry.repositories || []).forEach(function (entry) {
       var eligible = !!(entry.current && entry.accessible === true &&
-        typeof entry.freshnessDeadline === 'number' && now < entry.freshnessDeadline &&
-        (entry.declarationFreshnessDeadline === null || now < entry.declarationFreshnessDeadline));
+        entry.validIdentity && entry.declarationState === 'current' &&
+        typeof entry.freshnessDeadline === 'number' &&
+        typeof entry.declarationFreshnessDeadline === 'number' &&
+        entry.observedAt !== null && entry.declarationObservedAt !== null &&
+        now < entry.freshnessDeadline && now < entry.declarationFreshnessDeadline);
       var reason = null;
       if (!eligible) {
-        if (entry.state === 'inaccessible') reason = 'repository_inaccessible';
+        if (entry.invalidReason) reason = entry.invalidReason;
+        else if (entry.state === 'inaccessible') reason = 'repository_inaccessible';
         else if (entry.current && typeof entry.freshnessDeadline === 'number' && now >= entry.freshnessDeadline) reason = 'freshness_expired';
-        else if (entry.current && entry.declarationFreshnessDeadline !== null && now >= entry.declarationFreshnessDeadline) reason = 'declaration_freshness_expired';
-        else if (entry.current && typeof entry.freshnessDeadline !== 'number') reason = 'freshness_unknown';
+        else if (entry.current && typeof entry.declarationFreshnessDeadline === 'number' && now >= entry.declarationFreshnessDeadline) reason = 'declaration_freshness_expired';
         else reason = entry.reason || 'repository_unavailable';
       }
-      var deadlines = [];
       if (eligible) {
-        deadlines.push(entry.freshnessDeadline);
-        if (entry.declarationFreshnessDeadline !== null) deadlines.push(entry.declarationFreshnessDeadline);
-        var minDeadline = Math.min.apply(Math, deadlines);
+        var minDeadline = Math.min(entry.freshnessDeadline, entry.declarationFreshnessDeadline);
         if (nextDeadline === null || minDeadline < nextDeadline) nextDeadline = minDeadline;
       }
       evaluated.push({
         repoKey: entry.repoKey,
         declaredUrl: entry.declaredUrl,
-        approvedUrl: approvedRepoUrl(entry.declaredUrl),
+        approvedUrl: eligible ? entry.approvedUrl : null,
         state: entry.state,
         current: entry.current,
         eligible: eligible,
@@ -625,6 +817,7 @@
         freshnessDeadline: entry.freshnessDeadline,
         declarationFreshnessDeadline: entry.declarationFreshnessDeadline,
         reason: reason,
+        invalidReason: entry.invalidReason,
         history: entry.history,
         declarationHistory: entry.declarationHistory
       });
@@ -638,11 +831,12 @@
     var eligibleEntries = evaluated.filter(function (e) { return e.eligible; });
     var reason = null;
     if (!eligibleEntries.length) {
-      var inaccessible = evaluated.find(function (e) { return e.state === 'inaccessible'; });
-      if (inaccessible) reason = 'repository_inaccessible';
+      if (evaluated.some(function (e) { return e.state === 'inaccessible'; })) reason = 'repository_inaccessible';
       else {
+        var invalid = evaluated.find(function (e) { return e.invalidReason; });
         var currentExpired = evaluated.find(function (e) { return e.current; });
-        if (currentExpired) reason = currentExpired.reason;
+        if (invalid) reason = invalid.reason;
+        else if (currentExpired) reason = currentExpired.reason;
         else if (status && status.reason) reason = status.reason;
         else if (evaluated.length) reason = evaluated[0].reason;
         else reason = 'no_declared_repository';
@@ -665,11 +859,10 @@
     var now = typeof nowMs === 'number' && isFinite(nowMs) ? nowMs : Date.now();
     var data = paper && paper.evidenceData;
     if (!data) {
-      var unavailableCitation = currentCitation({
-        present: false, current: false, reason: 'evidence_not_published', history: []
-      }, now);
       return {
-        citation: unavailableCitation,
+        citation: currentCitation({
+          present: false, current: false, reason: 'evidence_not_published', history: []
+        }, now),
         publication: evalPublication(null, now),
         repository: evalRepositories(null, now),
         versionReason: 'evidence_not_published',
@@ -717,9 +910,9 @@
       'version_not_retained', 'version_mismatch', 'metadata_not_observed',
       'no_recorded_publication_info', 'freshness_expired', 'freshness_unknown',
       'declaration_removed', 'declaration_freshness_expired',
-      'repository_inaccessible', 'repository_unavailable', 'unverified_repository_facts',
-      'unverified_version_provenance', 'unverified_declaration_provenance',
-      'unverified_repository_facts', 'no_declared_repository', 'never_checked',
+      'repository_inaccessible', 'repository_unavailable', 'repository_identity_mismatch',
+      'unverified_repository_facts', 'unverified_version_provenance',
+      'unverified_declaration_provenance', 'no_declared_repository', 'never_checked',
       'matched_without_count', 'missing_returned_id', 'conflicting_id',
       'not_indexed', 'provider_unavailable', 'timeout', 'network_error',
       'server_error', 'malformed', 'protocol_error', 'rate_limited',

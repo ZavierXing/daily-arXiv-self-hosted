@@ -60,19 +60,24 @@ function pub(opts) {
 function repoEntry(opts) {
   opts = opts || {};
   const now = opts.now || Date.now();
+  const observed = opts.observed_at === undefined ? now - 1000 : opts.observed_at;
   return {
-    scope: 'version', source: 'github', repo_key: opts.repo_key || 'github.com/Org/Good',
+    scope: 'version', facts_scope: 'repository', source: 'github',
+    version: opts.version === undefined ? 1 : opts.version,
+    repo_key: opts.repo_key || 'github.com/Org/Good',
     declared_url: opts.declared_url === undefined ? 'https://github.com/Org/Good' : opts.declared_url,
+    declaration_state: opts.declaration_state || 'current',
+    declaration_provenance: 'verified_exact',
     state: opts.state || 'current', current: opts.current === undefined ? true : opts.current,
     accessible: opts.accessible === undefined ? true : opts.accessible,
     archived: opts.archived === true,
     stars: opts.stars === undefined ? 12 : opts.stars,
     forks: opts.forks === undefined ? 3 : opts.forks,
     pushed_at: opts.pushed_at === undefined ? '2026-12-01T00:00:00Z' : opts.pushed_at,
-    observed_at: opts.observed_at === undefined ? now - 1000 : opts.observed_at,
+    observed_at: observed,
     freshness_deadline: opts.freshness_deadline === undefined ? now + 86400000 : opts.freshness_deadline,
+    declaration_observed_at: opts.declaration_observed_at === undefined ? observed : opts.declaration_observed_at,
     declaration_freshness_deadline: opts.declaration_freshness_deadline === undefined ? now + 86400000 : opts.declaration_freshness_deadline,
-    declaration_observed_at: now - 1000,
     unavailable_reason: opts.reason === undefined ? null : opts.reason,
     history: opts.history || [],
     declaration_history: opts.declaration_history || []
@@ -632,7 +637,7 @@ function richFixture() {
   const c2 = cit({ now, count: 15, history: [{ scope: 'paper', count: 12, observed_at: now - 90000, freshness_deadline: now - 1000, source: 'semantic_scholar' }] });
   const c3 = cit({ now, count: 2 });
   const c4 = cit({ now, count: 1 });
-  const c5 = cit({ now, count: 9, freshness_deadline: now - 5000, history: [{ scope: 'paper', count: 9, observed_at: now - 90000, freshness_deadline: now - 5000, source: 'semantic_scholar' }] });
+  const c5 = cit({ now, count: 9, observed_at: now - 90000, freshness_deadline: now - 5000, history: [{ scope: 'paper', count: 9, observed_at: now - 90000, freshness_deadline: now - 5000, source: 'semantic_scholar' }] });
   const c6 = cit({ now, count: 2 });
   const c7 = cit({ now, count: 5, history: [
     { scope: 'paper', count: 3, observed_at: now - 95000, freshness_deadline: now - 5000, source: 'semantic_scholar' },
@@ -678,7 +683,7 @@ function richFixture() {
   const v8 = { ...versionEntry(bases.p8, 1, { now, publication: p8Pub }), repositories: 'not-an-array' };
 
   const cC1Desc = descriptor('Chinese', 'preserved_snapshot', bases.p1, { version: null, versionAvailable: false, versionUnavailableReason: 'no_explicit_version', citations: cC1 });
-  const cC2Desc = descriptor('Chinese', 'preserved_snapshot', bases.c2, { version: 2, versionKey: bases.c2 + '@2', versionAvailable: true, citations: cC2, versionEvidence: versionEntry(bases.c2, 2, { now, publication: pub({ now, version: 2, comments: 'Code: https://github.com/Org/Matched' }), repositories: [repoEntry({ now, repo_key: 'github.com/Org/Matched', declared_url: 'https://github.com/Org/Matched' })], repository_status: { state: 'current', current: true, reason: null } }) });
+  const cC2Desc = descriptor('Chinese', 'preserved_snapshot', bases.c2, { version: 2, versionKey: bases.c2 + '@2', versionAvailable: true, citations: cC2, versionEvidence: versionEntry(bases.c2, 2, { now, publication: pub({ now, version: 2, comments: 'Code: https://github.com/Org/Matched' }), repositories: [repoEntry({ now, version: 2, repo_key: 'github.com/Org/Matched', declared_url: 'https://github.com/Org/Matched' })], repository_status: { state: 'current', current: true, reason: null } }) });
   const cC3Desc = descriptor('Chinese', 'preserved_snapshot', bases.c3, { version: 1, versionKey: bases.c3 + '@1', versionAvailable: false, versionUnavailableReason: 'version_not_retained', citations: cC3 });
 
   const enDescs = {

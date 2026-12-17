@@ -12,7 +12,7 @@ from quality.worker_sender import (
     FrameReader,
     SenderSignatureError,
     _close_owned,
-    _reap_after_result,
+    _leader_exited_without_reap,
     _refund_unstarted_send,
     close_extra_fds,
     defer_sigalrm,
@@ -22,6 +22,11 @@ from quality.worker_sender import (
     terminate_process_group,
     write_frame,
 )
+
+
+def _reap_after_result(pid: int, timeout: float = 0.05) -> bool:
+    _leader_exited_without_reap(pid, max(0.05, timeout))
+    return terminate_process_group(pid)
 
 
 class _NoSqlite:
@@ -379,7 +384,7 @@ def run_handler_in_child(
     result_w = _close_owned(result_w)
     control_r = _close_owned(control_r)
     reader = FrameReader(result_r)
-    reaped = False
+    cleanup_attempted = False
     outstanding: dict[Any, Any] = {}
 
     def consume_send_frame(frame: tuple[Any, ...]) -> bool:
@@ -509,8 +514,11 @@ def run_handler_in_child(
                 continue
             if kind == "ok" and len(frame) == 2:
                 consume_queued_frames()
-                cleaned = _reap_or_kill(pid)
-                reaped = cleaned
+                cleanup_attempted = True
+                try:
+                    cleaned = bool(_reap_or_kill(pid))
+                except BaseException:
+                    cleaned = False
                 refund_outstanding()
                 if not cleaned:
                     raise RuntimeError("worker handler cleanup failed")
@@ -522,8 +530,11 @@ def run_handler_in_child(
                 )
             if kind == "error":
                 consume_queued_frames()
-                cleaned = _reap_or_kill(pid)
-                reaped = cleaned
+                cleanup_attempted = True
+                try:
+                    cleaned = bool(_reap_or_kill(pid))
+                except BaseException:
+                    cleaned = False
                 refund_outstanding()
                 if not cleaned:
                     raise RuntimeError("worker handler cleanup failed")
@@ -532,13 +543,25 @@ def run_handler_in_child(
                 )
             return timeout_result()
     finally:
-        if not reaped:
+        import sys
+
+        if not cleanup_attempted:
             consume_queued_frames()
-            terminate_process_group(pid)
-            consume_queued_frames()
-        refund_outstanding()
-        result_r = _close_owned(result_r)
-        control_w = _close_owned(control_w)
+            refund_outstanding()
+            result_r = _close_owned(result_r)
+            control_w = _close_owned(control_w)
+            cleanup_attempted = True
+            pending = sys.exc_info()[1]
+            try:
+                cleaned = bool(terminate_process_group(pid))
+            except BaseException:
+                cleaned = False
+            if not cleaned:
+                raise RuntimeError("worker handler cleanup failed") from pending
+        else:
+            refund_outstanding()
+            result_r = _close_owned(result_r)
+            control_w = _close_owned(control_w)
 
 
 __all__ = [

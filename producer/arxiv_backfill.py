@@ -69,6 +69,7 @@ def fetch_exact_arxiv_versions(
     state_clock_ms: Callable[[], int] | None = None,
     monotonic: Callable[[], float] | None = None,
     loopback_origin: str | tuple[str, str, int | None] | None = None,
+    token_supplier: Callable[[], int] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch exact versioned arXiv entries through the shared attempt seam."""
     normalized = _normalize_exact_targets(targets)
@@ -161,6 +162,7 @@ def fetch_exact_arxiv_versions(
         state_clock_ms=state_clock_ms,
         monotonic=monotonic,
         loopback_origin=loopback_origin,
+        token_supplier=token_supplier,
     ) as controller:
         try:
             search = arxiv.Search(
@@ -349,6 +351,7 @@ def fetch_exact_arxiv_version(
     state_clock_ms: Callable[[], int] | None = None,
     monotonic: Callable[[], float] | None = None,
     loopback_origin: str | tuple[str, str, int | None] | None = None,
+    token_supplier: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
     return fetch_exact_arxiv_versions(
         conn,
@@ -362,4 +365,5 @@ def fetch_exact_arxiv_version(
         state_clock_ms=state_clock_ms,
         monotonic=monotonic,
         loopback_origin=loopback_origin,
+        token_supplier=token_supplier,
     )[0]

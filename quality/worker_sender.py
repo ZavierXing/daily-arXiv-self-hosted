@@ -31,6 +31,14 @@ class SenderSignatureError(ValueError):
     """A sender callback signature cannot be prepared before charging."""
 
 
+class SenderCleanupError(RuntimeError):
+    """The supervised child could not be fully terminated and reaped."""
+
+    def __init__(self, message: str, *, started: bool = False) -> None:
+        super().__init__(message)
+        self.started = bool(started)
+
+
 def _close_owned(fd: int) -> int:
     if fd >= 0:
         try:
@@ -207,54 +215,32 @@ def _wait_reaped(pid: int, timeout: float) -> bool:
 
 
 def _leader_exited_without_reap(pid: int, timeout: float) -> bool:
-    """Wait briefly for a leader exit without releasing its PID/group identity."""
+    """Wait without reaping until the leader exits or timeout elapses."""
     deadline = time.monotonic() + max(0.0, timeout)
     waitid = getattr(os, "waitid", None)
-    if waitid is not None and hasattr(os, "P_PID") and hasattr(os, "WNOWAIT"):
-        while True:
-            try:
-                info = waitid(
-                    os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
-                )
-            except ChildProcessError:
-                return True
-            except InterruptedError:
-                continue
-            except OSError:
-                break
-            if info is not None:
-                return True
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.001)
-    return _wait_reaped(pid, max(0.0, deadline - time.monotonic()))
-
-
-def _terminate_group_members(pid: int, timeout: float) -> bool:
-    deadline = time.monotonic() + max(0.0, timeout)
+    if waitid is None or not hasattr(os, "P_PID") or not hasattr(os, "WNOWAIT"):
+        # Without WNOWAIT there is no safe way to keep the PID reserved while
+        # observing exit; report the deadline immediately and let the caller
+        # signal and reap explicitly.
+        time.sleep(max(0.0, timeout))
+        return False
     while True:
         try:
-            os.killpg(pid, signal.SIGKILL)
-        except ProcessLookupError:
+            info = waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
             return True
-        except PermissionError:
-            return False
+        except InterruptedError:
+            continue
         except OSError:
-            pass
-        try:
-            os.killpg(pid, 0)
-        except ProcessLookupError:
+            return False
+        if info is not None:
             return True
-        except PermissionError:
-            return False
-        except OSError:
-            pass
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.001)
 
 
-def terminate_process_group(pid: int, *, wait_timeout: float = 0.5) -> bool:
+def _signal_group_and_leader(pid: int, extra_pids: tuple[int, ...] = ()) -> None:
     try:
         os.killpg(pid, signal.SIGKILL)
     except OSError:
@@ -263,30 +249,116 @@ def terminate_process_group(pid: int, *, wait_timeout: float = 0.5) -> bool:
         os.kill(pid, signal.SIGKILL)
     except OSError:
         pass
-    reaped = _wait_reaped(pid, wait_timeout)
-    cleared = _terminate_group_members(pid, wait_timeout)
-    return reaped and cleared
+    for member in extra_pids:
+        if member != pid:
+            try:
+                os.kill(member, signal.SIGKILL)
+            except OSError:
+                pass
 
 
-def _reap_after_result(pid: int, timeout: float = 0.05) -> bool:
-    grace = max(0.05, timeout)
-    exited = _leader_exited_without_reap(pid, grace)
+def _live_group_members(pid: int) -> tuple[int, ...] | None:
+    """Return live (non-zombie) PIDs in process group ``pid`` excluding leader.
+
+    Linux /proc is used so the leader can stay unreaped (identity reserved)
+    while descendant cleanup is verified without sending group signals after
+    waitpid releases the group identity.
+    """
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    live: list[int] = []
+    for name in names:
+        if not name.isdigit():
+            continue
+        member = int(name)
+        if member == pid:
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as handle:
+                raw = handle.read(4096)
+        except OSError:
+            continue
+        rparen = raw.rfind(b")")
+        if rparen < 0:
+            continue
+        fields = raw[rparen + 2 :].split()
+        if len(fields) < 3:
+            continue
+        state = fields[0]
+        try:
+            pgrp = int(fields[2])
+        except ValueError:
+            continue
+        if pgrp == pid and state not in (b"Z", b"X"):
+            live.append(member)
+    return tuple(live)
+
+
+def _cleanup_owned_process(
+    pid: int, *, grace_timeout: float, wait_timeout: float
+) -> bool:
+    """Terminate a reserved leader/group, then reap the direct child once.
+
+    The leader is never reaped until the group has been signaled/checked, so
+    no group signal can target a released/reused PID; after reap no signals are
+    sent.
+    """
+    deadline = time.monotonic() + max(0.0, wait_timeout)
+    exited = (
+        _leader_exited_without_reap(pid, grace_timeout)
+        if grace_timeout > 0
+        else _leader_exited_without_reap(pid, 0.0)
+    )
     if not exited:
+        _signal_group_and_leader(pid)
+    else:
+        # Leader is a reserved zombie; kill any remaining group members.
         try:
             os.killpg(pid, signal.SIGKILL)
         except OSError:
             pass
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except OSError:
-        pass
-    reaped = _wait_reaped(pid, max(0.2, timeout))
-    cleared = _terminate_group_members(pid, max(0.2, timeout))
-    return reaped and cleared
+    members_clear = False
+    while True:
+        leader_exited = _leader_exited_without_reap(pid, 0.0)
+        live = _live_group_members(pid)
+        if live is None:
+            # No /proc: best-effort signal while reserved, then approve exit.
+            if not leader_exited:
+                _signal_group_and_leader(pid)
+                leader_exited = _leader_exited_without_reap(
+                    pid, max(0.0, deadline - time.monotonic())
+                )
+            members_clear = leader_exited
+            break
+        if leader_exited and not live:
+            members_clear = True
+            break
+        if not leader_exited:
+            _signal_group_and_leader(pid, live)
+        elif live:
+            _signal_group_and_leader(pid, live)
+        if time.monotonic() >= deadline:
+            members_clear = False
+            break
+        time.sleep(0.001)
+    # Reap the direct child exactly once; never signal after this point.
+    reaped = _wait_reaped(pid, max(0.05, min(0.2, max(0.0, deadline - time.monotonic()))))
+    return reaped and members_clear
+
+
+def terminate_process_group(pid: int, *, wait_timeout: float = 0.5) -> bool:
+    return _cleanup_owned_process(
+        pid, grace_timeout=0.0, wait_timeout=max(0.05, wait_timeout)
+    )
+
+
+def _reap_after_result(pid: int, timeout: float = 0.05) -> bool:
+    # Give the child a short grace period to finish its post-result shutdown,
+    # then route cleanup through the public reserved-identity teardown helper.
+    _leader_exited_without_reap(pid, max(0.05, timeout))
+    return terminate_process_group(pid)
 
 
 class PreparedSenderCall:
@@ -501,7 +573,7 @@ def run_supervised_sender(
     start_r = _close_owned(start_r)
     reader = FrameReader(result_r)
     started = False
-    reaped = False
+    cleanup_attempted = False
     try:
         try:
             frame = reader.read_frame(deadline)
@@ -549,27 +621,48 @@ def run_supervised_sender(
             if kind == "not_started":
                 raise SenderNotStartedError("sender expired before invocation")
             if kind == "ok" and len(frame) == 2:
-                cleaned = _reap_after_result(pid)
-                reaped = cleaned
+                cleanup_attempted = True
+                try:
+                    cleaned = bool(_reap_after_result(pid))
+                except BaseException:
+                    cleaned = False
                 if not cleaned:
-                    raise RuntimeError("supervised sender cleanup failed")
+                    raise SenderCleanupError(
+                        "supervised sender cleanup failed", started=started
+                    )
                 return frame[1]
             if kind == "error":
-                cleaned = _reap_after_result(pid)
-                reaped = cleaned
+                cleanup_attempted = True
+                try:
+                    cleaned = bool(_reap_after_result(pid))
+                except BaseException:
+                    cleaned = False
                 if not cleaned:
-                    raise RuntimeError("supervised sender cleanup failed")
+                    raise SenderCleanupError(
+                        "supervised sender cleanup failed", started=started
+                    )
                 if started:
                     reason = frame[1] if len(frame) > 1 else "error"
                     raise RuntimeError(f"supervised sender failed: {reason}")
                 raise SenderNotStartedError("sender failed before start")
             raise SenderNotStartedError("invalid sender response")
     finally:
+        import sys
+
         result_r = _close_owned(result_r)
         start_r = _close_owned(start_r)
         start_w = _close_owned(start_w)
-        if not reaped:
-            terminate_process_group(pid)
+        if not cleanup_attempted:
+            cleanup_attempted = True
+            pending = sys.exc_info()[1]
+            try:
+                cleaned = bool(terminate_process_group(pid))
+            except BaseException:
+                cleaned = False
+            if not cleaned:
+                raise SenderCleanupError(
+                    "supervised sender cleanup failed", started=started
+                ) from pending
 
 
 def _drop_send_state_grant(ctx: Any, grant: Any) -> None:
@@ -676,6 +769,13 @@ def supervised_context_sender(
             )
         except SenderSignatureError:
             return None
+        except SenderCleanupError as exc:
+            if not exc.started and grant_box[0] is not None:
+                _refund_unstarted_send(
+                    ctx, grant_box[0], now_ms=int(ctx._clock())
+                )
+                grant_box[0] = None
+            raise
         except (SenderNotStartedError, SenderLaunchError):
             if grant_box[0] is not None:
                 _refund_unstarted_send(

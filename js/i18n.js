@@ -187,7 +187,7 @@
       'settings.auWord': 'Authors',
 
 
-      // ---- 来源证据（task9b） ----
+      // ---- 来源证据 ----
       'evidence.title': 'Source-backed evidence',
       'evidence.attribution.semantic_scholar': 'Semantic Scholar exact arXiv-ID match (paper-wide)',
       'evidence.attribution.arxiv_recorded': 'arXiv-recorded, author-supplied metadata (displayed version)',
@@ -269,6 +269,7 @@
       'evidence.reason.declaration_freshness_expired': 'the repository declaration is stale',
       'evidence.reason.repository_inaccessible': 'the repository is definitively inaccessible',
       'evidence.reason.repository_unavailable': 'the repository could not be verified',
+      'evidence.reason.repository_identity_mismatch': 'the repository declaration does not match its approved canonical GitHub identity',
       'evidence.reason.no_declared_repository': 'no repository is declared for this version',
       'evidence.reason.never_checked': 'this source has not been checked yet',
       'evidence.reason.matched_without_count': 'a matching record had no citation count',
@@ -457,7 +458,7 @@
       'settings.auWord': '作者',
 
 
-      // ---- 来源证据（task9b） ----
+      // ---- 来源证据 ----
       'evidence.title': '来源证据',
       'evidence.attribution.semantic_scholar': 'Semantic Scholar 精确 arXiv ID 匹配（论文级）',
       'evidence.attribution.arxiv_recorded': 'arXiv 记录的作者提供元数据（展示版本）',
@@ -539,6 +540,7 @@
       'evidence.reason.declaration_freshness_expired': '仓库声明已过期',
       'evidence.reason.repository_inaccessible': '仓库已确定不可访问',
       'evidence.reason.repository_unavailable': '无法验证仓库',
+      'evidence.reason.repository_identity_mismatch': '仓库声明与其批准的 GitHub 规范标识不一致',
       'evidence.reason.no_declared_repository': '该版本未声明仓库',
       'evidence.reason.never_checked': '该来源尚未检查',
       'evidence.reason.matched_without_count': '匹配记录没有引用数',

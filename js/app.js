@@ -710,19 +710,33 @@
   }
 
   function closeDetail() {
-    document.getElementById('paperModal').hidden = true;
+    var modal = document.getElementById('paperModal');
+    if (modal) modal.hidden = true;
     document.body.style.overflow = '';
   }
 
+  function clearDetailState() {
+    state.current = null;
+    state.index = 0;
+    reviewToken += 1;
+    closeDetail();
+    resetReviewPanel();
+    setReviewButtons(false, null);
+    var modalBody = document.getElementById('modalBody');
+    if (modalBody) modalBody.innerHTML = '';
+    var modalTitle = document.getElementById('modalTitle');
+    if (modalTitle) modalTitle.innerHTML = '';
+  }
+
   function step(delta) {
-    if (!state.visible.length) return;
+    if (!state.current || !state.visible.length) return;
     var n = state.visible.length;
     state.index = (state.index + delta + n) % n;
     openDetail(state.visible[state.index], state.index);
   }
 
   function randomPaper() {
-    if (!state.visible.length) return;
+    if (!state.current || !state.visible.length) return;
     var i = Math.floor(Math.random() * state.visible.length);
     openDetail(state.visible[i], i);
   }
@@ -917,10 +931,7 @@
   /* ================================================================ 加载 */
 
   function resetViewForEmpty(messageKey, snapshot) {
-    if (state.current) {
-      state.current = null;
-      closeDetail();
-    }
+    clearDetailState();
     state.allPapers = [];
     state.papersByCategory = {};
     state.visible = [];
@@ -932,10 +943,6 @@
       el.container.classList.remove('is-refetching');
       el.container.innerHTML = '<div class="empty-state"><p>' + esc(t(messageKey)) + '</p></div>';
     }
-    var modalBody = document.getElementById('modalBody');
-    if (modalBody) modalBody.innerHTML = '';
-    var modalTitle = document.getElementById('modalTitle');
-    if (modalTitle) modalTitle.innerHTML = '';
     if (snapshot) {
       state.renderedRange = Store.rangeKey(snapshot);
       state.renderedRevision = snapshot.revision;
@@ -984,6 +991,10 @@
       resetViewForEmpty('papers.emptyRange', files.snapshot || snapshot);
       return;
     }
+    // A successful nonempty reload replaces the whole list and may have
+    // changed the summary/evidence for the same ID or locale; never leave an
+    // old modal selection actionable against the new snapshot.
+    clearDetailState();
     state.allPapers = all;
     state.papersByCategory = {};
     all.forEach(function (p) {

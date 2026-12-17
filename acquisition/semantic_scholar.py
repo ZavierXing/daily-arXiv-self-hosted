@@ -237,6 +237,10 @@ class SemanticScholarAdapter:
         *,
         now_ms: int,
         clock: Callable[[], int] | None = None,
+        preauthorized_token: int | None = None,
+        commit: bool = True,
+        deadline_mono: float | None = None,
+        monotonic: Callable[[], float] | None = None,
     ) -> SemanticScholarFetchResult:
         base = strict_normalize_arxiv_id(arxiv_id)
         if base is None:
@@ -251,6 +255,14 @@ class SemanticScholarAdapter:
                 status="skipped_active_transaction",
                 sent=False,
             )
+        if preauthorized_token is not None and (
+            isinstance(preauthorized_token, bool)
+            or not isinstance(preauthorized_token, int)
+            or preauthorized_token <= 0
+        ):
+            raise ValueError("preauthorized_token must be a positive integer or None")
+        if not isinstance(commit, bool):
+            raise ValueError("commit must be a boolean")
         try:
             path = semantic_scholar_lookup_path(base)
         except ValueError:
@@ -275,39 +287,68 @@ class SemanticScholarAdapter:
             max_response_bytes=effective_limit,
         )
 
-        with write_tx(conn):
-            subject = conn.execute(
-                "SELECT 1 FROM papers WHERE arxiv_id=?", (base,)
-            ).fetchone()
-            if subject is None:
-                return SemanticScholarFetchResult(
-                    arxiv_id=base,
-                    status="skipped_missing_subject",
-                    sent=False,
+        if preauthorized_token is None:
+            with write_tx(conn):
+                subject = conn.execute(
+                    "SELECT 1 FROM papers WHERE arxiv_id=?", (base,)
+                ).fetchone()
+                if subject is None:
+                    return SemanticScholarFetchResult(
+                        arxiv_id=base,
+                        status="skipped_missing_subject",
+                        sent=False,
+                    )
+                wait_until = provider_wait_until(
+                    conn, SEMANTIC_SCHOLAR_SOURCE, now_ms
                 )
-            wait_until = provider_wait_until(conn, SEMANTIC_SCHOLAR_SOURCE, now_ms)
-            if wait_until is not None:
-                return SemanticScholarFetchResult(
-                    arxiv_id=base,
-                    status="skipped_provider_wait",
-                    sent=False,
-                    wait_until=wait_until,
-                )
-            if not self.budget.try_consume():
-                return SemanticScholarFetchResult(
-                    arxiv_id=base,
-                    status="skipped_budget",
-                    sent=False,
-                )
-            token = allocate_fetch_token(conn, now_ms)
+                if wait_until is not None:
+                    return SemanticScholarFetchResult(
+                        arxiv_id=base,
+                        status="skipped_provider_wait",
+                        sent=False,
+                        wait_until=wait_until,
+                    )
+                if not self.budget.try_consume():
+                    return SemanticScholarFetchResult(
+                        arxiv_id=base,
+                        status="skipped_budget",
+                        sent=False,
+                    )
+                token = allocate_fetch_token(conn, now_ms)
+        else:
+            token = int(preauthorized_token)
 
         if conn.in_transaction:
             raise RuntimeError("write transaction remained open before provider request")
 
+        timeout_ms = self.config.timeout_ms
+        effective_deadline: float | None = None
+        mono = monotonic if monotonic is not None else time.monotonic
+        if deadline_mono is not None:
+            if isinstance(deadline_mono, bool):
+                raise ValueError("deadline_mono must be a finite float or None")
+            effective_deadline = float(deadline_mono)
+            if not (effective_deadline == effective_deadline) or effective_deadline in (
+                float("inf"),
+                float("-inf"),
+            ):
+                raise ValueError("deadline_mono must be a finite float or None")
+            remaining = effective_deadline - mono()
+            if remaining <= 0:
+                sampled_clock = clock if clock is not None else self.clock
+                sampled = sampled_clock()
+                return SemanticScholarFetchResult(
+                    arxiv_id=base,
+                    status="stopped_deadline",
+                    sent=False,
+                    fetch_token=token,
+                    received_at_ms=sampled if isinstance(sampled, int) else None,
+                )
+            timeout_ms = max(1, min(timeout_ms, int(remaining * 1000)))
         transport_error: str | None = None
         raw_response: Any = None
         try:
-            raw_response = self.transport(request, self.config.timeout_ms)
+            raw_response = self.transport(request, timeout_ms)
         except (TimeoutError, socket.timeout):
             transport_error = "timeout"
         except Exception:
@@ -318,6 +359,18 @@ class SemanticScholarAdapter:
         if isinstance(sampled, bool) or not isinstance(sampled, int):
             raise ValueError("clock must return integer milliseconds")
         received_at_ms = sampled
+        if (
+            transport_error is None
+            and effective_deadline is not None
+            and mono() > effective_deadline
+        ):
+            return SemanticScholarFetchResult(
+                arxiv_id=base,
+                status="stopped_deadline",
+                sent=True,
+                fetch_token=token,
+                received_at_ms=received_at_ms,
+            )
 
         if transport_error is not None:
             response: ProviderResponse | None = ProviderResponse(
@@ -343,18 +396,22 @@ class SemanticScholarAdapter:
                 source_outcome = classify_semantic_scholar_response(
                     response, base, now_ms=received_at_ms
                 )
-        commit_result = commit_citation_outcome(
-            conn,
-            arxiv_id=base,
-            outcome=source_outcome,
-            now_ms=received_at_ms,
-            fetch_token=token,
-            source_version=self.config.source_version,
-            policy=self.policy,
+        commit_result = (
+            commit_citation_outcome(
+                conn,
+                arxiv_id=base,
+                outcome=source_outcome,
+                now_ms=received_at_ms,
+                fetch_token=token,
+                source_version=self.config.source_version,
+                policy=self.policy,
+            )
+            if commit
+            else None
         )
         return SemanticScholarFetchResult(
             arxiv_id=base,
-            status="committed",
+            status="committed" if commit else "dispatched",
             sent=True,
             fetch_token=token,
             source_outcome=source_outcome,
@@ -373,6 +430,10 @@ def fetch_semantic_scholar_citation(
     budget: ProviderBudget | None = None,
     policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
     clock: Callable[[], int] | None = None,
+    preauthorized_token: int | None = None,
+    commit: bool = True,
+    deadline_mono: float | None = None,
+    monotonic: Callable[[], float] | None = None,
 ) -> SemanticScholarFetchResult:
     adapter = SemanticScholarAdapter(
         transport=transport,
@@ -381,4 +442,12 @@ def fetch_semantic_scholar_citation(
         policy=policy,
         clock=clock,
     )
-    return adapter.fetch(conn, arxiv_id, now_ms=now_ms)
+    return adapter.fetch(
+        conn,
+        arxiv_id,
+        now_ms=now_ms,
+        preauthorized_token=preauthorized_token,
+        commit=commit,
+        deadline_mono=deadline_mono,
+        monotonic=monotonic,
+    )

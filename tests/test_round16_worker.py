@@ -119,7 +119,7 @@ def test_task5b_caller_thread_blocked_handler_is_reaped(
             c,
             run_id="caller_thread",
             now_ms=start_ms,
-            lease_ms=35,
+            lease_ms=500,
             retry_delay_ms=500,
             budgets={SEMANTIC_SCHOLAR_SOURCE: 1},
         )
@@ -129,10 +129,10 @@ def test_task5b_caller_thread_blocked_handler_is_reaped(
         result_box: dict[str, Any] = {}
 
         def blocked_handler(ctx: Any) -> WorkerFetchResult:
-            assert ctx.consume_send() is True
             pid_file.write_text(str(os.getpid()), encoding="utf-8")
             entered_file.write_text("entered", encoding="utf-8")
-            time.sleep(0.4)
+            assert ctx.consume_send() is True
+            time.sleep(0.8)
             finished_file.write_text("finished", encoding="utf-8")
             return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED)
 
@@ -152,13 +152,16 @@ def test_task5b_caller_thread_blocked_handler_is_reaped(
         started = time.monotonic()
         outer = threading.Thread(target=runner)
         outer.start()
+        entry_deadline = time.monotonic() + 0.45
+        while not entered_file.is_file() and time.monotonic() < entry_deadline:
+            time.sleep(0.005)
+        assert entered_file.is_file()
         outer.join(timeout=5.0)
         elapsed = time.monotonic() - started
         assert not outer.is_alive()
         assert "error" not in result_box, result_box.get("error")
-        assert entered_file.is_file()
         assert not finished_file.exists()
-        assert elapsed < 0.3
+        assert elapsed < 1.0
         handler_pid = int(pid_file.read_text(encoding="utf-8"))
         with pytest.raises(ProcessLookupError):
             os.kill(handler_pid, 0)

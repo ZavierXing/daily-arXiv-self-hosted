@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily arXiv Independent Quality Evidence Collector Timer
+
+[Timer]
+OnCalendar=*:0/30
+Persistent=true
+Unit=arxiv-quality-collector.service
+
+[Install]
+WantedBy=timers.target

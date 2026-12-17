@@ -345,7 +345,18 @@ class GitHubAdapter:
         declaration_id: int | None = None,
         association_id: int | None = None,
         clock: Callable[[], int] | None = None,
+        preauthorized_token: int | None = None,
+        commit: bool = True,
+        deadline_mono: float | None = None,
     ) -> GitHubFetchResult:
+        if preauthorized_token is not None and (
+            isinstance(preauthorized_token, bool)
+            or not isinstance(preauthorized_token, int)
+            or preauthorized_token <= 0
+        ):
+            raise ValueError("preauthorized_token must be a positive integer or None")
+        if not isinstance(commit, bool):
+            raise ValueError("commit must be a boolean")
         if isinstance(repo_key, bool):
             return GitHubFetchResult(
                 repo_key=None,
@@ -399,6 +410,16 @@ class GitHubAdapter:
 
         start_monotonic = self.monotonic()
         deadline = start_monotonic + self.config.total_timeout_ms / 1000.0
+        if deadline_mono is not None:
+            if isinstance(deadline_mono, bool):
+                raise ValueError("deadline_mono must be a finite float or None")
+            requested_deadline = float(deadline_mono)
+            if requested_deadline != requested_deadline or requested_deadline in (
+                float("inf"),
+                float("-inf"),
+            ):
+                raise ValueError("deadline_mono must be a finite float or None")
+            deadline = min(deadline, requested_deadline)
 
         identity: CanonicalRepository | None = None
         token: int | None = None
@@ -484,21 +505,24 @@ class GitHubAdapter:
                         sent_count=0,
                         received_at_ms=now_ms,
                     )
-                wait_until = provider_wait_until(conn, GITHUB_SOURCE, now_ms)
-                if wait_until is not None:
-                    return GitHubFetchResult(
-                        repo_key=identity.key,
-                        status="skipped_provider_wait",
-                        sent=False,
-                        wait_until=wait_until,
-                    )
-                if self.budget.remaining <= 0:
-                    return GitHubFetchResult(
-                        repo_key=identity.key,
-                        status="skipped_budget",
-                        sent=False,
-                    )
-                token = allocate_fetch_token(conn, now_ms)
+                if preauthorized_token is None:
+                    wait_until = provider_wait_until(conn, GITHUB_SOURCE, now_ms)
+                    if wait_until is not None:
+                        return GitHubFetchResult(
+                            repo_key=identity.key,
+                            status="skipped_provider_wait",
+                            sent=False,
+                            wait_until=wait_until,
+                        )
+                    if self.budget.remaining <= 0:
+                        return GitHubFetchResult(
+                            repo_key=identity.key,
+                            status="skipped_budget",
+                            sent=False,
+                        )
+                    token = allocate_fetch_token(conn, now_ms)
+                else:
+                    token = int(preauthorized_token)
         except sqlite3.OperationalError:
             if self.monotonic() >= deadline:
                 repo_key = (
@@ -722,20 +746,24 @@ class GitHubAdapter:
             current_path = redirect_url[len(prefix):]
 
         assert outcome is not None
-        commit_result = commit_repository_outcome(
-            conn,
-            repo_key=identity.key,
-            outcome=outcome,
-            now_ms=last_received_at,
-            fetch_token=token,
-            declaration_id=declaration_id,
-            association_id=association_id,
-            source_version=self.config.source_version,
-            policy=self.policy,
+        commit_result = (
+            commit_repository_outcome(
+                conn,
+                repo_key=identity.key,
+                outcome=outcome,
+                now_ms=last_received_at,
+                fetch_token=token,
+                declaration_id=declaration_id,
+                association_id=association_id,
+                source_version=self.config.source_version,
+                policy=self.policy,
+            )
+            if commit
+            else None
         )
         return GitHubFetchResult(
             repo_key=identity.key,
-            status="committed",
+            status="committed" if commit else "dispatched",
             sent=True,
             fetch_token=token,
             source_outcome=outcome,
@@ -758,6 +786,9 @@ def fetch_github_repository(
     policy: FreshnessPolicy = DEFAULT_FRESHNESS_POLICY,
     clock: Callable[[], int] | None = None,
     monotonic: Callable[[], float] | None = None,
+    preauthorized_token: int | None = None,
+    commit: bool = True,
+    deadline_mono: float | None = None,
 ) -> GitHubFetchResult:
     adapter = GitHubAdapter(
         transport=transport,
@@ -773,4 +804,7 @@ def fetch_github_repository(
         now_ms=now_ms,
         declaration_id=declaration_id,
         association_id=association_id,
+        preauthorized_token=preauthorized_token,
+        commit=commit,
+        deadline_mono=deadline_mono,
     )
