@@ -159,7 +159,7 @@
     var text = value.trim();
     if (!text || text.length > MAX_ID_LENGTH || text.indexOf('://') >= 0 || /\s/.test(text)) return null;
     var split = splitRawId(text);
-    if (!split.base) return null;
+    if (!split.base || split.reason !== null) return null;
     return split.base;
   }
 
@@ -208,16 +208,16 @@
 
   function sanitizeCitation(raw, expectedBase) {
     if (!isObj(raw) || !expectedBase) return null;
-    var state = nonEmptyString(raw.state, 32) || 'unavailable';
+    var rawState = nonEmptyString(raw.state, 32) || 'unavailable';
     var currentFlag = raw.current === true;
-    var stateConsistent = (currentFlag && state === 'current') ||
-      (!currentFlag && state !== 'current');
+    var stateConsistent = (currentFlag && rawState === 'current') ||
+      (!currentFlag && rawState !== 'current');
     var hasReturned = Object.prototype.hasOwnProperty.call(raw, 'returned_arxiv_id');
     var returnedOk = !hasReturned ||
       normalizeReturnedBase(raw.returned_arxiv_id) === expectedBase;
     var envelopeOk = raw.scope === 'paper' &&
       raw.source === 'semantic_scholar' &&
-      VALID_STATES[state] === true &&
+      VALID_STATES[rawState] === true &&
       stateConsistent &&
       returnedOk;
     var history = [];
@@ -244,10 +244,15 @@
     var count = isNonNegInt(raw.count) ? raw.count : null;
     var observedAt = isMs(raw.observed_at) ? raw.observed_at : null;
     var deadline = isMs(raw.freshness_deadline) ? raw.freshness_deadline : null;
-    var claimedCurrent = currentFlag && state === 'current';
+    var claimedCurrent = currentFlag && rawState === 'current';
+    var returnedBacked = (hasReturned && returnedOk) || history.some(function (h) {
+      return h.count === count && h.observedAt === observedAt;
+    });
     var validCurrent = envelopeOk && claimedCurrent && count !== null &&
-      observedAt !== null && deadline !== null && deadline > observedAt;
+      observedAt !== null && deadline !== null && deadline > observedAt &&
+      returnedBacked;
     var reason = nonEmptyString(raw.unavailable_reason, 128) || nonEmptyString(raw.reason, 128);
+    var state = envelopeOk ? rawState : 'unavailable';
     if (!envelopeOk) {
       reason = 'invalid_evidence_field';
       count = null;
@@ -257,6 +262,10 @@
       if (claimedCurrent && count === null) reason = reason || 'matched_without_count';
       else if (claimedCurrent && observedAt === null) reason = 'observation_missing';
       else if (claimedCurrent && (deadline === null || deadline <= observedAt)) reason = 'freshness_unknown';
+      else if (claimedCurrent && !returnedBacked) {
+        reason = reason || 'missing_returned_id';
+        count = null;
+      }
       else if (claimedCurrent) reason = reason || 'unavailable';
       else if (state === 'current' && raw.current !== false) reason = reason || 'invalid_evidence_field';
       else if (!reason) reason = 'unavailable';
@@ -313,8 +322,12 @@
         comments: null, journalRef: null, doi: null, history: [], latestAttempt: null
       };
     }
+    var identityEnvelopeOk = raw.scope === 'version' &&
+      raw.source === 'arxiv' &&
+      parseVersionNumber(raw.version) === expectedVersion;
     var state = nonEmptyString(raw.state, 32) || 'unavailable';
-    var history = sanitizePublicationHistory(raw.history, expectedVersion);
+    var history = identityEnvelopeOk
+      ? sanitizePublicationHistory(raw.history, expectedVersion) : [];
     var hasProvenance = Object.prototype.hasOwnProperty.call(raw, 'provenance');
     var hasIdentityProvenance = Object.prototype.hasOwnProperty.call(raw, 'identity_provenance');
     var identityProvenance = raw.identity_provenance;
@@ -322,9 +335,7 @@
       (identityProvenance === null ||
        identityProvenance === 'verified_exact' ||
        identityProvenance === 'legacy_unverified');
-    var envelopeOk = raw.scope === 'version' &&
-      raw.source === 'arxiv' &&
-      parseVersionNumber(raw.version) === expectedVersion &&
+    var envelopeOk = identityEnvelopeOk &&
       hasProvenance && raw.provenance === 'arxiv_recorded_author_supplied' &&
       provenanceOk &&
       VALID_STATES[state] === true;
@@ -340,6 +351,9 @@
     var current = false;
     if (!envelopeOk || !stateConsistent) {
       reason = 'invalid_evidence_field';
+      state = 'unavailable';
+      observedAt = null;
+      deadline = null;
       comments = journalRef = doi = null;
     } else if (currentFlag) {
       if (identityProvenance !== 'verified_exact') {
@@ -427,6 +441,19 @@
 
   function sanitizeRepositoryEntry(raw, expectedVersion) {
     if (!isObj(raw)) return null;
+    if (raw.scope !== 'version' || raw.source !== 'github' ||
+        parseVersionNumber(raw.version) !== expectedVersion) {
+      return {
+        repoKey: null, declaredUrl: null, approvedUrl: null, canonicalKey: null,
+        validIdentity: false, declarationState: null, declarationProvenance: null,
+        state: 'unavailable', current: false, accessible: null, archived: false,
+        stars: null, forks: null, pushedAt: null, observedAt: null,
+        freshnessDeadline: null, declarationObservedAt: null,
+        declarationFreshnessDeadline: null, reason: 'invalid_evidence_field',
+        invalidReason: 'invalid_evidence_field', latestAttempt: null,
+        history: [], declarationHistory: []
+      };
+    }
     var state = nonEmptyString(raw.state, 32) || 'unavailable';
     var history = sanitizeRepoHistory(raw.history);
     var declHistory = [];
@@ -470,6 +497,7 @@
     var current = false;
     if (!envelopeOk) {
       invalidReason = 'invalid_evidence_field';
+      state = 'unavailable';
     } else if (declarationRemoved) {
       invalidReason = 'declaration_removed';
     } else if (!declarationCurrent) {
@@ -497,6 +525,7 @@
       reason = state === 'inaccessible' ? 'repository_inaccessible'
         : (state === 'stale' ? 'freshness_expired' : 'repository_unavailable');
     }
+    if (invalidReason) state = 'unavailable';
     return {
       repoKey: nonEmptyString(raw.repo_key, MAX_DECLARED_URL),
       declaredUrl: boundedString(raw.declared_url, MAX_DECLARED_URL),
@@ -860,9 +889,15 @@
       status.declarationHistory.forEach(function (d) { declHistory.push(d); });
     }
     var eligibleEntries = evaluated.filter(function (e) { return e.eligible; });
+    var hasInaccessible = evaluated.some(function (e) {
+      return !e.invalidReason && e.state === 'inaccessible';
+    });
+    var allEntriesInvalid = evaluated.length > 0 && evaluated.every(function (e) {
+      return !!e.invalidReason;
+    });
     var reason = null;
     if (!eligibleEntries.length) {
-      if (evaluated.some(function (e) { return e.state === 'inaccessible'; })) reason = 'repository_inaccessible';
+      if (hasInaccessible) reason = 'repository_inaccessible';
       else {
         var invalid = evaluated.find(function (e) { return e.invalidReason; });
         var currentExpired = evaluated.find(function (e) { return e.current; });
@@ -877,7 +912,7 @@
       eligible: eligibleEntries.length > 0,
       current: eligibleEntries.length > 0,
       reason: reason,
-      state: eligibleEntries.length ? 'current' : (evaluated.some(function (e) { return e.state === 'inaccessible'; }) ? 'inaccessible' : (status ? status.state : 'unavailable')),
+      state: eligibleEntries.length ? 'current' : (hasInaccessible ? 'inaccessible' : (allEntriesInvalid ? 'unavailable' : (status ? status.state : 'unavailable'))),
       entries: evaluated,
       eligibleEntries: eligibleEntries,
       history: history,

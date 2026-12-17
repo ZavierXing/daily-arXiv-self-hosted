@@ -41,6 +41,21 @@ function cit(opts) {
     latest_attempt: opts.latest_attempt || null
   };
 }
+function withCitBacking(c, base) {
+  if (!c || typeof c !== 'object' || c.state !== 'current' || c.current === false) return c;
+  const count = c.count;
+  if (typeof count !== 'number' || !isFinite(count) || Math.floor(count) !== count || count < 0) return c;
+  if (!Array.isArray(c.history)) c.history = [];
+  if (!c.history.some(h => h && h.returned_arxiv_id === base &&
+      h.count === count && h.observed_at === c.observed_at)) {
+    c.history.push({
+      scope: 'paper', count,
+      observed_at: c.observed_at, freshness_deadline: c.freshness_deadline,
+      source: 'semantic_scholar', returned_arxiv_id: base
+    });
+  }
+  return c;
+}
 function pub(opts) {
   opts = opts || {};
   const now = opts.now || Date.now();
@@ -212,8 +227,8 @@ async function testEvidenceFailureIsolation() {
   };
   const evText = JSON.stringify(evidence(DATE, {
     citations: {
-      [base]: cit({ now, count: 3 }),
-      '2612.72002': cit({ now, count: 4 })
+      [base]: withCitBacking(cit({ now, count: 3 }), base),
+      '2612.72002': withCitBacking(cit({ now, count: 4 }), '2612.72002')
     },
     versions: {
       [base + '@1']: versionEntry(base, 1, { now }),
@@ -647,6 +662,14 @@ function richFixture() {
   const cC1 = c1;
   const cC2 = cit({ now, count: 4 });
   const cC3 = cit({ now, count: 1 });
+  withCitBacking(c1, bases.p1);
+  withCitBacking(c2, bases.p3);
+  withCitBacking(c2, bases.p4);
+  withCitBacking(c5, bases.p5);
+  withCitBacking(c6, bases.p6);
+  withCitBacking(c7, bases.p7);
+  withCitBacking(cC2, bases.c2);
+  withCitBacking(cC3, bases.c3);
 
   const p1Pub = pub({
     now, comments: "Accepted at MLSys 2026. <script>alert('xss')</script> Code: javascript:alert(1) https://github.com/Org/Good",
@@ -918,9 +941,10 @@ async function testLiveExpiryWhileOpen() {
   const built = digestFiles(DATE, { English: en }, JSON.stringify(ev) + '\n');
   // Set deadlines relative to actual runtime right before boot.
   const liveDeadline = Date.now() + 450;
+  const liveObserved = Date.now() - 1000;
   ev.citations[base].freshness_deadline = liveDeadline;
-  ev.citations[base].observed_at = Date.now() - 1000;
-  ev.citations[base].history = [{ scope: 'paper', count: 6, observed_at: Date.now() - 1000, freshness_deadline: liveDeadline, source: 'semantic_scholar', returned_arxiv_id: base }];
+  ev.citations[base].observed_at = liveObserved;
+  ev.citations[base].history = [{ scope: 'paper', count: 6, observed_at: liveObserved, freshness_deadline: liveDeadline, source: 'semantic_scholar', returned_arxiv_id: base }];
   ev.versions[base + '@1'].recorded_publication.freshness_deadline = liveDeadline;
   ev.versions[base + '@1'].repositories[0].freshness_deadline = liveDeadline;
   ev.versions[base + '@1'].repositories[0].declaration_freshness_deadline = liveDeadline;

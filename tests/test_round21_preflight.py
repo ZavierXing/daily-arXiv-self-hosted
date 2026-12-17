@@ -168,7 +168,12 @@ def test_actual_unit_preflight_modes_split_core_collector_and_llm(
             "--collector",
             str(REPO_ROOT / ".venv" / "bin" / "python"),
             "-c",
-            "import sys; assert not any(m == 'ai' or m.startswith('ai.') for m in sys.modules)",
+            (
+                "from quality.collector import CollectorConfig\n"
+                "CollectorConfig.from_env()\n"
+                "import sys\n"
+                "assert not any(m == 'ai' or m.startswith('ai.') for m in sys.modules)"
+            ),
         ],
         cwd=str(REPO_ROOT),
         env=cenv,

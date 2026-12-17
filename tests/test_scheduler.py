@@ -865,36 +865,36 @@ def test_b31_codex_busy_preserves_60s_delay_over_overdue_and_short_retries(
             assert b2_lock_acquired.wait(timeout=5.0)
         return res
 
-    monkeypatch.setattr(cmod, "drain_dirty_from_db", _contend_during_b1_drain)
+    with monkeypatch.context() as mp:
+        mp.setattr(cmod, "drain_dirty_from_db", _contend_during_b1_drain)
 
-    def _split_then_busy(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
-        split_calls.append([j.arxiv_id for j in jobs])
-        if len(jobs) == 3:
-            raise CodexError("split 3->1+2", error_class="batch_context_limit", account_level=False)
-        return [
-            JobSuccessOutput(
-                job_id=j.job_id,
-                input_hash="ih_b1",
-                prompt_version=cfg.prompt_version,
-                decision="INCLUDE",
-                relevance=8,
-                payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+        def _split_then_busy(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
+            split_calls.append([j.arxiv_id for j in jobs])
+            if len(jobs) == 3:
+                raise CodexError("split 3->1+2", error_class="batch_context_limit", account_level=False)
+            return [
+                JobSuccessOutput(
+                    job_id=j.job_id,
+                    input_hash="ih_b1",
+                    prompt_version=cfg.prompt_version,
+                    decision="INCLUDE",
+                    relevance=8,
+                    payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+                )
+                for j in jobs
+            ]
+
+        try:
+            rep_sp = run_consumer_once(
+                db_path=db_path,
+                store_dir=store_dir,
+                config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3}),
+                runner=_split_then_busy,
+                account_lock_timeout=0.05,
+                now_ms_fn=lambda: now_ms + 100,
             )
-            for j in jobs
-        ]
-
-    try:
-        rep_sp = run_consumer_once(
-            db_path=db_path,
-            store_dir=store_dir,
-            config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3}),
-            runner=_split_then_busy,
-            account_lock_timeout=0.05,
-            now_ms_fn=lambda: now_ms + 100,
-        )
-    finally:
-        b2_lock_rel.set()
-    monkeypatch.undo()
+        finally:
+            b2_lock_rel.set()
 
     assert rep_sp.status == "codex_busy"
     assert len(split_calls) == 2  # split (3) + B1 (1), B2 never launched
@@ -1070,76 +1070,76 @@ def test_b33_runtime_cap_rechecked_inside_account_lock_for_initial_and_split(
             mono_b["t"] = 102.5
         return res
 
-    monkeypatch.setattr(cmod, "drain_dirty_from_db", _advance_during_drain)
+    with monkeypatch.context() as mp:
+        mp.setattr(cmod, "drain_dirty_from_db", _advance_during_drain)
 
-    def _runner_b(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
-        spawns_b.append([j.arxiv_id for j in jobs])
-        if len(jobs) == 3:
-            mono_b["t"] = 100.4  # still < 1s cap
-            raise CodexError("split 3->1+2", error_class="batch_context_limit", account_level=False)
-        # B1 started at 100.4 (< 1s cap), advances clock to 101.2 during execution, and still finishes cleanly!
-        mono_b["t"] = 101.2
-        return [
-            JobSuccessOutput(
-                job_id=j.job_id,
-                input_hash="ih_b",
-                prompt_version=cfg.prompt_version,
-                decision="INCLUDE",
-                relevance=8,
-                payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
-            )
-            for j in jobs
-        ]
+        def _runner_b(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
+            spawns_b.append([j.arxiv_id for j in jobs])
+            if len(jobs) == 3:
+                mono_b["t"] = 100.4  # still < 1s cap
+                raise CodexError("split 3->1+2", error_class="batch_context_limit", account_level=False)
+            # B1 started at 100.4 (< 1s cap), advances clock to 101.2 during execution, and still finishes cleanly!
+            mono_b["t"] = 101.2
+            return [
+                JobSuccessOutput(
+                    job_id=j.job_id,
+                    input_hash="ih_b",
+                    prompt_version=cfg.prompt_version,
+                    decision="INCLUDE",
+                    relevance=8,
+                    payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+                )
+                for j in jobs
+            ]
 
-    # Wait: ensure B2 enters codex_session() before the outer while-loop check hits (only advance during B2's codex_session!)
-    # Reset mono_b so outer split loop check sees 100.8 (< 1s) and inside codex_session() sees 102.5 (>= 1s)!
-    mono_b2 = {"t": 100.0, "drain_seen": False, "post_drain_checks": 0}
-    spawns_b.clear()
+        # Wait: ensure B2 enters codex_session() before the outer while-loop check hits (only advance during B2's codex_session!)
+        # Reset mono_b so outer split loop check sees 100.8 (< 1s) and inside codex_session() sees 102.5 (>= 1s)!
+        mono_b2 = {"t": 100.0, "drain_seen": False, "post_drain_checks": 0}
+        spawns_b.clear()
 
-    def _advance_after_drain(*a: Any, **kw: Any) -> Any:
-        res = orig_drain(*a, **kw)
-        if len(spawns_b) == 2:
-            mono_b2["drain_seen"] = True
-            mono_b2["t"] = 100.8  # still < 1s at outer split check
-        return res
+        def _advance_after_drain(*a: Any, **kw: Any) -> Any:
+            res = orig_drain(*a, **kw)
+            if len(spawns_b) == 2:
+                mono_b2["drain_seen"] = True
+                mono_b2["t"] = 100.8  # still < 1s at outer split check
+            return res
 
-    monkeypatch.setattr(cmod, "drain_dirty_from_db", _advance_after_drain)
+        mp.setattr(cmod, "drain_dirty_from_db", _advance_after_drain)
 
-    def _mono_b() -> float:
-        if mono_b2["drain_seen"]:
-            mono_b2["post_drain_checks"] += 1
-            if mono_b2["post_drain_checks"] >= 2:
-                mono_b2["t"] = 102.5  # expires while B2 enters codex_session()
-        return mono_b2["t"]
+        def _mono_b() -> float:
+            if mono_b2["drain_seen"]:
+                mono_b2["post_drain_checks"] += 1
+                if mono_b2["post_drain_checks"] >= 2:
+                    mono_b2["t"] = 102.5  # expires while B2 enters codex_session()
+            return mono_b2["t"]
 
-    def _runner_b2(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
-        spawns_b.append([j.arxiv_id for j in jobs])
-        if len(jobs) == 3:
-            mono_b2["t"] = 100.4
-            raise CodexError("split 3->1+2", error_class="batch_context_limit", account_level=False)
-        mono_b2["t"] = 101.2
-        return [
-            JobSuccessOutput(
-                job_id=j.job_id,
-                input_hash="ih_b",
-                prompt_version=cfg.prompt_version,
-                decision="INCLUDE",
-                relevance=8,
-                payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
-            )
-            for j in jobs
-        ]
+        def _runner_b2(jobs: Sequence[ClaimedJob], _hb: Any) -> list[JobSuccessOutput]:
+            spawns_b.append([j.arxiv_id for j in jobs])
+            if len(jobs) == 3:
+                mono_b2["t"] = 100.4
+                raise CodexError("split 3->1+2", error_class="batch_context_limit", account_level=False)
+            mono_b2["t"] = 101.2
+            return [
+                JobSuccessOutput(
+                    job_id=j.job_id,
+                    input_hash="ih_b",
+                    prompt_version=cfg.prompt_version,
+                    decision="INCLUDE",
+                    relevance=8,
+                    payload_json='{"tldr":"t","motivation":"m","method":"m","result":"r","conclusion":"c"}',
+                )
+                for j in jobs
+            ]
 
-    rep_b = run_consumer_once(
-        db_path=db_path,
-        store_dir=store_dir,
-        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3, "max_runtime_seconds": 1}),
-        runner=_runner_b2,
-        account_lock_timeout=5.0,
-        now_ms_fn=lambda: now_ms,
-        now_mono_fn=_mono_b,
-    )
-    monkeypatch.undo()
+        rep_b = run_consumer_once(
+            db_path=db_path,
+            store_dir=store_dir,
+            config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3, "max_runtime_seconds": 1}),
+            runner=_runner_b2,
+            account_lock_timeout=5.0,
+            now_ms_fn=lambda: now_ms,
+            now_mono_fn=_mono_b,
+        )
     assert len(spawns_b) == 2  # split (3) + B1 (1), B2 never launched after cap expired
     assert rep_b.jobs_succeeded == 1
     c = conn(db_path=db_path, store_dir=store_dir)
@@ -1188,109 +1188,109 @@ Path(out_path).write_text({repr(_make_item_block(0))}, encoding="utf-8")
 print(json.dumps({{"type": "turn.completed"}}))
 """,
     )
-    monkeypatch.setenv("LLM_PROVIDER", "codex")
-    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
-    monkeypatch.setenv("CODEX_HOME", str(codex_home))
-    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
-    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    with monkeypatch.context() as mp:
+        mp.setenv("LLM_PROVIDER", "codex")
+        mp.setenv("CODEX_CLI_PATH", str(fake_cli))
+        mp.setenv("CODEX_HOME", str(codex_home))
+        mp.setenv("CODEX_MODEL", "gpt-6-luna")
+        mp.setenv("CODEX_REASONING_EFFORT", "max")
 
-    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
-    now_ms = 1_765_690_000_000
-    _seed_pending_papers(
-        db_path, store_dir, cfg.analysis_profile, ["2612.63001", "2612.63002", "2612.63003"], now_ms
-    )
+        cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+        now_ms = 1_765_690_000_000
+        _seed_pending_papers(
+            db_path, store_dir, cfg.analysis_profile, ["2612.63001", "2612.63002", "2612.63003"], now_ms
+        )
 
-    # Case 1: Initial call clock is <1s at lock entry, advances to 102.0 inside build_analysis_prompt -> 0 spawns, 0 charges
-    mono_def = {"t": 100.0}
-    orig_build_prompt = cmod.build_analysis_prompt
+        # Case 1: Initial call clock is <1s at lock entry, advances to 102.0 inside build_analysis_prompt -> 0 spawns, 0 charges
+        mono_def = {"t": 100.0}
+        orig_build_prompt = cmod.build_analysis_prompt
 
-    def _slow_build_prompt(*a: Any, **kw: Any) -> str:
-        res = orig_build_prompt(*a, **kw)
-        mono_def["t"] = 102.0
-        return res
+        def _slow_build_prompt(*a: Any, **kw: Any) -> str:
+            res = orig_build_prompt(*a, **kw)
+            mono_def["t"] = 102.0
+            return res
 
-    monkeypatch.setattr(cmod, "build_analysis_prompt", _slow_build_prompt)
-    rep1 = run_consumer_once(
-        db_path=db_path,
-        store_dir=store_dir,
-        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 1, "max_runtime_seconds": 1}),
-        runner=None,
-        account_lock_timeout=5.0,
-        now_ms_fn=lambda: now_ms,
-        now_mono_fn=lambda: mono_def["t"],
-    )
-    assert not spawn_log.exists()
-    assert rep1.batches_run == 0
-    assert rep1.jobs_succeeded == 0
-    c = conn(db_path=db_path, store_dir=store_dir)
-    try:
-        assert c.execute("SELECT SUM(attempt_count) FROM analysis_jobs").fetchone()[0] == 0
-        rows_att = c.execute("SELECT outcome, error_class FROM llm_attempts").fetchall()
-        assert [(r["outcome"], r["error_class"]) for r in rows_att] == [
-            ("aborted_before_launch", "runtime_budget_exceeded")
-        ]
-    finally:
-        c.close()
+        mp.setattr(cmod, "build_analysis_prompt", _slow_build_prompt)
+        rep1 = run_consumer_once(
+            db_path=db_path,
+            store_dir=store_dir,
+            config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 1, "max_runtime_seconds": 1}),
+            runner=None,
+            account_lock_timeout=5.0,
+            now_ms_fn=lambda: now_ms,
+            now_mono_fn=lambda: mono_def["t"],
+        )
+        assert not spawn_log.exists()
+        assert rep1.batches_run == 0
+        assert rep1.jobs_succeeded == 0
+        c = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            assert c.execute("SELECT SUM(attempt_count) FROM analysis_jobs").fetchone()[0] == 0
+            rows_att = c.execute("SELECT outcome, error_class FROM llm_attempts").fetchall()
+            assert [(r["outcome"], r["error_class"]) for r in rows_att] == [
+                ("aborted_before_launch", "runtime_budget_exceeded")
+            ]
+        finally:
+            c.close()
 
-    # Case 2: Reset for split-child test: batch(3) launches & splits cleanly; B1 launches at 0.3s and finishes even at 1.4s;
-    # B2 enters prompt prep at 0.4s and crosses 1.0s inside build_analysis_prompt -> B2 aborted before spawn, B2 & sibling uncharged.
-    mono_split = {"t": 200.0, "prompts": 0}
-    monkeypatch.undo()
-    monkeypatch.setenv("LLM_PROVIDER", "codex")
-    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
-    monkeypatch.setenv("CODEX_HOME", str(codex_home))
-    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
-    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+        # Case 2: Reset for split-child test: batch(3) launches & splits cleanly; B1 launches at 0.3s and finishes even at 1.4s;
+        # B2 enters prompt prep at 0.4s and crosses 1.0s inside build_analysis_prompt -> B2 aborted before spawn, B2 & sibling uncharged.
+        mono_split = {"t": 200.0, "prompts": 0}
+        mp.setenv("LLM_PROVIDER", "codex")
+        mp.setenv("CODEX_CLI_PATH", str(fake_cli))
+        mp.setenv("CODEX_HOME", str(codex_home))
+        mp.setenv("CODEX_MODEL", "gpt-6-luna")
+        mp.setenv("CODEX_REASONING_EFFORT", "max")
 
-    def _split_prompt(*a: Any, **kw: Any) -> str:
-        mono_split["prompts"] += 1
-        res = orig_build_prompt(*a, **kw)
-        if mono_split["prompts"] == 3:  # B2 prompt prep exceeds 1s cap right before spawn
-            mono_split["t"] = 202.0
-        return res
+        def _split_prompt(*a: Any, **kw: Any) -> str:
+            mono_split["prompts"] += 1
+            res = orig_build_prompt(*a, **kw)
+            if mono_split["prompts"] == 3:  # B2 prompt prep exceeds 1s cap right before spawn
+                mono_split["t"] = 202.0
+            return res
 
-    orig_spawn = lmod.spawn_session_process
-    spawns_seen = {"n": 0}
+        orig_spawn = lmod.spawn_session_process
+        spawns_seen = {"n": 0}
 
-    def _spy_spawn(*a: Any, **kw: Any):
-        spawns_seen["n"] += 1
-        if spawns_seen["n"] == 2:
-            # B1 began before cap (200.0); finishes normally even if clock crosses cap mid-call
-            mono_split["t"] = 201.4
-        return orig_spawn(*a, **kw)
+        def _spy_spawn(*a: Any, **kw: Any):
+            spawns_seen["n"] += 1
+            if spawns_seen["n"] == 2:
+                # B1 began before cap (200.0); finishes normally even if clock crosses cap mid-call
+                mono_split["t"] = 201.4
+            return orig_spawn(*a, **kw)
 
-    monkeypatch.setattr(cmod, "build_analysis_prompt", _split_prompt)
-    monkeypatch.setattr(lmod, "spawn_session_process", _spy_spawn)
+        mp.setattr(cmod, "build_analysis_prompt", _split_prompt)
+        mp.setattr(lmod, "spawn_session_process", _spy_spawn)
 
-    # Keep mono at 200.4 when B2 exits B1 cleanup (just reset before B2 starts)
-    orig_exec_subcall = cmod._execute_subcall_in_session
+        # Keep mono at 200.4 when B2 exits B1 cleanup (just reset before B2 starts)
+        orig_exec_subcall = cmod._execute_subcall_in_session
 
-    def _wrap_subcall(*a: Any, **kw: Any):
-        if kw.get("depth", 0) == 1 and mono_split["prompts"] == 2:
-            mono_split["t"] = 200.4  # still < 1s entering B2
-        return orig_exec_subcall(*a, **kw)
+        def _wrap_subcall(*a: Any, **kw: Any):
+            if kw.get("depth", 0) == 1 and mono_split["prompts"] == 2:
+                mono_split["t"] = 200.4  # still < 1s entering B2
+            return orig_exec_subcall(*a, **kw)
 
-    monkeypatch.setattr(cmod, "_execute_subcall_in_session", _wrap_subcall)
+        mp.setattr(cmod, "_execute_subcall_in_session", _wrap_subcall)
 
-    rep2 = run_consumer_once(
-        db_path=db_path,
-        store_dir=store_dir,
-        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3, "max_runtime_seconds": 1}),
-        runner=None,
-        account_lock_timeout=5.0,
-        now_ms_fn=lambda: now_ms + 5000,
-        now_mono_fn=lambda: mono_split["t"],
-    )
-    assert spawns_seen["n"] == 2
-    assert rep2.batches_run == 2
-    assert rep2.jobs_succeeded == 1
-    c = conn(db_path=db_path, store_dir=store_dir)
-    try:
-        for aid in ("2612.63002", "2612.63003"):
-            r = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (aid,)).fetchone()
-            assert (r["status"], r["attempt_count"]) == ("PENDING", 0)
-    finally:
-        c.close()
+        rep2 = run_consumer_once(
+            db_path=db_path,
+            store_dir=store_dir,
+            config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3, "max_runtime_seconds": 1}),
+            runner=None,
+            account_lock_timeout=5.0,
+            now_ms_fn=lambda: now_ms + 5000,
+            now_mono_fn=lambda: mono_split["t"],
+        )
+        assert spawns_seen["n"] == 2
+        assert rep2.batches_run == 2
+        assert rep2.jobs_succeeded == 1
+        c = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            for aid in ("2612.63002", "2612.63003"):
+                r = c.execute("SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (aid,)).fetchone()
+                assert (r["status"], r["attempt_count"]) == ("PENDING", 0)
+        finally:
+            c.close()
 
 
 def test_b33_busy_launch_marker_at_max_attempts_refunds_batch_and_split_siblings(
@@ -1328,133 +1328,133 @@ Path(out_path).write_text({repr(_make_item_block(0))}, encoding="utf-8")
 print(json.dumps({{"type": "turn.completed"}}))
 """,
     )
-    monkeypatch.setenv("LLM_PROVIDER", "codex")
-    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
-    monkeypatch.setenv("CODEX_HOME", str(codex_home))
-    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
-    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+    with monkeypatch.context() as mp:
+        mp.setenv("LLM_PROVIDER", "codex")
+        mp.setenv("CODEX_CLI_PATH", str(fake_cli))
+        mp.setenv("CODEX_HOME", str(codex_home))
+        mp.setenv("CODEX_MODEL", "gpt-6-luna")
+        mp.setenv("CODEX_REASONING_EFFORT", "max")
 
-    cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
-    now_ms = 1_765_695_000_000
-    _seed_pending_papers(
-        db_path, store_dir, cfg.analysis_profile, ["2612.64001", "2612.64002", "2612.64003"], now_ms
-    )
+        cfg = load_consumer_config(focus_path=isolated_env["focus_file"])
+        now_ms = 1_765_695_000_000
+        _seed_pending_papers(
+            db_path, store_dir, cfg.analysis_profile, ["2612.64001", "2612.64002", "2612.64003"], now_ms
+        )
 
-    # Set first job at its max_attempts - 1 so a non-refunded failure would mark FAILED at stored limit!
-    c = conn(db_path=db_path, store_dir=store_dir)
-    try:
-        with write_tx(c):
-            c.execute(
-                "UPDATE analysis_jobs SET attempt_count = 2, max_attempts = 3 WHERE arxiv_id IN ('2612.64001', '2612.64002', '2612.64003')"
-            )
-    finally:
-        c.close()
-
-    # Case 1: Hold SQLite writer across mark_session_batch_launched_in_tx under max_runtime_seconds=1
-    orig_ai_wtx = lmod.write_tx
-    start_hold1 = threading.Event()
-    held_ack1 = threading.Event()
-
-    def _writer_thread_1():
-        wc = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        # Set first job at its max_attempts - 1 so a non-refunded failure would mark FAILED at stored limit!
+        c = conn(db_path=db_path, store_dir=store_dir)
         try:
-            assert start_hold1.wait(timeout=5.0)
-            wc.execute("BEGIN IMMEDIATE")
-            held_ack1.set()
-            time.sleep(1.15)
-            wc.execute("ROLLBACK")
+            with write_tx(c):
+                c.execute(
+                    "UPDATE analysis_jobs SET attempt_count = 2, max_attempts = 3 WHERE arxiv_id IN ('2612.64001', '2612.64002', '2612.64003')"
+                )
         finally:
-            wc.close()
+            c.close()
 
-    def _hold_on_launch_wtx(conn_arg, **kw):
-        if "mono_fn" in kw:
-            start_hold1.set()
-            assert held_ack1.wait(timeout=5.0)
-        return orig_ai_wtx(conn_arg, **kw)
+        # Case 1: Hold SQLite writer across mark_session_batch_launched_in_tx under max_runtime_seconds=1
+        orig_ai_wtx = lmod.write_tx
+        start_hold1 = threading.Event()
+        held_ack1 = threading.Event()
 
-    rel_t = threading.Thread(target=_writer_thread_1, daemon=True)
-    rel_t.start()
-    monkeypatch.setattr(lmod, "write_tx", _hold_on_launch_wtx)
+        def _writer_thread_1():
+            wc = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+            try:
+                assert start_hold1.wait(timeout=5.0)
+                wc.execute("BEGIN IMMEDIATE")
+                held_ack1.set()
+                time.sleep(1.15)
+                wc.execute("ROLLBACK")
+            finally:
+                wc.close()
 
-    rep1 = run_consumer_once(
-        db_path=db_path,
-        store_dir=store_dir,
-        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 1, "max_runtime_seconds": 1}),
-        runner=None,
-        account_lock_timeout=5.0,
-        now_ms_fn=lambda: now_ms,
-    )
-    rel_t.join(timeout=5.0)
-    monkeypatch.undo()
-    monkeypatch.setenv("LLM_PROVIDER", "codex")
-    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
-    monkeypatch.setenv("CODEX_HOME", str(codex_home))
-    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
-    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
+        def _hold_on_launch_wtx(conn_arg, **kw):
+            if "mono_fn" in kw:
+                start_hold1.set()
+                assert held_ack1.wait(timeout=5.0)
+            return orig_ai_wtx(conn_arg, **kw)
 
-    assert not spawn_log.exists()
-    assert rep1.batches_run == 0
-    assert rep1.jobs_failed == 0
-    c = conn(db_path=db_path, store_dir=store_dir)
-    try:
-        r0 = c.execute(
-            "SELECT status, attempt_count, max_attempts FROM analysis_jobs WHERE arxiv_id='2612.64001'"
-        ).fetchone()
-        assert (r0["status"], r0["attempt_count"], r0["max_attempts"]) == ("PENDING", 2, 3)
-        att0 = c.execute("SELECT outcome, error_class FROM llm_attempts WHERE arxiv_id='2612.64001'").fetchone()
-        assert att0["outcome"] == "aborted_before_launch"
-    finally:
-        c.close()
+        rel_t = threading.Thread(target=_writer_thread_1, daemon=True)
+        rel_t.start()
+        mp.setattr(lmod, "write_tx", _hold_on_launch_wtx)
 
-    # Case 2: Initial batch (3) splits cleanly, B1 starts within 1s cap and succeeds, B2 hits SQLite writer hold across launch marker!
-    start_hold2 = threading.Event()
-    held_ack2 = threading.Event()
-    wtx_count = {"n": 0}
+        rep1 = run_consumer_once(
+            db_path=db_path,
+            store_dir=store_dir,
+            config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 1, "max_runtime_seconds": 1}),
+            runner=None,
+            account_lock_timeout=5.0,
+            now_ms_fn=lambda: now_ms,
+        )
+        rel_t.join(timeout=5.0)
+        mp.setenv("LLM_PROVIDER", "codex")
+        mp.setenv("CODEX_CLI_PATH", str(fake_cli))
+        mp.setenv("CODEX_HOME", str(codex_home))
+        mp.setenv("CODEX_MODEL", "gpt-6-luna")
+        mp.setenv("CODEX_REASONING_EFFORT", "max")
 
-    def _writer_thread_2():
-        wc2 = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+        assert not spawn_log.exists()
+        assert rep1.batches_run == 0
+        assert rep1.jobs_failed == 0
+        c = conn(db_path=db_path, store_dir=store_dir)
         try:
-            assert start_hold2.wait(timeout=10.0)
-            wc2.execute("BEGIN IMMEDIATE")
-            held_ack2.set()
-            time.sleep(1.15)
-            wc2.execute("ROLLBACK")
-        finally:
-            wc2.close()
-
-    def _hold_on_b2_launch_wtx(conn_arg, **kw):
-        if "mono_fn" in kw:
-            wtx_count["n"] += 1
-            if wtx_count["n"] == 3:  # B2 launch marker write!
-                start_hold2.set()
-                assert held_ack2.wait(timeout=5.0)
-        return orig_ai_wtx(conn_arg, **kw)
-
-    rel2_t = threading.Thread(target=_writer_thread_2, daemon=True)
-    rel2_t.start()
-    monkeypatch.setattr(lmod, "write_tx", _hold_on_b2_launch_wtx)
-    rep2 = run_consumer_once(
-        db_path=db_path,
-        store_dir=store_dir,
-        config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3, "max_runtime_seconds": 1}),
-        runner=None,
-        account_lock_timeout=5.0,
-        now_ms_fn=lambda: now_ms + 5000,
-    )
-    rel2_t.join(timeout=5.0)
-    assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 2
-    assert rep2.batches_run == 2
-    assert rep2.jobs_succeeded == 1
-    assert rep2.jobs_failed == 0
-    c = conn(db_path=db_path, store_dir=store_dir)
-    try:
-        for aid in ("2612.64002", "2612.64003"):
-            rj = c.execute(
-                "SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (aid,)
+            r0 = c.execute(
+                "SELECT status, attempt_count, max_attempts FROM analysis_jobs WHERE arxiv_id='2612.64001'"
             ).fetchone()
-            assert (rj["status"], rj["attempt_count"]) == ("PENDING", 2)
-    finally:
-        c.close()
+            assert (r0["status"], r0["attempt_count"], r0["max_attempts"]) == ("PENDING", 2, 3)
+            att0 = c.execute("SELECT outcome, error_class FROM llm_attempts WHERE arxiv_id='2612.64001'").fetchone()
+            assert att0["outcome"] == "aborted_before_launch"
+        finally:
+            c.close()
+
+        # Case 2: Initial batch (3) splits cleanly, B1 starts within 1s cap and succeeds, B2 hits SQLite writer hold across launch marker!
+        start_hold2 = threading.Event()
+        held_ack2 = threading.Event()
+        wtx_count = {"n": 0}
+
+        def _writer_thread_2():
+            wc2 = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
+            try:
+                assert start_hold2.wait(timeout=10.0)
+                wc2.execute("BEGIN IMMEDIATE")
+                held_ack2.set()
+                time.sleep(1.15)
+                wc2.execute("ROLLBACK")
+            finally:
+                wc2.close()
+
+        def _hold_on_b2_launch_wtx(conn_arg, **kw):
+            if "mono_fn" in kw:
+                wtx_count["n"] += 1
+                if wtx_count["n"] == 3:  # B2 launch marker write!
+                    start_hold2.set()
+                    assert held_ack2.wait(timeout=5.0)
+            return orig_ai_wtx(conn_arg, **kw)
+
+        rel2_t = threading.Thread(target=_writer_thread_2, daemon=True)
+        rel2_t.start()
+        mp.setattr(lmod, "write_tx", _hold_on_b2_launch_wtx)
+        rep2 = run_consumer_once(
+            db_path=db_path,
+            store_dir=store_dir,
+            config=type(cfg)(**{**cfg.__dict__, "llm_batch_size": 3, "max_runtime_seconds": 1}),
+            runner=None,
+            account_lock_timeout=5.0,
+            now_ms_fn=lambda: now_ms + 5000,
+        )
+        rel2_t.join(timeout=5.0)
+        assert len(spawn_log.read_text(encoding="utf-8").splitlines()) == 2
+        assert rep2.batches_run == 2
+        assert rep2.jobs_succeeded == 1
+        assert rep2.jobs_failed == 0
+        c = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            for aid in ("2612.64002", "2612.64003"):
+                rj = c.execute(
+                    "SELECT status, attempt_count FROM analysis_jobs WHERE arxiv_id=?", (aid,)
+                ).fetchone()
+                assert (rj["status"], rj["attempt_count"]) == ("PENDING", 2)
+        finally:
+            c.close()
 
 
 def test_b33_committed_read_open_and_query_busy_at_max_attempts_refunds_without_launch(

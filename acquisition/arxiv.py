@@ -676,6 +676,7 @@ class ArxivAttemptSession:
             for prefix, adapter in getattr(self.session, "adapters", {}).items()
         )
         self.last_attempt: ArxivAttemptReceipt | None = None
+        self.last_cooldown_ms: int | None = None
         self.attempts: list[ArxivAttemptRecord] = []
 
     def restore(self) -> None:
@@ -704,6 +705,7 @@ class ArxivAttemptSession:
 
     def reset_last_attempt(self) -> None:
         self.last_attempt = None
+        self.last_cooldown_ms = None
 
     def _try_lock_fd(self, lock_name: str) -> int | None:
         path = get_lock_path(lock_name, store_dir=self.store_dir)
@@ -1115,6 +1117,7 @@ class ArxivAttemptSession:
             elif retry_ms is not None and status >= 400:
                 cooldown_ms = retry_ms
         cooldown_ms = min(max(0, cooldown_ms), self.config.max_retry_after_ms)
+        self.last_cooldown_ms = int(cooldown_ms)
         cooldown_until_ms = (
             state_receipt_ms + cooldown_ms if cooldown_ms else 0
         )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Mapping, Sequence
 
+from acquisition.arxiv import _read_attempt_state
 from quality.models import (
     GITHUB_SOURCE,
     KNOWN_PROVIDERS,
@@ -60,30 +61,57 @@ def provider_snapshot(
         )
         wait_until = provider_wait_until(conn, provider, now_ms)
         paused_until = state.paused_until if state is not None else None
-        paused = bool(
-            (state is not None and state.health == "paused")
-            or (paused_until is not None and paused_until > now_ms)
-        )
+        arxiv_cooldown_until: int | None = None
+        if provider == "arxiv":
+            arxiv_state = _read_attempt_state(conn)
+            cooldown = arxiv_state.get("cooldown_until_ms")
+            if (
+                isinstance(cooldown, int)
+                and not isinstance(cooldown, bool)
+                and cooldown > now_ms
+            ):
+                arxiv_cooldown_until = int(cooldown)
+        active_pauses = [
+            int(value)
+            for value in (paused_until, arxiv_cooldown_until)
+            if value is not None and int(value) > now_ms
+        ]
+        active_paused_until = max(active_pauses) if active_pauses else None
+        if arxiv_cooldown_until is not None:
+            wait_until = max(
+                int(wait_until) if wait_until is not None else 0,
+                arxiv_cooldown_until,
+            )
+        paused = active_paused_until is not None
         if paused:
             status = "paused"
         elif requires_credential and not configured:
             status = "missing_credential"
         elif state is None:
             status = "unknown"
+        elif state.health == "paused":
+            status = "degraded"
         else:
             status = state.health
-        health = (
-            state.health
-            if state is not None
-            else ("missing_credential" if status == "missing_credential" else "unknown")
-        )
+        if paused:
+            health = "paused"
+        elif state is not None:
+            health = "degraded" if state.health == "paused" else state.health
+        elif status == "missing_credential":
+            health = "missing_credential"
+        else:
+            health = "unknown"
         item = {
             "provider": provider,
             "configured": configured,
             "credential": credential,
             "health": health,
             "status": status,
-            "paused_until": paused_until,
+            "paused_until": (
+                active_paused_until
+                if active_paused_until is not None
+                else paused_until
+            ),
             "retry_at": state.retry_at if state is not None else None,
             "wait_until": wait_until,
             "last_attempt_at": state.last_attempt_at if state is not None else None,
@@ -100,7 +128,7 @@ def provider_snapshot(
             pauses.append(
                 {
                     "provider": provider,
-                    "paused_until": paused_until,
+                    "paused_until": active_paused_until,
                     "last_outcome": state.last_outcome if state is not None else None,
                     "last_error_class": (
                         state.last_error_class if state is not None else None
@@ -131,11 +159,7 @@ def _evidence_bucket(event: Mapping[str, Any], *, source: str) -> tuple[str, str
         ):
             return "unchecked", reason or "never_checked"
     elif source == "repository":
-        if reason in (
-            "never_checked",
-            "no_declared_repository",
-            "metadata_not_observed",
-        ):
+        if reason in ("never_checked", "metadata_not_observed"):
             return "unchecked", reason or "never_checked"
     return "unavailable", reason or "unavailable"
 
@@ -273,6 +297,7 @@ def build_report(
     errors: Sequence[str],
     primary_run_id: str,
     selector: Mapping[str, Any] | None = None,
+    pass_budgets: Mapping[str, Mapping[str, int]] | None = None,
 ) -> dict[str, Any]:
     targets: list[dict[str, Any]] = []
     coverage_total = _empty_counts()
@@ -367,6 +392,18 @@ def build_report(
                 existing["remaining"] += max(
                     0, int(budget.limit) - int(budget.used)
                 )
+    if pass_budgets is not None:
+        budgets = {
+            str(provider): {
+                "limit": int(values.get("limit", 0)),
+                "used": int(values.get("used", 0)),
+                "remaining": max(
+                    0,
+                    int(values.get("limit", 0)) - int(values.get("used", 0)),
+                ),
+            }
+            for provider, values in pass_budgets.items()
+        }
     terminal = status_counts.get(WORK_STATUS_TERMINAL, 0)
     retry_markers = [
         int(state.earliest_retry_at_ms)

@@ -934,6 +934,15 @@ def _read_snapshot(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         yield conn
 
 
+@contextmanager
+def _write_scope(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    if conn.in_transaction:
+        yield conn
+        return
+    with write_tx(conn):
+        yield conn
+
+
 def _budget_to_dict(budget: WorkerBudgetState) -> dict[str, Any]:
     return {
         "format_version": WORKER_FORMAT_VERSION,
@@ -1753,7 +1762,7 @@ def create_successor_worker_run(
                 minimum=0,
                 maximum=MAX_PROVIDER_BUDGET,
             )
-    with write_tx(conn):
+    with _write_scope(conn):
         now = clock()
         previous = _load_run_state(conn, previous_run_id)
         if previous.successor_run_id is not None:

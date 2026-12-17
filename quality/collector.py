@@ -29,6 +29,7 @@ from quality.models import (
     MAX_PROVIDER_RESPONSE_BYTES,
     PROVIDER_AUTH_FAILURE,
     PROVIDER_RATE_LIMITED,
+    PROVIDER_SERVER_ERROR,
     REPOSITORY_ACCESSIBLE,
     REPOSITORY_ARCHIVED,
     REPOSITORY_ATTEMPT_OUTCOMES,
@@ -71,6 +72,7 @@ from quality.worker import (
     inspect_worker_run,
     run_quality_worker,
 )
+from quality.worker_init import apply_run_budget_caps, restore_run_budget_limits
 from quality.worker_state import (
     MAX_WORKER_DELAY_MS,
     PROVIDER_FAILURE_OUTCOMES,
@@ -507,7 +509,7 @@ class _CollectorSendGate:
             wanted = int(token)
             self.tokens = [t for t in self.tokens if t != wanted]
             if self.last_token == wanted:
-                self.last_token = None
+                self.last_token = self.tokens[-1] if self.tokens else None
         return refunded
 
 
@@ -697,6 +699,10 @@ def _arxiv_attempt_outcome(status: str, error_class: Any) -> str:
         return "redirect_rejected"
     if status == "protocol_error":
         return "protocol_error"
+    if status == "rate_limited":
+        return PROVIDER_RATE_LIMITED
+    if status == "server_error":
+        return PROVIDER_SERVER_ERROR
     if status == "error":
         if str(error_class) == "http_error":
             return "network_error"
@@ -775,6 +781,56 @@ def _arxiv_result(
         return _settlement_result(
             ctx=ctx, token=settlement_token, received_at_ms=received,
             settlement=settlement, outcome=WORK_OUTCOME_ACCEPTED,
+        )
+    if status in ("rate_limited", "server_error"):
+        settlement_token = _result_settlement_token(result, gate) or token
+        if settlement_token is None:
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_RETRYABLE,
+                error_class=_safe_error_class(status, "provider_error"),
+                retry_after_ms=int(config.retry_delay_ms),
+            )
+        settlement_token = int(settlement_token)
+        retry_after_raw = result.get("retry_after_ms")
+        if isinstance(retry_after_raw, bool) or not isinstance(retry_after_raw, int) or retry_after_raw < 0:
+            retry_after_raw = None
+        if status == "rate_limited":
+            retry_after = (
+                int(retry_after_raw)
+                if retry_after_raw is not None
+                else int(config.arxiv_config.cooldown_429_ms)
+            )
+            error_class = _safe_error_class(result.get("error_class") or PROVIDER_RATE_LIMITED, "rate_limited")
+            settlement = WorkerSettlement(
+                fetch_token=settlement_token,
+                received_at_ms=received,
+                outcome=PROVIDER_RATE_LIMITED,
+                error_class=error_class,
+                retry_after_ms=retry_after,
+            )
+            return _settlement_result(
+                ctx=ctx, token=settlement_token, received_at_ms=received,
+                settlement=settlement, outcome=WORK_OUTCOME_PROVIDER_PAUSED,
+                provider_outcome=PROVIDER_RATE_LIMITED,
+                error_class=error_class, retry_after_ms=retry_after,
+            )
+        retry_after = (
+            int(retry_after_raw)
+            if retry_after_raw is not None
+            else int(config.retry_delay_ms)
+        )
+        error_class = _safe_error_class(result.get("error_class") or PROVIDER_SERVER_ERROR, "server_error")
+        settlement = WorkerSettlement(
+            fetch_token=settlement_token,
+            received_at_ms=received,
+            outcome=PROVIDER_SERVER_ERROR,
+            error_class=error_class,
+            retry_after_ms=retry_after,
+        )
+        return _settlement_result(
+            ctx=ctx, token=settlement_token, received_at_ms=received,
+            settlement=settlement, outcome=WORK_OUTCOME_RETRYABLE,
+            error_class=error_class, retry_after_ms=retry_after,
         )
     settlement_token = _result_settlement_token(result, gate) or token
     error_class = _safe_error_class(
@@ -1116,6 +1172,33 @@ def _select_for_collection(
     bool,
     dict[str, Any] | None,
 ]:
+    with write_tx(conn):
+        return _select_for_collection_locked(
+            conn,
+            config,
+            context,
+            targets=targets,
+            paper_date=paper_date,
+            now_ms=now_ms,
+        )
+
+
+def _select_for_collection_locked(
+    conn: sqlite3.Connection,
+    config: CollectorConfig,
+    context: SelectionContext,
+    *,
+    targets: Sequence[Any] | None,
+    paper_date: str | None,
+    now_ms: int,
+) -> tuple[
+    dict[str, Any],
+    str,
+    list[str],
+    str | None,
+    bool,
+    dict[str, Any] | None,
+]:
     family = config.run_id
     selection = build_family_selection(
         conn,
@@ -1134,7 +1217,10 @@ def _select_for_collection(
         targets is None
         and paper_date is None
         and state is not None
-        and selector.get("mode") == "explicit"
+        and (
+            selector.get("mode") == "explicit"
+            or selector.get("paper_date") is not None
+        )
         and not unfinished
     ):
         selection = build_family_selection(
@@ -1338,17 +1424,52 @@ def run_quality_collection(
     states: list[Any] = []
     run_results: list[Any] = []
     remaining_claims = max(1, int(effective.max_claims))
+    pass_remaining = {
+        provider: int(limit) for provider, limit in effective.budgets.items()
+    }
+    pass_spent = {provider: 0 for provider in pass_remaining}
     for run_id in run_order:
         if remaining_claims <= 0:
             break
-        result = run_quality_worker(
+        before_state = inspect_worker_run(conn, run_id)
+        before_used = {
+            provider: int(budget.used)
+            for provider, budget in before_state.budgets.items()
+        }
+        originals = apply_run_budget_caps(
             conn,
-            store_dir=resolved_store,
-            handlers=handlers,
-            run_id=run_id,
-            clock_ms=clock,
-            max_claims=remaining_claims,
+            run_id,
+            pass_remaining,
+            now_ms=start_ms,
         )
+        try:
+            result = run_quality_worker(
+                conn,
+                store_dir=resolved_store,
+                handlers=handlers,
+                run_id=run_id,
+                clock_ms=clock,
+                max_claims=remaining_claims,
+            )
+        finally:
+            after_state = inspect_worker_run(conn, run_id)
+            for provider in pass_remaining:
+                if provider not in after_state.budgets:
+                    continue
+                spent = int(after_state.budgets[provider].used) - int(
+                    before_used.get(provider, 0)
+                )
+                if spent > 0:
+                    pass_spent[provider] = pass_spent.get(provider, 0) + spent
+                    pass_remaining[provider] = max(
+                        0, int(pass_remaining[provider]) - spent
+                    )
+            restore_run_budget_limits(
+                conn,
+                run_id,
+                originals,
+                now_ms=start_ms,
+            )
         run_results.append(result)
         states.append(inspect_worker_run(conn, run_id))
         remaining_claims -= int(result.claimed_count)
@@ -1362,6 +1483,14 @@ def run_quality_collection(
     primary_run_id = fresh_run_id or (resumed_ids[0] if resumed_ids else states[0].run_id)
     end_ms = int(clock())
     providers = provider_snapshot(conn, effective, end_ms)
+    pass_budgets = {
+        provider: {
+            "limit": int(limit),
+            "used": int(pass_spent.get(provider, 0)),
+            "remaining": max(0, int(limit) - int(pass_spent.get(provider, 0))),
+        }
+        for provider, limit in effective.budgets.items()
+    }
     report = build_report(
         conn,
         states,
@@ -1375,6 +1504,7 @@ def run_quality_collection(
         errors=errors,
         primary_run_id=primary_run_id,
         selector=selector,
+        pass_budgets=pass_budgets,
     )
     report["target_set_count"] = sum(
         len(state.target_set.targets) for state in states

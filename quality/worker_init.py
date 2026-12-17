@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import Any, Callable, Mapping
+from contextlib import contextmanager
+from dataclasses import replace
+from typing import Any, Callable, Iterator, Mapping
 
 from quality.worker_state import (
     DEFAULT_BUDGET_RETRY_MS,
@@ -33,6 +35,15 @@ from quality.worker_state import (
     serialize_target_set,
 )
 from storage.db import write_tx
+
+
+@contextmanager
+def _write_scope(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    if conn.in_transaction:
+        yield conn
+        return
+    with write_tx(conn):
+        yield conn
 
 
 def _validate_binding_pair(
@@ -144,17 +155,17 @@ def initialize_worker_run(
     budget_retry_ms: int = DEFAULT_BUDGET_RETRY_MS,
     budgets: Mapping[str, int] | None = None,
 ) -> WorkerRunState:
-    """Create or load one durable worker run over the persisted task5a target set."""
+    """Create or load one durable worker run over the persisted target set."""
     run_id = _validate_run_id(run_id)
     lease = _validate_delay_ms(lease_ms, "lease_ms")
     retry = _validate_delay_ms(retry_delay_ms, "retry_delay_ms")
     budget_retry = _validate_delay_ms(budget_retry_ms, "budget_retry_ms")
     normalized_budgets = _normalize_budgets(budgets)
     clock = _resolve_clock(now_ms=now_ms, clock_ms=clock_ms)
-    with write_tx(conn):
+    with _write_scope(conn):
         target_set = load_target_set(conn)
         if target_set is None:
-            raise WorkerError("persisted task5a target set is required")
+            raise WorkerError("persisted target set is required")
         if len(target_set.targets) > MAX_TARGET_SET_SIZE:
             raise WorkerError("persisted target set exceeds worker limit")
         return _initialize_worker_run_locked(
@@ -194,7 +205,7 @@ def initialize_worker_run_from_target_set(
         raise WorkerError(str(exc)) from exc
     if len(validated.targets) > MAX_TARGET_SET_SIZE:
         raise WorkerError("captured target set exceeds worker limit")
-    with write_tx(conn):
+    with _write_scope(conn):
         return _initialize_worker_run_locked(
             conn,
             validated,
@@ -205,3 +216,58 @@ def initialize_worker_run_from_target_set(
             normalized_budgets=normalized_budgets,
             clock=clock,
         )
+
+
+def apply_run_budget_caps(
+    conn: sqlite3.Connection,
+    run_id: str,
+    pass_remaining: Mapping[str, int],
+    *,
+    now_ms: int,
+) -> dict[str, int]:
+    """Temporarily cap one run's remaining provider budgets within an active transaction."""
+    from quality.worker_state import _load_run_state, _write_budget_for_run
+
+    with _write_scope(conn):
+        state = _load_run_state(conn, run_id)
+        originals: dict[str, int] = {}
+        for provider, cap in pass_remaining.items():
+            if provider not in state.budgets:
+                continue
+            budget = state.budgets[provider]
+            originals[provider] = int(budget.limit)
+            remaining_run = max(0, int(budget.limit) - int(budget.used))
+            allowed = min(remaining_run, max(0, int(cap)))
+            capped_limit = min(int(budget.limit), int(budget.used) + allowed)
+            if capped_limit != int(budget.limit):
+                _write_budget_for_run(
+                    conn,
+                    run_id,
+                    replace(budget, limit=capped_limit, updated_at_ms=int(now_ms)),
+                )
+        return originals
+
+
+def restore_run_budget_limits(
+    conn: sqlite3.Connection,
+    run_id: str,
+    originals: Mapping[str, int],
+    *,
+    now_ms: int,
+) -> None:
+    """Restore original per-run provider limits after a pass-budget execution."""
+    from quality.worker_state import _load_run_state, _write_budget_for_run
+
+    with _write_scope(conn):
+        state = _load_run_state(conn, run_id)
+        for provider, original_limit in originals.items():
+            if provider not in state.budgets:
+                continue
+            budget = state.budgets[provider]
+            target_limit = max(int(original_limit), int(budget.used))
+            if target_limit != int(budget.limit):
+                _write_budget_for_run(
+                    conn,
+                    run_id,
+                    replace(budget, limit=target_limit, updated_at_ms=int(now_ms)),
+                )

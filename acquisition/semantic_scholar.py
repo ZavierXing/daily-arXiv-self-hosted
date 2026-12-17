@@ -367,6 +367,8 @@ class SemanticScholarAdapter:
                 if effective_deadline is not None
                 else mono() + self.config.timeout_ms / 1000.0
             )
+            if effective_deadline is None:
+                effective_deadline = admit_deadline
             try:
                 token = admission(admit_deadline)
             except SendRefused as exc:
@@ -383,7 +385,9 @@ class SemanticScholarAdapter:
             ):
                 raise ValueError("admission returned an invalid fetch token")
             token = int(token)
-            if effective_deadline is not None and mono() >= effective_deadline:
+            remaining_after_admit = effective_deadline - mono()
+            remaining_admit_ms = int(remaining_after_admit * 1000)
+            if remaining_after_admit <= 0 or remaining_admit_ms <= 0:
                 if refund is not None:
                     try:
                         refund(token)
@@ -397,6 +401,9 @@ class SemanticScholarAdapter:
                     sent=False,
                     received_at_ms=sampled if isinstance(sampled, int) else None,
                 )
+            timeout_ms = max(
+                1, min(self.config.timeout_ms, remaining_admit_ms)
+            )
         transport_error: str | None = None
         raw_response: Any = None
         try:

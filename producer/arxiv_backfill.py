@@ -208,13 +208,53 @@ def fetch_exact_arxiv_versions(
                 result["error_class"] = "response_too_large"
                 result["sent_count"] = len(controller.attempts)
             return results
-        except Exception as exc:
-            error_class = (
-                "http_error" if isinstance(exc, arxiv.HTTPError) else "network_error"
+        except arxiv.HTTPError as exc:
+            receipt = controller.last_attempt
+            attempts = getattr(controller, "attempts", None) or []
+            status_code = getattr(exc, "status", None)
+            if not isinstance(status_code, int) or isinstance(status_code, bool):
+                status_code = (
+                    receipt.status_code if receipt is not None else None
+                )
+            retry_after_raw = getattr(controller, "last_cooldown_ms", None)
+            retry_after_ms = (
+                int(retry_after_raw)
+                if isinstance(retry_after_raw, int)
+                and not isinstance(retry_after_raw, bool)
+                and retry_after_raw >= 0
+                else None
             )
+            if status_code == 429 or (
+                status_code == 503
+                and retry_after_ms is not None
+                and retry_after_ms > 0
+            ):
+                result_status = "rate_limited"
+                error_class = "rate_limited"
+            elif status_code is not None and status_code >= 500:
+                result_status = "server_error"
+                error_class = "server_error"
+            else:
+                result_status = "error"
+                error_class = "http_error"
+            for result in results:
+                result["status"] = result_status
+                result["error_class"] = error_class
+                result["sent_count"] = len(attempts)
+                if retry_after_ms is not None:
+                    result["retry_after_ms"] = retry_after_ms
+                if receipt is not None:
+                    if receipt.fetch_token > 0:
+                        result["fetch_token"] = receipt.fetch_token
+                    if receipt.received_at_ms >= 0:
+                        result["received_at_ms"] = receipt.received_at_ms
+            return results
+        except Exception as exc:
+            sent_count = len(getattr(controller, "attempts", None) or [])
             for result in results:
                 result["status"] = "error"
-                result["error_class"] = error_class
+                result["error_class"] = "network_error"
+                result["sent_count"] = sent_count
             return results
 
         if getattr(feed, "bozo", False):

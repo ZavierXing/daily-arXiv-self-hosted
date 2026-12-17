@@ -37,6 +37,20 @@ function cit(opts) {
     history: opts.history || [], latest_attempt: null
   };
 }
+function backCitation(c, base) {
+  if (!c || typeof c !== 'object' || c.state !== 'current' || c.current === false) return c;
+  if (typeof c.count !== 'number' || !isFinite(c.count) || Math.floor(c.count) !== c.count || c.count < 0) return c;
+  if (!Array.isArray(c.history)) c.history = [];
+  if (!c.history.some(h => h && h.returned_arxiv_id === base &&
+      h.count === c.count && h.observed_at === c.observed_at)) {
+    c.history.push({
+      scope: 'paper', count: c.count, observed_at: c.observed_at,
+      freshness_deadline: c.freshness_deadline, source: 'semantic_scholar',
+      returned_arxiv_id: base
+    });
+  }
+  return c;
+}
 function pub(opts) {
   opts = opts || {};
   const now = opts.now || Date.now();
@@ -163,6 +177,10 @@ function buildScenario(locale) {
   function add(def) {
     papers.push(def);
     const base = def.base;
+    if (!def.noCitationBacking && (def.citationBacked || (
+      base !== '2612.75002' && base !== '2612.75003' &&
+      base !== '2612.75004' && base !== '2612.75005'
+    ))) backCitation(def.citation, base);
     const ve = def.versionEntry || versionEntry(base, 1, { publication: pub({ now, comments: 'Default Publication' }) });
     def.entry = { citations: def.citation, version: ve };
     citations[base] = def.citation;
@@ -392,6 +410,54 @@ function buildScenario(locale) {
     expectedLink: 'https://github.com/Org/Good'
   });
 
+  // 21: malformed overlong returned version in citation history must drop history/current.
+  add({
+    base: '2612.75021', relevance: 0, noCitationBacking: true,
+    titles: { English: 'Cit Malformed Returned ID', Chinese: '引用返回标识格式错误' },
+    citation: validCitation(4242, {
+      history: [{ scope: 'paper', count: 4242, observed_at: now - 1000, freshness_deadline: now + 86400000, source: 'semantic_scholar', returned_arxiv_id: '2612.75021v99999999999999999999' }]
+    }),
+    versionEntry: versionEntry('2612.75021', 1, { publication: validPub('Valid Publication 21') }),
+    expectedBadges: ['publication']
+  });
+  // 22: current citation with only a mismatched returned identity history has no backing.
+  add({
+    base: '2612.75022', relevance: -1, noCitationBacking: true,
+    titles: { English: 'Cit Mismatched Only History', Chinese: '引用历史返回标识不匹配' },
+    citation: validCitation(4343, {
+      history: [{ scope: 'paper', count: 4343, observed_at: now - 1000, freshness_deadline: now + 86400000, source: 'semantic_scholar', returned_arxiv_id: '2612.99996' }]
+    }),
+    versionEntry: versionEntry('2612.75022', 1, { publication: validPub('Valid Publication 22') }),
+    expectedBadges: ['publication']
+  });
+  // 23: wrong-version publication envelope must not leak nested history/comments.
+  add({
+    base: '2612.75023', relevance: -2,
+    titles: { English: 'Pub Wrong Version History Leak', Chinese: '发表错误版本历史泄漏' },
+    citation: validCitation(23),
+    versionEntry: versionEntry('2612.75023', 1, {
+      publication: pub({ now, version: 2, comments: 'Hidden V2 Current Claim', history: validPubHistory('V2 History Leak', now) })
+    }),
+    expectedBadges: ['citations']
+  });
+  // 24: wrong-version repository identity envelope must hide history/key/facts/state.
+  add({
+    base: '2612.75024', relevance: -3,
+    titles: { English: 'Repo Wrong Version History Leak', Chinese: '仓库错误版本历史泄漏' },
+    citation: validCitation(24),
+    versionEntry: versionEntry('2612.75024', 1, {
+      publication: validPub('Valid Publication 24'),
+      repositories: [repoEntry({
+        now, version: 2, repo_key: 'org/v2-repo',
+        declared_url: 'https://github.com/Org/V2-Repo',
+        state: 'inaccessible', current: false, accessible: false,
+        reason: 'repository_inaccessible', stars: 9999,
+        history: validRepoHistory(9999, now)
+      })]
+    }),
+    expectedBadges: ['citations', 'publication']
+  });
+
   const evidenceText = JSON.stringify({
     schema_version: 1, rule_version: 1, rule_name: 'eligibility_v1', as_of: now, date: DATE,
     citations, versions, version_evidence: versions, members, locales, locale_rows: { English: [], Chinese: [] }, counts: {}
@@ -451,6 +517,7 @@ function texts(locale) {
       freshnessUnknown: 'the observation has no freshness deadline',
       freshnessExpired: 'the observation is past its freshness deadline',
       noPublication: 'no recorded publication information',
+    missingReturnedId: 'provider response omitted the returned identifier',
       unverifiedDeclaration: 'repository declaration provenance is unverified',
       identityMismatch: 'does not match its approved canonical GitHub identity',
       inaccessible: 'the repository is definitively inaccessible',
@@ -468,6 +535,7 @@ function texts(locale) {
     freshnessUnknown: '观测没有新鲜期截止时间',
     freshnessExpired: '观测已超过新鲜期',
     noPublication: '没有记录的发表信息',
+    missingReturnedId: '提供方响应缺少返回标识',
     unverifiedDeclaration: '仓库声明来源未验证',
     identityMismatch: '仓库声明与其批准的 GitHub 规范标识不一致',
     inaccessible: '仓库已确定不可访问',
@@ -627,6 +695,37 @@ async function runLocale(locale) {
   assert.deepStrictEqual(d.querySelectorAll('a').map(a => a.getAttribute('href')), ['https://github.com/Org/Good']);
   assert.ok(d.textContent.includes(t.stars + '22'));
   assert.ok(!d.innerHTML.includes('Org/Bad'));
+  closeModal(h);
+
+  // Malformed overlong returned version and mismatched-only history must not
+  // qualify current citations or retain malformed history counts.
+  d = await open('2612.75021');
+  assert.ok(d.textContent.includes(t.missingReturnedId));
+  assert.ok(!d.textContent.includes('4242'));
+  assert.ok(d.textContent.includes('Valid Publication 21'));
+  assert.strictEqual(d.querySelectorAll('a').length, 0);
+  closeModal(h);
+
+  d = await open('2612.75022');
+  assert.ok(d.textContent.includes(t.missingReturnedId));
+  assert.ok(!d.textContent.includes('4343'));
+  closeModal(h);
+
+  // Wrong-version publication/repository envelopes must not leak their
+  // comments, history, repository key, facts, links, or inaccessible state.
+  d = await open('2612.75023');
+  assert.ok(d.textContent.includes(t.invalidField));
+  assert.ok(!d.textContent.includes('Hidden V2 Current Claim'));
+  assert.ok(!d.textContent.includes('V2 History Leak'));
+  assert.strictEqual(d.querySelectorAll('a').length, 0);
+  closeModal(h);
+
+  d = await open('2612.75024');
+  assert.ok(d.textContent.includes(t.invalidField));
+  assert.ok(!d.innerHTML.includes('org/v2-repo'));
+  assert.ok(!d.textContent.includes(t.stars + '9999'));
+  assert.ok(!d.textContent.includes(t.inaccessible));
+  assert.strictEqual(d.querySelectorAll('a').length, 0);
   closeModal(h);
 }
 

@@ -8,8 +8,9 @@ import math
 import os
 import re
 import sqlite3
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from publisher.selection import SelectionContext, iter_displayed_records
 from quality.targets import (
@@ -210,12 +211,21 @@ def load_family_state(conn: sqlite3.Connection, family: str) -> dict[str, Any] |
     return _validate_family_state(parsed, family)
 
 
+@contextmanager
+def _write_scope(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    if conn.in_transaction:
+        yield conn
+        return
+    with write_tx(conn):
+        yield conn
+
+
 def save_family_state(
     conn: sqlite3.Connection, family: str, state: Mapping[str, Any]
 ) -> dict[str, Any]:
     family = _validate_family(family)
     validated = _validate_family_state(dict(state), family)
-    with write_tx(conn):
+    with _write_scope(conn):
         conn.execute(
             """INSERT INTO schema_meta(key, value) VALUES (?, ?)
                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
@@ -288,7 +298,7 @@ def record_run_family(
         "family": family,
         "selector_id": selector_id,
     }
-    with write_tx(conn):
+    with _write_scope(conn):
         conn.execute(
             """INSERT INTO schema_meta(key, value) VALUES (?, ?)
                ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
@@ -432,7 +442,8 @@ def page_displayed_targets(
     before = _cursor_key(cursor)
     selected: list[dict[str, Any]] = []
     has_more = False
-    with read_tx(conn):
+    read_ctx = nullcontext() if conn.in_transaction else read_tx(conn)
+    with read_ctx:
         for row in iter_displayed_records(
             conn, context, paper_date=paper_date
         ):

@@ -13,7 +13,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from publisher.delivery import (
     DeliveryError,
@@ -99,7 +99,21 @@ def _write_new_file(path: Path, payload: bytes, *, mode: int = 0o644) -> None:
         os.close(fd)
 
 
-def _atomic_write(path: Path, payload: bytes, *, mode: int = 0o644) -> None:
+def _paths_overlap(first: Path, second: Path) -> bool:
+    return (
+        first == second
+        or first.is_relative_to(second)
+        or second.is_relative_to(first)
+    )
+
+
+def _atomic_write(
+    path: Path,
+    payload: bytes,
+    *,
+    mode: int = 0o644,
+    on_replaced: Callable[[], None] | None = None,
+) -> None:
     parent = path.parent
     parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -141,6 +155,8 @@ def _atomic_write(path: Path, payload: bytes, *, mode: int = 0o644) -> None:
             raise BackupError(f"destination is not a regular file: {path}")
         os.replace(tmp_path, path)
         tmp_path = None
+        if on_replaced is not None:
+            on_replaced()
         _fsync_dir(parent)
     finally:
         if tmp_path is not None:
@@ -150,8 +166,13 @@ def _atomic_write(path: Path, payload: bytes, *, mode: int = 0o644) -> None:
                 pass
 
 
-def _replace_manifest(path: Path, payload: bytes) -> None:
-    _atomic_write(path, payload, mode=0o644)
+def _replace_manifest(
+    path: Path,
+    payload: bytes,
+    *,
+    on_replaced: Callable[[], None] | None = None,
+) -> None:
+    _atomic_write(path, payload, mode=0o644, on_replaced=on_replaced)
 
 
 def _plaintext_manifest_names(raw: bytes) -> list[str]:
@@ -405,10 +426,9 @@ def backup_publication(
         raise BackupError(f"data directory does not exist: {data}")
     if not assets.is_dir():
         raise BackupError(f"assets directory does not exist: {assets}")
-    def overlaps(a: Path, b: Path) -> bool:
-        return a == b or a.is_relative_to(b) or b.is_relative_to(a)
-
-    if any(overlaps(destination, live) for live in (store, data, assets)):
+    if any(
+        _paths_overlap(destination, live) for live in (store, data, assets)
+    ):
         raise BackupError("backup destination overlaps live deployment")
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
@@ -586,6 +606,8 @@ def restore_publication(
     assets = Path(assets_dir).resolve()
     if not backup.is_dir():
         raise BackupError(f"backup directory does not exist: {backup}")
+    if any(_paths_overlap(backup, live) for live in (store, data, assets)):
+        raise BackupError("backup directory overlaps live deployment")
     meta, manifest_raw, plaintext_names = _load_and_verify_backup(backup)
     for path, description in (
         (store, "store directory"),
@@ -597,215 +619,277 @@ def restore_publication(
     stage: Path | None = None
     rollback: Path | None = None
     manifest_swapped = False
-    manifest_replace_attempted = False
+    swap_flag = [False]
     created_objects: list[Path] = []
     replaced_files: list[tuple[Path, Path | None]] = []
     replaced_store = False
     try:
-        with file_lock("publish", store_dir=store, timeout=lock_timeout):
-            store.mkdir(mode=0o700, parents=True, exist_ok=True)
-            data.mkdir(mode=0o700, parents=True, exist_ok=True)
-            assets.mkdir(mode=0o700, parents=True, exist_ok=True)
-            stage = Path(
-                tempfile.mkdtemp(prefix=".evidence-restore-stage-", dir=str(store.parent))
-            )
-            os.chmod(stage, 0o700)
-            _copy_tree_files(
-                backup,
-                stage,
-                ["file-list.txt", "store.sqlite3"]
-                + [
-                    rel
-                    for rel in meta["files"]
-                    if rel.startswith("data/")
-                ],
-            )
-            staged_meta = stage / "store.sqlite3"
-            if _sha256(_read_file(staged_meta, "staged store")) != meta["store_sha256"]:
-                raise BackupError("staged store checksum mismatch")
-            _verify_sqlite_file(staged_meta)
-            staged_manifest = _read_file(stage / "file-list.txt", "staged manifest")
-            if _sha256(staged_manifest) != meta["manifest_sha256"]:
-                raise BackupError("staged manifest checksum mismatch")
-            staged_active = detect_active_manifest(stage / "file-list.txt")
-            if staged_active.format != meta["manifest_format"]:
-                raise BackupError("staged manifest format mismatch")
-            if staged_active.format == "digest":
-                assert staged_active.digest is not None
+        try:
+            if not store.exists():
+                store.mkdir(mode=0o700, parents=True)
+                os.chmod(store, 0o700)
+        except OSError as exc:
+            raise BackupError(f"cannot create store directory: {exc}") from exc
+        try:
+            with file_lock("publish", store_dir=store, timeout=lock_timeout):
                 try:
-                    verify_manifest_objects(stage / "data", staged_active.digest)
-                except DeliveryError as exc:
-                    raise BackupError("staged digest reference verification failed") from exc
-                referenced = referenced_digests(staged_active.digest)
-                for digest in sorted(referenced):
-                    rel = f"data/objects/{digest}"
-                    if rel not in meta["files"]:
-                        raise BackupError(f"staged object missing metadata: {digest}")
-                    live_obj = data / "objects" / digest
-                    if live_obj.exists():
-                        payload = _read_file(live_obj, f"live object {digest}")
-                        if _sha256(payload) != digest:
-                            raise BackupError(
-                                f"existing live object is corrupt: {digest}"
-                            )
-            else:
-                _verify_plaintext_backup(stage, staged_manifest, meta["files"])
-            rollback = stage / "rollback"
-            rollback.mkdir(mode=0o700)
-            live_db = store / "store.sqlite3"
-            if live_db.exists():
-                _sqlite_snapshot(live_db, rollback / "store.sqlite3")
-            live_manifest = assets / "file-list.txt"
-            old_manifest = (
-                _read_file(live_manifest, "live manifest")
-                if live_manifest.exists()
-                else None
-            )
-            mutable_relatives = [
-                rel
-                for rel in meta["files"]
-                if rel.startswith("data/") and not rel.startswith("data/objects/")
-            ]
-            old_mutable: dict[str, Path | None] = {}
-            for rel in mutable_relatives:
-                live_path = data / Path(rel).relative_to("data")
-                if live_path.exists():
-                    saved = rollback / "data" / rel
-                    saved.parent.mkdir(parents=True, exist_ok=True)
-                    _write_new_file(
-                        saved,
-                        _read_file(live_path, f"live mutable file {rel}"),
-                    )
-                    old_mutable[rel] = saved
-                else:
-                    old_mutable[rel] = None
-            # Apply in dependency order: immutable objects/data, store, manifest last.
-            if meta["manifest_format"] == "digest":
-                for rel in sorted(
-                    r for r in meta["files"] if r.startswith("data/objects/")
-                ):
-                    digest = rel[len("data/objects/") :]
-                    live_obj = data / "objects" / digest
-                    if live_obj.exists():
-                        continue
-                    payload = _read_file(stage / rel, f"staged object {digest}")
-                    if _sha256(payload) != digest:
-                        raise BackupError(f"staged object corrupt: {digest}")
-                    try:
-                        install_object(data, payload)
-                    except DeliveryError as exc:
-                        raise BackupError(str(exc)) from exc
-                    created_objects.append(live_obj)
-                sync_objects_dir(data)
-            else:
-                for rel in sorted(mutable_relatives):
-                    live_path = data / Path(rel).relative_to("data")
-                    payload = _read_file(stage / rel, f"staged mutable {rel}")
-                    _atomic_write(live_path, payload)
-                    replaced_files.append((live_path, old_mutable.get(rel)))
-            # Restore store database.
-            store_payload = _read_file(staged_meta, "staged store database")
-            if _sha256(store_payload) != meta["store_sha256"]:
-                raise BackupError("staged store checksum mismatch")
-            _atomic_write(live_db, store_payload, mode=0o600)
-            replaced_store = True
-            for sidecar_suffix in ("-wal", "-shm"):
-                try:
-                    os.unlink(str(live_db) + sidecar_suffix)
-                except FileNotFoundError:
-                    pass
-            if fail_point == "before_manifest":
-                raise BackupError("injected failure before manifest replacement")
-            manifest_replace_attempted = True
-            _replace_manifest(live_manifest, manifest_raw)
-            # Treat the manifest as swapped if exact bytes became visible even
-            # when an injected failure occurs immediately after replacement.
-            if not _live_manifest_equals(live_manifest, manifest_raw):
-                raise BackupError("manifest replacement did not become visible")
-            manifest_swapped = True
-            if fail_point == "after_manifest":
-                raise BackupError("injected failure after manifest replacement")
-            live_active = detect_active_manifest(live_manifest)
-            if live_active.format != meta["manifest_format"]:
-                raise BackupError("restored manifest format mismatch")
-            if live_active.format == "digest":
-                assert live_active.digest is not None
-                try:
-                    verify_manifest_objects(data, live_active.digest)
-                except DeliveryError as exc:
-                    raise BackupError("restored digest verification failed") from exc
-                for digest in sorted(referenced_digests(live_active.digest)):
-                    if f"data/objects/{digest}" not in meta["files"]:
-                        raise BackupError("restored manifest references unknown object")
-            else:
-                live_names = _plaintext_manifest_names(manifest_raw)
-                for name in live_names:
-                    live_payload = _read_file(
-                        data / name, f"restored summary {name}"
-                    )
-                    rel = f"data/{name}"
-                    if _sha256(live_payload) != meta["files"][rel]:
-                        raise BackupError(
-                            f"restored summary checksum mismatch: {name}"
+                    data.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    assets.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    stage = Path(
+                        tempfile.mkdtemp(
+                            prefix=".evidence-restore-stage-", dir=str(store.parent)
                         )
-            return _restore_report(
-                meta,
-                manifest_sha=meta["manifest_sha256"],
-                store_sha=meta["store_sha256"],
-            )
-    except BaseException as exc:
-        swapped_now = bool(
-            manifest_replace_attempted
-            and not manifest_swapped
-            and _live_manifest_equals(
-                Path(assets_dir).resolve() / "file-list.txt", manifest_raw
-            )
-        )
-        if not manifest_swapped and not swapped_now and rollback is not None and stage is not None:
-            # Pre-swap failure: restore previously live store and mutable files.
-            try:
-                live_db = store / "store.sqlite3"
-                saved_db = rollback / "store.sqlite3"
-                if saved_db.is_file():
-                    _atomic_write(live_db, _read_file(saved_db, "rollback store"), mode=0o600)
-                    for suffix in ("-wal", "-shm"):
+                    )
+                    os.chmod(stage, 0o700)
+                    _copy_tree_files(
+                        backup,
+                        stage,
+                        ["file-list.txt", "store.sqlite3"]
+                        + [
+                            rel
+                            for rel in meta["files"]
+                            if rel.startswith("data/")
+                        ],
+                    )
+                    staged_meta = stage / "store.sqlite3"
+                    if _sha256(_read_file(staged_meta, "staged store")) != meta["store_sha256"]:
+                        raise BackupError("staged store checksum mismatch")
+                    _verify_sqlite_file(staged_meta)
+                    staged_manifest = _read_file(stage / "file-list.txt", "staged manifest")
+                    if _sha256(staged_manifest) != meta["manifest_sha256"]:
+                        raise BackupError("staged manifest checksum mismatch")
+                    staged_active = detect_active_manifest(stage / "file-list.txt")
+                    if staged_active.format != meta["manifest_format"]:
+                        raise BackupError("staged manifest format mismatch")
+                    if staged_active.format == "digest":
+                        assert staged_active.digest is not None
                         try:
-                            os.unlink(str(live_db) + suffix)
-                        except FileNotFoundError:
-                            pass
-                elif replaced_store and live_db.exists():
-                    live_db.unlink()
-                for live_path, saved in reversed(replaced_files):
-                    if saved is not None and saved.is_file():
-                        _atomic_write(live_path, _read_file(saved, "rollback file"))
+                            verify_manifest_objects(stage / "data", staged_active.digest)
+                        except DeliveryError as exc:
+                            raise BackupError("staged digest reference verification failed") from exc
+                        referenced = referenced_digests(staged_active.digest)
+                        for digest in sorted(referenced):
+                            rel = f"data/objects/{digest}"
+                            if rel not in meta["files"]:
+                                raise BackupError(f"staged object missing metadata: {digest}")
+                            live_obj = data / "objects" / digest
+                            if live_obj.exists():
+                                payload = _read_file(live_obj, f"live object {digest}")
+                                if _sha256(payload) != digest:
+                                    raise BackupError(
+                                        f"existing live object is corrupt: {digest}"
+                                    )
                     else:
+                        _verify_plaintext_backup(stage, staged_manifest, meta["files"])
+                    rollback = stage / "rollback"
+                    rollback.mkdir(mode=0o700)
+                    live_db = store / "store.sqlite3"
+                    if live_db.exists():
+                        _sqlite_snapshot(live_db, rollback / "store.sqlite3")
+                    live_manifest = assets / "file-list.txt"
+                    old_manifest = (
+                        _read_file(live_manifest, "live manifest")
+                        if live_manifest.exists()
+                        else None
+                    )
+                    mutable_relatives = [
+                        rel
+                        for rel in meta["files"]
+                        if rel.startswith("data/") and not rel.startswith("data/objects/")
+                    ]
+                    old_mutable: dict[str, Path | None] = {}
+                    for rel in mutable_relatives:
+                        live_path = data / Path(rel).relative_to("data")
+                        if live_path.exists():
+                            saved = rollback / "data" / rel
+                            saved.parent.mkdir(parents=True, exist_ok=True)
+                            _write_new_file(
+                                saved,
+                                _read_file(live_path, f"live mutable file {rel}"),
+                            )
+                            old_mutable[rel] = saved
+                        else:
+                            old_mutable[rel] = None
+                    manifest_dates = sorted(
+                        {
+                            match.group("date")
+                            for name in plaintext_names
+                            if (match := _PLAINTEXT_NAME_RE.match(name)) is not None
+                        }
+                    )
+                    stale_sidecars: list[tuple[Path, Path]] = []
+                    if meta["manifest_format"] == "plaintext":
+                        for date_str in manifest_dates:
+                            sidecar_rel = f"data/{date_str}_AI_enhanced_Evidence.json"
+                            if sidecar_rel in meta["files"]:
+                                continue
+                            live_sidecar = data / f"{date_str}_AI_enhanced_Evidence.json"
+                            if not live_sidecar.exists():
+                                continue
+                            saved_sidecar = rollback / "data" / sidecar_rel
+                            saved_sidecar.parent.mkdir(parents=True, exist_ok=True)
+                            _write_new_file(
+                                saved_sidecar,
+                                _read_file(
+                                    live_sidecar,
+                                    f"live stale evidence {date_str}",
+                                ),
+                            )
+                            stale_sidecars.append((live_sidecar, saved_sidecar))
+                    # Apply in dependency order: immutable objects/data, store, manifest last.
+                    if meta["manifest_format"] == "digest":
+                        for rel in sorted(
+                            r for r in meta["files"] if r.startswith("data/objects/")
+                        ):
+                            digest = rel[len("data/objects/") :]
+                            live_obj = data / "objects" / digest
+                            if live_obj.exists():
+                                continue
+                            payload = _read_file(stage / rel, f"staged object {digest}")
+                            if _sha256(payload) != digest:
+                                raise BackupError(f"staged object corrupt: {digest}")
+                            try:
+                                install_object(data, payload)
+                            except DeliveryError as exc:
+                                raise BackupError(str(exc)) from exc
+                            created_objects.append(live_obj)
+                        sync_objects_dir(data)
+                    else:
+                        for rel in sorted(mutable_relatives):
+                            live_path = data / Path(rel).relative_to("data")
+                            payload = _read_file(stage / rel, f"staged mutable {rel}")
+                            _atomic_write(live_path, payload)
+                            replaced_files.append((live_path, old_mutable.get(rel)))
+                        for live_sidecar, saved_sidecar in stale_sidecars:
+                            try:
+                                live_sidecar.unlink()
+                            except FileNotFoundError:
+                                pass
+                            replaced_files.append((live_sidecar, saved_sidecar))
+                    # Restore store database.
+                    store_payload = _read_file(staged_meta, "staged store database")
+                    if _sha256(store_payload) != meta["store_sha256"]:
+                        raise BackupError("staged store checksum mismatch")
+                    _atomic_write(live_db, store_payload, mode=0o600)
+                    replaced_store = True
+                    for sidecar_suffix in ("-wal", "-shm"):
                         try:
-                            live_path.unlink()
+                            os.unlink(str(live_db) + sidecar_suffix)
                         except FileNotFoundError:
                             pass
-                for path in created_objects:
-                    try:
-                        path.unlink()
-                    except FileNotFoundError:
-                        pass
-            except Exception:
-                pass
-        if isinstance(exc, BackupError):
-            raise
-        if isinstance(exc, (LockAcquisitionError, DeliveryError, OSError)) or swapped_now:
-            if swapped_now and not manifest_swapped:
-                raise BackupError(
-                    "restore reached the manifest swap before failing; restored state is active"
-                ) from exc
+                    if fail_point == "before_manifest":
+                        raise BackupError("injected failure before manifest replacement")
+
+                    def _on_replaced() -> None:
+                        swap_flag[0] = True
+
+                    _replace_manifest(
+                        live_manifest, manifest_raw, on_replaced=_on_replaced
+                    )
+                    if not swap_flag[0] or not _live_manifest_equals(
+                        live_manifest, manifest_raw
+                    ):
+                        raise BackupError("manifest replacement did not become visible")
+                    manifest_swapped = True
+                    if fail_point == "after_manifest":
+                        raise BackupError("injected failure after manifest replacement")
+                    live_active = detect_active_manifest(live_manifest)
+                    if live_active.format != meta["manifest_format"]:
+                        raise BackupError("restored manifest format mismatch")
+                    if live_active.format == "digest":
+                        assert live_active.digest is not None
+                        try:
+                            verify_manifest_objects(data, live_active.digest)
+                        except DeliveryError as exc:
+                            raise BackupError("restored digest verification failed") from exc
+                        for digest in sorted(referenced_digests(live_active.digest)):
+                            if f"data/objects/{digest}" not in meta["files"]:
+                                raise BackupError(
+                                    "restored manifest references unknown object"
+                                )
+                    else:
+                        for rel, digest in sorted(meta["files"].items()):
+                            if not rel.startswith("data/"):
+                                continue
+                            live_path = data / Path(rel).relative_to("data")
+                            live_payload = _read_file(
+                                live_path, f"restored file {rel}"
+                            )
+                            if _sha256(live_payload) != digest:
+                                raise BackupError(
+                                    f"restored file checksum mismatch: {rel}"
+                                )
+                        for date_str in manifest_dates:
+                            sidecar_rel = f"data/{date_str}_AI_enhanced_Evidence.json"
+                            if sidecar_rel in meta["files"]:
+                                continue
+                            if (
+                                data / f"{date_str}_AI_enhanced_Evidence.json"
+                            ).exists():
+                                raise BackupError(
+                                    f"stale evidence sidecar survived restore: {date_str}"
+                                )
+                    return _restore_report(
+                        meta,
+                        manifest_sha=meta["manifest_sha256"],
+                        store_sha=meta["store_sha256"],
+                    )
+                except BaseException as exc:
+                    swapped_now = bool(manifest_swapped or swap_flag[0])
+                    if not swapped_now and rollback is not None and stage is not None:
+                        # Pre-swap failure: restore previously live store and mutable files
+                        # while still holding publish.lock.
+                        try:
+                            live_db = store / "store.sqlite3"
+                            saved_db = rollback / "store.sqlite3"
+                            if saved_db.is_file():
+                                _atomic_write(
+                                    live_db,
+                                    _read_file(saved_db, "rollback store"),
+                                    mode=0o600,
+                                )
+                                for suffix in ("-wal", "-shm"):
+                                    try:
+                                        os.unlink(str(live_db) + suffix)
+                                    except FileNotFoundError:
+                                        pass
+                            elif replaced_store and live_db.exists():
+                                live_db.unlink()
+                            for live_path, saved in reversed(replaced_files):
+                                if saved is not None and saved.is_file():
+                                    _atomic_write(
+                                        live_path,
+                                        _read_file(saved, "rollback file"),
+                                    )
+                                else:
+                                    try:
+                                        live_path.unlink()
+                                    except FileNotFoundError:
+                                        pass
+                            for path in created_objects:
+                                try:
+                                    path.unlink()
+                                except FileNotFoundError:
+                                    pass
+                        except Exception:
+                            pass
+                    if isinstance(exc, BackupError):
+                        raise
+                    if swapped_now and not manifest_swapped:
+                        raise BackupError(
+                            "restore reached the manifest swap before failing; restored state is active"
+                        ) from exc
+                    if isinstance(exc, (LockAcquisitionError, DeliveryError, OSError)):
+                        raise BackupError(str(exc)) from exc
+                    raise
+        except LockAcquisitionError as exc:
             raise BackupError(str(exc)) from exc
-        raise
     finally:
         if stage is not None:
             try:
                 shutil.rmtree(stage)
             except OSError:
                 pass
-
 
 def main(argv: list[str] | None = None) -> int:
     from storage.config import get_assets_dir, get_data_dir, get_store_dir

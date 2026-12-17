@@ -32,15 +32,27 @@ function jsonl(rows) { return rows.map(r => JSON.stringify(r)).join('\n') + (row
 function cit(opts) {
   opts = opts || {};
   const now = opts.now || Date.now();
+  const count = opts.count === undefined ? 0 : opts.count;
+  const observedAt = opts.observed_at === undefined ? now - 1000 : opts.observed_at;
+  const deadline = opts.freshness_deadline === undefined ? now + 86400000 : opts.freshness_deadline;
+  const history = (opts.history || []).slice();
+  if (opts.base && (opts.state === undefined || opts.state === 'current') &&
+      opts.current !== false && typeof count === 'number' &&
+      !history.some(h => h && h.returned_arxiv_id === opts.base &&
+        h.count === count && h.observed_at === observedAt)) {
+    history.push({
+      scope: 'paper', count, observed_at: observedAt,
+      freshness_deadline: deadline, source: 'semantic_scholar',
+      returned_arxiv_id: opts.base
+    });
+  }
   return {
     scope: 'paper', source: 'semantic_scholar', state: opts.state || 'current',
     current: opts.current === undefined ? true : opts.current,
-    count: opts.count === undefined ? 0 : opts.count,
-    observed_at: opts.observed_at === undefined ? now - 1000 : opts.observed_at,
-    freshness_deadline: opts.freshness_deadline === undefined ? now + 86400000 : opts.freshness_deadline,
+    count, observed_at: observedAt, freshness_deadline: deadline,
     unavailable_reason: opts.reason === undefined ? null : opts.reason,
     reason: opts.reason === undefined ? null : opts.reason,
-    history: opts.history || [], latest_attempt: null
+    history, latest_attempt: null
   };
 }
 function pub(opts) {
@@ -272,7 +284,7 @@ async function testNestedClaimValidation() {
   const citations = {};
   const versions = {};
   for (const p of papers) {
-    citations[p.base] = cit({ now, count: 4 });
+    citations[p.base] = cit({ now, count: 4, base: p.base });
     versions[p.base + '@1'] = versionEntry(p.base, 1, { publication: pub({ now, comments: 'Default ' + p.title }), repositories: [] });
   }
   // A: nested publication version 2 inside @1 envelope; repo valid.
@@ -431,7 +443,7 @@ async function testNonemptyRepublishReconcilesDetail() {
     const versions = {};
     const members = {};
     bases.forEach((b, i) => {
-      citations[b] = cit({ now, count: counts[i] });
+      citations[b] = cit({ now, count: counts[i], base: b });
       if (opts.unversioned) {
         members[b] = { citations: citations[b] };
       } else {
@@ -504,7 +516,7 @@ async function testNonemptyRepublishReconcilesDetail() {
   // Expiry refresh still updates the open detail and list.
   const liveBase = '2612.73003';
   const liveDeadline = Date.now() + 350;
-  const liveCit = cit({ now, count: 6, observed_at: now - 1000, freshness_deadline: liveDeadline, history: [{ scope: 'paper', count: 6, observed_at: now - 1000, freshness_deadline: liveDeadline, source: 'semantic_scholar', returned_arxiv_id: liveBase }] });
+  const liveCit = cit({ now, count: 6, base: liveBase, observed_at: now - 1000, freshness_deadline: liveDeadline });
   const liveEntry = versionEntry(liveBase, 1, {
     publication: pub({ now, comments: 'Live Expiring Detail', freshness_deadline: liveDeadline }),
     repositories: [repoEntry({ now, declaration_freshness_deadline: liveDeadline, freshness_deadline: liveDeadline })]
@@ -530,7 +542,7 @@ async function testNonemptyRepublishReconcilesDetail() {
   const base = '2612.73004';
   const enRow = row(base, 'English Detail Open', { relevance: 9 });
   const zhRow = row(base, '中文详情切换', { relevance: 9, noVersion: true });
-  const enCit = cit({ now, count: 5 });
+  const enCit = cit({ now, count: 5, base });
   const enEntry = versionEntry(base, 1, {
     publication: pub({ now, comments: 'English Version Claim' }),
     repositories: [repoEntry({ now })]

@@ -1525,7 +1525,8 @@ def test_task4b_worker_thread_trickling_body_and_header_cooldowns(tmp_path: Path
             )
             elapsed = time.monotonic() - started
             assert elapsed < 0.5
-            assert result["status"] == "error"
+            assert result["status"] == "rate_limited"
+            assert result["retry_after_ms"] == 1000
             state = json.loads(
                 c.execute(
                     "SELECT value FROM schema_meta WHERE key=?",
@@ -1585,7 +1586,8 @@ def test_task4b_worker_thread_trickling_body_and_header_cooldowns(tmp_path: Path
             config=config,
             wait_timeout_ms=1000,
         )
-        assert result["status"] == "error"
+        assert result["status"] == "rate_limited"
+        assert result["retry_after_ms"] == 7000
         state = json.loads(
             c.execute(
                 "SELECT value FROM schema_meta WHERE key=?", (ARXIV_ATTEMPT_STATE_KEY,)
@@ -1661,7 +1663,8 @@ def test_task4b_503_stalled_body_and_http_date_retry_after_use_receipt_clock(
                 loopback_origin=f"http://127.0.0.1:{port}",
             )
             assert time.monotonic() - started < 0.5
-            assert result["status"] == "error"
+            assert result["status"] == "rate_limited"
+            assert result["retry_after_ms"] == 12_000
             state = json.loads(
                 c.execute(
                     "SELECT value FROM schema_meta WHERE key=?",

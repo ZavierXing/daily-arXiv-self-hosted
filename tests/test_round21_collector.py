@@ -1282,26 +1282,27 @@ def test_report_coverage_health_404s_missing_credentials_and_maintenance_failure
                     f"{prefix} leaked ss-super-secret gh-super-secret"
                 )
 
-            monkeypatch.setattr(collector_module, attr, fail)
-            failed = run_quality_collection(
-                c,
-                config=CollectorConfig(
-                    enabled=True,
-                    run_id=f"fail_{prefix}",
-                    lease_ms=5000,
-                    citation_budget=0,
-                    arxiv_budget=0,
-                    repository_budget=0,
-                    cleanup_max_runs=0,
-                    cleanup_max_cache=0,
-                    semantic_config=SemanticScholarConfig(api_key="ss-super-secret"),
-                    github_config=GitHubConfig(token="gh-super-secret"),
-                ),
-                store_dir=isolated_env["store_dir"],
-                context=_context(),
-                transports={},
-                clock_ms=lambda: later,
-            )
+            with monkeypatch.context() as mp:
+                mp.setattr(collector_module, attr, fail)
+                failed = run_quality_collection(
+                    c,
+                    config=CollectorConfig(
+                        enabled=True,
+                        run_id=f"fail_{prefix}",
+                        lease_ms=5000,
+                        citation_budget=0,
+                        arxiv_budget=0,
+                        repository_budget=0,
+                        cleanup_max_runs=0,
+                        cleanup_max_cache=0,
+                        semantic_config=SemanticScholarConfig(api_key="ss-super-secret"),
+                        github_config=GitHubConfig(token="gh-super-secret"),
+                    ),
+                    store_dir=isolated_env["store_dir"],
+                    context=_context(),
+                    transports={},
+                    clock_ms=lambda: later,
+                )
             assert failed["ok"] is False
             assert failed["status"] == "maintenance_failed"
             assert failed["maintenance_ok"] is False
@@ -1312,16 +1313,6 @@ def test_report_coverage_health_404s_missing_credentials_and_maintenance_failure
             assert "gh-super-secret" not in dumped
             assert "[REDACTED]" in dumped
             assert any(prefix in err for err in failed["errors"])
-            monkeypatch.undo()
-            monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
-            # Re-install arxiv stub after undo for the next loop iteration.
-            monkeypatch.setattr(
-                collector_module.arxiv_backfill,
-                "fetch_exact_arxiv_version",
-                lambda conn, arxiv_id, version, **kw: _matched_arxiv_result(
-                    arxiv_id, version, kw
-                ),
-            )
     finally:
         c.close()
 

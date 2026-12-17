@@ -907,30 +907,30 @@ def test_startup_sequence_exact_order_and_wallclock_busy_timeout(
     prof = load_consumer_config().analysis_profile
 
     called: list[str] = []
-    for name in (
-        "recover_pending_account_outcomes",
-        "supersede_stale_profiles",
-        "supersede_obsolete_versions",
-        "recover_expired_leases",
-        "recover_deferred_quota",
-        "init_consumer_run",
-    ):
-        orig = getattr(cq, name)
+    with monkeypatch.context() as mp:
+        for name in (
+            "recover_pending_account_outcomes",
+            "supersede_stale_profiles",
+            "supersede_obsolete_versions",
+            "recover_expired_leases",
+            "recover_deferred_quota",
+            "init_consumer_run",
+        ):
+            orig = getattr(cq, name)
 
-        def _make_spy(n, fn):
-            def _wrapped(*a, **kw):
-                called.append(n)
-                return fn(*a, **kw)
-            return _wrapped
+            def _make_spy(n, fn):
+                def _wrapped(*a, **kw):
+                    called.append(n)
+                    return fn(*a, **kw)
+                return _wrapped
 
-        monkeypatch.setattr(cq, name, _make_spy(name, orig))
+            mp.setattr(cq, name, _make_spy(name, orig))
 
-    c = conn(db_path=db_path, store_dir=store_dir)
-    try:
-        prepare_consumer_startup(c, current_profile=prof, now_ms=100_000, run_id="r_ord")
-    finally:
-        c.close()
-    monkeypatch.undo()
+        c = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            prepare_consumer_startup(c, current_profile=prof, now_ms=100_000, run_id="r_ord")
+        finally:
+            c.close()
 
     assert called == [
         "recover_pending_account_outcomes",
@@ -1037,33 +1037,9 @@ def test_b14_connection_open_retry_deadline_and_descendant_pgid_cleanup(
             raise sqlite3.OperationalError("database is locked")
         return real_db_conn(*a, **kw)
 
-    monkeypatch.setattr(chb, "db_conn", _transient_conn)
-    hb_ok = LeaseHeartbeat(
-        db_path=db_path,
-        store_dir=store_dir,
-        jobs=[job],
-        worker_id="w_b14",
-        lease_seconds=6,
-        heartbeat_seconds=0.2,
-        safety_margin_seconds=2,
-        busy_retry_seconds=0.1,
-    )
-    assert hb_ok.renew_once() is True
-    assert not hb_ok.heartbeat_lost
-    assert calls["n"] == 3
-
-    calls_loop = {"n": 0}
-
-    def _transient_loop_conn(*a, **kw):
-        calls_loop["n"] += 1
-        if calls_loop["n"] <= 2:
-            raise sqlite3.OperationalError("database is locked")
-        return real_db_conn(*a, **kw)
-
-    monkeypatch.setattr(chb, "db_conn", _transient_loop_conn)
-    proc_alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], start_new_session=True)
-    try:
-        with LeaseHeartbeat(
+    with monkeypatch.context() as mp:
+        mp.setattr(chb, "db_conn", _transient_conn)
+        hb_ok = LeaseHeartbeat(
             db_path=db_path,
             store_dir=store_dir,
             jobs=[job],
@@ -1072,79 +1048,103 @@ def test_b14_connection_open_retry_deadline_and_descendant_pgid_cleanup(
             heartbeat_seconds=0.2,
             safety_margin_seconds=2,
             busy_retry_seconds=0.1,
-        ) as hb_loop_ok:
-            hb_loop_ok.register_process(proc_alive)
-            deadline = time.monotonic() + 2.0
-            while hb_loop_ok.renew_count < 1 and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert hb_loop_ok.renew_count >= 1
-            assert not hb_loop_ok.heartbeat_lost
-            assert proc_alive.poll() is None
-            hb_loop_ok.unregister_process(proc_alive)
-            assert not hb_loop_ok._procs
-    finally:
-        terminate_process_group(proc_alive)
-
-    # 2. Persistent OperationalError on db_conn exhausts short safety window, sets heartbeat_lost, and kills descendant after leader exit
-    c_short = conn(db_path=db_path, store_dir=store_dir)
-    try:
-        now1 = int(time.time() * 1000)
-        job.lease_until = now1 + 2500  # 2.5s lease - 2.0s margin = 500ms safety window
-        with write_tx(c_short):
-            c_short.execute("UPDATE analysis_jobs SET lease_until=? WHERE job_id=?", (job.lease_until, job.job_id))
-    finally:
-        c_short.close()
-
-    def _always_locked(*a, **kw):
-        raise sqlite3.OperationalError("database is locked")
-
-    monkeypatch.setattr(chb, "db_conn", _always_locked)
-
-    # Leader spawns sleeping descendant via spawn_session_process and IMMEDIATELY EXITS (proc.poll() is not None!)
-    proc_leader, leader_pgid = spawn_session_process(
-        [
-            sys.executable,
-            "-c",
-            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])",
-        ],
-    )
-    assert leader_pgid == proc_leader.pid
-    assert leader_pgid != os.getpgrp()
-    # Wait until leader has exited while descendant remains alive in leader_pgid
-    assert proc_leader.wait(timeout=3.0) == 0
-    os.killpg(leader_pgid, 0)  # descendant is indeed alive!
-
-    try:
-        hb_fail = LeaseHeartbeat(
-            db_path=db_path,
-            store_dir=store_dir,
-            jobs=[job],
-            worker_id="w_b14",
-            lease_seconds=3,
-            heartbeat_seconds=0.2,
-            safety_margin_seconds=2,
-            busy_retry_seconds=0.1,
         )
-        assert hb_fail.register_process(proc_leader, pgid=leader_pgid) == leader_pgid
-        hb_fail.start()
-        deadline = time.monotonic() + 3.0
-        while not hb_fail.heartbeat_lost and time.monotonic() < deadline:
-            time.sleep(0.05)
-        hb_fail.stop(timeout=2.0)
-        assert hb_fail.heartbeat_lost
-        assert "connection" in (hb_fail.lost_reason or "").lower() or "safety" in (hb_fail.lost_reason or "").lower()
-        # Descendant in leader_pgid MUST now be dead even though leader exited beforehand!
-        for _ in range(20):
-            try:
-                os.killpg(leader_pgid, 0)
+        assert hb_ok.renew_once() is True
+        assert not hb_ok.heartbeat_lost
+        assert calls["n"] == 3
+
+        calls_loop = {"n": 0}
+
+        def _transient_loop_conn(*a, **kw):
+            calls_loop["n"] += 1
+            if calls_loop["n"] <= 2:
+                raise sqlite3.OperationalError("database is locked")
+            return real_db_conn(*a, **kw)
+
+        mp.setattr(chb, "db_conn", _transient_loop_conn)
+        proc_alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], start_new_session=True)
+        try:
+            with LeaseHeartbeat(
+                db_path=db_path,
+                store_dir=store_dir,
+                jobs=[job],
+                worker_id="w_b14",
+                lease_seconds=6,
+                heartbeat_seconds=0.2,
+                safety_margin_seconds=2,
+                busy_retry_seconds=0.1,
+            ) as hb_loop_ok:
+                hb_loop_ok.register_process(proc_alive)
+                deadline = time.monotonic() + 2.0
+                while hb_loop_ok.renew_count < 1 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert hb_loop_ok.renew_count >= 1
+                assert not hb_loop_ok.heartbeat_lost
+                assert proc_alive.poll() is None
+                hb_loop_ok.unregister_process(proc_alive)
+                assert not hb_loop_ok._procs
+        finally:
+            terminate_process_group(proc_alive)
+
+        # 2. Persistent OperationalError on db_conn exhausts short safety window, sets heartbeat_lost, and kills descendant after leader exit
+        c_short = conn(db_path=db_path, store_dir=store_dir)
+        try:
+            now1 = int(time.time() * 1000)
+            job.lease_until = now1 + 2500  # 2.5s lease - 2.0s margin = 500ms safety window
+            with write_tx(c_short):
+                c_short.execute("UPDATE analysis_jobs SET lease_until=? WHERE job_id=?", (job.lease_until, job.job_id))
+        finally:
+            c_short.close()
+
+        def _always_locked(*a, **kw):
+            raise sqlite3.OperationalError("database is locked")
+
+        mp.setattr(chb, "db_conn", _always_locked)
+
+        # Leader spawns sleeping descendant via spawn_session_process and IMMEDIATELY EXITS (proc.poll() is not None!)
+        proc_leader, leader_pgid = spawn_session_process(
+            [
+                sys.executable,
+                "-c",
+                "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])",
+            ],
+        )
+        assert leader_pgid == proc_leader.pid
+        assert leader_pgid != os.getpgrp()
+        # Wait until leader has exited while descendant remains alive in leader_pgid
+        assert proc_leader.wait(timeout=3.0) == 0
+        os.killpg(leader_pgid, 0)  # descendant is indeed alive!
+
+        try:
+            hb_fail = LeaseHeartbeat(
+                db_path=db_path,
+                store_dir=store_dir,
+                jobs=[job],
+                worker_id="w_b14",
+                lease_seconds=3,
+                heartbeat_seconds=0.2,
+                safety_margin_seconds=2,
+                busy_retry_seconds=0.1,
+            )
+            assert hb_fail.register_process(proc_leader, pgid=leader_pgid) == leader_pgid
+            hb_fail.start()
+            deadline = time.monotonic() + 3.0
+            while not hb_fail.heartbeat_lost and time.monotonic() < deadline:
                 time.sleep(0.05)
-            except ProcessLookupError:
-                break
-        with pytest.raises(ProcessLookupError):
-            os.killpg(leader_pgid, 0)
-    finally:
-        monkeypatch.undo()
-        terminate_process_group(proc_leader, pgid=leader_pgid)
+            hb_fail.stop(timeout=2.0)
+            assert hb_fail.heartbeat_lost
+            assert "connection" in (hb_fail.lost_reason or "").lower() or "safety" in (hb_fail.lost_reason or "").lower()
+            # Descendant in leader_pgid MUST now be dead even though leader exited beforehand!
+            for _ in range(20):
+                try:
+                    os.killpg(leader_pgid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    break
+            with pytest.raises(ProcessLookupError):
+                os.killpg(leader_pgid, 0)
+        finally:
+            terminate_process_group(proc_leader, pgid=leader_pgid)
 
 
 def test_b16_same_group_child_guard_and_spawn_session_process(
@@ -1711,14 +1711,14 @@ def test_b26_journal_contention_launch_gate_zero_spawns_and_zero_charges(
             assert ready.wait(timeout=3.0)
         return ok
 
-    monkeypatch.setattr(chb.LeaseHeartbeat, "renew_once", _renew_then_415s_hold)
-    rep1 = run_consumer_once(
-        db_path=db_path,
-        store_dir=store_dir,
-        config=cfg,
-        runner=lambda jobs, _hb: runner_calls.append(len(jobs)) or [],
-    )
-    monkeypatch.undo()
+    with monkeypatch.context() as mp:
+        mp.setattr(chb.LeaseHeartbeat, "renew_once", _renew_then_415s_hold)
+        rep1 = run_consumer_once(
+            db_path=db_path,
+            store_dir=store_dir,
+            config=cfg,
+            runner=lambda jobs, _hb: runner_calls.append(len(jobs)) or [],
+        )
 
     assert rep1.status == "heartbeat_lost"
     assert runner_calls == []
@@ -1750,34 +1750,34 @@ def test_b26_journal_contention_launch_gate_zero_spawns_and_zero_charges(
         encoding="utf-8",
     )
     os.chmod(fake_cli, 0o755)
-    monkeypatch.setenv("LLM_PROVIDER", "codex")
-    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
-    monkeypatch.setenv("CODEX_HOME", str(codex_home))
-    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
-    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
-    monkeypatch.setenv("LLM_CALL_TIMEOUT", "10")
+    with monkeypatch.context() as mp:
+        mp.setenv("LLM_PROVIDER", "codex")
+        mp.setenv("CODEX_CLI_PATH", str(fake_cli))
+        mp.setenv("CODEX_HOME", str(codex_home))
+        mp.setenv("CODEX_MODEL", "gpt-6-luna")
+        mp.setenv("CODEX_REASONING_EFFORT", "max")
+        mp.setenv("LLM_CALL_TIMEOUT", "10")
 
-    orig_record = cc.record_consumer_attempts
-    orig_check = chb.LeaseHeartbeat.check_safety_deadline
-    journal_done = {"v": False}
+        orig_record = cc.record_consumer_attempts
+        orig_check = chb.LeaseHeartbeat.check_safety_deadline
+        journal_done = {"v": False}
 
-    def _record_then_stall(*args, **kwargs):
-        res = orig_record(*args, **kwargs)
-        journal_done["v"] = True
-        return res
+        def _record_then_stall(*args, **kwargs):
+            res = orig_record(*args, **kwargs)
+            journal_done["v"] = True
+            return res
 
-    def _stall_check(self: LeaseHeartbeat, *, trigger_loss: bool = True) -> bool:
-        if journal_done["v"]:
-            if trigger_loss:
-                self.mark_lost("Stalled past safety deadline right before spawn")
-            return False
-        return orig_check(self, trigger_loss=trigger_loss)
+        def _stall_check(self: LeaseHeartbeat, *, trigger_loss: bool = True) -> bool:
+            if journal_done["v"]:
+                if trigger_loss:
+                    self.mark_lost("Stalled past safety deadline right before spawn")
+                return False
+            return orig_check(self, trigger_loss=trigger_loss)
 
-    monkeypatch.setattr(cc, "record_consumer_attempts", _record_then_stall)
-    monkeypatch.setattr(chb.LeaseHeartbeat, "check_safety_deadline", _stall_check)
+        mp.setattr(cc, "record_consumer_attempts", _record_then_stall)
+        mp.setattr(chb.LeaseHeartbeat, "check_safety_deadline", _stall_check)
 
-    rep2 = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg)
-    monkeypatch.undo()
+        rep2 = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg)
 
     assert rep2.status == "heartbeat_lost"
     assert not spawn_marker.exists()
@@ -1857,16 +1857,16 @@ def test_b26_journal_contention_launch_gate_zero_spawns_and_zero_charges(
         return env_out
 
     spawn_marker.unlink(missing_ok=True)
-    monkeypatch.setenv("LLM_PROVIDER", "codex")
-    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
-    monkeypatch.setenv("CODEX_HOME", str(codex_home))
-    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
-    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
-    monkeypatch.setenv("LLM_CALL_TIMEOUT", "10")
-    monkeypatch.setattr(allm, "_build_explicit_codex_env", _contend_during_driver_setup)
+    with monkeypatch.context() as mp:
+        mp.setenv("LLM_PROVIDER", "codex")
+        mp.setenv("CODEX_CLI_PATH", str(fake_cli))
+        mp.setenv("CODEX_HOME", str(codex_home))
+        mp.setenv("CODEX_MODEL", "gpt-6-luna")
+        mp.setenv("CODEX_REASONING_EFFORT", "max")
+        mp.setenv("LLM_CALL_TIMEOUT", "10")
+        mp.setattr(allm, "_build_explicit_codex_env", _contend_during_driver_setup)
 
-    rep4 = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg)
-    monkeypatch.undo()
+        rep4 = run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg)
     assert writer_done.wait(timeout=25.0)
     assert rep4.status == "heartbeat_lost"
     assert not spawn_marker.exists()
@@ -1920,17 +1920,17 @@ def test_b26_journal_contention_launch_gate_zero_spawns_and_zero_charges(
         return env_out
 
     spawn_marker.unlink(missing_ok=True)
-    monkeypatch.setenv("LLM_PROVIDER", "codex")
-    monkeypatch.setenv("CODEX_CLI_PATH", str(fake_cli))
-    monkeypatch.setenv("CODEX_HOME", str(codex_home))
-    monkeypatch.setenv("CODEX_MODEL", "gpt-6-luna")
-    monkeypatch.setenv("CODEX_REASONING_EFFORT", "max")
-    monkeypatch.setenv("LLM_CALL_TIMEOUT", "10")
-    monkeypatch.setattr(allm, "_build_explicit_codex_env", _contend_65s)
+    with monkeypatch.context() as mp:
+        mp.setenv("LLM_PROVIDER", "codex")
+        mp.setenv("CODEX_CLI_PATH", str(fake_cli))
+        mp.setenv("CODEX_HOME", str(codex_home))
+        mp.setenv("CODEX_MODEL", "gpt-6-luna")
+        mp.setenv("CODEX_REASONING_EFFORT", "max")
+        mp.setenv("LLM_CALL_TIMEOUT", "10")
+        mp.setattr(allm, "_build_explicit_codex_env", _contend_65s)
 
-    with pytest.raises(sqlite3.OperationalError, match="locked"):
-        run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg)
-    monkeypatch.undo()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            run_consumer_once(db_path=db_path, store_dir=store_dir, config=cfg)
     assert not spawn_marker.exists()
     # Durable pre-launch abort proof must still be present while writer was holding the lock!
     proof_files = list((store_dir / "pre_launch_aborts").glob("*.json"))
@@ -2233,20 +2233,20 @@ def test_b26_commit_phase_abort_proof_replay_at_max_attempts(
                     armed["fail_once"] = False
                     raise sqlite3.OperationalError("injected COMMIT failure")
 
-        monkeypatch.setattr(cq, "write_tx", _failing_commit_tx)
-        with pytest.raises(sqlite3.OperationalError, match="injected COMMIT failure"):
-            abort_unlaunched_attempts_and_release_jobs(
-                c,
-                attempt_ids=[amap1[j1_id]],
-                jobs=[cj1],
-                error_class="heartbeat_lost",
-                reason="commit phase failure",
-                now_ms=now_ms,
-                store_dir=store_dir,
-                batch_id="b26_commit_fail",
-                attempt_map=amap1,
-            )
-        monkeypatch.undo()
+        with monkeypatch.context() as mp:
+            mp.setattr(cq, "write_tx", _failing_commit_tx)
+            with pytest.raises(sqlite3.OperationalError, match="injected COMMIT failure"):
+                abort_unlaunched_attempts_and_release_jobs(
+                    c,
+                    attempt_ids=[amap1[j1_id]],
+                    jobs=[cj1],
+                    error_class="heartbeat_lost",
+                    reason="commit phase failure",
+                    now_ms=now_ms,
+                    store_dir=store_dir,
+                    batch_id="b26_commit_fail",
+                    attempt_map=amap1,
+                )
 
         # Rolled-back DB retains PROCESSING at max_attempts=3 AND proof file stays intact on disk
         proofs = list((store_dir / "pre_launch_aborts").glob("*.json"))
