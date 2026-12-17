@@ -13,6 +13,7 @@ from quality.worker_sender import (
     SenderSignatureError,
     _close_owned,
     _reap_after_result,
+    _refund_unstarted_send,
     close_extra_fds,
     defer_sigalrm,
     extract_frame,
@@ -66,6 +67,7 @@ class HandlerContextProxy:
         self._conn = _NoSqlite()
         self._rpc = rpc
         self._send_state: dict[str, Any] = {}
+        self._next_send_id = 0
 
     def _apply_state(self, state: dict[str, Any]) -> None:
         self._send_state = {
@@ -150,6 +152,8 @@ class HandlerContextProxy:
             prepared = prepare_sender_call(sender)
         except SenderSignatureError:
             return None
+        self._next_send_id += 1
+        send_id = self._next_send_id
         reply = self._rpc.call(
             "authorize_send",
             provider=provider,
@@ -157,20 +161,25 @@ class HandlerContextProxy:
             association_id=association_id,
             repo_key=repo_key,
             operation_deadline_mono=operation_deadline_mono,
+            send_id=send_id,
         )
         self._apply_state(reply["state"])
         if not reply["allowed"]:
             return None
         deadline = float(reply["deadline_mono"])
         if time.monotonic() >= deadline:
-            refund = self._rpc.call("refund_send")
+            refund = self._rpc.call("refund_send", send_id=send_id)
             self._apply_state(refund["state"])
             return None
+
+        def acknowledge_start() -> None:
+            write_frame(self._rpc._write_fd, ("send_started", send_id))
+
         started, result = run_prepared_sender_in_process(
-            prepared, deadline_mono=deadline
+            prepared, deadline_mono=deadline, on_start=acknowledge_start
         )
         if not started:
-            refund = self._rpc.call("refund_send")
+            refund = self._rpc.call("refund_send", send_id=send_id)
             self._apply_state(refund["state"])
             return None
         return result
@@ -246,7 +255,12 @@ def _authorize_remote_send(ctx: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _handle_rpc(ctx: Any, method: str, kwargs: dict[str, Any]) -> Any:
+def _handle_rpc(
+    ctx: Any,
+    method: str,
+    kwargs: dict[str, Any],
+    outstanding: dict[Any, Any] | None = None,
+) -> Any:
     from quality.worker_sender import _refund_unstarted_send
 
     if method == "consume_send":
@@ -261,7 +275,12 @@ def _handle_rpc(ctx: Any, method: str, kwargs: dict[str, Any]) -> Any:
     if method == "authorize_send":
         return _authorize_remote_send(ctx, kwargs)
     if method == "refund_send":
-        grant = ctx.current_grant
+        send_id = kwargs.get("send_id")
+        grant = None
+        if send_id is not None and outstanding is not None:
+            grant = outstanding.pop(send_id, None)
+        if grant is None:
+            grant = ctx.current_grant
         if grant is not None:
             _refund_unstarted_send(ctx, grant, now_ms=int(ctx._clock()))
         return {"state": _send_state_snapshot(ctx)}
@@ -274,8 +293,8 @@ def _handle_rpc(ctx: Any, method: str, kwargs: dict[str, Any]) -> Any:
     raise RuntimeError(f"unknown handler RPC method: {method}")
 
 
-def _reap_or_kill(pid: int, *, timeout: float = 0.05) -> None:
-    _reap_after_result(pid, timeout)
+def _reap_or_kill(pid: int, *, timeout: float = 0.05) -> bool:
+    return _reap_after_result(pid, timeout)
 
 
 def run_handler_in_child(
@@ -361,6 +380,75 @@ def run_handler_in_child(
     control_r = _close_owned(control_r)
     reader = FrameReader(result_r)
     reaped = False
+    outstanding: dict[Any, Any] = {}
+
+    def consume_send_frame(frame: tuple[Any, ...]) -> bool:
+        if len(frame) < 2:
+            return False
+        kind = frame[0]
+        send_id = frame[1]
+        if kind == "send_started":
+            outstanding.pop(send_id, None)
+            return True
+        if kind == "send_not_started":
+            grant = outstanding.pop(send_id, None)
+            if grant is not None:
+                try:
+                    _refund_unstarted_send(ctx, grant, now_ms=int(ctx._clock()))
+                except Exception:
+                    pass
+            return True
+        return False
+
+    def drain_queued_frames() -> list[tuple[Any, ...]]:
+        import select
+
+        frames: list[tuple[Any, ...]] = []
+        while True:
+            try:
+                frame = extract_frame(reader.buffer)
+            except FrameError:
+                return frames
+            if frame is None:
+                break
+            frames.append(frame)
+        while True:
+            try:
+                ready = select.select([reader.fd], [], [], 0)[0]
+            except Exception:
+                return frames
+            if not ready:
+                return frames
+            try:
+                chunk = os.read(reader.fd, 65536)
+            except InterruptedError:
+                continue
+            except OSError:
+                return frames
+            if not chunk:
+                return frames
+            reader.buffer.extend(chunk)
+            while True:
+                try:
+                    frame = extract_frame(reader.buffer)
+                except FrameError:
+                    return frames
+                if frame is None:
+                    break
+                frames.append(frame)
+
+    def refund_outstanding() -> None:
+        for grant in list(outstanding.values()):
+            try:
+                _refund_unstarted_send(ctx, grant, now_ms=int(ctx._clock()))
+            except Exception:
+                pass
+        outstanding.clear()
+
+    def consume_queued_frames() -> None:
+        for queued in drain_queued_frames():
+            consume_send_frame(queued)
+
     try:
         try:
             ready = reader.read_frame(deadline_mono)
@@ -377,11 +465,12 @@ def run_handler_in_child(
         while True:
             try:
                 frame = reader.read_frame(deadline_mono, poll_available=True)
-            except TimeoutError:
-                return timeout_result()
-            except (EOFError, FrameError):
+            except (TimeoutError, EOFError, FrameError):
+                consume_queued_frames()
                 return timeout_result()
             kind = frame[0]
+            if consume_send_frame(frame):
+                continue
             if kind == "started":
                 continue
             if kind == "not_started":
@@ -391,10 +480,7 @@ def run_handler_in_child(
                 try:
                     if not isinstance(method, str) or not isinstance(kwargs, dict):
                         raise RuntimeError("invalid handler RPC request")
-                    response = _handle_rpc(ctx, method, kwargs)
-                    write_frame(
-                        control_w, ("response", request_id, True, response)
-                    )
+                    response = _handle_rpc(ctx, method, kwargs, outstanding)
                 except Exception as exc:
                     try:
                         write_frame(
@@ -403,10 +489,31 @@ def run_handler_in_child(
                         )
                     except OSError:
                         return timeout_result()
+                    continue
+                if (
+                    method == "authorize_send"
+                    and isinstance(response, dict)
+                    and response.get("allowed")
+                ):
+                    send_id = kwargs.get("send_id")
+                    if send_id is not None:
+                        grant = ctx.current_grant
+                        if grant is not None:
+                            outstanding[send_id] = grant
+                try:
+                    write_frame(
+                        control_w, ("response", request_id, True, response)
+                    )
+                except OSError:
+                    return timeout_result()
                 continue
             if kind == "ok" and len(frame) == 2:
-                _reap_or_kill(pid)
-                reaped = True
+                consume_queued_frames()
+                cleaned = _reap_or_kill(pid)
+                reaped = cleaned
+                refund_outstanding()
+                if not cleaned:
+                    raise RuntimeError("worker handler cleanup failed")
                 result = frame[1]
                 if isinstance(result, WorkerFetchResult):
                     return result
@@ -414,17 +521,24 @@ def run_handler_in_child(
                     outcome=WORK_OUTCOME_FAILED, error_class="invalid_result"
                 )
             if kind == "error":
-                _reap_or_kill(pid)
-                reaped = True
+                consume_queued_frames()
+                cleaned = _reap_or_kill(pid)
+                reaped = cleaned
+                refund_outstanding()
+                if not cleaned:
+                    raise RuntimeError("worker handler cleanup failed")
                 return WorkerFetchResult(
                     outcome=WORK_OUTCOME_FAILED, error_class="handler_error"
                 )
             return timeout_result()
     finally:
+        if not reaped:
+            consume_queued_frames()
+            terminate_process_group(pid)
+            consume_queued_frames()
+        refund_outstanding()
         result_r = _close_owned(result_r)
         control_w = _close_owned(control_w)
-        if not reaped:
-            terminate_process_group(pid)
 
 
 __all__ = [

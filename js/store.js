@@ -1,9 +1,10 @@
 /**
  * Store —— SPA 的共享数据层
  *
- * 每次加载/刷新都会重新验证发布清单(明文或 schema v1 摘要清单),从同一
- * 清单快照解析日期对应的总结与证据。摘要对象按内容寻址,先验证原始字节的
- * SHA-256 再解码或复用;可变 URL 不走持久缓存。
+ * 每次加载/刷新都会重新验证发布清单(明文或 schema v1 摘要清单),并按一次
+ * 捕获的不可变清单快照解析日期对应的总结与证据。摘要对象按内容寻址,先验证
+ * 原始字节的 SHA-256 再解码或复用;所有响应体都通过共享的字节上限流读取,
+ * 超限立即取消 reader 且不写缓存。可选证据损坏只降级证据,不隐藏已验证明细。
  */
 (function (global) {
   'use strict';
@@ -190,11 +191,15 @@
     return (global.I18n ? I18n.backendName() : 'Chinese');
   }
 
-  function chooseLanguage(locales) {
-    if (!locales || !locales.length) return preferredLanguage();
-    var want = preferredLanguage();
-    if (locales.indexOf(want) >= 0) return want;
+  function chooseLanguageFor(locales, want) {
+    if (!locales || !locales.length) return want || preferredLanguage();
+    var preferred = want || preferredLanguage();
+    if (locales.indexOf(preferred) >= 0) return preferred;
     return locales[0];
+  }
+
+  function chooseLanguage(locales) {
+    return chooseLanguageFor(locales, preferredLanguage());
   }
 
   function languageForDate(date) {
@@ -418,6 +423,27 @@
     return parsePlaintextManifest(text);
   }
 
+  function normalizeRange() {
+    var dates = state.availableDates;
+    if (!dates.length) {
+      state.start = null;
+      state.end = null;
+      return;
+    }
+    if (!state.start || !state.end || state.start > state.end) {
+      var last = dates[dates.length - 1];
+      state.start = last;
+      state.end = last;
+      return;
+    }
+    var hasMember = dates.some(function (d) { return d >= state.start && d <= state.end; });
+    if (!hasMember) {
+      var newest = dates[dates.length - 1];
+      state.start = newest;
+      state.end = newest;
+    }
+  }
+
   function applyManifest(parsed, raw) {
     state.dateLanguageMap = parsed.dateLanguageMap;
     state.availableDates = Array.from(parsed.dateLanguageMap.keys()).sort();
@@ -426,16 +452,44 @@
     state.manifestRaw = raw;
     state.ready = true;
     state.revision += 1;
-    if (!state.start && state.availableDates.length) {
-      var last = state.availableDates[state.availableDates.length - 1];
-      state.start = last;
-      state.end = last;
-    }
+    normalizeRange();
     emit('ready', state.availableDates.slice());
     emit('manifest', {
       revision: state.revision,
       format: state.manifestFormat,
-      dates: state.availableDates.slice()
+      dates: state.availableDates.slice(),
+      start: state.start,
+      end: state.end
+    });
+  }
+
+  /* ---------------- 不可变快照 ---------------- */
+
+  function captureSnapshot() {
+    return {
+      format: state.manifestFormat,
+      entries: state.manifestEntries,
+      dateLanguageMap: state.dateLanguageMap,
+      availableDates: state.availableDates.slice(),
+      start: state.start,
+      end: state.end,
+      revision: state.revision,
+      want: preferredLanguage(),
+      ready: state.ready
+    };
+  }
+
+  function rangeKeyFor(snapshot) {
+    return (snapshot && snapshot.start ? snapshot.start : '') + '~' +
+      (snapshot && snapshot.end ? snapshot.end : '');
+  }
+
+  function datesInSnapshot(snapshot) {
+    if (!snapshot || !snapshot.availableDates || !snapshot.dateLanguageMap) return [];
+    return snapshot.availableDates.filter(function (d) {
+      return snapshot.dateLanguageMap.has(d) &&
+        (!snapshot.start || d >= snapshot.start) &&
+        (!snapshot.end || d <= snapshot.end);
     });
   }
 
@@ -448,7 +502,15 @@
       var url = config.getDataUrl('assets/file-list.txt');
       var res = await fetch(url, { cache: 'no-store' });
       if (!res || !res.ok) throw new Error('文件列表拉取失败: ' + (res && res.status));
-      var raw = await res.text();
+      var bytes = await readCappedBytes(res, MAX_MANIFEST_BYTES, 'manifest');
+      var raw;
+      try {
+        raw = decodeUtf8Strict(bytes);
+      } catch (e) {
+        var uerr = new Error('manifest invalid UTF-8');
+        uerr.invalidUtf8 = true;
+        throw uerr;
+      }
       var parsed = parseManifest(raw);
       applyManifest(parsed, raw);
       return state.availableDates.slice();
@@ -458,6 +520,104 @@
       return await request;
     } finally {
       if (manifestInFlight === request) manifestInFlight = null;
+    }
+  }
+
+  async function refreshSnapshotAfter(revision) {
+    if (state.revision > revision) return captureSnapshot();
+    await loadAvailableDates();
+    return captureSnapshot();
+  }
+
+  /* ---------------- 受限响应体读取 ---------------- */
+
+  function limitError(label) {
+    var err = new Error(label + ' exceeds byte limit');
+    err.byteLimit = true;
+    return err;
+  }
+
+  function missingError(message, status) {
+    var err = new Error(message);
+    err.missingObject = true;
+    err.status = status;
+    return err;
+  }
+
+  function bytesFromChunk(value) {
+    if (typeof value === 'string') return utf8Bytes(value);
+    if (!value) return null;
+    if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(value)) {
+      return new Uint8Array(value.buffer, value.byteOffset || 0, value.byteLength);
+    }
+    if (typeof value.byteLength === 'number') {
+      try { return new Uint8Array(value); } catch (e) { return null; }
+    }
+    return null;
+  }
+
+  async function readCappedBytes(res, limit, label) {
+    var body = res && res.body;
+    if (body && typeof body.getReader === 'function') {
+      var reader = body.getReader();
+      var chunks = [];
+      var total = 0;
+      var cancelled = false;
+      try {
+        while (true) {
+          var step = await reader.read();
+          if (!step || step.done) break;
+          var chunk = bytesFromChunk(step.value);
+          if (!chunk) continue;
+          total += chunk.byteLength;
+          if (total > limit) {
+            cancelled = true;
+            try {
+              var cancelPromise = reader.cancel('byte limit exceeded');
+              if (cancelPromise && typeof cancelPromise.catch === 'function') {
+                cancelPromise.catch(function () {});
+              }
+            } catch (e) {}
+            throw limitError(label);
+          }
+          chunks.push(chunk);
+        }
+      } finally {
+        try { if (reader.releaseLock) reader.releaseLock(); } catch (e) {}
+        if (cancelled) {
+          try { if (body.cancel && !body.locked) body.cancel(); } catch (e) {}
+        }
+      }
+      var out = new Uint8Array(total);
+      var offset = 0;
+      for (var i = 0; i < chunks.length; i++) {
+        out.set(chunks[i], offset);
+        offset += chunks[i].byteLength;
+      }
+      return out;
+    }
+    if (res && typeof res.arrayBuffer === 'function') {
+      var ab = await res.arrayBuffer();
+      var bytes = new Uint8Array(ab);
+      if (bytes.length > limit) throw limitError(label);
+      return bytes;
+    }
+    if (res && typeof res.text === 'function') {
+      var text = await res.text();
+      var encoded = utf8Bytes(text);
+      if (encoded.length > limit) throw limitError(label);
+      return encoded;
+    }
+    throw missingError('missing response body', res && res.status);
+  }
+
+  function decodeStrictLabel(bytes, label) {
+    try {
+      return decodeUtf8Strict(bytes);
+    } catch (e) {
+      var err = new Error(label + ' invalid UTF-8');
+      err.invalidUtf8 = true;
+      throw err;
     }
   }
 
@@ -493,29 +653,10 @@
     } catch (e) {}
   }
 
-  function missingError(message, status) {
-    var err = new Error(message);
-    err.missingObject = true;
-    err.status = status;
-    return err;
-  }
-
   async function fetchObjectBytes(url) {
     var res = await fetch(url, { cache: 'no-store' });
     if (!res || !res.ok) throw missingError('missing object: ' + url, res && res.status);
-    if (typeof res.arrayBuffer === 'function') {
-      var ab = await res.arrayBuffer();
-      var bytes = ab instanceof Uint8Array ? new Uint8Array(ab) : new Uint8Array(ab);
-      if (bytes.length > MAX_OBJECT_BYTES) throw new Error('object exceeds byte limit');
-      return bytes;
-    }
-    if (typeof res.text === 'function') {
-      var text = await res.text();
-      var encoded = utf8Bytes(text);
-      if (encoded.length > MAX_OBJECT_BYTES) throw new Error('object exceeds byte limit');
-      return encoded;
-    }
-    throw missingError('missing object body: ' + url, res && res.status);
+    return readCappedBytes(res, MAX_OBJECT_BYTES, 'object');
   }
 
   function cachedDigestText(digest, text) {
@@ -546,11 +687,22 @@
     var bytes = await fetchObjectBytes(url);
     var actual = sha256Hex(bytes);
     if (actual !== digest) {
+      delete digestTextCache[digest];
+      ssRemoveDigest(digest);
       var mismatch = new Error('object digest mismatch: ' + digest);
       mismatch.digestMismatch = true;
       throw mismatch;
     }
-    var text = decodeUtf8Strict(bytes);
+    var text;
+    try {
+      text = decodeUtf8Strict(bytes);
+    } catch (e) {
+      delete digestTextCache[digest];
+      ssRemoveDigest(digest);
+      var uerr = new Error('invalid UTF-8 object bytes');
+      uerr.invalidUtf8 = true;
+      throw uerr;
+    }
     digestTextCache[digest] = text;
     ssSetDigest(digest, text);
     return text;
@@ -559,100 +711,207 @@
   async function fetchMutableText(url) {
     var res = await fetch(url, { cache: 'no-store' });
     if (!res || !res.ok) throw missingError('mutable file fetch failed: ' + url, res && res.status);
-    var text = await res.text();
-    if (utf8Bytes(text).length > MAX_OBJECT_BYTES) {
-      throw new Error('mutable file exceeds byte limit');
-    }
-    return text;
+    var bytes = await readCappedBytes(res, MAX_OBJECT_BYTES, 'mutable file');
+    return decodeStrictLabel(bytes, 'mutable file');
   }
 
-  function parseOptionalEvidence(text) {
-    if (text == null) return null;
+  var EVIDENCE_PARSE_KEYS = { error: true };
+
+  function parseEvidenceText(text) {
+    if (text == null) return { error: 'evidence_missing', value: null };
     try {
-      return JSON.parse(text);
+      var parsed = parseJsonStrict(text);
+      if (!isPlainObject(parsed)) return { error: 'invalid_evidence_shape', value: null };
+      return { error: null, value: parsed };
     } catch (e) {
-      return null;
+      return { error: 'invalid_evidence_json', value: null };
     }
+  }
+
+  function evidenceErrorReason(err) {
+    if (!err) return 'unavailable';
+    if (err.digestMismatch) return 'evidence_digest_mismatch';
+    if (err.invalidUtf8) return 'evidence_invalid_utf8';
+    if (err.byteLimit) return 'evidence_too_large';
+    if (err.missingObject) return 'evidence_missing';
+    return 'evidence_unavailable';
+  }
+
+  function refreshNeeded(cause) {
+    var err = new Error('manifest refresh required');
+    err.needsRefresh = true;
+    err.missingObject = true;
+    err.cause = cause;
+    return err;
   }
 
   /* ---------------- 日期解析(单一快照) ---------------- */
 
-  async function resolveFromSnapshot(date, allowRefresh) {
-    var locales = state.dateLanguageMap.get(date);
+  async function resolveFromSnapshot(date, snapshot, allowRefresh) {
+    var locales = snapshot.dateLanguageMap.get(date);
     if (!locales || !locales.length) {
       throw missingError('date absent from manifest: ' + date, 404);
     }
-    var language = chooseLanguage(locales);
-    var format = state.manifestFormat;
-    var entries = state.manifestEntries;
-    if (format === 'digest') {
-      var entry = entries[date];
+    var language = chooseLanguageFor(locales, snapshot.want);
+    var want = snapshot.want || preferredLanguage();
+    var evObject = null;
+    var evText = null;
+    var evReason = null;
+    var evDigest = null;
+    var provenance = null;
+    var summaryDigest = null;
+
+    if (snapshot.format === 'digest') {
+      var entry = snapshot.entries && snapshot.entries[date];
       var summary = entry && entry.summaries ? entry.summaries[language] : null;
       if (!summary) throw missingError('locale absent from digest snapshot', 404);
+      var summaryText;
       try {
-        var summaryText = await fetchVerifiedObject(summary.digest);
-        var evidenceText = null;
-        var evidenceDigest = null;
-        if (entry.evidence_digest) {
-          evidenceDigest = entry.evidence_digest;
-          evidenceText = await fetchVerifiedObject(evidenceDigest);
-        }
-        return {
-          date: date,
-          dateStr: date,
-          language: language,
-          text: summaryText,
-          evidence: parseOptionalEvidence(evidenceText),
-          evidenceText: evidenceText,
-          format: format,
-          summaryDigest: summary.digest,
-          evidenceDigest: evidenceDigest,
-          provenance: summary.provenance
-        };
+        summaryText = await fetchVerifiedObject(summary.digest);
       } catch (err) {
-        if (err && err.missingObject && allowRefresh) {
-          await loadAvailableDates();
-          return resolveFromSnapshot(date, false);
-        }
+        if (err && err.missingObject && allowRefresh) throw refreshNeeded(err);
         throw err;
       }
-    }
-    var config = global.DATA_CONFIG || { getDataUrl: function (p) { return p; } };
-    var summaryUrl = config.getDataUrl('data/' + date + '_AI_enhanced_' + language + '.jsonl');
-    try {
-      var summaryBytes = await fetchMutableText(summaryUrl);
-      var evidenceTextPlain = null;
-      try {
-        evidenceTextPlain = await fetchMutableText(
-          config.getDataUrl('data/' + date + '_AI_enhanced_Evidence.json')
-        );
-      } catch (evidenceErr) {
-        evidenceTextPlain = null;
+      summaryDigest = summary.digest;
+      provenance = summary.provenance;
+      evDigest = entry.evidence_digest || null;
+      if (evDigest) {
+        try {
+          var text = await fetchVerifiedObject(evDigest);
+          var parsedEv = parseEvidenceText(text);
+          if (parsedEv.error) {
+            evReason = parsedEv.error;
+          } else {
+            evText = text;
+            evObject = parsedEv.value;
+          }
+        } catch (err2) {
+          if (err2 && err2.missingObject && allowRefresh) throw refreshNeeded(err2);
+          evReason = evidenceErrorReason(err2);
+        }
+      } else {
+        evReason = 'evidence_not_published';
       }
       return {
         date: date,
         dateStr: date,
         language: language,
-        text: summaryBytes,
-        evidence: parseOptionalEvidence(evidenceTextPlain),
-        evidenceText: evidenceTextPlain,
-        format: format,
-        summaryDigest: null,
-        evidenceDigest: null,
-        provenance: null
+        want: want,
+        text: summaryText,
+        evidence: evObject,
+        evidenceText: evText,
+        evidenceUnavailable: evObject === null,
+        evidenceUnavailableReason: evObject === null ? evReason : null,
+        format: snapshot.format,
+        summaryDigest: summaryDigest,
+        evidenceDigest: evDigest,
+        provenance: provenance,
+        snapshotRevision: snapshot.revision
       };
-    } catch (err) {
-      if (err && err.missingObject && allowRefresh) {
-        await loadAvailableDates();
-        return resolveFromSnapshot(date, false);
-      }
-      throw err;
     }
+
+    var config = global.DATA_CONFIG || { getDataUrl: function (p) { return p; } };
+    var summaryUrl = config.getDataUrl('data/' + date + '_AI_enhanced_' + language + '.jsonl');
+    var summaryBytes;
+    try {
+      summaryBytes = await fetchMutableText(summaryUrl);
+    } catch (err3) {
+      if (err3 && err3.missingObject && allowRefresh) throw refreshNeeded(err3);
+      throw err3;
+    }
+    var evidenceUrl = config.getDataUrl('data/' + date + '_AI_enhanced_Evidence.json');
+    try {
+      var mutableEv = await fetchMutableText(evidenceUrl);
+      var parsedMutable = parseEvidenceText(mutableEv);
+      if (parsedMutable.error) {
+        evReason = parsedMutable.error;
+      } else {
+        evText = mutableEv;
+        evObject = parsedMutable.value;
+      }
+    } catch (err4) {
+      if (err4 && err4.missingObject && allowRefresh) throw refreshNeeded(err4);
+      evReason = evidenceErrorReason(err4);
+    }
+    return {
+      date: date,
+      dateStr: date,
+      language: language,
+      want: want,
+      text: summaryBytes,
+      evidence: evObject,
+      evidenceText: evText,
+      evidenceUnavailable: evObject === null,
+      evidenceUnavailableReason: evObject === null ? evReason : null,
+      format: snapshot.format,
+      summaryDigest: null,
+      evidenceDigest: null,
+      provenance: null,
+      snapshotRevision: snapshot.revision
+    };
+  }
+
+  async function resolveRangeAttempt(dates, snapshot, allowRefresh) {
+    return Promise.all(dates.map(async function (date) {
+      try {
+        var entry = await resolveFromSnapshot(date, snapshot, allowRefresh);
+        return { ok: true, date: date, entry: entry };
+      } catch (err) {
+        if (err && err.needsRefresh) {
+          return { ok: false, date: date, needsRefresh: true, error: err.cause || err };
+        }
+        console.warn('[store] ' + date + ' 跳过:', err && err.message);
+        return { ok: false, date: date, error: err };
+      }
+    }));
+  }
+
+  function sameDateList(a, b) {
+    if (a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
+  async function fetchRange(dates, snapshot) {
+    var snapshotInput = snapshot || captureSnapshot();
+    var requested = Array.isArray(dates) ? dates.slice() : [];
+    var originalMembership = datesInSnapshot(snapshotInput);
+    var fullRange = sameDateList(requested, originalMembership);
+    var result = await resolveRangeAttempt(requested, snapshotInput, true);
+    var finalSnapshot = snapshotInput;
+    if (result.some(function (r) { return !r.ok && r.needsRefresh; })) {
+      finalSnapshot = await refreshSnapshotAfter(snapshotInput.revision);
+      var nextDates = fullRange
+        ? datesInSnapshot(finalSnapshot)
+        : requested.filter(function (d) { return finalSnapshot.dateLanguageMap.has(d); });
+      result = await resolveRangeAttempt(nextDates, finalSnapshot, false);
+    }
+    var out = [];
+    result.forEach(function (r) {
+      if (r.ok) out.push(Object.assign({ date: r.date }, r.entry));
+    });
+    out.snapshot = finalSnapshot;
+    out.revision = finalSnapshot.revision;
+    out.want = finalSnapshot.want;
+    out.rangeKey = rangeKeyFor(finalSnapshot);
+    out.rangeStart = finalSnapshot.start;
+    out.rangeEnd = finalSnapshot.end;
+    out.refreshed = finalSnapshot.revision !== snapshotInput.revision;
+    return out;
   }
 
   async function resolveDay(date) {
     if (!state.ready) await loadAvailableDates();
-    return resolveFromSnapshot(date, true);
+    var snapshot = captureSnapshot();
+    try {
+      return await resolveFromSnapshot(date, snapshot, true);
+    } catch (err) {
+      if (err && err.needsRefresh) {
+        var refreshed = await refreshSnapshotAfter(snapshot.revision);
+        return resolveFromSnapshot(date, refreshed, false);
+      }
+      throw err;
+    }
   }
 
   async function fetchDay(date) {
@@ -660,28 +919,16 @@
     return resolved.text;
   }
 
-  async function fetchRange(dates) {
-    var out = await Promise.all(dates.map(function (d) {
-      return resolveDay(d).then(function (entry) {
-        return Object.assign({ date: d, text: entry.text }, entry);
-      }).catch(function (e) {
-        console.warn('[store] ' + d + ' 跳过:', e.message);
-        return null;
-      });
-    }));
-    return out.filter(Boolean);
-  }
-
   /* ---------------- 当前日期范围 ---------------- */
 
   function datesInRange() {
     return state.availableDates.filter(function (d) {
-      return d >= state.start && d <= state.end;
+      return (!state.start || d >= state.start) && (!state.end || d <= state.end);
     });
   }
 
   function setRange(start, end, opts) {
-    if (start > end) { var t = start; start = end; end = t; }
+    if (start && end && start > end) { var t = start; start = end; end = t; }
     if (state.start === start && state.end === end && !(opts && opts.force)) return;
     state.start = start;
     state.end = end;
@@ -707,6 +954,9 @@
     fetchRange: fetchRange,
     resolveRange: fetchRange,
     datesInRange: datesInRange,
+    datesInSnapshot: datesInSnapshot,
+    captureSnapshot: captureSnapshot,
+    rangeKey: rangeKeyFor,
     setRange: setRange,
     presetRange: presetRange,
     languageForDate: languageForDate,

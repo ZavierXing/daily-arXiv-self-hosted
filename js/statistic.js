@@ -22,6 +22,8 @@
   var taxonomy = null;
   var renderedRange = null;
   var renderedRevision = null;
+  var renderedWant = null;
+  var loadSeq = 0;
   var papers = [];        // {date, primary, tags[], score, deep, title, summary, url, authors}
 
   function primaryLabel(c) { return I18n.category(c); }
@@ -37,6 +39,12 @@
   function esc(s) {
     return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
       .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+
+  function safeHref(url) {
+    if (global.Evidence && Evidence.safeHttpUrl) return Evidence.safeHttpUrl(url);
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url.trim())) return null;
+    return url.trim();
   }
 
   /* ------------------------------------------------------- 关键词抽取 --- */
@@ -92,11 +100,12 @@
       if (!line) return;
       try {
         var p = JSON.parse(line);
-        if (!p.categories) return;
-        var cats = Array.isArray(p.categories) ? p.categories : [p.categories];
+        if (!p || typeof p !== 'object') return;
+        var cats = Array.isArray(p.categories) ? p.categories : (p.categories ? [p.categories] : []);
+        if (!cats.length && !(typeof p.id === 'string' && (p.title || p.summary || p.AI))) return;
         out.push({
           date: date,
-          primary: cats[0],
+          primary: cats[0] || 'unknown',
           tags: Array.isArray(p.trend_tags) ? p.trend_tags : [],
           score: typeof p.relevance_score === 'number' ? p.relevance_score : null,
           deep: p.deep === true,
@@ -248,8 +257,9 @@
     document.getElementById('selectedKeyword').textContent = kw + ' · ' + t('papers.count', { n: hits.length });
     document.getElementById('relatedPapers').innerHTML = hits.length
       ? hits.map(function (p) {
+          var safe = safeHref(p.url);
           return '<article class="paper-ref">' +
-                 '<a class="paper-ref-title" href="' + esc(p.url) + '" target="_blank" rel="noopener">' +
+                 '<a class="paper-ref-title"' + (safe ? ' href="' + esc(safe) + '" target="_blank" rel="noopener"' : '') + '>' +
                  esc(p.title) + '</a>' +
                  '<div class="paper-ref-meta">' + esc(p.date) + ' · ' + esc(p.primary) + '</div>' +
                  '<div class="paper-ref-summary">' + esc(p.summary) + '</div></article>';
@@ -260,12 +270,41 @@
 
   /* ------------------------------------------------------------ 视图 --- */
 
-  async function load(refreshManifest) {
-    if (refreshManifest !== false) await Store.loadAvailableDates();
-    var dates = Store.datesInRange();
-    var host = document.getElementById('papersList');
-    if (!dates.length) {
+  function clearEmptyStats(host, snapshot) {
+    papers = [];
+    renderedRange = Store.rangeKey(snapshot);
+    renderedRevision = snapshot.revision;
+    renderedWant = snapshot.want;
+    if (host) {
+      host.classList.remove('is-refetching');
       host.innerHTML = '<div class="empty-state"><p>' + esc(t('stats.noData')) + '</p></div>';
+    }
+    ['primaryTrendChart', 'subTrendChart', 'trendChart'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.innerHTML = '';
+    });
+    var selected = document.getElementById('selectedKeyword');
+    if (selected) selected.textContent = '';
+    var related = document.getElementById('relatedPapers');
+    if (related) related.innerHTML = '';
+  }
+
+  async function load(refreshManifest) {
+    var requestId = ++loadSeq;
+    if (refreshManifest !== false) {
+      try {
+        await Store.loadAvailableDates();
+      } catch (e) {
+        if (requestId === loadSeq && host) host.classList.remove('is-refetching');
+        throw e;
+      }
+    }
+    var host = document.getElementById('papersList');
+    var snapshot = Store.captureSnapshot();
+    var dates = Store.datesInSnapshot(snapshot);
+    if (requestId !== loadSeq) return;
+    if (!dates.length) {
+      clearEmptyStats(host, snapshot);
       return;
     }
     if (!host.innerHTML) {
@@ -274,13 +313,27 @@
       host.classList.add('is-refetching');
     }
 
-    var files = await Store.fetchRange(dates);
-    papers = [];
-    files.forEach(function (f) { papers = papers.concat(parse(f.text, f.date)); });
-
+    var files;
+    try {
+      files = await Store.fetchRange(dates, snapshot);
+    } catch (e) {
+      if (requestId === loadSeq) host.classList.remove('is-refetching');
+      console.error('[stats] load failed', e);
+      return;
+    }
+    if (requestId !== loadSeq) return;
+    var next = [];
+    files.forEach(function (f) { next = next.concat(parse(f.text, f.date)); });
+    if (!next.length) {
+      clearEmptyStats(host, files.snapshot || snapshot);
+      return;
+    }
+    papers = next;
+    var finalSnap = files.snapshot || snapshot;
     host.classList.remove('is-refetching');
-    renderedRange = Store.state.start + '~' + Store.state.end;
-    renderedRevision = Store.state.revision;
+    renderedRange = files.rangeKey || Store.rangeKey(finalSnap);
+    renderedRevision = files.revision != null ? files.revision : finalSnap.revision;
+    renderedWant = files.want || finalSnap.want;
     render();
   }
 
@@ -302,7 +355,7 @@
     }
 
     Store.on('rangechange', function () {
-      if (Router.current === 'stats') load();
+      if (Router.current === 'stats') load(false);
       else renderedRange = null;
     });
 
@@ -316,14 +369,16 @@
 
   async function show() {
     await Store.loadAvailableDates();
-    if (renderedRange !== Store.state.start + '~' + Store.state.end ||
-        renderedRevision !== Store.state.revision) {
+    var snapshot = Store.captureSnapshot();
+    if (renderedRange !== Store.rangeKey(snapshot) ||
+        renderedRevision !== snapshot.revision ||
+        renderedWant !== snapshot.want) {
       await load(false);
     }
   }
 
-  /** 换语言后重画(数据不用重取,标签和文案全变)。 */
-  function rerender() { if (papers.length) render(); }
+  /** 换语言后重新解析当前语言的摘要/证据并重画。 */
+  async function rerender() { await load(false); }
 
   global.StatsView = { init: init, show: show, rerender: rerender };
 })(window);

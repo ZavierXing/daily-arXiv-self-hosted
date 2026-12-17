@@ -13,6 +13,12 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  function safeHref(url) {
+    if (global.Evidence && Evidence.safeHttpUrl) return Evidence.safeHttpUrl(url);
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url.trim())) return null;
+    return url.trim();
+  }
+
   function modeName(m) { return t('marked.' + m); }
 
   // 后端存的是语言无关的枚举,前端按当前语言显示
@@ -47,7 +53,7 @@
              '</div>';
     }
 
-    var url = m.url || ('https://arxiv.org/abs/' + encodeURIComponent(m.id));
+    var url = safeHref(m.url) || ('https://arxiv.org/abs/' + encodeURIComponent(m.id));
     return '<article class="paper-ref' + (m.review ? ' has-review' : '') + '" data-id="' + esc(m.id) + '">' +
       '<a class="paper-ref-title" href="' + esc(url) + '" target="_blank" rel="noopener">' +
       esc(m.title || m.id) + '</a>' +

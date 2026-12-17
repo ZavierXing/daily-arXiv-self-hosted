@@ -73,10 +73,26 @@
   function paintDate() {
     $('dateChipLabel').textContent = rangeLabel();
     var note = $('statsRangeNote');
-    if (note) note.textContent = Store.state.start === Store.state.end
-      ? Store.state.start
-      : (Store.state.start + ' → ' + Store.state.end);
+    if (note) note.textContent = !Store.state.start ? ''
+      : (Store.state.start === Store.state.end
+        ? Store.state.start
+        : (Store.state.start + ' → ' + Store.state.end));
     paintPresetState();
+  }
+
+  function refreshPickerForManifest() {
+    if (!fp) return;
+    var dates = Store.state.availableDates.slice();
+    try { if (fp.set) fp.set('enable', dates); } catch (e) {}
+    if (Store.state.start && Store.state.end) {
+      var isRange = Store.state.start !== Store.state.end;
+      $('dateRangeMode').checked = isRange;
+      try { if (fp.set) fp.set('mode', isRange ? 'range' : 'single'); } catch (e) {}
+      try { if (fp.setDate) fp.setDate(isRange ? [Store.state.start, Store.state.end] : Store.state.start, false); } catch (e) {}
+    } else {
+      try { if (fp.clear) fp.clear(); } catch (e) {}
+    }
+    paintDate();
   }
 
   function paintPresetState() {
@@ -232,6 +248,7 @@
     // 默认打开最新一天;数据多的时候一上来就拉 30 天会很慢
     initDatePicker();
     paintDate();
+    Store.on('manifest', function () { refreshPickerForManifest(); });
 
     Router.register('papers',   { el: document.getElementById('view-papers'),   init: PapersView.init,   show: PapersView.show,   rerender: PapersView.rerender });
     Router.register('marked',   { el: document.getElementById('view-marked'),   init: MarkedView.init,   show: MarkedView.show,   rerender: MarkedView.show });

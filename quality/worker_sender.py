@@ -10,7 +10,7 @@ import signal
 import stat
 import time
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Mapping
 
 _MAX_FRAME_BYTES = 8 * 1024 * 1024
 
@@ -206,7 +206,55 @@ def _wait_reaped(pid: int, timeout: float) -> bool:
         time.sleep(0.001)
 
 
-def terminate_process_group(pid: int, *, wait_timeout: float = 0.2) -> bool:
+def _leader_exited_without_reap(pid: int, timeout: float) -> bool:
+    """Wait briefly for a leader exit without releasing its PID/group identity."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    waitid = getattr(os, "waitid", None)
+    if waitid is not None and hasattr(os, "P_PID") and hasattr(os, "WNOWAIT"):
+        while True:
+            try:
+                info = waitid(
+                    os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+                )
+            except ChildProcessError:
+                return True
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            if info is not None:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.001)
+    return _wait_reaped(pid, max(0.0, deadline - time.monotonic()))
+
+
+def _terminate_group_members(pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        except OSError:
+            pass
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.001)
+
+
+def terminate_process_group(pid: int, *, wait_timeout: float = 0.5) -> bool:
     try:
         os.killpg(pid, signal.SIGKILL)
     except OSError:
@@ -215,49 +263,71 @@ def terminate_process_group(pid: int, *, wait_timeout: float = 0.2) -> bool:
         os.kill(pid, signal.SIGKILL)
     except OSError:
         pass
-    return _wait_reaped(pid, wait_timeout)
+    reaped = _wait_reaped(pid, wait_timeout)
+    cleared = _terminate_group_members(pid, wait_timeout)
+    return reaped and cleared
 
 
 def _reap_after_result(pid: int, timeout: float = 0.05) -> bool:
-    if _wait_reaped(pid, timeout):
-        return True
-    return terminate_process_group(pid)
+    grace = max(0.05, timeout)
+    exited = _leader_exited_without_reap(pid, grace)
+    if not exited:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    reaped = _wait_reaped(pid, max(0.2, timeout))
+    cleared = _terminate_group_members(pid, max(0.2, timeout))
+    return reaped and cleared
 
 
 class PreparedSenderCall:
     """A sender callback validated and bound for a single deadline invocation."""
 
-    __slots__ = ("_sender", "_mode", "_keyword_name")
+    __slots__ = ("_sender", "_args", "_kwargs")
 
     def __init__(
         self,
         sender: Callable[..., Any],
-        mode: str,
-        keyword_name: str | None = None,
+        args: tuple[Any, ...] = (),
+        kwargs: Mapping[str, Any] | None = None,
     ) -> None:
         self._sender = sender
-        self._mode = mode
-        self._keyword_name = keyword_name
+        self._args = tuple(args)
+        self._kwargs = dict(kwargs or {})
 
     def invoke(self, deadline_mono: float) -> Any:
-        if self._mode == "zero":
-            return self._sender()
-        if self._mode == "positional":
-            return self._sender(deadline_mono)
-        return self._sender(**{str(self._keyword_name): deadline_mono})
+        args = tuple(
+            deadline_mono if value is _DEADLINE_SENTINEL else value
+            for value in self._args
+        )
+        kwargs = {
+            key: (deadline_mono if value is _DEADLINE_SENTINEL else value)
+            for key, value in self._kwargs.items()
+        }
+        return self._sender(*args, **kwargs)
 
 
+_DEADLINE_SENTINEL = object()
 _DEADLINE_PARAM_NAMES = frozenset({"deadline_mono", "deadline"})
 
 
 def prepare_sender_call(sender: Callable[..., Any]) -> PreparedSenderCall:
-    """Validate callback compatibility before admission/charging."""
+    """Validate and bind callback compatibility before admission/charging."""
     if not callable(sender):
         raise SenderSignatureError("sender must be callable")
     try:
         signature = inspect.signature(sender)
     except (TypeError, ValueError):
-        return PreparedSenderCall(sender, "zero")
+        return PreparedSenderCall(sender)
     params = list(signature.parameters.values())
     empty = inspect.Parameter.empty
     positional = [
@@ -272,17 +342,12 @@ def prepare_sender_call(sender: Callable[..., Any]) -> PreparedSenderCall:
     keyword_only = [
         p for p in params if p.kind == inspect.Parameter.KEYWORD_ONLY
     ]
+    varargs = any(
+        p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+    )
+    varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
     required_pos = [p for p in positional if p.default is empty]
     required_kw = [p for p in keyword_only if p.default is empty]
-    if len(required_pos) + len(required_kw) > 1:
-        raise SenderSignatureError("sender signature has multiple required arguments")
-    if required_kw:
-        only = required_kw[0]
-        if only.name not in _DEADLINE_PARAM_NAMES:
-            raise SenderSignatureError("sender has unsupported required keyword")
-        return PreparedSenderCall(sender, "keyword", only.name)
-    if required_pos:
-        return PreparedSenderCall(sender, "positional")
     deadline_params = [
         p
         for p in params
@@ -296,16 +361,60 @@ def prepare_sender_call(sender: Callable[..., Any]) -> PreparedSenderCall:
     ]
     if len(deadline_params) > 1:
         raise SenderSignatureError("sender has ambiguous deadline parameters")
+
+    def validated(args: tuple[Any, ...], kwargs: dict[str, Any]) -> PreparedSenderCall:
+        try:
+            signature.bind(*args, **kwargs)
+        except TypeError as exc:
+            raise SenderSignatureError("incompatible sender signature") from exc
+        return PreparedSenderCall(sender, args, kwargs)
+
     if deadline_params:
         only = deadline_params[0]
-        if only.kind == inspect.Parameter.KEYWORD_ONLY:
-            return PreparedSenderCall(sender, "keyword", only.name)
-        return PreparedSenderCall(sender, "positional")
-    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
-        return PreparedSenderCall(sender, "positional")
-    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
-        return PreparedSenderCall(sender, "keyword", "deadline_mono")
-    return PreparedSenderCall(sender, "zero")
+        required = required_pos + required_kw
+        if required and not (len(required) == 1 and required[0] is only):
+            raise SenderSignatureError("sender has conflicting required arguments")
+        if only.kind == inspect.Parameter.POSITIONAL_ONLY:
+            args: list[Any] = []
+            for param in positional:
+                if param is only:
+                    args.append(_DEADLINE_SENTINEL)
+                    break
+                if param.default is empty:
+                    raise SenderSignatureError(
+                        "sender has required positional before deadline"
+                    )
+                args.append(param.default)
+            return validated(tuple(args), {})
+        if (
+            only.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+            and required
+        ):
+            return validated((), {only.name: _DEADLINE_SENTINEL})
+        return validated((), {only.name: _DEADLINE_SENTINEL})
+
+    if len(required_pos) + len(required_kw) > 1:
+        raise SenderSignatureError("sender signature has multiple required arguments")
+    if required_kw:
+        raise SenderSignatureError("sender has unsupported required keyword")
+    if required_pos:
+        only = required_pos[0]
+        if only.kind == inspect.Parameter.POSITIONAL_ONLY or (
+            only.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+        ):
+            return validated((_DEADLINE_SENTINEL,), {})
+        raise SenderSignatureError("incompatible sender signature")
+    if varargs:
+        args = []
+        for param in positional:
+            if param.default is empty:
+                raise SenderSignatureError("incompatible sender signature")
+            args.append(param.default)
+        args.append(_DEADLINE_SENTINEL)
+        return validated(tuple(args), {})
+    if varkw:
+        return validated((), {"deadline_mono": _DEADLINE_SENTINEL})
+    return validated((), {})
 
 
 def invoke_sender(sender: Callable[..., Any], deadline_mono: float) -> Any:
@@ -440,12 +549,16 @@ def run_supervised_sender(
             if kind == "not_started":
                 raise SenderNotStartedError("sender expired before invocation")
             if kind == "ok" and len(frame) == 2:
-                _reap_after_result(pid)
-                reaped = True
+                cleaned = _reap_after_result(pid)
+                reaped = cleaned
+                if not cleaned:
+                    raise RuntimeError("supervised sender cleanup failed")
                 return frame[1]
             if kind == "error":
-                _reap_after_result(pid)
-                reaped = True
+                cleaned = _reap_after_result(pid)
+                reaped = cleaned
+                if not cleaned:
+                    raise RuntimeError("supervised sender cleanup failed")
                 if started:
                     reason = frame[1] if len(frame) > 1 else "error"
                     raise RuntimeError(f"supervised sender failed: {reason}")
@@ -575,7 +688,10 @@ def supervised_context_sender(
 
 
 def run_prepared_sender_in_process(
-    prepared: PreparedSenderCall, *, deadline_mono: float
+    prepared: PreparedSenderCall,
+    *,
+    deadline_mono: float,
+    on_start: Callable[[], None] | None = None,
 ) -> tuple[bool, Any]:
     """Run a prepared callback inside an isolated child; report whether invoked."""
     if time.monotonic() >= deadline_mono:
@@ -611,6 +727,17 @@ def run_prepared_sender_in_process(
             if previous_handler is not None:
                 signal_module.signal(signal_module.SIGALRM, previous_handler)
         return False, None
+    if on_start is not None:
+        try:
+            on_start()
+        except BaseException:
+            if use_alarm:
+                import signal as signal_module
+
+                signal_module.setitimer(signal_module.ITIMER_REAL, 0)
+                if previous_handler is not None:
+                    signal_module.signal(signal_module.SIGALRM, previous_handler)
+            return False, None
     try:
         return True, prepared.invoke(deadline_mono)
     except _SenderDeadline:
