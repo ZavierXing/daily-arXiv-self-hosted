@@ -603,7 +603,8 @@
 
   /* ================================================================ 加载 */
 
-  async function loadRange() {
+  async function loadRange(refreshManifest) {
+    if (refreshManifest !== false) await Store.loadAvailableDates();
     var dates = Store.datesInRange();
     if (!dates.length) {
       el.container.innerHTML = '<div class="empty-state"><p>' + esc(t('papers.emptyDates')) + '</p></div>';
@@ -625,6 +626,7 @@
     if (state.category !== 'all' && !state.papersByCategory[state.category]) state.category = 'all';
 
     state.renderedRange = Store.state.start + '~' + Store.state.end;
+    state.renderedRevision = Store.state.revision;
     el.container.classList.remove('is-refetching');
     paintLangNotice();
     renderCategoryChips();
@@ -730,7 +732,11 @@
     var after = state.userKeywords.join('|') + '#' + state.userAuthors.join('|');
     if (before !== after) { renderFilterChips(); render(); }
 
-    if (state.renderedRange !== Store.state.start + '~' + Store.state.end) await loadRange();
+    await Store.loadAvailableDates();
+    if (state.renderedRange !== Store.state.start + '~' + Store.state.end ||
+        state.renderedRevision !== Store.state.revision) {
+      await loadRange(false);
+    }
   }
 
   /** 换语言后整块重画:类别名、筛选片、卡片文案都变了。 */

@@ -83,6 +83,39 @@ def validate_manifest_targets(
     return names
 
 
+def verify_git_revision_targets(
+    repo_dir: Path,
+    revision: str,
+    manifest_payload: bytes,
+    source_data_dir: Path,
+) -> None:
+    """Validate a committed manifest and every managed blob against staging."""
+    repo = Path(repo_dir)
+    names = managed_manifest_names(manifest_payload)
+
+    def git_blob(spec: str, description: str) -> bytes:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "show", spec],
+            capture_output=True,
+            timeout=30,
+        )
+        if proc.returncode != 0:
+            raise DeliveryError(f"missing committed Git {description}: {spec}")
+        return proc.stdout
+
+    if git_blob(f"{revision}:assets/file-list.txt", "manifest") != manifest_payload:
+        raise DeliveryError("committed manifest differs from staged manifest")
+    source_dir = Path(source_data_dir)
+    for name in names:
+        source_bytes = _require_regular_file(
+            source_dir / name, f"staged manifest target {name}"
+        )
+        if git_blob(f"{revision}:data/{name}", "summary blob") != source_bytes:
+            raise DeliveryError(
+                f"committed Git blob differs from staged bytes: data/{name}"
+            )
+
+
 def verify_git_index_targets(
     repo_dir: Path, manifest_path: Path, source_data_dir: Path
 ) -> None:

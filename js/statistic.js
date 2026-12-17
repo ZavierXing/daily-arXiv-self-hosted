@@ -21,6 +21,7 @@
 
   var taxonomy = null;
   var renderedRange = null;
+  var renderedRevision = null;
   var papers = [];        // {date, primary, tags[], score, deep, title, summary, url, authors}
 
   function primaryLabel(c) { return I18n.category(c); }
@@ -259,7 +260,8 @@
 
   /* ------------------------------------------------------------ 视图 --- */
 
-  async function load() {
+  async function load(refreshManifest) {
+    if (refreshManifest !== false) await Store.loadAvailableDates();
     var dates = Store.datesInRange();
     var host = document.getElementById('papersList');
     if (!dates.length) {
@@ -278,6 +280,7 @@
 
     host.classList.remove('is-refetching');
     renderedRange = Store.state.start + '~' + Store.state.end;
+    renderedRevision = Store.state.revision;
     render();
   }
 
@@ -285,6 +288,7 @@
 
   async function init() {
     await loadTaxonomy();
+    await Store.loadAvailableDates();
 
     // 统计页默认落在「最新一天」上时三张趋势图全是空的 —— 一天画不出趋势。
     // 首次进来自动放宽到近 14 天;只做一次,之后完全听用户的。
@@ -294,7 +298,6 @@
       if (r && r.start !== r.end) {
         Store.setRange(r.start, r.end);
         if (global.Shell) Shell.syncPickerTo(r);
-        return;   // setRange 触发的 rangechange 会调 load(),不用再走一遍
       }
     }
 
@@ -308,11 +311,15 @@
       if (Router.current === 'stats' && papers.length) render();
     });
 
-    await load();
+    await load(false);
   }
 
   async function show() {
-    if (renderedRange !== Store.state.start + '~' + Store.state.end) await load();
+    await Store.loadAvailableDates();
+    if (renderedRange !== Store.state.start + '~' + Store.state.end ||
+        renderedRevision !== Store.state.revision) {
+      await load(false);
+    }
   }
 
   /** 换语言后重画(数据不用重取,标签和文案全变)。 */

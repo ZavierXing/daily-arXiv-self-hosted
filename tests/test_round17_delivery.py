@@ -474,8 +474,12 @@ def test_task8a_workflow_prepare_uses_fresh_staging_and_propagates_copy_failure(
     (code_repo / "data" / "today.jsonl").write_text(
         '{"id":"today"}\n', encoding="utf-8"
     )
+    managed_name = "2026-12-05_AI_enhanced_English.jsonl"
+    (code_repo / "data" / managed_name).write_text(
+        '{"id":"managed"}\n', encoding="utf-8"
+    )
     (code_repo / "assets").mkdir()
-    manifest_bytes = b"2026-12-05_AI_enhanced_English.jsonl\n"
+    manifest_bytes = (managed_name + "\n").encode("utf-8")
     (code_repo / "assets" / "file-list.txt").write_bytes(manifest_bytes)
     staging = tmp_path / "data_files"
     (staging / "data").mkdir(parents=True)
@@ -490,6 +494,7 @@ def test_task8a_workflow_prepare_uses_fresh_staging_and_propagates_copy_failure(
     assert (staging / "assets" / "file-list.txt").read_bytes() == manifest_bytes
 
     (code_repo / "data" / "today.jsonl").unlink()
+    (code_repo / "data" / managed_name).unlink()
     (code_repo / "data").rmdir()
     (code_repo / "assets" / "file-list.txt").unlink()
     (code_repo / "assets").rmdir()

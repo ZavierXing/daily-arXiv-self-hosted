@@ -10,10 +10,14 @@ from typing import Any, Callable
 from quality.worker_sender import (
     FrameError,
     FrameReader,
+    SenderSignatureError,
+    _close_owned,
+    _reap_after_result,
     close_extra_fds,
     defer_sigalrm,
     extract_frame,
-    run_sender_in_process,
+    prepare_sender_call,
+    run_prepared_sender_in_process,
     terminate_process_group,
     write_frame,
 )
@@ -142,6 +146,10 @@ class HandlerContextProxy:
 
         if not callable(sender):
             raise WorkerError("sender must be callable")
+        try:
+            prepared = prepare_sender_call(sender)
+        except SenderSignatureError:
+            return None
         reply = self._rpc.call(
             "authorize_send",
             provider=provider,
@@ -158,10 +166,14 @@ class HandlerContextProxy:
             refund = self._rpc.call("refund_send")
             self._apply_state(refund["state"])
             return None
-        try:
-            return run_sender_in_process(sender, deadline_mono=deadline)
-        except BaseException:
-            raise
+        started, result = run_prepared_sender_in_process(
+            prepared, deadline_mono=deadline
+        )
+        if not started:
+            refund = self._rpc.call("refund_send")
+            self._apply_state(refund["state"])
+            return None
+        return result
 
 
 def _send_state_snapshot(ctx: Any) -> dict[str, Any]:
@@ -262,21 +274,8 @@ def _handle_rpc(ctx: Any, method: str, kwargs: dict[str, Any]) -> Any:
     raise RuntimeError(f"unknown handler RPC method: {method}")
 
 
-def _reap_or_kill(pid: int, *, timeout: float = 0.2) -> None:
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            waited, _status = os.waitpid(pid, os.WNOHANG)
-        except InterruptedError:
-            continue
-        except ChildProcessError:
-            return
-        if waited == pid:
-            return
-        if time.monotonic() >= deadline:
-            terminate_process_group(pid)
-            return
-        time.sleep(0.001)
+def _reap_or_kill(pid: int, *, timeout: float = 0.05) -> None:
+    _reap_after_result(pid, timeout)
 
 
 def run_handler_in_child(
@@ -299,10 +298,13 @@ def run_handler_in_child(
 
     if not math.isfinite(float(deadline_mono)) or time.monotonic() >= deadline_mono:
         return timeout_result()
+    result_r = result_w = control_r = control_w = -1
     try:
         result_r, result_w = os.pipe()
         control_r, control_w = os.pipe()
     except OSError:
+        for fd in (result_r, result_w, control_r, control_w):
+            _close_owned(fd)
         return WorkerFetchResult(
             outcome=WORK_OUTCOME_FAILED, error_class="handler_error"
         )
@@ -310,22 +312,20 @@ def run_handler_in_child(
         pid = os.fork()
     except OSError:
         for fd in (result_r, result_w, control_r, control_w):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            _close_owned(fd)
         return WorkerFetchResult(
             outcome=WORK_OUTCOME_FAILED, error_class="handler_error"
         )
 
     if pid == 0:
+        result_r = _close_owned(result_r)
+        control_w = _close_owned(control_w)
         try:
-            os.close(result_r)
-            os.close(control_w)
             try:
                 os.setsid()
             except OSError:
-                pass
+                write_frame(result_w, ("not_started", "setsid"))
+                os._exit(0)
             close_extra_fds({result_w, control_r})
             rpc = _HandlerRpc(control_r, result_w)
             write_frame(result_w, ("ready",))
@@ -353,15 +353,12 @@ def run_handler_in_child(
         except BaseException:
             pass
         finally:
-            for fd in (result_w, control_r):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+            result_w = _close_owned(result_w)
+            control_r = _close_owned(control_r)
             os._exit(0)
 
-    os.close(result_w)
-    os.close(control_r)
+    result_w = _close_owned(result_w)
+    control_r = _close_owned(control_r)
     reader = FrameReader(result_r)
     reaped = False
     try:
@@ -424,11 +421,8 @@ def run_handler_in_child(
                 )
             return timeout_result()
     finally:
-        for fd in (result_r, control_w):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        result_r = _close_owned(result_r)
+        control_w = _close_owned(control_w)
         if not reaped:
             terminate_process_group(pid)
 

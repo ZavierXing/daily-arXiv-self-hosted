@@ -27,6 +27,19 @@ class SenderLaunchError(RuntimeError):
     """The supervised sender process could not be created."""
 
 
+class SenderSignatureError(ValueError):
+    """A sender callback signature cannot be prepared before charging."""
+
+
+def _close_owned(fd: int) -> int:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return -1
+
+
 def _write_all(fd: int, payload: bytes) -> None:
     view = memoryview(payload)
     while view:
@@ -177,33 +190,76 @@ def close_extra_fds(keep: set[int]) -> None:
             pass
 
 
-def terminate_process_group(pid: int) -> None:
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except OSError:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+def _wait_reaped(pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout)
     while True:
         try:
-            os.waitpid(pid, 0)
-            return
+            waited, _status = os.waitpid(pid, os.WNOHANG)
         except InterruptedError:
             continue
         except ChildProcessError:
-            return
+            return True
+        if waited == pid:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.001)
 
 
-def invoke_sender(sender: Callable[..., Any], deadline_mono: float) -> Any:
-    """Invoke a sender, supplying the fixed deadline when its signature accepts it."""
+def terminate_process_group(pid: int, *, wait_timeout: float = 0.2) -> bool:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    return _wait_reaped(pid, wait_timeout)
+
+
+def _reap_after_result(pid: int, timeout: float = 0.05) -> bool:
+    if _wait_reaped(pid, timeout):
+        return True
+    return terminate_process_group(pid)
+
+
+class PreparedSenderCall:
+    """A sender callback validated and bound for a single deadline invocation."""
+
+    __slots__ = ("_sender", "_mode", "_keyword_name")
+
+    def __init__(
+        self,
+        sender: Callable[..., Any],
+        mode: str,
+        keyword_name: str | None = None,
+    ) -> None:
+        self._sender = sender
+        self._mode = mode
+        self._keyword_name = keyword_name
+
+    def invoke(self, deadline_mono: float) -> Any:
+        if self._mode == "zero":
+            return self._sender()
+        if self._mode == "positional":
+            return self._sender(deadline_mono)
+        return self._sender(**{str(self._keyword_name): deadline_mono})
+
+
+_DEADLINE_PARAM_NAMES = frozenset({"deadline_mono", "deadline"})
+
+
+def prepare_sender_call(sender: Callable[..., Any]) -> PreparedSenderCall:
+    """Validate callback compatibility before admission/charging."""
+    if not callable(sender):
+        raise SenderSignatureError("sender must be callable")
     try:
         signature = inspect.signature(sender)
     except (TypeError, ValueError):
-        return sender()
+        return PreparedSenderCall(sender, "zero")
     params = list(signature.parameters.values())
+    empty = inspect.Parameter.empty
     positional = [
         p
         for p in params
@@ -213,29 +269,52 @@ def invoke_sender(sender: Callable[..., Any], deadline_mono: float) -> Any:
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
         )
     ]
-    has_varargs = any(
-        p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
-    )
-    if positional or has_varargs:
-        return sender(deadline_mono)
     keyword_only = [
         p for p in params if p.kind == inspect.Parameter.KEYWORD_ONLY
     ]
-    if keyword_only:
-        name = (
-            "deadline_mono"
-            if any(p.name == "deadline_mono" for p in keyword_only)
-            else keyword_only[0].name
+    required_pos = [p for p in positional if p.default is empty]
+    required_kw = [p for p in keyword_only if p.default is empty]
+    if len(required_pos) + len(required_kw) > 1:
+        raise SenderSignatureError("sender signature has multiple required arguments")
+    if required_kw:
+        only = required_kw[0]
+        if only.name not in _DEADLINE_PARAM_NAMES:
+            raise SenderSignatureError("sender has unsupported required keyword")
+        return PreparedSenderCall(sender, "keyword", only.name)
+    if required_pos:
+        return PreparedSenderCall(sender, "positional")
+    deadline_params = [
+        p
+        for p in params
+        if p.name in _DEADLINE_PARAM_NAMES
+        and p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
         )
-        return sender(**{name: deadline_mono})
-    return sender()
+    ]
+    if len(deadline_params) > 1:
+        raise SenderSignatureError("sender has ambiguous deadline parameters")
+    if deadline_params:
+        only = deadline_params[0]
+        if only.kind == inspect.Parameter.KEYWORD_ONLY:
+            return PreparedSenderCall(sender, "keyword", only.name)
+        return PreparedSenderCall(sender, "positional")
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return PreparedSenderCall(sender, "positional")
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return PreparedSenderCall(sender, "keyword", "deadline_mono")
+    return PreparedSenderCall(sender, "zero")
+
+
+def invoke_sender(sender: Callable[..., Any], deadline_mono: float) -> Any:
+    """Invoke a sender, supplying the fixed deadline when explicitly supported."""
+    return prepare_sender_call(sender).invoke(deadline_mono)
 
 
 def _set_child_process_group() -> None:
-    try:
-        os.setsid()
-    except OSError:
-        pass
+    os.setsid()
 
 
 def run_supervised_sender(
@@ -244,34 +323,43 @@ def run_supervised_sender(
     deadline_mono: float,
     authorize: Callable[[], bool] | None = None,
 ) -> Any:
-    """Wait for child readiness, authorize once in the parent, then start sender."""
+    """Prepare in child, authorize once in parent, then invoke under deadline."""
     try:
         deadline = float(deadline_mono)
     except (TypeError, ValueError) as exc:
         raise SenderNotStartedError("sender deadline is invalid") from exc
     if not math.isfinite(deadline) or deadline - time.monotonic() <= 0:
         raise SenderNotStartedError("sender deadline exceeded")
+    result_r = result_w = start_r = start_w = -1
     try:
         result_r, result_w = os.pipe()
         start_r, start_w = os.pipe()
     except OSError as exc:
+        for fd in (result_r, result_w, start_r, start_w):
+            _close_owned(fd)
         raise SenderLaunchError("cannot create sender IPC pipe") from exc
     try:
         pid = os.fork()
     except OSError as exc:
         for fd in (result_r, result_w, start_r, start_w):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            _close_owned(fd)
         raise SenderLaunchError("cannot fork supervised sender") from exc
 
     if pid == 0:
+        result_r = _close_owned(result_r)
+        start_w = _close_owned(start_w)
         try:
-            os.close(result_r)
-            os.close(start_w)
-            _set_child_process_group()
+            try:
+                _set_child_process_group()
+            except OSError:
+                write_frame(result_w, ("not_started", "setsid"))
+                os._exit(0)
             close_extra_fds({result_w, start_r})
+            try:
+                prepared = prepare_sender_call(sender)
+            except SenderSignatureError:
+                write_frame(result_w, ("invalid", "signature"))
+                os._exit(0)
             write_frame(result_w, ("ready",))
             received = b""
             while not received:
@@ -286,29 +374,22 @@ def run_supervised_sender(
                 os._exit(0)
             write_frame(result_w, ("started",))
             try:
-                result = invoke_sender(sender, deadline)
+                result = prepared.invoke(deadline)
                 write_frame(result_w, ("ok", result))
             except BaseException as exc:
                 write_frame(
                     result_w,
-                    (
-                        "error",
-                        type(exc).__name__,
-                        str(exc)[:512],
-                    ),
+                    ("error", type(exc).__name__, str(exc)[:512]),
                 )
         except BaseException:
             pass
         finally:
-            for fd in (result_w, start_r):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+            result_w = _close_owned(result_w)
+            start_r = _close_owned(start_r)
             os._exit(0)
 
-    os.close(result_w)
-    os.close(start_r)
+    result_w = _close_owned(result_w)
+    start_r = _close_owned(start_r)
     reader = FrameReader(result_r)
     started = False
     reaped = False
@@ -317,6 +398,10 @@ def run_supervised_sender(
             frame = reader.read_frame(deadline)
         except (TimeoutError, EOFError, FrameError) as exc:
             raise SenderNotStartedError("sender child did not become ready") from exc
+        if frame[0] == "invalid":
+            raise SenderSignatureError("sender signature is incompatible")
+        if frame[0] == "not_started":
+            raise SenderNotStartedError("sender child failed before ready")
         if frame[0] != "ready":
             raise SenderNotStartedError("sender child failed before ready")
         if time.monotonic() >= deadline:
@@ -332,11 +417,7 @@ def run_supervised_sender(
             _write_all(start_w, b"1")
         except OSError as exc:
             raise SenderNotStartedError("sender start authorization failed") from exc
-        try:
-            os.close(start_w)
-        except OSError:
-            pass
-        start_w = -1
+        start_w = _close_owned(start_w)
         while True:
             try:
                 frame = reader.read_frame(deadline, poll_available=True)
@@ -359,29 +440,21 @@ def run_supervised_sender(
             if kind == "not_started":
                 raise SenderNotStartedError("sender expired before invocation")
             if kind == "ok" and len(frame) == 2:
-                while True:
-                    try:
-                        os.waitpid(pid, 0)
-                        break
-                    except InterruptedError:
-                        continue
-                    except ChildProcessError:
-                        break
+                _reap_after_result(pid)
                 reaped = True
                 return frame[1]
             if kind == "error":
+                _reap_after_result(pid)
+                reaped = True
                 if started:
                     reason = frame[1] if len(frame) > 1 else "error"
                     raise RuntimeError(f"supervised sender failed: {reason}")
                 raise SenderNotStartedError("sender failed before start")
             raise SenderNotStartedError("invalid sender response")
     finally:
-        for fd in (result_r, start_r, start_w):
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+        result_r = _close_owned(result_r)
+        start_r = _close_owned(start_r)
+        start_w = _close_owned(start_w)
         if not reaped:
             terminate_process_group(pid)
 
@@ -427,27 +500,29 @@ def supervised_context_sender(
     repo_key: str | None = None,
     operation_deadline_mono: float | None = None,
 ) -> Any:
-    """Perform final admission in the parent, then authorize a reaped child."""
+    """Prepare in child, authorize once in the parent, then invoke under deadline."""
     from quality.worker import WorkerError, _dispatch_grant_allowed
 
     if not callable(sender):
         raise WorkerError("sender must be callable")
     chosen_provider = ctx.item.provider if provider is None else provider
     with defer_sigalrm():
-        if not ctx.consume_send(
-            provider,
-            binding=binding,
-            association_id=association_id,
-            repo_key=repo_key,
-            operation_deadline_mono=operation_deadline_mono,
-        ):
-            return None
-        grant = ctx.current_grant
-        if grant is None:
-            return None
         deadline_mono = ctx._operation_deadline_mono(operation_deadline_mono)
+        grant_box: list[Any] = [None]
 
         def authorize() -> bool:
+            if not ctx.consume_send(
+                provider,
+                binding=binding,
+                association_id=association_id,
+                repo_key=repo_key,
+                operation_deadline_mono=operation_deadline_mono,
+            ):
+                return False
+            grant = ctx.current_grant
+            if grant is None:
+                return False
+            grant_box[0] = grant
             final_ms = int(ctx._clock())
             allowed = (
                 final_ms < int(grant.lease_expires_at_ms)
@@ -471,57 +546,75 @@ def supervised_context_sender(
                 except Exception:
                     allowed = False
             after_ms = int(ctx._clock())
-            return bool(
+            allowed = bool(
                 allowed
                 and after_ms < int(grant.lease_expires_at_ms)
                 and time.monotonic() < deadline_mono
             )
+            if not allowed:
+                _refund_unstarted_send(ctx, grant, now_ms=after_ms)
+                grant_box[0] = None
+                return False
+            return True
 
         try:
             return run_supervised_sender(
                 sender, deadline_mono=deadline_mono, authorize=authorize
             )
+        except SenderSignatureError:
+            return None
         except (SenderNotStartedError, SenderLaunchError):
-            _refund_unstarted_send(ctx, grant, now_ms=int(ctx._clock()))
+            if grant_box[0] is not None:
+                _refund_unstarted_send(
+                    ctx, grant_box[0], now_ms=int(ctx._clock())
+                )
+                grant_box[0] = None
             return None
         except TimeoutError:
             return None
 
 
-def run_sender_in_process(
-    sender: Callable[[], Any], *, deadline_mono: float
-) -> Any:
-    """Run a sender callback inside an already-isolated handler child process."""
+def run_prepared_sender_in_process(
+    prepared: PreparedSenderCall, *, deadline_mono: float
+) -> tuple[bool, Any]:
+    """Run a prepared callback inside an isolated child; report whether invoked."""
     if time.monotonic() >= deadline_mono:
-        return None
+        return False, None
     previous_handler = None
     use_alarm = False
 
     class _SenderDeadline(BaseException):
         pass
 
-    if threading_main_thread():
-        try:
+    try:
+        import signal as signal_module
+
+        if hasattr(signal_module, "setitimer"):
+            previous_handler = signal_module.getsignal(signal_module.SIGALRM)
+
+            def _interrupt(signum: int, frame: Any) -> None:
+                raise _SenderDeadline()
+
+            signal_module.signal(signal_module.SIGALRM, _interrupt)
+            signal_module.setitimer(
+                signal_module.ITIMER_REAL,
+                max(0.001, deadline_mono - time.monotonic()),
+            )
+            use_alarm = True
+    except Exception:
+        use_alarm = False
+    if time.monotonic() >= deadline_mono:
+        if use_alarm:
             import signal as signal_module
 
-            if hasattr(signal_module, "setitimer"):
-                previous_handler = signal_module.getsignal(signal_module.SIGALRM)
-
-                def _interrupt(signum: int, frame: Any) -> None:
-                    raise _SenderDeadline()
-
-                signal_module.signal(signal_module.SIGALRM, _interrupt)
-                signal_module.setitimer(
-                    signal_module.ITIMER_REAL,
-                    max(0.001, deadline_mono - time.monotonic()),
-                )
-                use_alarm = True
-        except Exception:
-            use_alarm = False
+            signal_module.setitimer(signal_module.ITIMER_REAL, 0)
+            if previous_handler is not None:
+                signal_module.signal(signal_module.SIGALRM, previous_handler)
+        return False, None
     try:
-        return invoke_sender(sender, deadline_mono)
+        return True, prepared.invoke(deadline_mono)
     except _SenderDeadline:
-        return None
+        return True, None
     finally:
         if use_alarm:
             import signal as signal_module
@@ -531,15 +624,33 @@ def run_sender_in_process(
                 signal_module.signal(signal_module.SIGALRM, previous_handler)
 
 
+def run_sender_in_process(
+    sender: Callable[[], Any], *, deadline_mono: float
+) -> Any:
+    """Run a sender callback inside an already-isolated handler child process."""
+    try:
+        prepared = prepare_sender_call(sender)
+    except SenderSignatureError:
+        return None
+    started, result = run_prepared_sender_in_process(
+        prepared, deadline_mono=deadline_mono
+    )
+    return result if started else None
+
+
 __all__ = [
     "FrameError",
     "FrameReader",
+    "PreparedSenderCall",
     "SenderLaunchError",
     "SenderNotStartedError",
+    "SenderSignatureError",
     "close_extra_fds",
     "defer_sigalrm",
     "extract_frame",
     "invoke_sender",
+    "prepare_sender_call",
+    "run_prepared_sender_in_process",
     "run_sender_in_process",
     "run_supervised_sender",
     "supervised_context_sender",
