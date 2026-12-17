@@ -668,11 +668,17 @@ def _citation_result(
             settlement=settlement, outcome=WORK_OUTCOME_NO_RECORD,
         )
     if outcome_name in PROVIDER_FAILURE_OUTCOMES:
-        retry_after = source.retry_after_ms
+        retry_after_positive = _positive_int_ms(source.retry_after_ms)
         if outcome_name == PROVIDER_RATE_LIMITED:
             retry_after = _positive_wait_ms(
-                retry_after, ctx.policy.rate_limit_pause_ms
+                retry_after_positive, ctx.policy.rate_limit_pause_ms
             )
+        elif outcome_name == PROVIDER_AUTH_FAILURE:
+            retry_after = _positive_wait_ms(
+                retry_after_positive, ctx.policy.auth_pause_ms
+            )
+        else:
+            retry_after = retry_after_positive
         settlement = WorkerSettlement(
             fetch_token=token,
             received_at_ms=received,
@@ -930,11 +936,17 @@ def _repository_result(
             error_class=error_class,
         )
     if outcome_name in PROVIDER_FAILURE_OUTCOMES:
-        retry_after = source.retry_after_ms
+        retry_after_positive = _positive_int_ms(source.retry_after_ms)
         if outcome_name == PROVIDER_RATE_LIMITED:
             retry_after = _positive_wait_ms(
-                retry_after, ctx.policy.rate_limit_pause_ms
+                retry_after_positive, ctx.policy.rate_limit_pause_ms
             )
+        elif outcome_name == PROVIDER_AUTH_FAILURE:
+            retry_after = _positive_wait_ms(
+                retry_after_positive, ctx.policy.auth_pause_ms
+            )
+        else:
+            retry_after = retry_after_positive
         settlement = WorkerSettlement(
             fetch_token=token,
             received_at_ms=received,

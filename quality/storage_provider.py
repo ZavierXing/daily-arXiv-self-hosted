@@ -85,7 +85,7 @@ _PROVIDER_MAX_WAIT_MS = 365 * 24 * 60 * 60 * 1000
 def _safe_retry_after_ms(retry_after_ms: Any) -> int | None:
     if isinstance(retry_after_ms, bool) or not isinstance(retry_after_ms, int):
         return None
-    if retry_after_ms < 0 or retry_after_ms > _PROVIDER_MAX_WAIT_MS:
+    if retry_after_ms <= 0 or retry_after_ms > _PROVIDER_MAX_WAIT_MS:
         return None
     return int(retry_after_ms)
 
@@ -1548,6 +1548,78 @@ def record_citation_attempt(
         policy=policy,
         check_consumption=True,
     )
+
+def record_citation_provider_attempt(
+    conn: sqlite3.Connection,
+    *,
+    arxiv_id: str,
+    outcome: str,
+    now_ms: int,
+    fetch_token: int | None = None,
+    provider: str = SEMANTIC_SCHOLAR_SOURCE,
+    error_class: str | None = None,
+    next_retry_at: int | None = None,
+    retry_after_ms: int | None = None,
+    policy: FreshnessPolicy | None = None,
+) -> CommitResult:
+    base = _validate_base_arxiv_id(arxiv_id)
+    if provider != SEMANTIC_SCHOLAR_SOURCE:
+        raise ValueError(f"Citation provider must be {SEMANTIC_SCHOLAR_SOURCE!r}")
+    if outcome not in TRANSIENT_PROVIDER_OUTCOMES:
+        raise ValueError(
+            f"Unsupported citation provider attempt outcome: {outcome!r}"
+        )
+    error_class = sanitize_outcome_reason(outcome, error_class)
+    with _atomic(conn):
+        effective_policy, _ = resolve_effective_policy(
+            conn, policy, persist=False
+        )
+        token = _resolve_fetch_token(conn, fetch_token, now_ms)
+        if fetch_token is not None:
+            consumed = _consumed_citation_result(
+                conn,
+                provider=provider,
+                fetch_token=token,
+                expected_outcome=outcome,
+            )
+            if consumed is not None:
+                return _attach_provider_details(conn, consumed, provider)
+        provider_result = _record_provider_failure_locked(
+            conn,
+            provider=provider,
+            outcome=outcome,
+            now_ms=now_ms,
+            fetch_token=token,
+            retry_after_ms=retry_after_ms,
+            error_class=error_class,
+            policy=effective_policy,
+        )
+        if provider_result.stale or provider_result.duplicate:
+            return provider_result
+        effective_next_retry = (
+            next_retry_at
+            if next_retry_at is not None
+            else (
+                provider_wait_until(conn, provider, now_ms=now_ms)
+                or (now_ms + effective_policy.transient_retry_ms)
+            )
+        )
+        result = _write_citation_attempt_locked(
+            conn,
+            base=base,
+            outcome=outcome,
+            now_ms=now_ms,
+            fetch_token=token,
+            provider=provider,
+            error_class=error_class,
+            next_retry_at=effective_next_retry,
+            no_record_until=None,
+            policy=effective_policy,
+            check_consumption=False,
+        )
+        return _attach_provider_details(conn, result, provider)
+
+
 def _attach_provider_details(
     conn: sqlite3.Connection, result: CommitResult, provider: str
 ) -> CommitResult:

@@ -305,6 +305,35 @@ def test_actual_caddy_cache_headers_for_digest_objects_and_manifest(
             proc.wait(timeout=5)
 
 
+def test_verbatim_env_example_passes_collector_preflight(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env.local"
+    shutil.copyfile(REPO_ROOT / ".env.local.example", env_file)
+    store = tmp_path / "var"
+    store.mkdir(mode=0o700)
+    store.chmod(0o700)
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "ENV_FILE": str(env_file),
+        "LANG": "C.UTF-8",
+    }
+    result = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "check-env.sh"),
+            "--collector",
+            "--set",
+            f"ARXIV_STORE_DIR={store}",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_nginx_template_and_round21_docs_example_controls() -> None:
     nginx = (REPO_ROOT / "deploy" / "web.conf.template").read_text(encoding="utf-8")
     assert "location ^~ /data/objects/" in nginx

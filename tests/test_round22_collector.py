@@ -29,6 +29,7 @@ from quality.models import (
     SEMANTIC_SCHOLAR_SOURCE,
 )
 from quality.storage import get_provider_state
+from quality.storage_provider import _safe_retry_after_ms
 from quality.targets import load_target_set
 from quality.worker import SOURCE_ARXIV, SOURCE_CITATION, SOURCE_REPOSITORY, inspect_worker_run
 from quality.worker_state import WORKER_NAMESPACE, WORK_STATUS_TERMINAL
@@ -62,7 +63,15 @@ def _make_env(root: Path, name: str, focus_file: Path) -> dict[str, Path]:
     return env
 
 
-def _base_config(run_id: str, *, citation: int = 2, arxiv: int = 20, repo: int = 20) -> CollectorConfig:
+def _base_config(
+    run_id: str,
+    *,
+    citation: int = 2,
+    arxiv: int = 20,
+    repo: int = 20,
+    semantic_api_key: str | None = None,
+    github_token: str | None = None,
+) -> CollectorConfig:
     return CollectorConfig(
         enabled=True,
         run_id=run_id,
@@ -74,6 +83,8 @@ def _base_config(run_id: str, *, citation: int = 2, arxiv: int = 20, repo: int =
         repository_budget=repo,
         cleanup_max_runs=0,
         cleanup_max_cache=0,
+        semantic_config=SemanticScholarConfig(api_key=semantic_api_key),
+        github_config=GitHubConfig(token=github_token),
         arxiv_config=ArxivAttemptConfig(
             spacing_ms=0,
             timeout_ms=1000,
@@ -82,6 +93,12 @@ def _base_config(run_id: str, *, citation: int = 2, arxiv: int = 20, repo: int =
             max_redirects=3,
         ),
     )
+
+
+def _seed_papers(c: Any, ids: list[str], start_ms: int = 1_765_200_000_000) -> None:
+    for idx, aid in enumerate(ids):
+        _seed_versioned_paper(c, aid, version=1, now_ms=start_ms)
+        _add_analysis(c, aid, 1, relevance=9 - idx, now_ms=start_ms + 1 + idx)
 
 
 def test_pass_wide_provider_budget_ceiling_across_fresh_and_successor_runs(
@@ -821,3 +838,340 @@ def test_date_reset_resumes_existing_unfinished_default_selector_run(
         )
     finally:
         c.close()
+
+def test_safe_retry_after_rejects_nonpositive_waits() -> None:
+    assert _safe_retry_after_ms(0) is None
+    assert _safe_retry_after_ms(-1) is None
+    assert _safe_retry_after_ms(1) == 1
+
+
+def test_semantic_auth_failure_zero_retry_after_pauses_provider(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(isolated_env["root"], "semantic_auth_zero", isolated_env["focus_file"])
+    c = _init_store(env)
+    try:
+        aid = "2612.99401"
+        _seed_papers(c, [aid])
+        clock = [1_765_200_000_010]
+        requests: list[str] = []
+
+        def semantic_transport(request: Any, timeout_ms: int) -> HttpResponse:
+            requests.append(request.path)
+            return HttpResponse(
+                status=401,
+                headers={"Retry-After": "0"},
+                body=b'{"error":"invalid key"}',
+            )
+
+        config = _base_config(
+            "semantic_auth_zero",
+            citation=3,
+            arxiv=0,
+            repo=0,
+            semantic_api_key="ss-key",
+        )
+        report = run_quality_collection(
+            c,
+            config=config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports={SEMANTIC_SCHOLAR_SOURCE: semantic_transport},
+            clock_ms=lambda: clock[0],
+        )
+        assert len(requests) == 1
+        expected_pause = clock[0] + int(DEFAULT_FRESHNESS_POLICY.auth_pause_ms)
+        assert expected_pause > clock[0]
+        provider = get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE)
+        assert provider is not None
+        assert provider.health == "paused"
+        assert provider.paused_until == expected_pause
+        states = {p["provider"]: p for p in report["provider_states"]}
+        assert states[SEMANTIC_SCHOLAR_SOURCE]["status"] == "paused"
+        assert states[SEMANTIC_SCHOLAR_SOURCE]["paused_until"] == expected_pause
+        assert SEMANTIC_SCHOLAR_SOURCE in {
+            p["provider"] for p in report["provider_pauses"]
+        }
+        assert SEMANTIC_SCHOLAR_SOURCE in {
+            w["provider"] for w in report["waits"]
+        }
+        state = inspect_worker_run(c, report["run_id"])
+        assert state.budgets[SEMANTIC_SCHOLAR_SOURCE].used == 1
+    finally:
+        c.close()
+
+
+def test_github_auth_failure_past_reset_pauses_provider(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(isolated_env["root"], "github_auth_past_reset", isolated_env["focus_file"])
+    c = _init_store(env)
+    try:
+        aid = "2612.99411"
+        _seed_papers(c, [aid])
+        monkeypatch.setattr(
+            collector_module.arxiv_backfill,
+            "fetch_exact_arxiv_version",
+            lambda conn, arxiv_id, version, **kw: _matched_arxiv_result(
+                arxiv_id, version, kw
+            ),
+        )
+        clock = [1_765_200_000_010]
+        requests: list[str] = []
+
+        def github_transport(request: Any, timeout_ms: int) -> HttpResponse:
+            requests.append(request.path)
+            return HttpResponse(
+                status=403,
+                headers={"X-RateLimit-Reset": "1765100000"},
+                body=b"Bad credentials",
+            )
+
+        config = _base_config(
+            "github_auth_past_reset",
+            citation=0,
+            arxiv=2,
+            repo=3,
+            github_token="gh-key",
+        )
+        report = run_quality_collection(
+            c,
+            config=config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports={GITHUB_SOURCE: github_transport},
+            clock_ms=lambda: clock[0],
+        )
+        assert len(requests) == 1
+        expected_pause = clock[0] + int(DEFAULT_FRESHNESS_POLICY.auth_pause_ms)
+        assert expected_pause > clock[0]
+        provider = get_provider_state(c, GITHUB_SOURCE)
+        assert provider is not None
+        assert provider.health == "paused"
+        assert provider.paused_until == expected_pause
+        states = {p["provider"]: p for p in report["provider_states"]}
+        assert states[GITHUB_SOURCE]["status"] == "paused"
+        assert states[GITHUB_SOURCE]["paused_until"] == expected_pause
+        assert GITHUB_SOURCE in {p["provider"] for p in report["provider_pauses"]}
+        assert GITHUB_SOURCE in {w["provider"] for w in report["waits"]}
+        state = inspect_worker_run(c, report["run_id"])
+        assert state.budgets[GITHUB_SOURCE].used == 1
+    finally:
+        c.close()
+
+
+def test_semantic_retry_after_30_degrades_provider_after_healthy_paper(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(isolated_env["root"], "semantic_500_30", isolated_env["focus_file"])
+    c = _init_store(env)
+    try:
+        aids = ["2612.99421", "2612.99422", "2612.99423"]
+        _seed_papers(c, aids)
+        clock = [1_765_200_000_010]
+        requests: list[str] = []
+
+        def semantic_transport(request: Any, timeout_ms: int) -> HttpResponse:
+            requests.append(request.path)
+            base = request.path.split("paper/arXiv:", 1)[1].split("?", 1)[0]
+            if len(requests) == 1:
+                return _semantic_ok(base, 3)
+            return HttpResponse(
+                status=500, headers={"Retry-After": "30"}, body=b"{}"
+            )
+
+        config = _base_config(
+            "semantic_500_30",
+            citation=5,
+            arxiv=0,
+            repo=0,
+            semantic_api_key="ss-key",
+        )
+        report = run_quality_collection(
+            c,
+            config=config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports={SEMANTIC_SCHOLAR_SOURCE: semantic_transport},
+            clock_ms=lambda: clock[0],
+        )
+        assert len(requests) == 2
+        expected_retry = clock[0] + 30_000
+        provider = get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE)
+        assert provider is not None
+        assert provider.health == "degraded"
+        assert provider.retry_at == expected_retry
+        assert report["provider_health"][SEMANTIC_SCHOLAR_SOURCE] == "degraded"
+        assert report["status"] == "degraded"
+        assert any(
+            w["provider"] == SEMANTIC_SCHOLAR_SOURCE
+            and w["until_ms"] == expected_retry
+            for w in report["waits"]
+        )
+        assert SEMANTIC_SCHOLAR_SOURCE not in {
+            p["provider"] for p in report["provider_pauses"]
+        }
+        state = inspect_worker_run(c, report["run_id"])
+        assert state.budgets[SEMANTIC_SCHOLAR_SOURCE].used == 2
+    finally:
+        c.close()
+
+
+def test_semantic_transient_failures_degrade_provider_and_stop(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    for label in ("retry_after_zero", "no_header", "malformed"):
+        env = _make_env(
+            isolated_env["root"], f"semantic_{label}", isolated_env["focus_file"]
+        )
+        c = _init_store(env)
+        try:
+            _seed_papers(c, ["2612.99431", "2612.99432"])
+            clock = [1_765_200_000_010]
+            requests: list[str] = []
+
+            def semantic_transport(
+                request: Any, timeout_ms: int, *, case: str = label
+            ) -> HttpResponse:
+                requests.append(request.path)
+                base = request.path.split("paper/arXiv:", 1)[1].split("?", 1)[0]
+                if case == "retry_after_zero":
+                    return HttpResponse(
+                        status=500, headers={"Retry-After": "0"}, body=b"{}"
+                    )
+                if case == "no_header":
+                    return HttpResponse(status=500, body=b"{}")
+                return HttpResponse(
+                    status=200,
+                    body=(
+                        f'{{"externalIds":{{"ArXiv":"{base}"}},'
+                        '"citationCount":-5}'
+                    ).encode("utf-8"),
+                )
+
+            config = _base_config(
+                f"semantic_{label}",
+                citation=5,
+                arxiv=0,
+                repo=0,
+                semantic_api_key="ss-key",
+            )
+            report = run_quality_collection(
+                c,
+                config=config,
+                store_dir=env["store_dir"],
+                context=_context(),
+                transports={SEMANTIC_SCHOLAR_SOURCE: semantic_transport},
+                clock_ms=lambda: clock[0],
+            )
+            assert len(requests) == 1, label
+            expected_retry = clock[0] + int(
+                DEFAULT_FRESHNESS_POLICY.transient_retry_ms
+            )
+            provider = get_provider_state(c, SEMANTIC_SCHOLAR_SOURCE)
+            assert provider is not None, label
+            assert provider.health == "degraded", label
+            assert provider.retry_at == expected_retry, label
+            assert (
+                report["provider_health"][SEMANTIC_SCHOLAR_SOURCE] == "degraded"
+            ), label
+            assert report["status"] == "degraded", label
+            assert any(
+                w["provider"] == SEMANTIC_SCHOLAR_SOURCE
+                and w["until_ms"] == expected_retry
+                for w in report["waits"]
+            ), label
+            assert SEMANTIC_SCHOLAR_SOURCE not in {
+                p["provider"] for p in report["provider_pauses"]
+            }, label
+            state = inspect_worker_run(c, report["run_id"])
+            assert state.budgets[SEMANTIC_SCHOLAR_SOURCE].used == 1, label
+        finally:
+            c.close()
+
+
+def test_github_transient_failures_degrade_provider_and_stop(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    for label in ("no_header", "retry_after_zero", "malformed"):
+        env = _make_env(
+            isolated_env["root"], f"github_{label}", isolated_env["focus_file"]
+        )
+        c = _init_store(env)
+        try:
+            _seed_papers(c, ["2612.99441", "2612.99442"])
+            monkeypatch.setattr(
+                collector_module.arxiv_backfill,
+                "fetch_exact_arxiv_version",
+                lambda conn, arxiv_id, version, **kw: _matched_arxiv_result(
+                    arxiv_id, version, kw
+                ),
+            )
+            clock = [1_765_200_000_010]
+            requests: list[str] = []
+
+            def github_transport(
+                request: Any, timeout_ms: int, *, case: str = label
+            ) -> HttpResponse:
+                requests.append(request.path)
+                if case == "no_header":
+                    return HttpResponse(status=500, body=b"{}")
+                if case == "retry_after_zero":
+                    return HttpResponse(
+                        status=500, headers={"Retry-After": "0"}, body=b"{}"
+                    )
+                return HttpResponse(
+                    status=200,
+                    body=(
+                        b'{"full_name":"Org/Collector","private":false,'
+                        b'"visibility":"public","archived":"notabool"}'
+                    ),
+                )
+
+            config = _base_config(
+                f"github_{label}",
+                citation=0,
+                arxiv=3,
+                repo=3,
+                github_token="gh-key",
+            )
+            report = run_quality_collection(
+                c,
+                config=config,
+                store_dir=env["store_dir"],
+                context=_context(),
+                transports={GITHUB_SOURCE: github_transport},
+                clock_ms=lambda: clock[0],
+            )
+            assert len(requests) == 1, label
+            expected_retry = clock[0] + int(
+                DEFAULT_FRESHNESS_POLICY.transient_retry_ms
+            )
+            provider = get_provider_state(c, GITHUB_SOURCE)
+            assert provider is not None, label
+            assert provider.health == "degraded", label
+            assert provider.retry_at == expected_retry, label
+            assert report["provider_health"][GITHUB_SOURCE] == "degraded", label
+            assert report["status"] == "degraded", label
+            assert any(
+                w["provider"] == GITHUB_SOURCE
+                and w["until_ms"] == expected_retry
+                for w in report["waits"]
+            ), label
+            assert GITHUB_SOURCE not in {
+                p["provider"] for p in report["provider_pauses"]
+            }, label
+            state = inspect_worker_run(c, report["run_id"])
+            assert state.budgets[GITHUB_SOURCE].used == 1, label
+        finally:
+            c.close()

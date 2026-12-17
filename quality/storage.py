@@ -98,6 +98,7 @@ from quality.storage_provider import (
     record_arxiv_metadata_observation,
     record_citation_attempt,
     record_citation_observation,
+    record_citation_provider_attempt,
     record_provider_failure,
 )
 
@@ -981,6 +982,81 @@ def _repository_recorded_token_outcomes(
             else REPOSITORY_ACCESSIBLE
         )
     return outcomes
+
+def record_repository_provider_attempt(
+    conn: sqlite3.Connection,
+    *,
+    repo_key: str,
+    outcome: str,
+    now_ms: int,
+    fetch_token: int | None = None,
+    declaration_id: int | None = None,
+    association_id: int | None = None,
+    error_class: str | None = None,
+    next_retry_at: int | None = None,
+    retry_after_ms: int | None = None,
+    policy: FreshnessPolicy | None = None,
+) -> CommitResult:
+    identity = _validate_repository_identity(repo_key)
+    if outcome not in TRANSIENT_PROVIDER_OUTCOMES:
+        raise ValueError(
+            f"Unsupported repository provider attempt outcome: {outcome!r}"
+        )
+    error_class = sanitize_outcome_reason(outcome, error_class)
+    with _atomic(conn):
+        effective_policy, _ = resolve_effective_policy(
+            conn, policy, persist=False
+        )
+        declaration_error = _check_repository_declaration(
+            conn, identity.key, declaration_id, association_id
+        )
+        if declaration_error is not None:
+            return declaration_error
+        token = _resolve_fetch_token(conn, fetch_token, now_ms)
+        conflict = _replay_conflict(
+            conn,
+            existing_outcomes=_repository_recorded_token_outcomes(
+                conn, identity.key, token
+            ),
+            expected_outcome=outcome,
+            fetch_token=token,
+        )
+        if conflict is not None:
+            return _attach_provider_details(conn, conflict, GITHUB_SOURCE)
+        provider_result = _record_provider_failure_locked(
+            conn,
+            provider=GITHUB_SOURCE,
+            outcome=outcome,
+            now_ms=now_ms,
+            fetch_token=token,
+            retry_after_ms=retry_after_ms,
+            error_class=error_class,
+            policy=effective_policy,
+        )
+        if provider_result.stale or provider_result.duplicate:
+            return provider_result
+        effective_next_retry = (
+            next_retry_at
+            if next_retry_at is not None
+            else (
+                provider_wait_until(conn, GITHUB_SOURCE, now_ms=now_ms)
+                or (now_ms + effective_policy.transient_retry_ms)
+            )
+        )
+        result = record_repository_attempt(
+            conn,
+            repo_key=identity.key,
+            outcome=outcome,
+            now_ms=now_ms,
+            fetch_token=token,
+            declaration_id=declaration_id,
+            association_id=association_id,
+            error_class=error_class,
+            next_retry_at=effective_next_retry,
+            policy=effective_policy,
+        )
+        return _attach_provider_details(conn, result, GITHUB_SOURCE)
+
 
 def commit_repository_outcome(
     conn: sqlite3.Connection,

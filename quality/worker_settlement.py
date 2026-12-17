@@ -26,6 +26,7 @@ from quality.models import (
     REPOSITORY_ATTEMPT_OUTCOMES,
     REPOSITORY_INACCESSIBLE,
     SQLITE_MAX_INT,
+    TRANSIENT_PROVIDER_OUTCOMES,
 )
 from quality.outcomes import canonical_repository_from_identity, parse_provider_arxiv_id
 from quality.storage import (
@@ -33,9 +34,11 @@ from quality.storage import (
     record_arxiv_metadata_attempt,
     record_citation_attempt,
     record_citation_observation,
+    record_citation_provider_attempt,
     record_provider_failure,
     record_repository_attempt,
     record_repository_observation,
+    record_repository_provider_attempt,
 )
 from quality.worker_state import (
     MAX_WORKER_DELAY_MS,
@@ -579,6 +582,21 @@ def _persist_settlements(
                 )
                 if not result.accepted:
                     raise _SettlementCommitFailed("commit_rejected")
+            elif outcome in TRANSIENT_PROVIDER_OUTCOMES:
+                attempt_result = record_citation_provider_attempt(
+                    conn,
+                    arxiv_id=item.arxiv_id,
+                    outcome=outcome,
+                    now_ms=settlement.received_at_ms,
+                    fetch_token=grant.token,
+                    provider=item.provider,
+                    error_class=error_class,
+                    next_retry_at=next_retry,
+                    retry_after_ms=retry_after,
+                    policy=policy,
+                )
+                if not attempt_result.accepted:
+                    raise _SettlementCommitFailed("commit_rejected")
             elif outcome in CITATION_ATTEMPT_OUTCOMES:
                 attempt_result = record_citation_attempt(
                     conn,
@@ -678,6 +696,21 @@ def _persist_settlements(
                     fetch_token=grant.token,
                     association_id=grant.association_id,
                     source_version=settlement.source_version or "github_repo_v1",
+                    policy=policy,
+                )
+                if not result.accepted:
+                    raise _SettlementCommitFailed("commit_rejected")
+            elif outcome in TRANSIENT_PROVIDER_OUTCOMES:
+                result = record_repository_provider_attempt(
+                    conn,
+                    repo_key=grant.repo_key,
+                    outcome=outcome,
+                    now_ms=settlement.received_at_ms,
+                    fetch_token=grant.token,
+                    association_id=grant.association_id,
+                    error_class=error_class,
+                    next_retry_at=next_retry,
+                    retry_after_ms=retry_after,
                     policy=policy,
                 )
                 if not result.accepted:

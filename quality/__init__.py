@@ -57,11 +57,19 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "record_arxiv_metadata_attempt": ("quality.storage", "record_arxiv_metadata_attempt"),
     "record_citation_observation": ("quality.storage", "record_citation_observation"),
     "record_citation_attempt": ("quality.storage", "record_citation_attempt"),
+    "record_citation_provider_attempt": (
+        "quality.storage",
+        "record_citation_provider_attempt",
+    ),
     "record_repository_observation": (
         "quality.storage",
         "record_repository_observation",
     ),
     "record_repository_attempt": ("quality.storage", "record_repository_attempt"),
+    "record_repository_provider_attempt": (
+        "quality.storage",
+        "record_repository_provider_attempt",
+    ),
     "record_provider_failure": ("quality.storage", "record_provider_failure"),
     "get_provider_state": ("quality.storage", "get_provider_state"),
     "provider_wait_until": ("quality.storage", "provider_wait_until"),
