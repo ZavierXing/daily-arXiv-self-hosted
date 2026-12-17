@@ -27,6 +27,7 @@ from quality.models import MAX_ARXIV_RESPONSE_BYTES
 from quality.outcomes import parse_provider_arxiv_id
 from quality.storage import allocate_fetch_token
 from storage.config import get_lock_path
+from acquisition.admission import SendRefused
 from storage.db import write_tx
 from acquisition.transport import HttpRequest, https_transport
 from storage.locks import (
@@ -443,6 +444,71 @@ def _write_attempt_state(
     )
 
 
+class ArxivStorageBusy(RuntimeError):
+    """A durable attempt-state write could not complete within its deadline."""
+
+
+class LocalArxivAttemptState:
+    """SQLite-backed attempt state for producer and direct backfill runs."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    def read(
+        self,
+        *,
+        deadline_mono: float | None = None,
+        mono_fn: Any = None,
+    ) -> dict[str, Any]:
+        if deadline_mono is None:
+            return _read_attempt_state(self.conn)
+        from storage.db import apply_busy_timeout
+
+        previous = int(
+            self.conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        )
+        try:
+            apply_busy_timeout(
+                self.conn,
+                float(deadline_mono),
+                mono_fn=mono_fn if mono_fn is not None else time.monotonic,
+            )
+            return _read_attempt_state(self.conn)
+        finally:
+            try:
+                self.conn.execute(f"PRAGMA busy_timeout={previous}")
+            except sqlite3.Error:
+                pass
+
+    def write(
+        self,
+        state: dict[str, Any],
+        *,
+        deadline_mono: float | None = None,
+        mono_fn: Any = None,
+    ) -> None:
+        with write_tx(
+            self.conn,
+            deadline_mono=deadline_mono,
+            mono_fn=mono_fn if mono_fn is not None else time.monotonic,
+        ):
+            _write_attempt_state(self.conn, state)
+
+    def allocate_token(
+        self,
+        now_ms: int,
+        *,
+        deadline_mono: float | None = None,
+        mono_fn: Any = None,
+    ) -> int:
+        with write_tx(
+            self.conn,
+            deadline_mono=deadline_mono,
+            mono_fn=mono_fn if mono_fn is not None else time.monotonic,
+        ):
+            return allocate_fetch_token(self.conn, int(now_ms))
+
+
 def _retry_after_ms(
     headers: Any, *, receipt_ms: int, max_ms: int
 ) -> int | None:
@@ -540,12 +606,31 @@ class ArxivAttemptSession:
         monotonic: Callable[[], float] | None = None,
         loopback_origin: str | tuple[str, str, int | None] | None = None,
         token_supplier: Callable[[], int] | None = None,
+        state_backend: Any = None,
+        send_admission: Callable[[float], int] | None = None,
+        refund_admission: Callable[[int], Any] | None = None,
     ) -> None:
         if mode not in ("producer", "backfill"):
             raise ValueError("mode must be 'producer' or 'backfill'")
         if token_supplier is not None and not callable(token_supplier):
             raise ValueError("token_supplier must be callable or None")
+        if send_admission is not None and not callable(send_admission):
+            raise ValueError("send_admission must be callable or None")
+        if refund_admission is not None and not callable(refund_admission):
+            raise ValueError("refund_admission must be callable or None")
+        if state_backend is not None and (
+            not callable(getattr(state_backend, "read", None))
+            or not callable(getattr(state_backend, "write", None))
+        ):
+            raise ValueError("state_backend must provide read and write methods")
         self.token_supplier = token_supplier
+        self.send_admission = send_admission
+        self.refund_admission = refund_admission
+        self.state = (
+            state_backend
+            if state_backend is not None
+            else LocalArxivAttemptState(conn)
+        )
         self.client = client
         self.conn = conn
         self.store_dir = str(store_dir)
@@ -637,6 +722,14 @@ class ArxivAttemptSession:
             return
         release_handoff_lock_fd(permit_fd)
 
+    def _refund_admission(self, token: int | None) -> None:
+        if token is None or self.refund_admission is None:
+            return
+        try:
+            self.refund_admission(int(token))
+        except Exception:
+            pass
+
     def _admit_send(
         self,
         *,
@@ -663,185 +756,274 @@ class ArxivAttemptSession:
                         timeout=remaining,
                     ):
                         try:
-                            with write_tx(
-                                self.conn,
-                                deadline_mono=deadline_mono,
-                                mono_fn=self.monotonic,
-                            ):
-                                if self.monotonic() >= deadline_mono:
-                                    raise ArxivAttemptTimeout(
-                                        "arXiv attempt deadline exceeded"
-                                    )
-                                now_ms = int(self.state_clock_ms())
-                                state = _read_attempt_state(self.conn)
-                                hint_cooldown = _read_cooldown_hint(self.store_dir)
-                                if hint_cooldown > int(
-                                    state.get("cooldown_until_ms") or 0
-                                ):
-                                    state["cooldown_until_ms"] = hint_cooldown
-                                    _write_attempt_state(self.conn, state)
-                                available_ms = max(
-                                    int(state.get("next_permitted_at_ms") or 0),
-                                    int(state.get("cooldown_until_ms") or 0),
+                            if self.monotonic() >= deadline_mono:
+                                raise ArxivAttemptTimeout(
+                                    "arXiv attempt deadline exceeded"
                                 )
-                                if (
-                                    self.mode == "backfill"
-                                    and _producer_intent_active(self.store_dir)
-                                ):
-                                    decision = ("wait_intent", None)
-                                elif now_ms < available_ms:
-                                    decision = (
-                                        "wait_time",
-                                        max(0, available_ms - now_ms),
+                            now_ms = int(self.state_clock_ms())
+                            try:
+                                state = self.state.read(
+                                    deadline_mono=deadline_mono,
+                                    mono_fn=self.monotonic,
+                                )
+                            except TypeError:
+                                state = self.state.read()
+                            hint_cooldown = _read_cooldown_hint(self.store_dir)
+                            state_changed = False
+                            if hint_cooldown > int(
+                                state.get("cooldown_until_ms") or 0
+                            ):
+                                state["cooldown_until_ms"] = hint_cooldown
+                                state_changed = True
+                            available_ms = max(
+                                int(state.get("next_permitted_at_ms") or 0),
+                                int(state.get("cooldown_until_ms") or 0),
+                            )
+                            if (
+                                self.mode == "backfill"
+                                and _producer_intent_active(self.store_dir)
+                            ):
+                                decision = ("wait_intent", None)
+                            elif now_ms < available_ms:
+                                if state_changed:
+                                    self.state.write(
+                                        state,
+                                        deadline_mono=deadline_mono,
+                                        mono_fn=self.monotonic,
                                     )
+                                decision = (
+                                    "wait_time",
+                                    max(0, available_ms - now_ms),
+                                )
+                            else:
+                                permit_fd = self._try_lock_fd(
+                                    ARXIV_RUN_PERMIT_LOCK
+                                )
+                                if permit_fd is None:
+                                    if self.mode == "producer":
+                                        active_until = int(
+                                            state.get("active_until_ms") or 0
+                                        )
+                                        remaining_ms = max(
+                                            0, active_until - now_ms
+                                        )
+                                        if permit_wait_cap is None:
+                                            permit_wait_cap = min(
+                                                deadline_mono,
+                                                self.monotonic()
+                                                + (
+                                                    remaining_ms
+                                                    + self.config.spacing_ms
+                                                )
+                                                / 1000.0,
+                                            )
+                                    if state_changed:
+                                        self.state.write(
+                                            state,
+                                            deadline_mono=deadline_mono,
+                                            mono_fn=self.monotonic,
+                                        )
+                                    decision = ("wait_permit", None)
                                 else:
-                                    permit_fd = self._try_lock_fd(
-                                        ARXIV_RUN_PERMIT_LOCK
-                                    )
-                                    if permit_fd is None:
-                                        if self.mode == "producer":
-                                            active_until = int(
-                                                state.get("active_until_ms") or 0
+                                    try:
+                                        if (
+                                            self.mode == "backfill"
+                                            and _producer_intent_active(
+                                                self.store_dir
                                             )
-                                            remaining_ms = max(
-                                                0, active_until - now_ms
+                                        ):
+                                            self._release_permit(permit_fd)
+                                            permit_fd = None
+                                            if state_changed:
+                                                self.state.write(
+                                                    state,
+                                                    deadline_mono=deadline_mono,
+                                                    mono_fn=self.monotonic,
+                                                )
+                                            decision = ("wait_intent", None)
+                                        else:
+                                            if self.monotonic() >= deadline_mono:
+                                                raise ArxivAttemptTimeout(
+                                                    "arXiv attempt deadline exceeded"
+                                                )
+                                            now_ms = int(
+                                                self.state_clock_ms()
                                             )
-                                            if permit_wait_cap is None:
-                                                permit_wait_cap = min(
-                                                    deadline_mono,
-                                                    self.monotonic()
-                                                    + (
-                                                        remaining_ms
-                                                        + self.config.spacing_ms
+                                            available_ms = max(
+                                                int(
+                                                    state.get(
+                                                        "next_permitted_at_ms"
                                                     )
-                                                    / 1000.0,
-                                                )
-                                        decision = ("wait_permit", None)
-                                    else:
-                                        try:
-                                            if (
-                                                self.mode == "backfill"
-                                                and _producer_intent_active(
-                                                    self.store_dir
-                                                )
-                                            ):
+                                                    or 0
+                                                ),
+                                                int(
+                                                    state.get(
+                                                        "cooldown_until_ms"
+                                                    )
+                                                    or 0
+                                                ),
+                                            )
+                                            if now_ms < available_ms:
                                                 self._release_permit(permit_fd)
                                                 permit_fd = None
+                                                if state_changed:
+                                                    self.state.write(
+                                                        state,
+                                                        deadline_mono=deadline_mono,
+                                                        mono_fn=self.monotonic,
+                                                    )
                                                 decision = (
-                                                    "wait_intent",
-                                                    None,
+                                                    "wait_time",
+                                                    max(0, available_ms - now_ms),
                                                 )
                                             else:
-                                                if (
-                                                    self.monotonic()
-                                                    >= deadline_mono
-                                                ):
+                                                rem_seconds = (
+                                                    deadline_mono
+                                                    - self.monotonic()
+                                                )
+                                                if rem_seconds <= 0:
                                                     raise ArxivAttemptTimeout(
                                                         "arXiv attempt deadline exceeded"
                                                     )
-                                                # Sample admission time only
-                                                # after all waiting/locks.
-                                                now_ms = int(
-                                                    self.state_clock_ms()
+                                                rem_ms = int(rem_seconds * 1000)
+                                                if rem_ms <= 0:
+                                                    raise ArxivAttemptTimeout(
+                                                        "arXiv attempt deadline exceeded"
+                                                    )
+                                                send_timeout_ms = min(
+                                                    self.config.timeout_ms,
+                                                    rem_ms,
                                                 )
-                                                available_ms = max(
-                                                    int(
-                                                        state.get(
-                                                            "next_permitted_at_ms"
-                                                        )
-                                                        or 0
-                                                    ),
-                                                    int(
-                                                        state.get(
-                                                            "cooldown_until_ms"
-                                                        )
-                                                        or 0
-                                                    ),
-                                                )
-                                                if now_ms < available_ms:
-                                                    self._release_permit(
-                                                        permit_fd
+                                                if send_timeout_ms <= 0:
+                                                    raise ArxivAttemptTimeout(
+                                                        "arXiv attempt deadline exceeded"
                                                     )
-                                                    permit_fd = None
-                                                    decision = (
-                                                        "wait_time",
-                                                        max(
-                                                            0,
-                                                            available_ms
-                                                            - now_ms,
-                                                        ),
-                                                    )
-                                                else:
-                                                    rem_seconds = (
-                                                        deadline_mono
-                                                        - self.monotonic()
-                                                    )
-                                                    if rem_seconds <= 0:
-                                                        raise ArxivAttemptTimeout(
-                                                            "arXiv attempt deadline exceeded"
+                                                token: int | None = None
+                                                if self.send_admission is not None:
+                                                    try:
+                                                        token = self.send_admission(
+                                                            deadline_mono
                                                         )
-                                                    rem_ms = int(
-                                                        rem_seconds * 1000
-                                                    )
-                                                    if rem_ms <= 0:
-                                                        raise ArxivAttemptTimeout(
-                                                            "arXiv attempt deadline exceeded"
+                                                    except SendRefused:
+                                                        self._release_permit(
+                                                            permit_fd
                                                         )
-                                                    send_timeout_ms = min(
-                                                        self.config.timeout_ms,
-                                                        rem_ms,
-                                                    )
-                                                    if send_timeout_ms <= 0:
-                                                        raise ArxivAttemptTimeout(
-                                                            "arXiv attempt deadline exceeded"
-                                                        )
-                                                    if self.token_supplier is not None:
-                                                        token = self.token_supplier()
-                                                        if (
-                                                            isinstance(token, bool)
-                                                            or not isinstance(token, int)
-                                                            or token <= 0
-                                                        ):
-                                                            raise ArxivAttemptRejected(
-                                                                "invalid preauthorized fetch token"
+                                                        permit_fd = None
+                                                        if state_changed:
+                                                            self.state.write(
+                                                                state,
+                                                                deadline_mono=(
+                                                                    deadline_mono
+                                                                ),
+                                                                mono_fn=(
+                                                                    self.monotonic
+                                                                ),
                                                             )
-                                                    else:
-                                                        token = allocate_fetch_token(
-                                                            self.conn, now_ms
+                                                        raise
+                                                    if (
+                                                        isinstance(token, bool)
+                                                        or not isinstance(
+                                                            token, int
                                                         )
-                                                    state[
-                                                        "next_permitted_at_ms"
-                                                    ] = now_ms + max(
-                                                        0,
-                                                        self.config.spacing_ms,
+                                                        or token <= 0
+                                                    ):
+                                                        raise ArxivAttemptRejected(
+                                                            "invalid admitted fetch token"
+                                                        )
+                                                    token = int(token)
+                                                    if self.monotonic() >= deadline_mono:
+                                                        try:
+                                                            if self.refund_admission is not None:
+                                                                self.refund_admission(token)
+                                                        except Exception:
+                                                            pass
+                                                        raise ArxivAttemptTimeout(
+                                                            "arXiv attempt deadline exceeded"
+                                                        )
+                                                elif self.token_supplier is not None:
+                                                    token = self.token_supplier()
+                                                    if (
+                                                        isinstance(token, bool)
+                                                        or not isinstance(
+                                                            token, int
+                                                        )
+                                                        or token <= 0
+                                                    ):
+                                                        raise ArxivAttemptRejected(
+                                                            "invalid preauthorized fetch token"
+                                                        )
+                                                    token = int(token)
+                                                else:
+                                                    allocate = getattr(
+                                                        self.state,
+                                                        "allocate_token",
+                                                        None,
                                                     )
-                                                    state["active_mode"] = (
-                                                        self.mode
-                                                    )
-                                                    state["active_token"] = (
-                                                        token
-                                                    )
-                                                    state["active_until_ms"] = (
-                                                        now_ms
-                                                        + send_timeout_ms
-                                                    )
-                                                    _write_attempt_state(
-                                                        self.conn, state
-                                                    )
-                                                    decision = (
-                                                        "send",
-                                                        (
-                                                            token,
+                                                    if not callable(allocate):
+                                                        raise ArxivAttemptRejected(
+                                                            "token allocation is unavailable"
+                                                        )
+                                                    token = int(
+                                                        allocate(
                                                             now_ms,
-                                                            send_timeout_ms,
-                                                        ),
+                                                            deadline_mono=deadline_mono,
+                                                            mono_fn=self.monotonic,
+                                                        )
                                                     )
-                                        except BaseException:
+                                                if token is None or token <= 0:
+                                                    raise ArxivAttemptRejected(
+                                                        "missing admitted fetch token"
+                                                    )
+                                                try:
+                                                    state["next_permitted_at_ms"] = (
+                                                        now_ms
+                                                        + max(
+                                                            0,
+                                                            self.config.spacing_ms,
+                                                        )
+                                                    )
+                                                    state["active_mode"] = self.mode
+                                                    state["active_token"] = token
+                                                    state["active_until_ms"] = (
+                                                        now_ms + send_timeout_ms
+                                                    )
+                                                    self.state.write(
+                                                        state,
+                                                        deadline_mono=deadline_mono,
+                                                        mono_fn=self.monotonic,
+                                                    )
+                                                    if self.monotonic() >= deadline_mono:
+                                                        raise ArxivAttemptTimeout(
+                                                            "arXiv attempt deadline exceeded"
+                                                        )
+                                                except BaseException:
+                                                    self._refund_admission(token)
+                                                    raise
+                                                decision = (
+                                                    "send",
+                                                    (
+                                                        token,
+                                                        now_ms,
+                                                        send_timeout_ms,
+                                                    ),
+                                                )
+                                    except BaseException:
+                                        if permit_fd is not None:
                                             self._release_permit(permit_fd)
-                                            permit_fd = None
-                                            raise
+                                        permit_fd = None
+                                        raise
                         except sqlite3.OperationalError:
-                            self._release_permit(permit_fd)
+                            if permit_fd is not None:
+                                self._release_permit(permit_fd)
+                            permit_fd = None
+                            if self.monotonic() >= deadline_mono:
+                                raise ArxivAttemptTimeout(
+                                    "arXiv admission storage deadline exceeded"
+                                )
+                            decision = ("wait_busy", None)
+                        except ArxivStorageBusy:
+                            if permit_fd is not None:
+                                self._release_permit(permit_fd)
                             permit_fd = None
                             if self.monotonic() >= deadline_mono:
                                 raise ArxivAttemptTimeout(
@@ -955,35 +1137,40 @@ class ArxivAttemptSession:
                 if remaining <= 0:
                     return False
                 try:
-                    with write_tx(
-                        self.conn,
+                    try:
+                        state = self.state.read(
+                            deadline_mono=deadline_mono,
+                            mono_fn=self.monotonic,
+                        )
+                    except TypeError:
+                        state = self.state.read()
+                    if state.get("active_token") == token:
+                        state["active_mode"] = None
+                        state["active_token"] = None
+                        state["active_until_ms"] = 0
+                    hint_cooldown = _read_cooldown_hint(self.store_dir)
+                    if hint_cooldown > int(
+                        state.get("cooldown_until_ms") or 0
+                    ):
+                        state["cooldown_until_ms"] = hint_cooldown
+                    if cooldown_until_ms:
+                        state["cooldown_until_ms"] = max(
+                            int(state.get("cooldown_until_ms") or 0),
+                            cooldown_until_ms,
+                        )
+                    applied_cooldown = int(
+                        state.get("cooldown_until_ms") or 0
+                    )
+                    self.state.write(
+                        state,
                         deadline_mono=deadline_mono,
                         mono_fn=self.monotonic,
-                    ):
-                        state = _read_attempt_state(self.conn)
-                        if state.get("active_token") == token:
-                            state["active_mode"] = None
-                            state["active_token"] = None
-                            state["active_until_ms"] = 0
-                        hint_cooldown = _read_cooldown_hint(self.store_dir)
-                        if hint_cooldown > int(
-                            state.get("cooldown_until_ms") or 0
-                        ):
-                            state["cooldown_until_ms"] = hint_cooldown
-                        if cooldown_until_ms:
-                            state["cooldown_until_ms"] = max(
-                                int(state.get("cooldown_until_ms") or 0),
-                                cooldown_until_ms,
-                            )
-                        applied_cooldown = int(
-                            state.get("cooldown_until_ms") or 0
-                        )
-                        _write_attempt_state(self.conn, state)
+                    )
                     _remove_cooldown_hint_if_covered(
                         self.store_dir, applied_cooldown
                     )
                     return True
-                except sqlite3.OperationalError:
+                except (sqlite3.OperationalError, ArxivStorageBusy):
                     if self.monotonic() >= deadline_mono:
                         return False
                     return False
@@ -1012,6 +1199,7 @@ class ArxivAttemptSession:
             headers=dict(headers or {}),
             max_response_bytes=MAX_ARXIV_RESPONSE_BYTES,
         )
+        self._send_attempted = True
         http_response = https_transport(
             request,
             timeout_ms,
@@ -1072,6 +1260,7 @@ class ArxivAttemptSession:
         timeout_s = remaining_seconds
         if threading.current_thread() is threading.main_thread():
             with _deadline_guard(attempt_deadline_mono, self.monotonic):
+                self._send_attempted = True
                 response = self._original_get(
                     current_url,
                     headers=headers,
@@ -1079,6 +1268,7 @@ class ArxivAttemptSession:
                     timeout=(timeout_s, timeout_s),
                 )
         else:
+            self._send_attempted = True
             response = self._original_get(
                 current_url,
                 headers=headers,
@@ -1127,6 +1317,7 @@ class ArxivAttemptSession:
                 )
                 response = None
                 receipt_ms: int | None = None
+                self._send_attempted = False
                 try:
                     now_mono = self.monotonic()
                     attempt_deadline = min(
@@ -1154,6 +1345,9 @@ class ArxivAttemptSession:
                         deadline_mono=attempt_deadline,
                     )
                 except BaseException:
+                    if not getattr(self, "_send_attempted", False):
+                        self._refund_admission(token)
+                        raise
                     if receipt_ms is None:
                         receipt_ms = int(self.clock_ms())
                     try:
@@ -1242,6 +1436,9 @@ def install_arxiv_attempt_session(
     monotonic: Callable[[], float] | None = None,
     loopback_origin: str | tuple[str, str, int | None] | None = None,
     token_supplier: Callable[[], int] | None = None,
+    state_backend: Any = None,
+    send_admission: Callable[[float], int] | None = None,
+    refund_admission: Callable[[int], Any] | None = None,
 ) -> ArxivAttemptSession:
     controller = ArxivAttemptSession(
         client,
@@ -1255,6 +1452,9 @@ def install_arxiv_attempt_session(
         monotonic=monotonic,
         loopback_origin=loopback_origin,
         token_supplier=token_supplier,
+        state_backend=state_backend,
+        send_admission=send_admission,
+        refund_admission=refund_admission,
     )
     client._session.get = controller.get
     client._arxiv_attempt_session = controller
@@ -1275,6 +1475,9 @@ def arxiv_attempt_session(
     monotonic: Callable[[], float] | None = None,
     loopback_origin: str | tuple[str, str, int | None] | None = None,
     token_supplier: Callable[[], int] | None = None,
+    state_backend: Any = None,
+    send_admission: Callable[[float], int] | None = None,
+    refund_admission: Callable[[int], Any] | None = None,
 ) -> Any:
     controller = install_arxiv_attempt_session(
         client,
@@ -1288,6 +1491,9 @@ def arxiv_attempt_session(
         monotonic=monotonic,
         loopback_origin=loopback_origin,
         token_supplier=token_supplier,
+        state_backend=state_backend,
+        send_admission=send_admission,
+        refund_admission=refund_admission,
     )
     try:
         yield controller

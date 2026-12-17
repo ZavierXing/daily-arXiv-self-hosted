@@ -7,5 +7,5 @@ Slice=daily-arxiv.slice
 WorkingDirectory=%h/daily-arXiv-self-hosted
 EnvironmentFile=-%h/daily-arXiv-self-hosted/.env.local
 TimeoutStartSec=infinity
-ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh
+ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh --llm
 ExecStart=%h/daily-arXiv-self-hosted/scripts/consumer-wrapper.sh

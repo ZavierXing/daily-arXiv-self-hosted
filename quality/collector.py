@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
+from acquisition.admission import SendRefused
 from acquisition.arxiv import ArxivAttemptConfig
 from acquisition.github import GitHubConfig, fetch_github_repository
 from acquisition.semantic_scholar import (
@@ -77,6 +78,24 @@ from quality.worker_state import (
     WORK_STATUS_TERMINAL,
     WORK_STATUSES,
     create_successor_worker_run,
+    initialize_worker_run_from_target_set,
+)
+from quality.collector_schedule import (
+    COLLECTOR_NAMESPACE,
+    DEFAULT_FRESH_SHARE,
+    CollectorScheduleError,
+    build_family_selection,
+    explicit_target_set_from_selector,
+    family_unfinished_runs,
+    next_available_run_id,
+    page_displayed_targets,
+    record_run_family,
+    save_selection_progress,
+)
+from quality.collector_report import (
+    build_report,
+    provider_snapshot,
+    redact_text,
 )
 from storage.config import get_store_dir
 from storage.db import conn as db_conn, write_tx
@@ -327,43 +346,6 @@ def _redact(text: Any, secrets: Sequence[str]) -> str:
     return value[:1000]
 
 
-def _provider_snapshot(conn: sqlite3.Connection, now_ms: int) -> dict[str, Any]:
-    states: list[dict[str, Any]] = []
-    waits: list[dict[str, Any]] = []
-    pauses: list[dict[str, Any]] = []
-    for provider in sorted(KNOWN_PROVIDERS):
-        state = get_provider_state(conn, provider)
-        if state is None:
-            continue
-        waits_until = provider_wait_until(conn, provider, now_ms)
-        item = {
-            "provider": provider,
-            "health": state.health,
-            "paused_until": state.paused_until,
-            "retry_at": state.retry_at,
-            "wait_until": waits_until,
-            "last_attempt_at": state.last_attempt_at,
-            "last_success_at": state.last_success_at,
-            "last_outcome": state.last_outcome,
-            "last_error_class": state.last_error_class,
-        }
-        states.append(item)
-        if waits_until is not None:
-            waits.append({"provider": provider, "until_ms": waits_until})
-        if state.health == "paused" or (
-            state.paused_until is not None and state.paused_until > now_ms
-        ):
-            pauses.append(
-                {
-                    "provider": provider,
-                    "paused_until": state.paused_until,
-                    "last_outcome": state.last_outcome,
-                    "last_error_class": state.last_error_class,
-                }
-            )
-    return {"providers": states, "waits": waits, "pauses": pauses}
-
-
 def run_expiry_transitions(
     conn: sqlite3.Connection,
     now_ms: int,
@@ -397,7 +379,7 @@ def cleanup_collector_state(
     max_runs: int = DEFAULT_CLEANUP_MAX_RUNS,
     max_cache_rows: int = DEFAULT_CLEANUP_MAX_CACHE,
 ) -> dict[str, Any]:
-    """Bounded cleanup of old completed worker runs and expired negative caches."""
+    """Bounded cleanup of old completed runs; cache expiry stays logical."""
     cutoff = int(now_ms) - max(0, int(run_ttl_ms))
     deleted_runs: list[str] = []
     deleted_run_rows = 0
@@ -436,6 +418,7 @@ def cleanup_collector_state(
                 and not state.retired
             ):
                 continue
+            family_prefix = f"{COLLECTOR_NAMESPACE}:run:{run_id}:"
             with write_tx(conn):
                 count = int(
                     conn.execute(
@@ -444,37 +427,152 @@ def cleanup_collector_state(
                     ).rowcount
                     or 0
                 )
+                conn.execute(
+                    "DELETE FROM schema_meta WHERE substr(key, 1, ?) = ?",
+                    (len(family_prefix), family_prefix),
+                )
             deleted_runs.append(run_id)
             deleted_run_rows += count
-    deleted_cache = 0
+    expired_cache_rows = 0
     if max_cache_rows > 0:
-        with write_tx(conn):
-            rows = conn.execute(
-                """SELECT rowid FROM quality_citation_attempts
-                   WHERE last_outcome=? AND no_record_until IS NOT NULL
-                     AND no_record_until <= ?
-                   ORDER BY no_record_until ASC, rowid ASC LIMIT ?""",
-                (CITATION_NOT_INDEXED, int(now_ms), int(max_cache_rows)),
-            ).fetchall()
-            for row in rows:
-                deleted_cache += int(
-                    conn.execute(
-                        "DELETE FROM quality_citation_attempts WHERE rowid=?",
-                        (int(row["rowid"]),),
-                    ).rowcount
-                    or 0
-                )
+        rows = conn.execute(
+            """SELECT 1 FROM quality_citation_attempts
+               WHERE last_outcome=? AND no_record_until IS NOT NULL
+                 AND no_record_until <= ?
+               ORDER BY no_record_until ASC, rowid ASC LIMIT ?""",
+            (CITATION_NOT_INDEXED, int(now_ms), int(max_cache_rows)),
+        ).fetchall()
+        expired_cache_rows = len(rows)
     return {
         "runs_deleted": deleted_runs,
         "run_rows_deleted": deleted_run_rows,
-        "expired_cache_rows_deleted": deleted_cache,
+        "expired_cache_rows_deleted": 0,
+        "expired_cache_rows_expired": expired_cache_rows,
     }
 
 
-def _send_not_admitted(reason: str, config: CollectorConfig) -> WorkerFetchResult:
+def _ctx_now_ms(ctx: Any) -> int:
+    fn = getattr(ctx, "current_time_ms", None)
+    if callable(fn):
+        return int(fn())
+    return int(getattr(ctx, "now_ms", 0))
+
+
+class _CollectorSendGate:
+    def __init__(
+        self,
+        ctx: Any,
+        provider: str,
+        *,
+        binding: tuple[int, str] | None = None,
+    ) -> None:
+        self.ctx = ctx
+        self.provider = provider
+        self.binding = binding
+        self.tokens: list[int] = []
+        self.last_token: int | None = None
+
+    def admit(self, deadline_mono: float | None = None) -> int:
+        kwargs: dict[str, Any] = {"provider": self.provider}
+        if self.binding is not None:
+            kwargs["binding"] = self.binding
+        if deadline_mono is not None:
+            kwargs["operation_deadline_mono"] = float(deadline_mono)
+        result = self.ctx.admit_send(**kwargs)
+        if not isinstance(result, dict) or not result.get("allowed"):
+            reason = (
+                str(result.get("reason") or "send_refused")
+                if isinstance(result, dict)
+                else "send_refused"
+            )
+            wait = (
+                result.get("wait_until_ms")
+                if isinstance(result, dict)
+                else None
+            )
+            raise SendRefused(reason, wait_until_ms=wait)
+        token = result.get("token")
+        if isinstance(token, bool) or not isinstance(token, int) or token <= 0:
+            raise SendRefused("invalid_token")
+        self.last_token = int(token)
+        self.tokens.append(int(token))
+        return int(token)
+
+    def refund(self, token: int) -> bool:
+        try:
+            refunded = bool(self.ctx.refund_attempt(int(token)))
+        except Exception:
+            return False
+        if refunded:
+            wanted = int(token)
+            self.tokens = [t for t in self.tokens if t != wanted]
+            if self.last_token == wanted:
+                self.last_token = None
+        return refunded
+
+
+def _result_settlement_token(
+    result: Any, gate: _CollectorSendGate | None
+) -> int | None:
+    token = (
+        result.get("fetch_token")
+        if isinstance(result, Mapping)
+        else getattr(result, "fetch_token", None)
+    )
+    if isinstance(token, int) and not isinstance(token, bool) and token > 0:
+        return int(token)
+    if gate is not None and gate.last_token is not None:
+        return int(gate.last_token)
+    return None
+
+
+def _unavailable_outcome(
+    ctx: Any,
+    status: str,
+    result: Any,
+    config: CollectorConfig,
+    *,
+    budget_retry: bool,
+) -> WorkerFetchResult:
+    if status in ("skipped_budget", "stopped_budget"):
+        return WorkerFetchResult(
+            outcome=WORK_OUTCOME_BUDGET_STOPPED,
+            error_class="budget_stopped",
+            retry_after_ms=int(
+                config.budget_retry_ms if budget_retry else config.retry_delay_ms
+            ),
+        )
+    if status in (
+        "skipped_provider_wait",
+        "stopped_provider_wait",
+        "skipped_declaration_missing",
+        "stopped_declaration_missing",
+        "skipped_declaration_mismatch",
+        "stopped_declaration_mismatch",
+    ):
+        wait_until = (
+            result.get("wait_until_ms")
+            if isinstance(result, Mapping)
+            else getattr(result, "wait_until", None)
+        )
+        if isinstance(wait_until, int) and not isinstance(wait_until, bool):
+            delay = max(1, int(wait_until) - _ctx_now_ms(ctx))
+        else:
+            delay = int(config.retry_delay_ms)
+        return WorkerFetchResult(
+            outcome=WORK_OUTCOME_RETRYABLE,
+            error_class="provider_wait",
+            retry_after_ms=delay,
+        )
+    if status in ("stopped_deadline", "skipped_deadline"):
+        return WorkerFetchResult(
+            outcome=WORK_OUTCOME_RETRYABLE,
+            error_class="deadline",
+            retry_after_ms=int(config.retry_delay_ms),
+        )
     return WorkerFetchResult(
         outcome=WORK_OUTCOME_RETRYABLE,
-        error_class=_safe_error_class(reason, "send_not_admitted"),
+        error_class=_safe_error_class(status),
         retry_after_ms=int(config.retry_delay_ms),
     )
 
@@ -502,19 +600,29 @@ def _settlement_result(
 
 
 def _citation_result(
-    ctx: Any, token: int, result: Any, config: CollectorConfig
+    ctx: Any,
+    token: int | None,
+    result: Any,
+    config: CollectorConfig,
+    gate: _CollectorSendGate | None = None,
 ) -> WorkerFetchResult:
     source = getattr(result, "source_outcome", None)
     if source is None:
-        status = getattr(result, "status", "no_outcome")
+        status = str(getattr(result, "status", "no_outcome"))
+        return _unavailable_outcome(
+            ctx, status, result, config, budget_retry=True
+        )
+    settlement_token = _result_settlement_token(result, gate) or token
+    if settlement_token is None:
         return WorkerFetchResult(
             outcome=WORK_OUTCOME_RETRYABLE,
-            error_class=_safe_error_class(status),
+            error_class="missing_fetch_token",
             retry_after_ms=int(config.retry_delay_ms),
         )
+    token = int(settlement_token)
     received = getattr(result, "received_at_ms", None)
     if isinstance(received, bool) or not isinstance(received, int):
-        received = int(ctx._clock())
+        received = _ctx_now_ms(ctx)
     outcome_name = str(source.outcome)
     base = ctx.item.arxiv_id
     error_class = _safe_error_class(source.reason or outcome_name)
@@ -577,10 +685,8 @@ def _citation_result(
             settlement=settlement, outcome=WORK_OUTCOME_RETRYABLE,
             error_class=error_class, retry_after_ms=int(config.retry_delay_ms),
         )
-    return WorkerFetchResult(
-        outcome=WORK_OUTCOME_RETRYABLE,
-        error_class="unexpected_provider_outcome",
-        retry_after_ms=int(config.retry_delay_ms),
+    return _unavailable_outcome(
+        ctx, "unexpected_provider_outcome", result, config, budget_retry=True
     )
 
 
@@ -604,20 +710,58 @@ def _arxiv_attempt_outcome(status: str, error_class: Any) -> str:
 
 
 def _arxiv_result(
-    ctx: Any, token: int, result: Mapping[str, Any], config: CollectorConfig
+    ctx: Any,
+    token: int | None,
+    result: Mapping[str, Any],
+    config: CollectorConfig,
+    gate: _CollectorSendGate | None = None,
 ) -> WorkerFetchResult:
     received = result.get("received_at_ms")
     if isinstance(received, bool) or not isinstance(received, int):
-        received = int(ctx._clock())
+        received = _ctx_now_ms(ctx)
     status = str(result.get("status") or "error")
+    if status in ("admission_refused", "deferred"):
+        reason = str(result.get("error_class") or "send_refused")
+        if reason in ("budget_stopped", "budget"):
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_BUDGET_STOPPED,
+                error_class="budget_stopped",
+                retry_after_ms=int(config.budget_retry_ms),
+            )
+        if reason in ("provider_wait", "provider_paused"):
+            wait_until = result.get("wait_until_ms")
+            delay = (
+                max(1, int(wait_until) - _ctx_now_ms(ctx))
+                if isinstance(wait_until, int)
+                and not isinstance(wait_until, bool)
+                else int(config.retry_delay_ms)
+            )
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_RETRYABLE,
+                error_class="provider_wait",
+                retry_after_ms=delay,
+            )
+        return WorkerFetchResult(
+            outcome=WORK_OUTCOME_RETRYABLE,
+            error_class=_safe_error_class(reason),
+            retry_after_ms=int(config.retry_delay_ms),
+        )
     if status == "matched":
+        settlement_token = _result_settlement_token(result, gate) or token
+        if settlement_token is None:
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_RETRYABLE,
+                error_class="missing_fetch_token",
+                retry_after_ms=int(config.retry_delay_ms),
+            )
+        settlement_token = int(settlement_token)
         entry = result.get("entry")
         if not isinstance(entry, Mapping):
             entry = {}
         version = int(ctx.item.target_version or 0)
         returned = entry.get("returned_id") or f"{ctx.item.arxiv_id}v{version}"
         settlement = WorkerSettlement(
-            fetch_token=token,
+            fetch_token=settlement_token,
             received_at_ms=received,
             outcome="observed",
             returned_arxiv_id=str(returned),
@@ -629,54 +773,59 @@ def _arxiv_result(
             title=entry.get("evidence_title"),
         )
         return _settlement_result(
-            ctx=ctx, token=token, received_at_ms=received,
+            ctx=ctx, token=settlement_token, received_at_ms=received,
             settlement=settlement, outcome=WORK_OUTCOME_ACCEPTED,
         )
+    settlement_token = _result_settlement_token(result, gate) or token
     error_class = _safe_error_class(
         result.get("error_class") or _arxiv_attempt_outcome(status, result.get("error_class")),
         "provider_error",
     )
     attempt_outcome = _arxiv_attempt_outcome(status, result.get("error_class"))
+    if settlement_token is None:
+        return WorkerFetchResult(
+            outcome=WORK_OUTCOME_RETRYABLE,
+            error_class=error_class,
+            retry_after_ms=int(config.retry_delay_ms),
+        )
+    settlement_token = int(settlement_token)
     settlement = WorkerSettlement(
-        fetch_token=token,
+        fetch_token=settlement_token,
         received_at_ms=received,
         outcome=attempt_outcome,
         error_class=error_class,
     )
     return _settlement_result(
-        ctx=ctx, token=token, received_at_ms=received,
+        ctx=ctx, token=settlement_token, received_at_ms=received,
         settlement=settlement, outcome=WORK_OUTCOME_RETRYABLE,
         error_class=error_class, retry_after_ms=int(config.retry_delay_ms),
     )
 
 
 def _repository_result(
-    ctx: Any, token: int, result: Any, config: CollectorConfig
+    ctx: Any,
+    token: int | None,
+    result: Any,
+    config: CollectorConfig,
+    gate: _CollectorSendGate | None = None,
 ) -> WorkerFetchResult:
     source = getattr(result, "source_outcome", None)
     if source is None:
-        status = getattr(result, "status", "no_outcome")
-        if status in ("skipped_budget", "stopped_budget"):
-            return WorkerFetchResult(
-                outcome=WORK_OUTCOME_BUDGET_STOPPED,
-                error_class="budget_stopped",
-                retry_after_ms=int(config.budget_retry_ms),
-            )
-        if status in ("skipped_provider_wait", "stopped_provider_wait"):
-            return WorkerFetchResult(
-                outcome=WORK_OUTCOME_PROVIDER_PAUSED,
-                provider_outcome=PROVIDER_RATE_LIMITED,
-                error_class="provider_wait",
-                retry_after_ms=int(config.retry_delay_ms),
-            )
+        status = str(getattr(result, "status", "no_outcome"))
+        return _unavailable_outcome(
+            ctx, status, result, config, budget_retry=True
+        )
+    settlement_token = _result_settlement_token(result, gate) or token
+    if settlement_token is None:
         return WorkerFetchResult(
             outcome=WORK_OUTCOME_RETRYABLE,
-            error_class=_safe_error_class(status),
+            error_class="missing_fetch_token",
             retry_after_ms=int(config.retry_delay_ms),
         )
+    token = int(settlement_token)
     received = getattr(result, "received_at_ms", None)
     if isinstance(received, bool) or not isinstance(received, int):
-        received = int(ctx._clock())
+        received = _ctx_now_ms(ctx)
     outcome_name = str(source.outcome)
     error_class = _safe_error_class(source.reason or outcome_name)
     if outcome_name in (REPOSITORY_ACCESSIBLE, REPOSITORY_ARCHIVED):
@@ -746,10 +895,8 @@ def _repository_result(
             settlement=settlement, outcome=WORK_OUTCOME_RETRYABLE,
             error_class=error_class, retry_after_ms=int(config.retry_delay_ms),
         )
-    return WorkerFetchResult(
-        outcome=WORK_OUTCOME_RETRYABLE,
-        error_class="unexpected_provider_outcome",
-        retry_after_ms=int(config.retry_delay_ms),
+    return _unavailable_outcome(
+        ctx, "unexpected_provider_outcome", result, config, budget_retry=True
     )
 
 
@@ -760,29 +907,27 @@ def build_collector_handlers(
     transports: Mapping[str, Any] | None = None,
     arxiv_client: Any = None,
 ) -> dict[str, Callable[[Any], WorkerFetchResult]]:
-    """Compose the metadata-only acquisition adapters with worker settlement."""
+    """Compose metadata-only acquisition adapters with worker settlement."""
+    del now_ms_fn
     transports = transports or {}
     semantic_transport = transports.get(SEMANTIC_SCHOLAR_SOURCE)
     github_transport = transports.get(GITHUB_SOURCE)
 
     def citation_handler(ctx: Any) -> WorkerFetchResult:
-        if not ctx.consume_send(provider=SEMANTIC_SCHOLAR_SOURCE):
-            return _send_not_admitted("citation_send_not_admitted", config)
-        token = ctx.fetch_token
-        if token is None:
-            return _send_not_admitted("missing_fetch_token", config)
+        gate = _CollectorSendGate(ctx, SEMANTIC_SCHOLAR_SOURCE)
         try:
             result = fetch_semantic_scholar_citation(
-                ctx._conn,
+                None,
                 ctx.item.arxiv_id,
-                now_ms=int(ctx._clock()),
+                now_ms=_ctx_now_ms(ctx),
                 transport=semantic_transport,
                 config=config.semantic_config,
-                policy=ctx._policy,
-                clock=ctx._clock,
-                preauthorized_token=int(token),
+                policy=ctx.policy,
+                clock=ctx.current_time_ms,
                 commit=False,
                 deadline_mono=ctx.dispatch_deadline_mono,
+                admission=gate.admit,
+                refund=gate.refund,
             )
         except Exception:
             return WorkerFetchResult(
@@ -790,7 +935,7 @@ def build_collector_handlers(
                 error_class="adapter_error",
                 retry_after_ms=int(config.retry_delay_ms),
             )
-        return _citation_result(ctx, int(token), result, config)
+        return _citation_result(ctx, None, result, config, gate)
 
     def arxiv_handler(ctx: Any) -> WorkerFetchResult:
         if ctx.item.target_version is None or int(ctx.item.target_version) <= 0:
@@ -798,28 +943,26 @@ def build_collector_handlers(
                 outcome=WORK_OUTCOME_TERMINAL,
                 error_class="no_arxiv_version",
             )
-        if not ctx.consume_send(provider="arxiv"):
-            return _send_not_admitted("arxiv_send_not_admitted", config)
-        token = ctx.fetch_token
-        if token is None:
-            return _send_not_admitted("missing_fetch_token", config)
+        gate = _CollectorSendGate(ctx, "arxiv")
 
-        def token_supplier() -> int:
-            current = ctx.fetch_token
-            return int(current) if current is not None else int(token)
+        def token_supplier_compat() -> int:
+            return gate.admit(ctx.dispatch_deadline_mono)
 
         try:
             result = arxiv_backfill.fetch_exact_arxiv_version(
-                ctx._conn,
+                None,
                 ctx.item.arxiv_id,
                 int(ctx.item.target_version),
                 store_dir=ctx.store_dir,
                 client=arxiv_client,
                 config=config.arxiv_config,
                 deadline_mono=ctx.dispatch_deadline_mono,
-                clock_ms=ctx._clock,
-                state_clock_ms=ctx._clock,
-                token_supplier=token_supplier,
+                clock_ms=ctx.current_time_ms,
+                state_clock_ms=ctx.current_time_ms,
+                token_supplier=token_supplier_compat,
+                state_backend=ctx.arxiv_state_backend(),
+                send_admission=gate.admit,
+                refund_admission=gate.refund,
             )
         except Exception:
             return WorkerFetchResult(
@@ -827,31 +970,43 @@ def build_collector_handlers(
                 error_class="adapter_error",
                 retry_after_ms=int(config.retry_delay_ms),
             )
-        return _arxiv_result(ctx, int(token), result, config)
+        return _arxiv_result(ctx, None, result, config, gate)
 
     def repository_handler(ctx: Any) -> WorkerFetchResult:
-        if not ctx.consume_send(provider=GITHUB_SOURCE):
-            return _send_not_admitted("repository_send_not_admitted", config)
-        token = ctx.fetch_token
-        grant = ctx.current_grant
-        if token is None or grant is None:
-            return _send_not_admitted("missing_fetch_token", config)
+        item = ctx.item
+        completed = set(item.completed_bindings)
+        candidates = [b for b in item.bindings if b not in completed]
+        if not candidates:
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_TERMINAL,
+                error_class="declaration_missing",
+            )
+        binding = candidates[0]
+        association_id, repo_key = binding
+        prepared = ctx.prepare_repository_target(
+            int(association_id), str(repo_key)
+        )
+        if not isinstance(prepared, Mapping) or not prepared.get("canonical_url"):
+            return WorkerFetchResult(
+                outcome=WORK_OUTCOME_TERMINAL,
+                error_class="declaration_missing",
+            )
+        gate = _CollectorSendGate(ctx, GITHUB_SOURCE, binding=binding)
         try:
             result = fetch_github_repository(
-                ctx._conn,
-                grant.repo_key,
-                now_ms=int(ctx._clock()),
-                association_id=int(grant.association_id)
-                if grant.association_id is not None
-                else None,
+                None,
+                str(prepared["canonical_url"]),
+                now_ms=_ctx_now_ms(ctx),
+                association_id=int(association_id),
                 transport=github_transport,
                 config=config.github_config,
-                policy=ctx._policy,
-                clock=ctx._clock,
+                policy=ctx.policy,
+                clock=ctx.current_time_ms,
                 monotonic=time.monotonic,
-                preauthorized_token=int(token),
                 commit=False,
                 deadline_mono=ctx.dispatch_deadline_mono,
+                admission=gate.admit,
+                refund=gate.refund,
             )
         except Exception:
             return WorkerFetchResult(
@@ -859,7 +1014,7 @@ def build_collector_handlers(
                 error_class="adapter_error",
                 retry_after_ms=int(config.retry_delay_ms),
             )
-        return _repository_result(ctx, int(token), result, config)
+        return _repository_result(ctx, None, result, config, gate)
 
     return {
         SOURCE_CITATION: citation_handler,
@@ -868,13 +1023,7 @@ def build_collector_handlers(
     }
 
 
-def _run_resumable(state: Any) -> bool:
-    if state.retired or state.successor_run_id is not None:
-        return False
-    return any(item.status != WORK_STATUS_TERMINAL for item in state.items)
-
-
-def _run_id_exists(conn: sqlite3.Connection, run_id: str) -> bool:
+def _run_exists(conn: sqlite3.Connection, run_id: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM schema_meta WHERE key=?",
         (f"{WORKER_NAMESPACE}:run:{run_id}:meta",),
@@ -882,78 +1031,12 @@ def _run_id_exists(conn: sqlite3.Connection, run_id: str) -> bool:
     return row is not None
 
 
-def _next_available_run_id(
+def _allocate_fresh_run_id(
     conn: sqlite3.Connection, base: str, now_ms: int
-) -> str:
-    stamp = max(0, int(now_ms))
-    root = base if len(base) <= 100 else base[:100]
-    for suffix in range(1000):
-        candidate = f"{root}-{stamp}" if suffix == 0 else f"{root}-{stamp}-{suffix}"
-        if not _run_id_exists(conn, candidate):
-            return candidate
-    raise CollectorError("unable to allocate a unique worker run id")
-
-
-def _run_in_family(run_id: str, family: str) -> bool:
-    return run_id == family or run_id.startswith(family + "-")
-
-
-def _incomplete_matching_run(
-    conn: sqlite3.Connection, target_set: Any, *, family: str | None = None
-) -> str | None:
-    prefix = f"{WORKER_NAMESPACE}:run:"
-    rows = conn.execute(
-        """SELECT key, value FROM schema_meta
-           WHERE substr(key, 1, ?) = ? AND key LIKE '%:meta'""",
-        (len(prefix), prefix),
-    ).fetchall()
-    candidates: list[tuple[int, str]] = []
-    for row in rows:
-        key = str(row["key"])
-        run_id = key[len(prefix) : -len(":meta")]
-        if not run_id or (family is not None and not _run_in_family(run_id, family)):
-            continue
-        updated = 0
-        try:
-            meta = json.loads(str(row["value"]))
-            if isinstance(meta, Mapping):
-                raw_updated = meta.get("updated_at_ms", meta.get("created_at_ms", 0))
-                if isinstance(raw_updated, int) and not isinstance(raw_updated, bool):
-                    updated = raw_updated
-        except Exception:
-            pass
-        candidates.append((updated, run_id))
-    candidates.sort(reverse=True)
-    for _updated, run_id in candidates:
-        try:
-            state = inspect_worker_run(conn, run_id)
-        except Exception:
-            continue
-        if state.target_set != target_set:
-            continue
-        if _run_resumable(state):
-            return run_id
-    return None
-
-
-def _run_for_new_target_set(
-    conn: sqlite3.Connection,
-    config: CollectorConfig,
-    target_set: Any,
-    now_ms: int,
 ) -> tuple[str, bool]:
-    """Return (run_id, allocated_new_id) for a newly persisted target set."""
-    matching = _incomplete_matching_run(
-        conn, target_set, family=config.run_id
-    )
-    if matching is not None:
-        run_id = _successor_if_budget_exhausted(
-            conn, config, matching, now_ms
-        )
-        return run_id, run_id != config.run_id
-    if not _run_id_exists(conn, config.run_id):
-        return config.run_id, False
-    return _next_available_run_id(conn, config.run_id, now_ms), True
+    if not _run_exists(conn, base):
+        return base, False
+    return next_available_run_id(conn, base, now_ms), True
 
 
 def _budget_exhausted_run(state: Any) -> bool:
@@ -972,6 +1055,9 @@ def _successor_if_budget_exhausted(
     conn: sqlite3.Connection,
     config: CollectorConfig,
     run_id: str,
+    *,
+    family: str,
+    selector_id: str,
     now_ms: int,
 ) -> str:
     try:
@@ -980,7 +1066,7 @@ def _successor_if_budget_exhausted(
         return run_id
     if not _budget_exhausted_run(state):
         return run_id
-    successor = _next_available_run_id(conn, config.run_id, now_ms)
+    successor = next_available_run_id(conn, config.run_id, now_ms)
     try:
         create_successor_worker_run(
             conn,
@@ -994,10 +1080,27 @@ def _successor_if_budget_exhausted(
         )
     except Exception:
         return run_id
+    record_run_family(conn, successor, family, selector_id)
     return successor
 
 
-def _select_target_set(
+def _create_selection_target_set(
+    conn: sqlite3.Connection,
+    context: SelectionContext,
+    selector: Mapping[str, Any],
+) -> Any:
+    if selector.get("mode") == "explicit":
+        requests = explicit_target_set_from_selector(conn, selector)
+        return create_target_set(
+            conn,
+            context,
+            targets=requests,
+            max_targets=MAX_TARGET_SET_SIZE,
+        )
+    raise CollectorError("displayed selection requires paging")
+
+
+def _select_for_collection(
     conn: sqlite3.Connection,
     config: CollectorConfig,
     context: SelectionContext,
@@ -1005,175 +1108,150 @@ def _select_target_set(
     targets: Sequence[Any] | None,
     paper_date: str | None,
     now_ms: int,
-) -> tuple[Any, bool, str, bool]:
-    """Return (target_set, resumed, run_id, new_run_required)."""
-    if targets is not None or paper_date is not None:
-        created = create_target_set(
-            conn,
-            context,
-            targets=targets,
-            paper_date=paper_date,
-            max_targets=MAX_TARGET_SET_SIZE,
-        )
-        run_id, _allocated = _run_for_new_target_set(
-            conn, config, created, now_ms
-        )
-        return created, False, run_id, False
-    persisted = load_target_set(conn)
-    if persisted is not None:
-        matching = _incomplete_matching_run(
-            conn, persisted, family=config.run_id
-        )
-        if matching is not None:
-            run_id = _successor_if_budget_exhausted(
-                conn, config, matching, now_ms
-            )
-            return persisted, True, run_id, False
-        if not _run_id_exists(conn, config.run_id):
-            # A different configured run id can start a fresh worker run over
-            # the persisted target selection.
-            return persisted, True, config.run_id, False
-        # The persisted selection has finished. Re-select displayed records
-        # under a new run id so scheduled collection never reuses completed
-        # terminal work and cannot wedge on an empty target set.
-        fresh = create_target_set(
-            conn,
-            context,
-            max_targets=MAX_TARGET_SET_SIZE,
-        )
-        run_id, allocated = _run_for_new_target_set(
-            conn, config, fresh, now_ms
-        )
-        return fresh, False, run_id, allocated
-    created = create_target_set(
+) -> tuple[
+    dict[str, Any],
+    str,
+    list[str],
+    str | None,
+    bool,
+    dict[str, Any] | None,
+]:
+    family = config.run_id
+    selection = build_family_selection(
         conn,
-        context,
-        max_targets=MAX_TARGET_SET_SIZE,
+        family,
+        targets=targets,
+        paper_date=paper_date,
+        now_ms=now_ms,
     )
-    run_id, _allocated = _run_for_new_target_set(
-        conn, config, created, now_ms
+    selector = dict(selection.selector)
+    selector_id = selection.selector_id
+    state = selection.state
+    unfinished = family_unfinished_runs(
+        conn, family=family, selector_id=selector_id
     )
-    return created, False, run_id, False
-
-
-def _build_report(
-    state: Any,
-    *,
-    config: CollectorConfig,
-    now_ms: int,
-    resumed_target_set: bool,
-    expiry: Mapping[str, Any],
-    cleanup: Mapping[str, Any],
-    providers: Mapping[str, Any],
-    run_result: Any,
-    errors: Sequence[str],
-) -> dict[str, Any]:
-    targets: list[dict[str, Any]] = []
-    by_position: dict[int, list[Any]] = {}
-    for item in state.items:
-        by_position.setdefault(int(item.target_position), []).append(item)
-    for target in state.target_set.targets:
-        jobs = sorted(by_position.get(int(target.position), []), key=lambda i: i.work_id)
-        targets.append(
-            {
-                "position": int(target.position),
-                "arxiv_id": target.arxiv_id,
-                "source": target.source,
-                "requested_version": target.requested_version,
-                "displayed_version": target.displayed_version,
-                "arxiv_version": target.arxiv_version,
-                "outcome": target.outcome,
-                "reason": target.reason,
-                "paper_scoped": target.paper_scoped,
-                "version_scoped": target.version_scoped,
-                "job_kinds": list(target.job_kinds),
-                "jobs": [
-                    {
-                        "work_id": item.work_id,
-                        "source": item.source,
-                        "provider": item.provider,
-                        "status": item.status,
-                        "last_outcome": item.last_outcome,
-                        "error_class": item.error_class,
-                        "attempt_count": int(item.attempt_count),
-                        "next_retry_at": item.next_retry_at,
-                        "lease_expires_at_ms": item.lease_expires_at_ms,
-                    }
-                    for item in jobs
-                ],
-            }
+    if (
+        targets is None
+        and paper_date is None
+        and state is not None
+        and selector.get("mode") == "explicit"
+        and not unfinished
+    ):
+        selection = build_family_selection(
+            conn,
+            family,
+            now_ms=now_ms,
+            force_displayed=True,
         )
-    status_counts = {
-        status: sum(1 for item in state.items if item.status == status)
-        for status in sorted(WORK_STATUSES)
-    }
-    outcome_counts: dict[str, int] = {}
-    for item in state.items:
-        if item.last_outcome is not None:
-            outcome_counts[item.last_outcome] = outcome_counts.get(item.last_outcome, 0) + 1
-    terminal = status_counts.get(WORK_STATUS_TERMINAL, 0)
-    total = len(state.items)
-    retry_times = [
-        int(item.next_retry_at)
-        for item in state.items
-        if item.next_retry_at is not None
-    ]
-    budgets = {
-        provider: {
-            "limit": int(budget.limit),
-            "used": int(budget.used),
-            "remaining": max(0, int(budget.limit) - int(budget.used)),
-        }
-        for provider, budget in sorted(state.budgets.items())
-    }
-    backlog = {
-        "work_count": total,
-        "status_counts": status_counts,
-        "outcome_counts": dict(sorted(outcome_counts.items())),
-        "next_retry_at": min(retry_times) if retry_times else None,
-        "earliest_retry_at_ms": state.earliest_retry_at_ms,
-        "remaining_items": max(0, total - terminal),
-        "budgets": budgets,
-    }
-    stale_coverage = {
-        "targets": len(targets),
-        "work_items": total,
-        "terminal_items": terminal,
-        "incomplete_items": max(0, total - terminal),
-        "pending_or_retry_items": sum(
-            count
-            for status, count in status_counts.items()
-            if status != WORK_STATUS_TERMINAL
-        ),
-        "coverage_ratio": (terminal / total) if total else 1.0,
-        "run_retired": bool(state.retired),
-    }
-    return {
-        "ok": True,
-        "enabled": bool(config.enabled),
-        "run_id": config.run_id,
-        "now_ms": int(now_ms),
-        "resumed_target_set": bool(resumed_target_set),
-        "target_mode": state.target_set.mode,
-        "targets": targets,
-        "backlog": backlog,
-        "stale_coverage": stale_coverage,
-        "provider_states": list(providers.get("providers", [])),
-        "waits": list(providers.get("waits", [])),
-        "provider_pauses": list(providers.get("pauses", [])),
-        "expiry": dict(expiry),
-        "cleanup": dict(cleanup),
-        "run": {
-            "claimed_count": int(getattr(run_result, "claimed_count", 0)),
-            "settled_count": int(getattr(run_result, "settled_count", 0)),
-            "discarded_count": int(getattr(run_result, "discarded_count", 0)),
-        },
-        "errors": [_redact(error, config._secrets) for error in errors],
-        "credentials": {
-            "semantic_scholar_configured": bool(config.semantic_config.api_key),
-            "github_configured": bool(config.github_config.token),
-        },
-    }
+        selector = dict(selection.selector)
+        selector_id = selection.selector_id
+        state = selection.state
+        unfinished = []
+    resumed_ids: list[str] = []
+    for run_state in unfinished:
+        run_id = _successor_if_budget_exhausted(
+            conn,
+            config,
+            run_state.run_id,
+            family=family,
+            selector_id=selector_id,
+            now_ms=now_ms,
+        )
+        if run_id not in resumed_ids:
+            resumed_ids.append(run_id)
+    fresh_run_id: str | None = None
+    allocated_new = False
+    fresh_target_set: Any | None = None
+    cursor = (
+        state.get("cursor")
+        if state is not None and state.get("selector_id") == selector_id
+        else None
+    )
+    has_more = (
+        bool(state.get("has_more"))
+        if state is not None and state.get("selector_id") == selector_id
+        else False
+    )
+    if selector.get("mode") == "explicit":
+        if not resumed_ids:
+            fresh_target_set = _create_selection_target_set(
+                conn, context, selector
+            )
+            fresh_run_id, allocated_new = _allocate_fresh_run_id(
+                conn, config.run_id, now_ms
+            )
+    else:
+        cursor_page = cursor
+        limit = MAX_TARGET_SET_SIZE
+        if resumed_ids:
+            limit = DEFAULT_FRESH_SHARE
+        elif state is None or state.get("selector_id") != selector_id:
+            cursor_page = None
+            limit = MAX_TARGET_SET_SIZE
+        elif not has_more and not resumed_ids:
+            # With no unfinished family work, start a fresh full page so changes
+            # earlier in the stable order are captured. While retries are pending,
+            # continue past the last captured cursor to find newly displayed
+            # records (including new dates) within the bounded fresh share.
+            cursor_page = None
+            limit = MAX_TARGET_SET_SIZE
+        page_targets, new_cursor, new_has_more = page_displayed_targets(
+            conn,
+            context,
+            cursor=cursor_page,
+            limit=limit,
+            paper_date=selector.get("paper_date"),
+        )
+        page_nonempty = bool(page_targets.targets)
+        if not resumed_ids or page_nonempty:
+            fresh_target_set = page_targets
+            fresh_run_id, allocated_new = _allocate_fresh_run_id(
+                conn, config.run_id, now_ms
+            )
+            cursor = new_cursor
+            has_more = new_has_more
+        else:
+            cursor = new_cursor
+            has_more = new_has_more
+        save_selection_progress(
+            conn,
+            family=family,
+            selector=selector,
+            selector_id=selector_id,
+            cursor=cursor,
+            has_more=has_more,
+            now_ms=now_ms,
+        )
+    if fresh_run_id is not None and fresh_target_set is not None:
+        initialize_worker_run_from_target_set(
+            conn,
+            fresh_target_set,
+            run_id=fresh_run_id,
+            clock_ms=lambda: int(now_ms),
+            lease_ms=config.lease_ms,
+            retry_delay_ms=config.retry_delay_ms,
+            budget_retry_ms=config.budget_retry_ms,
+            budgets=config.budgets,
+        )
+        record_run_family(conn, fresh_run_id, family, selector_id)
+    if selector.get("mode") == "explicit" and fresh_run_id is not None:
+        save_selection_progress(
+            conn,
+            family=family,
+            selector=selector,
+            selector_id=selector_id,
+            cursor=None,
+            has_more=False,
+            now_ms=now_ms,
+        )
+    return (
+        selector,
+        selector_id,
+        resumed_ids,
+        fresh_run_id,
+        allocated_new,
+        fresh_target_set,
+    )
 
 
 def run_quality_collection(
@@ -1208,6 +1286,7 @@ def run_quality_collection(
         "runs_deleted": [],
         "run_rows_deleted": 0,
         "expired_cache_rows_deleted": 0,
+        "expired_cache_rows_expired": 0,
     }
     try:
         expiry = run_expiry_transitions(
@@ -1229,7 +1308,14 @@ def run_quality_collection(
         )
     except Exception as exc:
         errors.append(f"cleanup_failed: {exc}")
-    target_set, resumed, run_id, new_run = _select_target_set(
+    (
+        selector,
+        selector_id,
+        resumed_ids,
+        fresh_run_id,
+        allocated_new,
+        _fresh_target_set,
+    ) = _select_for_collection(
         conn,
         effective,
         selection,
@@ -1237,66 +1323,63 @@ def run_quality_collection(
         paper_date=paper_date,
         now_ms=start_ms,
     )
-    if run_id != effective.run_id:
-        effective = CollectorConfig(
-            enabled=effective.enabled,
-            run_id=run_id,
-            lease_ms=effective.lease_ms,
-            retry_delay_ms=effective.retry_delay_ms,
-            budget_retry_ms=effective.budget_retry_ms,
-            max_claims=effective.max_claims,
-            citation_budget=effective.citation_budget,
-            arxiv_budget=effective.arxiv_budget,
-            repository_budget=effective.repository_budget,
-            run_ttl_ms=effective.run_ttl_ms,
-            cleanup_max_runs=effective.cleanup_max_runs,
-            cleanup_max_cache=effective.cleanup_max_cache,
-            expiry_sweep_limit=effective.expiry_sweep_limit,
-            max_expiry_batches=effective.max_expiry_batches,
-            semantic_config=effective.semantic_config,
-            github_config=effective.github_config,
-            arxiv_config=effective.arxiv_config,
-            _secrets=effective._secrets,
-        )
-    initialize_worker_run(
-        conn,
-        run_id=effective.run_id,
-        clock_ms=clock,
-        lease_ms=effective.lease_ms,
-        retry_delay_ms=effective.retry_delay_ms,
-        budget_retry_ms=effective.budget_retry_ms,
-        budgets=effective.budgets,
-    )
     handlers = build_collector_handlers(
         effective,
         now_ms_fn=clock,
         transports=transports,
         arxiv_client=arxiv_client,
     )
-    run_result = run_quality_worker(
-        conn,
-        store_dir=resolved_store,
-        handlers=handlers,
-        run_id=effective.run_id,
-        clock_ms=clock,
-        max_claims=int(effective.max_claims),
-    )
-    state = inspect_worker_run(conn, effective.run_id)
+    run_order: list[str] = []
+    if fresh_run_id is not None:
+        run_order.append(fresh_run_id)
+    for run_id in resumed_ids:
+        if run_id not in run_order:
+            run_order.append(run_id)
+    states: list[Any] = []
+    run_results: list[Any] = []
+    remaining_claims = max(1, int(effective.max_claims))
+    for run_id in run_order:
+        if remaining_claims <= 0:
+            break
+        result = run_quality_worker(
+            conn,
+            store_dir=resolved_store,
+            handlers=handlers,
+            run_id=run_id,
+            clock_ms=clock,
+            max_claims=remaining_claims,
+        )
+        run_results.append(result)
+        states.append(inspect_worker_run(conn, run_id))
+        remaining_claims -= int(result.claimed_count)
+    if not states:
+        primary = fresh_run_id or (resumed_ids[0] if resumed_ids else effective.run_id)
+        try:
+            fallback_state = inspect_worker_run(conn, primary)
+        except Exception as exc:
+            raise CollectorError("collector produced no executable worker run") from exc
+        states = [fallback_state]
+    primary_run_id = fresh_run_id or (resumed_ids[0] if resumed_ids else states[0].run_id)
     end_ms = int(clock())
-    providers = _provider_snapshot(conn, end_ms)
-    report = _build_report(
-        state,
+    providers = provider_snapshot(conn, effective, end_ms)
+    report = build_report(
+        conn,
+        states,
+        run_results,
         config=effective,
         now_ms=end_ms,
-        resumed_target_set=resumed,
+        resumed_target_set=bool(resumed_ids),
         expiry=expiry,
         cleanup=cleanup,
         providers=providers,
-        run_result=run_result,
         errors=errors,
+        primary_run_id=primary_run_id,
+        selector=selector,
     )
-    report["target_set_count"] = len(target_set.targets)
-    report["new_run_after_completion"] = bool(new_run)
+    report["target_set_count"] = sum(
+        len(state.target_set.targets) for state in states
+    )
+    report["new_run_after_completion"] = bool(allocated_new)
     return report
 
 
@@ -1362,14 +1445,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             database.close()
         print(json.dumps(report, sort_keys=True, default=str))
-        return 0
+        return 0 if report.get("ok") is True else 1
     except (CollectorError, WorkerError, TargetSetError, ValueError) as exc:
         print(
             json.dumps(
                 {
                     "ok": False,
                     "enabled": False,
-                    "error": _redact(exc, ()),
+                    "error": _redact(exc, tuple(env_secrets)),
                 },
                 sort_keys=True,
             )
@@ -1381,7 +1464,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 {
                     "ok": False,
                     "enabled": False,
-                    "error": _redact(type(exc).__name__, ()),
+                    "error": _redact(type(exc).__name__, tuple(env_secrets)),
                 },
                 sort_keys=True,
             )

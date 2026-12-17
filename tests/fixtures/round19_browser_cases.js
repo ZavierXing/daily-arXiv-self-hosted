@@ -46,7 +46,7 @@ function pub(opts) {
   const now = opts.now || Date.now();
   return {
     scope: 'version', version: opts.version === undefined ? 1 : opts.version, source: 'arxiv',
-    provenance: 'arxiv_recorded_author_supplied',
+    provenance: 'arxiv_recorded_author_supplied', identity_provenance: 'verified_exact',
     state: opts.state || 'current', current: opts.current === undefined ? true : opts.current,
     observed_at: opts.observed_at === undefined ? now - 1000 : opts.observed_at,
     freshness_deadline: opts.freshness_deadline === undefined ? now + 86400000 : opts.freshness_deadline,
@@ -633,15 +633,15 @@ function richFixture() {
   // Chinese preserved row p1 must not carry a declared version.
   delete zhRows[0].version;
   delete zhRows[0].displayed_version;
-  const c1 = cit({ now, count: 0, history: [{ scope: 'paper', count: 0, observed_at: now - 1000, freshness_deadline: now + 86400000, source: 'semantic_scholar' }] });
-  const c2 = cit({ now, count: 15, history: [{ scope: 'paper', count: 12, observed_at: now - 90000, freshness_deadline: now - 1000, source: 'semantic_scholar' }] });
+  const c1 = cit({ now, count: 0, history: [{ scope: 'paper', count: 0, observed_at: now - 1000, freshness_deadline: now + 86400000, source: 'semantic_scholar', returned_arxiv_id: bases.p1 }] });
+  const c2 = cit({ now, count: 15, history: [{ scope: 'paper', count: 12, observed_at: now - 90000, freshness_deadline: now - 1000, source: 'semantic_scholar', returned_arxiv_id: bases.p3 }] });
   const c3 = cit({ now, count: 2 });
   const c4 = cit({ now, count: 1 });
-  const c5 = cit({ now, count: 9, observed_at: now - 90000, freshness_deadline: now - 5000, history: [{ scope: 'paper', count: 9, observed_at: now - 90000, freshness_deadline: now - 5000, source: 'semantic_scholar' }] });
+  const c5 = cit({ now, count: 9, observed_at: now - 90000, freshness_deadline: now - 5000, history: [{ scope: 'paper', count: 9, observed_at: now - 90000, freshness_deadline: now - 5000, source: 'semantic_scholar', returned_arxiv_id: bases.p5 }] });
   const c6 = cit({ now, count: 2 });
   const c7 = cit({ now, count: 5, history: [
-    { scope: 'paper', count: 3, observed_at: now - 95000, freshness_deadline: now - 5000, source: 'semantic_scholar' },
-    { scope: 'paper', count: 5, observed_at: now - 1000, freshness_deadline: now + 86400000, source: 'semantic_scholar' }
+    { scope: 'paper', count: 3, observed_at: now - 95000, freshness_deadline: now - 5000, source: 'semantic_scholar', returned_arxiv_id: bases.p7 },
+    { scope: 'paper', count: 5, observed_at: now - 1000, freshness_deadline: now + 86400000, source: 'semantic_scholar', returned_arxiv_id: bases.p7 }
   ] });
   const c8 = 'malformed-citation-field';
   const cC1 = c1;
@@ -651,12 +651,12 @@ function richFixture() {
   const p1Pub = pub({
     now, comments: "Accepted at MLSys 2026. <script>alert('xss')</script> Code: javascript:alert(1) https://github.com/Org/Good",
     journal_ref: 'MLSys 2026', doi: '10.1234/example',
-    history: [{ scope: 'version', observed_at: now - 1000, freshness_deadline: now + 86400000, source: 'arxiv', comments: 'Accepted at MLSys 2026.', journal_ref: 'MLSys 2026', doi: '10.1234/example' }]
+    history: [{ scope: 'version', observed_at: now - 1000, freshness_deadline: now + 86400000, source: 'arxiv', identity_provenance: 'verified_exact', comments: 'Accepted at MLSys 2026.', journal_ref: 'MLSys 2026', doi: '10.1234/example' }]
   });
   const p1Repo = repoEntry({
     now, repo_key: 'github.com/Org/Good', declared_url: 'https://github.com/Org/Good',
     stars: 12, forks: 3, pushed_at: '2026-12-01T00:00:00Z',
-    history: [{ scope: 'version', observed_at: now - 1000, freshness_deadline: now + 86400000, source: 'github', archived: false, stars: 12, forks: 3, pushed_at: '2026-12-01T00:00:00Z' }]
+    history: [{ scope: 'version', observed_at: now - 1000, freshness_deadline: now + 86400000, source: 'github', facts_scope: 'repository', fact_provenance: 'verified_exact', archived: false, stars: 12, forks: 3, pushed_at: '2026-12-01T00:00:00Z' }]
   });
   const v1 = versionEntry(bases.p1, 1, { now, publication: p1Pub, repositories: [p1Repo], repository_status: { state: 'current', current: true, reason: null, declaration_history: [] } });
 
@@ -665,7 +665,7 @@ function richFixture() {
   const v2 = versionEntry(bases.p2, 1, { now, publication: p2Pub, repositories: [p2Repo], repository_status: { state: 'current', current: true, reason: null } });
 
   const p3Pub = pub({ now, state: 'unavailable', current: false, reason: 'no_recorded_publication_info', comments: null, journal_ref: null });
-  const p3Repo = repoEntry({ now, repo_key: 'github.com/Org/Dead', declared_url: 'https://github.com/Org/Dead', state: 'inaccessible', current: false, accessible: false, reason: 'repository_inaccessible', history: [{ scope: 'version', observed_at: now - 50000, freshness_deadline: now - 10000, source: 'github', archived: false, stars: 7, forks: 2, pushed_at: '2026-10-01T00:00:00Z' }] });
+  const p3Repo = repoEntry({ now, repo_key: 'github.com/Org/Dead', declared_url: 'https://github.com/Org/Dead', state: 'inaccessible', current: false, accessible: false, reason: 'repository_inaccessible', history: [{ scope: 'version', observed_at: now - 50000, freshness_deadline: now - 10000, source: 'github', facts_scope: 'repository', fact_provenance: 'verified_exact', archived: false, stars: 7, forks: 2, pushed_at: '2026-10-01T00:00:00Z' }] });
   const v3 = versionEntry(bases.p3, 1, { now, publication: p3Pub, repositories: [p3Repo], repository_status: { state: 'inaccessible', current: false, reason: 'repository_inaccessible' } });
 
   const p4Pub = pub({ now, comments: 'Published in Nature 2026' });
@@ -920,7 +920,7 @@ async function testLiveExpiryWhileOpen() {
   const liveDeadline = Date.now() + 450;
   ev.citations[base].freshness_deadline = liveDeadline;
   ev.citations[base].observed_at = Date.now() - 1000;
-  ev.citations[base].history = [{ scope: 'paper', count: 6, observed_at: Date.now() - 1000, freshness_deadline: liveDeadline, source: 'semantic_scholar' }];
+  ev.citations[base].history = [{ scope: 'paper', count: 6, observed_at: Date.now() - 1000, freshness_deadline: liveDeadline, source: 'semantic_scholar', returned_arxiv_id: base }];
   ev.versions[base + '@1'].recorded_publication.freshness_deadline = liveDeadline;
   ev.versions[base + '@1'].repositories[0].freshness_deadline = liveDeadline;
   ev.versions[base + '@1'].repositories[0].declaration_freshness_deadline = liveDeadline;

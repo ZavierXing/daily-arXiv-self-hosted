@@ -8,6 +8,7 @@ from typing import Any, Callable, Sequence
 
 import arxiv
 
+from acquisition.admission import SendRefused
 from acquisition.arxiv import (
     ArxivAttemptConfig,
     ArxivAttemptRejected,
@@ -70,20 +71,27 @@ def fetch_exact_arxiv_versions(
     monotonic: Callable[[], float] | None = None,
     loopback_origin: str | tuple[str, str, int | None] | None = None,
     token_supplier: Callable[[], int] | None = None,
+    state_backend: Any = None,
+    send_admission: Callable[[float], int] | None = None,
+    refund_admission: Callable[[int], Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch exact versioned arXiv entries through the shared attempt seam."""
     normalized = _normalize_exact_targets(targets)
     effective_config = config if config is not None else ArxivAttemptConfig()
     effective_mono = monotonic if monotonic is not None else time.monotonic
-    if deadline_mono is None:
-        wait_ms = (
-            effective_config.backfill_wait_ms
-            if wait_timeout_ms is None
-            else int(wait_timeout_ms)
-        )
-        if wait_ms <= 0:
-            raise ValueError("wait_timeout_ms must be positive")
-        deadline_mono = effective_mono() + wait_ms / 1000.0
+    wait_ms = (
+        effective_config.backfill_wait_ms
+        if wait_timeout_ms is None
+        else int(wait_timeout_ms)
+    )
+    if wait_ms <= 0:
+        raise ValueError("wait_timeout_ms must be positive")
+    wait_deadline = effective_mono() + wait_ms / 1000.0
+    deadline_mono = (
+        min(float(deadline_mono), wait_deadline)
+        if deadline_mono is not None
+        else wait_deadline
+    )
     if client is None:
         client = arxiv.Client(
             page_size=max(1, len(normalized)),
@@ -163,6 +171,9 @@ def fetch_exact_arxiv_versions(
         monotonic=monotonic,
         loopback_origin=loopback_origin,
         token_supplier=token_supplier,
+        state_backend=state_backend,
+        send_admission=send_admission,
+        refund_admission=refund_admission,
     ) as controller:
         try:
             search = arxiv.Search(
@@ -172,20 +183,30 @@ def fetch_exact_arxiv_versions(
             page_url = client._format_url(search, 0, len(requested_ids))
             controller.reset_last_attempt()
             feed = client._parse_feed(page_url, first_page=True)
+        except SendRefused as exc:
+            for result in results:
+                result["status"] = "admission_refused"
+                result["error_class"] = exc.reason
+                result["wait_until_ms"] = exc.wait_until_ms
+                result["sent_count"] = len(controller.attempts)
+            return results
         except ArxivAttemptTimeout:
             for result in results:
                 result["status"] = "timeout"
                 result["error_class"] = "timeout"
+                result["sent_count"] = len(controller.attempts)
             return results
         except ArxivAttemptRejected:
             for result in results:
                 result["status"] = "rejected"
                 result["error_class"] = "rejected_destination"
+                result["sent_count"] = len(controller.attempts)
             return results
         except ArxivAttemptResponseTooLarge:
             for result in results:
                 result["status"] = "protocol_error"
                 result["error_class"] = "response_too_large"
+                result["sent_count"] = len(controller.attempts)
             return results
         except Exception as exc:
             error_class = (
@@ -352,6 +373,9 @@ def fetch_exact_arxiv_version(
     monotonic: Callable[[], float] | None = None,
     loopback_origin: str | tuple[str, str, int | None] | None = None,
     token_supplier: Callable[[], int] | None = None,
+    state_backend: Any = None,
+    send_admission: Callable[[float], int] | None = None,
+    refund_admission: Callable[[int], Any] | None = None,
 ) -> dict[str, Any]:
     return fetch_exact_arxiv_versions(
         conn,
@@ -366,4 +390,7 @@ def fetch_exact_arxiv_version(
         monotonic=monotonic,
         loopback_origin=loopback_origin,
         token_supplier=token_supplier,
+        state_backend=state_backend,
+        send_admission=send_admission,
+        refund_admission=refund_admission,
     )[0]

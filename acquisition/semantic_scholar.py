@@ -30,6 +30,7 @@ from quality.storage import (
 )
 from storage.db import write_tx
 
+from acquisition.admission import SendRefused
 from acquisition.budget import ProviderBudget
 from acquisition.transport import (
     HttpRequest,
@@ -241,6 +242,8 @@ class SemanticScholarAdapter:
         commit: bool = True,
         deadline_mono: float | None = None,
         monotonic: Callable[[], float] | None = None,
+        admission: Callable[[float], int] | None = None,
+        refund: Callable[[int], Any] | None = None,
     ) -> SemanticScholarFetchResult:
         base = strict_normalize_arxiv_id(arxiv_id)
         if base is None:
@@ -249,7 +252,15 @@ class SemanticScholarAdapter:
                 status="invalid_identifier",
                 sent=False,
             )
-        if conn.in_transaction:
+        if admission is not None and not callable(admission):
+            raise ValueError("admission must be callable or None")
+        if refund is not None and not callable(refund):
+            raise ValueError("refund must be callable or None")
+        if admission is not None and preauthorized_token is not None:
+            raise ValueError("admission and preauthorized_token are mutually exclusive")
+        if admission is not None and commit:
+            raise ValueError("admission requires commit=False")
+        if admission is None and conn.in_transaction:
             return SemanticScholarFetchResult(
                 arxiv_id=base,
                 status="skipped_active_transaction",
@@ -287,39 +298,43 @@ class SemanticScholarAdapter:
             max_response_bytes=effective_limit,
         )
 
-        if preauthorized_token is None:
-            with write_tx(conn):
-                subject = conn.execute(
-                    "SELECT 1 FROM papers WHERE arxiv_id=?", (base,)
-                ).fetchone()
-                if subject is None:
-                    return SemanticScholarFetchResult(
-                        arxiv_id=base,
-                        status="skipped_missing_subject",
-                        sent=False,
+        token: int | None = None
+        if admission is None:
+            if preauthorized_token is None:
+                with write_tx(conn):
+                    subject = conn.execute(
+                        "SELECT 1 FROM papers WHERE arxiv_id=?", (base,)
+                    ).fetchone()
+                    if subject is None:
+                        return SemanticScholarFetchResult(
+                            arxiv_id=base,
+                            status="skipped_missing_subject",
+                            sent=False,
+                        )
+                    wait_until = provider_wait_until(
+                        conn, SEMANTIC_SCHOLAR_SOURCE, now_ms
                     )
-                wait_until = provider_wait_until(
-                    conn, SEMANTIC_SCHOLAR_SOURCE, now_ms
-                )
-                if wait_until is not None:
-                    return SemanticScholarFetchResult(
-                        arxiv_id=base,
-                        status="skipped_provider_wait",
-                        sent=False,
-                        wait_until=wait_until,
-                    )
-                if not self.budget.try_consume():
-                    return SemanticScholarFetchResult(
-                        arxiv_id=base,
-                        status="skipped_budget",
-                        sent=False,
-                    )
-                token = allocate_fetch_token(conn, now_ms)
-        else:
-            token = int(preauthorized_token)
+                    if wait_until is not None:
+                        return SemanticScholarFetchResult(
+                            arxiv_id=base,
+                            status="skipped_provider_wait",
+                            sent=False,
+                            wait_until=wait_until,
+                        )
+                    if not self.budget.try_consume():
+                        return SemanticScholarFetchResult(
+                            arxiv_id=base,
+                            status="skipped_budget",
+                            sent=False,
+                        )
+                    token = allocate_fetch_token(conn, now_ms)
+            else:
+                token = int(preauthorized_token)
 
-        if conn.in_transaction:
-            raise RuntimeError("write transaction remained open before provider request")
+            if conn.in_transaction:
+                raise RuntimeError(
+                    "write transaction remained open before provider request"
+                )
 
         timeout_ms = self.config.timeout_ms
         effective_deadline: float | None = None
@@ -345,6 +360,43 @@ class SemanticScholarAdapter:
                     received_at_ms=sampled if isinstance(sampled, int) else None,
                 )
             timeout_ms = max(1, min(timeout_ms, int(remaining * 1000)))
+
+        if admission is not None:
+            admit_deadline = (
+                effective_deadline
+                if effective_deadline is not None
+                else mono() + self.config.timeout_ms / 1000.0
+            )
+            try:
+                token = admission(admit_deadline)
+            except SendRefused as exc:
+                return SemanticScholarFetchResult(
+                    arxiv_id=base,
+                    status=exc.stopped_status(sent=False),
+                    sent=False,
+                    wait_until=exc.wait_until_ms,
+                )
+            if (
+                isinstance(token, bool)
+                or not isinstance(token, int)
+                or token <= 0
+            ):
+                raise ValueError("admission returned an invalid fetch token")
+            token = int(token)
+            if effective_deadline is not None and mono() >= effective_deadline:
+                if refund is not None:
+                    try:
+                        refund(token)
+                    except Exception:
+                        pass
+                sampled_clock = clock if clock is not None else self.clock
+                sampled = sampled_clock()
+                return SemanticScholarFetchResult(
+                    arxiv_id=base,
+                    status="stopped_deadline",
+                    sent=False,
+                    received_at_ms=sampled if isinstance(sampled, int) else None,
+                )
         transport_error: str | None = None
         raw_response: Any = None
         try:
@@ -434,6 +486,8 @@ def fetch_semantic_scholar_citation(
     commit: bool = True,
     deadline_mono: float | None = None,
     monotonic: Callable[[], float] | None = None,
+    admission: Callable[[float], int] | None = None,
+    refund: Callable[[int], Any] | None = None,
 ) -> SemanticScholarFetchResult:
     adapter = SemanticScholarAdapter(
         transport=transport,
@@ -450,4 +504,6 @@ def fetch_semantic_scholar_citation(
         commit=commit,
         deadline_mono=deadline_mono,
         monotonic=monotonic,
+        admission=admission,
+        refund=refund,
     )

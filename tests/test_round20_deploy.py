@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 from quality.collector import CollectorConfig
-from tests.test_deploy_and_preflight import _write_env
+from tests.test_deploy_and_preflight import _make_codex_fixture, _write_env
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -19,8 +19,9 @@ def test_digest_objects_are_immutable_and_manifest_revalidates_both_servers() ->
     assert "public, max-age=31536000, immutable" in caddy
     assert "header @data Cache-Control no-cache" in caddy
     assert "header @filelist Cache-Control no-cache" in caddy
-    assert caddy.index("header @data Cache-Control no-cache") < caddy.index(
-        "header @objects Cache-Control"
+    assert "not path /data/objects/*" in caddy
+    assert caddy.index("header @objects Cache-Control") < caddy.index(
+        "header @data Cache-Control no-cache"
     )
     nginx = (REPO_ROOT / "deploy" / "web.conf.template").read_text(encoding="utf-8")
     objects = re.search(r"location \^~ /data/objects/ \{(.*?)\n\s*\}", nginx, re.S)
@@ -74,10 +75,10 @@ def test_released_v1_ddl_fixture_is_checked_in_and_runbook_documents_rollback() 
     runbook = (REPO_ROOT / "docs" / "rollout-runbook.md").read_text(encoding="utf-8")
     assert "6. Quality Evidence Digest Rollout, Backup and Rollback" in runbook
     assert "--cutover-digest" in runbook
-    assert "restore verified objects" in runbook.lower()
-    assert runbook.lower().index("cp -a \"$backup/objects/.\"") < runbook.lower().index(
-        "cp -a \"$backup/file-list.txt\" \"$src_assets/file-list.txt\""
-    )
+    assert "scripts/evidence-backup.sh backup" in runbook
+    assert "scripts/evidence-backup.sh restore" in runbook
+    assert "detect_active_manifest" in runbook
+    assert "Pre-swap failure" in runbook and "Post-swap failure" in runbook
     assert "arxiv-quality-collector.timer" in runbook
     assert "QUALITY_COLLECTOR_ENABLED=1" in runbook
     assert "pilot coverage" in runbook.lower()
@@ -88,29 +89,44 @@ def test_preflight_rejects_malformed_collector_env_before_service_start(
 ) -> None:
     store = tmp_path / "store"
     store.mkdir(mode=0o700)
-    cli = tmp_path / "cli"
-    cli.write_text("#!/bin/sh\necho 'codex-cli test'\n", encoding="utf-8")
-    cli.chmod(0o755)
-    home = tmp_path / "home"
-    home.mkdir()
+    cli, home = _make_codex_fixture(tmp_path)
     env_file = _write_env(tmp_path / "env", store, cli, home)
     env_file.write_text(
         env_file.read_text(encoding="utf-8")
         + "QUALITY_COLLECTOR_ENABLED=maybe\n",
         encoding="utf-8",
     )
-    result = subprocess.run(
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "ENV_FILE": str(env_file),
+        "LANG": "C.UTF-8",
+    }
+    shared = subprocess.run(
         ["bash", str(REPO_ROOT / "scripts" / "check-env.sh")],
         cwd=str(REPO_ROOT),
-        env={
-            "PATH": "/usr/local/bin:/usr/bin:/bin",
-            "HOME": os.environ.get("HOME", "/tmp"),
-            "ENV_FILE": str(env_file),
-            "LANG": "C.UTF-8",
-        },
+        env=env,
         capture_output=True,
         text=True,
         timeout=30,
     )
-    assert result.returncode != 0
-    assert "quality collector configuration validation failed" in result.stderr
+    assert shared.returncode == 0, shared.stderr
+    llm = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "check-env.sh"), "--llm"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert llm.returncode == 0, llm.stderr
+    collector = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "check-env.sh"), "--collector"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert collector.returncode != 0
+    assert "quality collector configuration validation failed" in collector.stderr

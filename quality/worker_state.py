@@ -427,6 +427,10 @@ class WorkerContext:
     )
 
     @property
+    def policy(self) -> FreshnessPolicy:
+        return self._policy
+
+    @property
     def fetch_token(self) -> int | None:
         value = self._send_state.get("fetch_token")
         return int(value) if value is not None else None
@@ -712,6 +716,71 @@ class WorkerContext:
             repo_key=repo_key,
             operation_deadline_mono=operation_deadline_mono,
         )
+
+    def admit_send(
+        self,
+        provider: str | None = None,
+        *,
+        binding: tuple[int, str] | list[Any] | None = None,
+        association_id: int | None = None,
+        repo_key: str | None = None,
+        operation_deadline_mono: float | None = None,
+    ) -> dict[str, Any]:
+        from quality.worker import _admit_worker_send
+
+        return _admit_worker_send(
+            self,
+            provider,
+            binding=binding,
+            association_id=association_id,
+            repo_key=repo_key,
+            operation_deadline_mono=operation_deadline_mono,
+        )
+
+    def refund_attempt(self, token: int) -> bool:
+        from quality.worker_sender import _refund_unstarted_send
+
+        if isinstance(token, bool) or not isinstance(token, int) or token <= 0:
+            return False
+        grant = next((g for g in self.grants if int(g.token) == int(token)), None)
+        if grant is None:
+            return False
+        _refund_unstarted_send(self, grant, now_ms=self.current_time_ms())
+        return int(token) not in self.send_tokens
+
+    def storage_connection(self) -> sqlite3.Connection:
+        return self._conn
+
+    def prepare_repository_target(
+        self, association_id: int, repo_key: str
+    ) -> dict[str, Any] | None:
+        from quality.storage import find_open_repository_declarations
+
+        if (
+            isinstance(association_id, bool)
+            or not isinstance(association_id, int)
+            or not isinstance(repo_key, str)
+        ):
+            return None
+        for identity, declaration_id, assoc_id in find_open_repository_declarations(
+            self._conn, repo_key
+        ):
+            if int(assoc_id) != int(association_id):
+                continue
+            return {
+                "repo_key": identity.key,
+                "owner": identity.owner,
+                "repo": identity.repo,
+                "canonical_url": identity.canonical_url,
+                "declaration_id": int(declaration_id),
+                "association_id": int(assoc_id),
+            }
+        return None
+
+    def arxiv_state_backend(self) -> Any:
+        from acquisition.arxiv import LocalArxivAttemptState
+
+        return LocalArxivAttemptState(self._conn)
 
 @dataclass(frozen=True)
 class WorkerRunResult:
@@ -1648,86 +1717,6 @@ def _work_items_from_target_set(
     return items
 
 
-def initialize_worker_run(
-    conn: sqlite3.Connection,
-    *,
-    run_id: str = "default",
-    now_ms: int | None = None,
-    clock_ms: Callable[[], int] | None = None,
-    lease_ms: int = DEFAULT_LEASE_MS,
-    retry_delay_ms: int = DEFAULT_RETRY_DELAY_MS,
-    budget_retry_ms: int = DEFAULT_BUDGET_RETRY_MS,
-    budgets: Mapping[str, int] | None = None,
-) -> WorkerRunState:
-    """Create or load one durable worker run over the persisted task5a target set."""
-    run_id = _validate_run_id(run_id)
-    lease = _validate_delay_ms(lease_ms, "lease_ms")
-    retry = _validate_delay_ms(retry_delay_ms, "retry_delay_ms")
-    budget_retry = _validate_delay_ms(budget_retry_ms, "budget_retry_ms")
-    normalized_budgets = _normalize_budgets(budgets)
-    clock = _resolve_clock(now_ms=now_ms, clock_ms=clock_ms)
-    target_set = load_target_set(conn)
-    if target_set is None:
-        raise WorkerError("persisted task5a target set is required")
-    if len(target_set.targets) > MAX_TARGET_SET_SIZE:
-        raise WorkerError("persisted target set exceeds worker limit")
-    with write_tx(conn):
-        meta_row = conn.execute(
-            "SELECT 1 FROM schema_meta WHERE key=?", (_meta_key(run_id),)
-        ).fetchone()
-        if meta_row is not None:
-            existing = _load_run_state(conn, run_id)
-            existing_limits = {
-                provider: budget.limit
-                for provider, budget in existing.budgets.items()
-            }
-            if existing_limits != normalized_budgets:
-                raise WorkerError("worker run already exists with different budgets")
-            return existing
-        prefix = _run_prefix(run_id)
-        stray = conn.execute(
-            "SELECT 1 FROM schema_meta WHERE substr(key,1,?) = ? LIMIT 1",
-            (len(prefix), prefix),
-        ).fetchone()
-        if stray is not None:
-            raise WorkerStateError("worker run has stray state without metadata")
-        now = clock()
-        items = _work_items_from_target_set(target_set, run_id, now)
-        budgets_state = {
-            provider: WorkerBudgetState(
-                provider=provider,
-                limit=normalized_budgets[provider],
-                used=0,
-                updated_at_ms=now,
-            )
-            for provider in KNOWN_PROVIDERS
-        }
-        state = WorkerRunState(
-            run_id=run_id,
-            target_mode=target_set.mode,
-            target_count=len(target_set.targets),
-            work_count=len(items),
-            lease_ms=lease,
-            retry_delay_ms=retry,
-            budget_retry_ms=budget_retry,
-            created_at_ms=now,
-            updated_at_ms=now,
-            next_lease_token=0,
-            budgets=budgets_state,
-            items=tuple(items),
-            target_set=target_set,
-            previous_run_id=None,
-            earliest_retry_at_ms=None,
-        )
-        _write_targets_snapshot(conn, run_id, target_set)
-        _write_meta(conn, state)
-        for provider in sorted(KNOWN_PROVIDERS):
-            _write_budget_for_run(conn, run_id, budgets_state[provider])
-        for item in items:
-            _write_work(conn, item)
-        return state
-
-
 def inspect_worker_run(conn: sqlite3.Connection, run_id: str = "default") -> WorkerRunState:
     run_id = _validate_run_id(run_id)
     with _read_snapshot(conn):
@@ -1981,3 +1970,16 @@ def create_successor_worker_run(
             ),
         )
         return state
+
+# Captured-target and global-target run initialization live in a small
+# companion module to keep this state module within its portability budget.
+def __getattr__(name: str) -> Any:
+    if name in (
+        "_validate_binding_pair",
+        "initialize_worker_run",
+        "initialize_worker_run_from_target_set",
+    ):
+        from quality import worker_init
+
+        return getattr(worker_init, name)
+    raise AttributeError(name)

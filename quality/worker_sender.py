@@ -666,15 +666,16 @@ def run_supervised_sender(
 
 
 def _drop_send_state_grant(ctx: Any, grant: Any) -> None:
-    tokens = list(ctx._send_state.get("send_tokens", []))
-    grants = list(ctx._send_state.get("grants", []))
-    if tokens and int(tokens[-1]) == int(grant.token):
-        tokens.pop()
-    if grants and int(grants[-1].token) == int(grant.token):
-        grants.pop()
+    token = int(grant.token)
+    tokens = [
+        int(t) for t in ctx._send_state.get("send_tokens", []) if int(t) != token
+    ]
+    grants = [
+        g for g in ctx._send_state.get("grants", []) if int(g.token) != token
+    ]
     ctx._send_state["send_tokens"] = tokens
     ctx._send_state["grants"] = grants
-    if ctx._send_state.get("fetch_token") == int(grant.token):
+    if ctx._send_state.get("fetch_token") == token:
         ctx._send_state["fetch_token"] = int(tokens[-1]) if tokens else None
 
 

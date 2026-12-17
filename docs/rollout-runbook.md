@@ -115,12 +115,12 @@ chmod 600 "$STAGE/var/store.sqlite3"
    ```bash
    set -euo pipefail
    LLM_VERSION_CHECK='import subprocess; from ai.llm import load_llm_config; print(subprocess.check_output([load_llm_config().cli_path, "--version"], text=True).strip())'
-   ./scripts/check-env.sh --create-store .venv/bin/python -c "$LLM_VERSION_CHECK"
+   ./scripts/check-env.sh --llm --create-store .venv/bin/python -c "$LLM_VERSION_CHECK"
    SERVICE_PATH="$(systemctl --user show-environment | sed -n 's/^PATH=//p')"
    test -n "$SERVICE_PATH"
-   PATH="$SERVICE_PATH" ./scripts/check-env.sh --create-store .venv/bin/python -c "$LLM_VERSION_CHECK"
+   PATH="$SERVICE_PATH" ./scripts/check-env.sh --llm --create-store .venv/bin/python -c "$LLM_VERSION_CHECK"
    ```
-3. Quiesce every legacy writer before touching the live store:
+3. Quiesce every writer before touching the live store, including consumer/retention resume units and the optional quality collector timer/service. Stop in-flight writers and let transient resume jobs drain before taking a backup or restoring:
 
 ```bash
 set -euo pipefail
@@ -431,6 +431,7 @@ timer_units=(
   arxiv-publisher.timer
   arxiv-retention.timer
   arxiv-retention-resume.timer
+  arxiv-quality-collector.timer
 )
 service_units=(
   arxiv-api.service
@@ -442,6 +443,7 @@ service_units=(
   arxiv-publisher.service
   arxiv-retention.service
   arxiv-retention-resume.service
+  arxiv-quality-collector.service
 )
 if ! systemctl --user show --property=Version >/dev/null; then
   echo "ERROR: cannot query the systemd user manager" >&2
@@ -499,7 +501,7 @@ if ! ARXIV_JOBS="$(systemctl --user list-jobs --no-legend)"; then
   exit 1
 fi
 if printf '%s\n' "$ARXIV_JOBS" \
-  | grep -Eq 'arxiv-(api|producer|consumer|consumer-boot|consumer-scheduler|consumer-resume|publisher|retention|retention-resume)\.(service|timer)'; then
+  | grep -Eq 'arxiv-(api|producer|consumer|consumer-boot|consumer-scheduler|consumer-resume|publisher|retention|retention-resume|quality-collector)\.(service|timer)'; then
   echo "ERROR: pending systemd jobs remain for writer units" >&2
   exit 1
 fi
@@ -694,71 +696,82 @@ only by setting `QUALITY_COLLECTOR_ENABLED=1` in the validated service
 environment, and disable it at any time without affecting core publication:
 
 ```bash
-./scripts/check-env.sh
-# Validate enabling explicitly (the wrapper exits disabled unless this is true):
+./scripts/check-env.sh --collector
+# Enable only after reviewing credentials/budgets in .env.local:
 #   QUALITY_COLLECTOR_ENABLED=1
+#   SEMANTIC_SCHOLAR_API_KEY=...   # missing credentials report missing_credential
+#   GITHUB_TOKEN=...
 systemctl --user enable --now arxiv-quality-collector.timer
 # Pause/disable collection without changing publication:
 systemctl --user disable --now arxiv-quality-collector.timer
 ```
 
-### 6.1 Pin and verify database, manifest, and referenced objects
+Collector controls are split from core preflight: `scripts/check-env.sh
+--collector` validates only shared storage plus collector configuration and
+never runs LLM CLI/auth checks or loads the LLM harness. Core units use shared
+storage validation; only producer, consumer, and review API units run `--llm`.
+Configure effective per-run provider budgets (`QUALITY_COLLECTOR_CITATION_BUDGET`,
+`QUALITY_COLLECTOR_ARXIV_BUDGET`, `QUALITY_COLLECTOR_REPOSITORY_BUDGET`),
+lease/retry/budget-retry delays (`QUALITY_COLLECTOR_LEASE_MS`,
+`QUALITY_COLLECTOR_RETRY_DELAY_MS`, `QUALITY_COLLECTOR_BUDGET_RETRY_MS`),
+bounded claims (`QUALITY_COLLECTOR_MAX_CLAIMS`), and cleanup limits
+(`QUALITY_CLEANUP_RUN_TTL_MS`, `QUALITY_CLEANUP_MAX_RUNS`,
+`QUALITY_CLEANUP_MAX_CACHE_ROWS`, `QUALITY_COLLECTOR_EXPIRY_SWEEP_LIMIT`,
+`QUALITY_COLLECTOR_MAX_EXPIRY_BATCHES`) in `.env.local` (see
+`.env.local.example`). arXiv pacing and producer priority remain shared through
+`ARXIV_ATTEMPT_SPACING_MS`, `ARXIV_ATTEMPT_TIMEOUT_MS`, and
+`ARXIV_ATTEMPT_BACKFILL_WAIT_MS`. Reports expose `ok`/`status`,
+`execution_ok`/`maintenance_ok`, per-target outcome/reason and evidence state,
+`backlog`/job completion, `waits`, `provider_pauses`, all `provider_states`
+(including `unknown`, `missing_credential`, `paused`), and `stale_coverage`
+counts (`current`, `stale`, `unavailable`, `unchecked`) with credentials
+redacted.
 
-Take an immutable backup of the store database, the current manifest bytes, and
-every content-addressed object it references. Verify each referenced object's
-SHA-256 before any cutover or writer restart:
+### 6.1 Executable backup and pinning
+
+Use the executable helper under shared publication coordination. It quiesces
+manifest visibility via `publish.lock`, snapshots the SQLite store with SQLite's
+online backup, detects the active manifest format with
+`publisher.delivery.detect_active_manifest`, backs up every plaintext locale
+target or every referenced digest, verifies checksums, and pins them in
+`backup.json`. Ensure the quiescence block in section 2 has stopped timers,
+services, resume jobs, and the optional collector before running it:
 
 ```bash
 set -euo pipefail
-STAGE="$(mktemp -d /tmp/arxiv-evidence-stage.XXXXXX)"
 BACKUP="$(mktemp -d /tmp/arxiv-evidence-backup.XXXXXX)"
-chmod 700 "$STAGE" "$BACKUP"
-SRC_STORE="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_store_dir; print(get_store_dir())')"
-SRC_DATA="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')"
-SRC_ASSETS="$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
-./scripts/check-env.sh .venv/bin/python - "$SRC_STORE/store.sqlite3" "$BACKUP/store.sqlite3" <<'PY'
-import sqlite3, sys
-src = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
-dst = sqlite3.connect(sys.argv[2])
-with dst:
-    src.backup(dst)
-src.close(); dst.close()
-PY
-chmod 600 "$BACKUP/store.sqlite3"
-cp -a "$SRC_ASSETS/file-list.txt" "$BACKUP/file-list.txt"
-if [ -d "$SRC_DATA/objects" ]; then
-  cp -a "$SRC_DATA/objects" "$BACKUP/objects"
-fi
-./scripts/check-env.sh .venv/bin/python - "$BACKUP/file-list.txt" "$BACKUP/objects" <<'PY'
-import hashlib, json, sys
-from pathlib import Path
-manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-objects = Path(sys.argv[2])
-if "digest" not in json.dumps(manifest) and "objects" not in json.dumps(manifest):
-    print("plaintext manifest pinned; no digest objects to verify yet")
-else:
-    dates = manifest.get("dates", {})
-    for date, entry in dates.items():
-        digests = []
-        for meta in entry.get("summaries", {}).values():
-            digests.append(meta["digest"])
-        if entry.get("evidence_digest"):
-            digests.append(entry["evidence_digest"])
-        for digest in digests:
-            data = (objects / digest).read_bytes()
-            actual = hashlib.sha256(data).hexdigest()
-            if actual != digest:
-                raise SystemExit(f"digest mismatch for {date}: {digest} != {actual}")
-            print(f"verified {date} object {digest}")
-PY
+./scripts/evidence-backup.sh backup \
+  --store-dir "$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_store_dir; print(get_store_dir())')" \
+  --data-dir "$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')" \
+  --assets-dir "$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')" \
+  --backup-dir "$BACKUP"
 ```
+
+The helper fails before publishing the backup directory if a plaintext locale
+target is missing/corrupt, a digest object is missing or checksum-mismatched,
+the manifest is invalid, or the SQLite snapshot fails integrity checks. It
+refuses an overlapping or non-empty destination.
 
 ### 6.2 Deploy the dual-format reader, then cut over once
 
 1. Deploy refreshed static shell/JS/CSS assets that understand both plaintext
-   and digest manifests first, without changing the manifest; verify both pages
-   render the current plaintext dates and preserved Chinese snapshots.
-2. Run the explicit coordinated cutover under the shared publication lock. It
+   and digest manifests first, without changing the manifest; verify both papers
+   and statistics pages render the current plaintext dates and preserved Chinese
+   snapshots before activation.
+2. Verify the actual immutable/no-cache cache headers on both server
+   configurations before enabling the reader (Caddy host and nginx template):
+   ```bash
+   set -euo pipefail
+   DIGEST="$(./scripts/check-env.sh .venv/bin/python -c 'import hashlib; print(hashlib.sha256(b"header-probe").hexdigest())')"
+   # After cutover/deploy, probe a referenced object and the manifest on each
+   # listening web endpoint (container nginx and host Caddy):
+   curl -fsSI "http://127.0.0.1:8088/data/objects/$DIGEST" | grep -i '^cache-control:.*immutable'
+   curl -fsSI "http://127.0.0.1:8088/assets/file-list.txt" | grep -i '^cache-control:.*no-cache'
+   ```
+   `deploy/Caddyfile.host` and `deploy/web.conf.template` must both return
+   `public, max-age=31536000, immutable` for `/data/objects/*` and `no-cache`
+   for mutable `/data/*` files and the manifest.
+3. Run the explicit coordinated cutover under the shared publication lock. It
    materializes current dates, untouched dates, and preserved Chinese snapshots
    into content-addressed objects and atomically replaces the manifest as the
    single format switch. A failed command must leave the legacy manifest and
@@ -766,54 +779,49 @@ PY
    ```bash
    set -euo pipefail
    ./scripts/check-env.sh .venv/bin/python -m publisher.publisher --cutover-digest
-   ./scripts/check-env.sh .venv/bin/python - "$SRC_ASSETS/file-list.txt" <<'PY'
-   import json, sys
-   from pathlib import Path
-   payload = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-   assert payload.get("schema_version") == 1 and isinstance(payload.get("dates"), dict)
-   print("digest manifest active; dates:", sorted(payload["dates"]))
-   PY
+   ./scripts/check-env.sh .venv/bin/python -c 'import json,sys; from pathlib import Path; payload=json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")); assert payload.get("schema_version")==1 and isinstance(payload.get("dates"),dict); print("digest manifest active; dates:", sorted(payload["dates"]))' "$SRC_ASSETS/file-list.txt"
    ```
-3. Exercise the bilingual pages against both the deployed reader and the
-   manifest. The first papers/statistics load must resolve summary and evidence
-   objects from one manifest snapshot; record pilot coverage from the collector
-   report (`targets`, `backlog`, `stale_coverage`, `waits`, `provider_pauses`).
-   Require zero per-target insertions, bounded retry/backlog state, no exposed
-   credentials, and no LLM or paper-body requests in provider traces.
+4. Exercise the bilingual pages against both the deployed reader and the
+   manifest before and after activation. The first papers/statistics load must
+   resolve summary and evidence objects from one manifest snapshot; preserved
+   Chinese rows keep their locale identities and only paper-scoped claims. Record
+   reader-first pilot coverage from the redacted collector report (`targets`,
+   `job_completion`, `backlog`, `stale_coverage`/`evidence_coverage`, `waits`,
+   `provider_pauses`, `provider_states`). Require zero per-target insertions,
+   bounded retry/backlog state, no exposed credentials, and no LLM or
+   paper-body requests in provider traces.
 
-### 6.3 Rollback: restore verified objects before the manifest
+### 6.3 Staged rollback and failure recovery
 
 Never replace the manifest with one that references missing or unverified
-objects. Stop writers, restore verified objects first, then restore the pinned
-manifest bytes (or database plus manifest consistently), and verify every
-reference again before restarting publication and readers:
+objects. Stop writers using the quiescence block (including
+`arxiv-quality-collector.timer`/service), then restore with the helper. Restore
+validates every pinned backup checksum, stages and verifies the SQLite database,
+manifest, plaintext targets/objects before touching live state, preflights live
+digest objects, installs missing immutable objects with the existing verifier,
+restores matching store/data files, and atomically replaces the manifest last.
+It then rechecks every manifest reference:
 
 ```bash
 set -euo pipefail
-systemctl --user stop arxiv-producer.timer arxiv-consumer.timer arxiv-consumer-boot.timer arxiv-consumer-scheduler.timer arxiv-publisher.timer arxiv-retention.timer arxiv-quality-collector.timer
-if [ -d "$BACKUP/objects" ]; then
-  mkdir -p "$SRC_DATA/objects"
-  cp -a "$BACKUP/objects/." "$SRC_DATA/objects/"
-fi
-./scripts/check-env.sh .venv/bin/python - "$BACKUP/file-list.txt" "$SRC_DATA/objects" <<'PY'
-import hashlib, json, sys
-from pathlib import Path
-manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-root = Path(sys.argv[2])
-for date, entry in manifest.get("dates", {}).items():
-    for meta in entry.get("summaries", {}).values():
-        data = (root / meta["digest"]).read_bytes()
-        assert hashlib.sha256(data).hexdigest() == meta["digest"], date
-    if entry.get("evidence_digest"):
-        data = (root / entry["evidence_digest"]).read_bytes()
-        assert hashlib.sha256(data).hexdigest() == entry["evidence_digest"], date
-PY
-cp -a "$BACKUP/file-list.txt" "$SRC_ASSETS/file-list.txt"
-# Restore database only when rolling back store state as well; then verify preflight:
+./scripts/evidence-backup.sh restore \
+  --backup-dir "$BACKUP" \
+  --store-dir "$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_store_dir; print(get_store_dir())')" \
+  --data-dir "$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_data_dir; print(get_data_dir())')" \
+  --assets-dir "$(./scripts/check-env.sh .venv/bin/python -c 'from storage.config import get_assets_dir; print(get_assets_dir())')"
 ./scripts/check-env.sh
 systemctl --user start arxiv-publisher.timer arxiv-producer.timer arxiv-consumer.timer arxiv-consumer-boot.timer arxiv-consumer-scheduler.timer arxiv-retention.timer
 ```
 
 Report pilot coverage and rollback verification (manifest digest, verified object
 count, stale/backlog/wait/pause counts, and bilingual page checks) before
-broadening the rollout.
+broadening the rollout. Separate failure recovery:
+
+- **Pre-swap failure** (validation, staging, store/data install, or manifest
+  replacement before visibility): the old manifest remains active; the helper
+  rolls back mutable files and the store snapshot and removes newly installed
+  unreferenced objects, so retry after fixing the fault.
+- **Post-swap failure** (anything after the manifest became visible): the
+  restored manifest/data store is already the active consistent state; do not
+  blindly recopy the old manifest over it. Re-run verification or retry restore
+  under quiescence, and recover with a fresh verified backup if needed.

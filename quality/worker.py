@@ -115,6 +115,7 @@ from quality.worker_state import (
     _write_work,
     create_successor_worker_run,
     initialize_worker_run,
+    initialize_worker_run_from_target_set,
     inspect_worker_run,
 )
 from quality.worker_settlement import (
@@ -905,6 +906,163 @@ def _consume_worker_send(
         )
         return None
     return grant
+
+
+def _admit_worker_send(
+    ctx: Any,
+    provider: str | None = None,
+    *,
+    binding: tuple[int, str] | list[Any] | None = None,
+    association_id: int | None = None,
+    repo_key: str | None = None,
+    operation_deadline_mono: float | None = None,
+) -> dict[str, Any]:
+    """Admit one actual provider send and return a typed result dictionary."""
+    from quality.worker_init import _validate_binding_pair
+
+    chosen = ctx.item.provider if provider is None else provider
+    requested_binding = _validate_binding_pair(
+        binding=binding,
+        association_id=association_id,
+        repo_key=repo_key,
+    )
+    deadline = ctx._operation_deadline_mono(operation_deadline_mono)
+    if time.monotonic() >= deadline:
+        return {
+            "allowed": False,
+            "reason": "deadline",
+            "wait_until_ms": None,
+            "token": None,
+            "admitted_at_ms": None,
+            "deadline_mono": None,
+        }
+    allowed = ctx.consume_send(
+        chosen,
+        binding=binding,
+        association_id=association_id,
+        repo_key=repo_key,
+        operation_deadline_mono=operation_deadline_mono,
+    )
+    if allowed:
+        grant = ctx.current_grant
+        if grant is not None:
+            return {
+                "allowed": True,
+                "reason": None,
+                "wait_until_ms": None,
+                "token": int(grant.token),
+                "admitted_at_ms": int(grant.admitted_at_ms),
+                "deadline_mono": deadline,
+            }
+        allowed = False
+    reason, wait_until = _worker_send_refusal_reason(
+        ctx,
+        chosen,
+        requested_binding,
+        deadline_mono=deadline,
+    )
+    return {
+        "allowed": False,
+        "reason": reason,
+        "wait_until_ms": wait_until,
+        "token": None,
+        "admitted_at_ms": None,
+        "deadline_mono": deadline,
+    }
+
+
+def _worker_send_refusal_reason(
+    ctx: Any,
+    provider: str,
+    requested_binding: tuple[int, str] | None,
+    *,
+    deadline_mono: float,
+) -> tuple[str, int | None]:
+    conn = ctx._conn
+    now_ms = int(ctx._clock())
+    if time.monotonic() >= deadline_mono:
+        return "deadline", None
+    try:
+        state = _load_run_state(conn, ctx.run_id)
+    except Exception:
+        return "lease_lost", None
+    if state.retired or state.successor_run_id is not None:
+        return "run_inactive", None
+    item = next((e for e in state.items if e.work_id == ctx.item.work_id), None)
+    if (
+        item is None
+        or item.status != WORK_STATUS_LEASED
+        or item.lease_token != ctx.lease_token
+        or item.lease_owner != ctx.owner_id
+        or item.lease_expires_at_ms is None
+    ):
+        return "lease_lost", None
+    if now_ms >= int(item.lease_expires_at_ms):
+        return "deadline", None
+    if provider != item.provider or provider not in KNOWN_PROVIDERS:
+        return "provider_mismatch", None
+    policy = _effective_policy_snapshot(conn, ctx._policy)
+    subject_error = _subject_error(conn, item)
+    if subject_error is not None:
+        return str(subject_error), None
+    if item.source == SOURCE_REPOSITORY:
+        current = set(
+            _open_repository_bindings(
+                conn, item.arxiv_id, int(item.target_version or 0)
+            )
+        )
+        completed = set(item.completed_bindings)
+        todo = [
+            b
+            for b in item.bindings
+            if b in current and b not in completed
+        ]
+        if not todo:
+            return "declaration_missing", None
+        if requested_binding is not None:
+            if requested_binding not in todo:
+                return "declaration_missing", None
+            todo = [requested_binding]
+        else:
+            already = {
+                (grant.association_id, grant.repo_key)
+                for grant in item.send_grants
+                if grant.lease_token == item.lease_token
+                and grant.token in item.send_tokens
+            }
+            unbound = [b for b in todo if b not in already]
+            if not unbound:
+                return "binding_unavailable", None
+            todo = unbound
+        states = _repository_binding_states(
+            conn, item, tuple(todo), now_ms=now_ms, policy=policy
+        )
+        ready = [b for b in todo if states[b][0] == "ready"]
+        if not ready:
+            waits = [
+                int(states[b][1])
+                for b in todo
+                if states[b][0] == "wait"
+                and states[b][1] is not None
+            ]
+            if waits:
+                return "provider_wait", min(waits)
+            return "binding_unavailable", None
+    wait_until = provider_wait_until(conn, provider, now_ms)
+    if wait_until is not None:
+        from quality.storage import get_provider_state
+
+        provider_state = get_provider_state(conn, provider)
+        if (
+            provider_state is not None
+            and provider_state.health == "paused"
+        ):
+            return "provider_paused", int(wait_until)
+        return "provider_wait", int(wait_until)
+    budget = state.budgets.get(provider)
+    if budget is not None and int(budget.used) >= int(budget.limit):
+        return "budget_stopped", None
+    return "not_admitted", None
 
 
 def _dispatch_grant_allowed(

@@ -301,7 +301,7 @@ async function testNestedClaimValidation() {
     repositories: [repoEntry({
       now, repo_key: 'org/good', declared_url: 'https://github.com/Org/Good',
       declaration_freshness_deadline: 'not-a-number',
-      history: [{ scope: 'version', observed_at: now - 50000, freshness_deadline: now - 10000, source: 'github', facts_scope: 'repository', archived: false, stars: 7, forks: 2, pushed_at: '2026-10-01T00:00:00Z' }]
+      history: [{ scope: 'version', observed_at: now - 50000, freshness_deadline: now - 10000, source: 'github', facts_scope: 'repository', fact_provenance: 'verified_exact', archived: false, stars: 7, forks: 2, pushed_at: '2026-10-01T00:00:00Z' }]
     })]
   });
   // F: mismatched repository URL/key.
@@ -504,7 +504,7 @@ async function testNonemptyRepublishReconcilesDetail() {
   // Expiry refresh still updates the open detail and list.
   const liveBase = '2612.73003';
   const liveDeadline = Date.now() + 350;
-  const liveCit = cit({ now, count: 6, observed_at: now - 1000, freshness_deadline: liveDeadline, history: [{ scope: 'paper', count: 6, observed_at: now - 1000, freshness_deadline: liveDeadline, source: 'semantic_scholar' }] });
+  const liveCit = cit({ now, count: 6, observed_at: now - 1000, freshness_deadline: liveDeadline, history: [{ scope: 'paper', count: 6, observed_at: now - 1000, freshness_deadline: liveDeadline, source: 'semantic_scholar', returned_arxiv_id: liveBase }] });
   const liveEntry = versionEntry(liveBase, 1, {
     publication: pub({ now, comments: 'Live Expiring Detail', freshness_deadline: liveDeadline }),
     repositories: [repoEntry({ now, declaration_freshness_deadline: liveDeadline, freshness_deadline: liveDeadline })]

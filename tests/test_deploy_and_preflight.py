@@ -94,7 +94,7 @@ def _run_check_env(
     if extra_env:
         env.update(extra_env)
     return subprocess.run(
-        ["bash", str(REPO_ROOT / "scripts" / "check-env.sh")],
+        ["bash", str(REPO_ROOT / "scripts" / "check-env.sh"), "--llm"],
         cwd=str(REPO_ROOT),
         env=env,
         capture_output=True,
@@ -706,7 +706,7 @@ def test_systemd_unit_invariants() -> None:
         SYSTEMD_DIR / "arxiv-api.service",
     ):
         api_unit = _parse_unit(api_path)
-        assert api_unit["Service"]["ExecStartPre"].endswith("scripts/check-env.sh")
+        assert api_unit["Service"]["ExecStartPre"].endswith("scripts/check-env.sh --llm")
         assert api_unit["Service"]["ExecStart"].endswith("deploy/api/server.py")
 
     slice_unit = _parse_unit(SYSTEMD_DIR / "daily-arxiv.slice")
@@ -727,9 +727,7 @@ def test_systemd_unit_invariants() -> None:
         parsed = _parse_unit(service)
         assert parsed["Service"].get("Slice") == "daily-arxiv.slice"
         assert "EnvironmentFile" in parsed["Service"]
-        assert parsed["Service"].get("ExecStartPre", "").endswith(
-            "scripts/check-env.sh"
-        )
+        assert re.search(r"scripts/check-env\.sh(?: --(?:llm|collector))?$", parsed["Service"].get("ExecStartPre", ""))
 
 
 def test_host_native_caddy_config_matches_container_guards() -> None:
@@ -778,7 +776,7 @@ def test_api_units_are_effectively_equivalent() -> None:
     required = [
         "Slice=daily-arxiv.slice",
         "EnvironmentFile=-%h/daily-arXiv-self-hosted/.env.local",
-        "ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh",
+        "ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh --llm",
         "ExecStart=%h/daily-arXiv-self-hosted/.venv/bin/python %h/daily-arXiv-self-hosted/deploy/api/server.py",
         "Restart=on-failure",
         "RestartSec=5",
@@ -900,7 +898,7 @@ def test_runbook_cutover_fails_fast_and_uses_configured_paths(
     assert "arxiv-consumer-*.timer" not in text
     assert not re.search(r'^\s*"\$CODEX_CLI_PATH"\s+--version\s*$', text, re.M)
     assert "load_llm_config().cli_path" in text
-    assert "./scripts/check-env.sh --create-store .venv/bin/python -c" in text
+    assert "./scripts/check-env.sh --llm --create-store .venv/bin/python -c" in text
     timer_start = text.index("timer_units=(")
     service_start = text.index("service_units=(")
     timer_loop = 'for unit in "${timer_units[@]}"; do'

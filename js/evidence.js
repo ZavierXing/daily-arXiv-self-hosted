@@ -154,6 +154,15 @@
     return { base: text, version: null, reason: null };
   }
 
+  function normalizeReturnedBase(value) {
+    if (typeof value !== 'string') return null;
+    var text = value.trim();
+    if (!text || text.length > MAX_ID_LENGTH || text.indexOf('://') >= 0 || /\s/.test(text)) return null;
+    var split = splitRawId(text);
+    if (!split.base) return null;
+    return split.base;
+  }
+
   function decodeIdentity(rawId, suppliedVersions) {
     var split = splitRawId(rawId);
     if (!split.base) return { base: null, version: null, reason: split.reason };
@@ -197,39 +206,54 @@
     };
   }
 
-  function sanitizeCitation(raw) {
-    if (!isObj(raw)) return null;
+  function sanitizeCitation(raw, expectedBase) {
+    if (!isObj(raw) || !expectedBase) return null;
     var state = nonEmptyString(raw.state, 32) || 'unavailable';
-    if (!VALID_STATES[state]) return null;
-    if (raw.source !== undefined && raw.source !== 'semantic_scholar') return null;
+    var currentFlag = raw.current === true;
+    var stateConsistent = (currentFlag && state === 'current') ||
+      (!currentFlag && state !== 'current');
+    var hasReturned = Object.prototype.hasOwnProperty.call(raw, 'returned_arxiv_id');
+    var returnedOk = !hasReturned ||
+      normalizeReturnedBase(raw.returned_arxiv_id) === expectedBase;
+    var envelopeOk = raw.scope === 'paper' &&
+      raw.source === 'semantic_scholar' &&
+      VALID_STATES[state] === true &&
+      stateConsistent &&
+      returnedOk;
     var history = [];
     if (Array.isArray(raw.history)) {
       raw.history.slice(0, 128).forEach(function (h) {
         if (!isObj(h)) return;
-        if (h.source !== undefined && h.source !== 'semantic_scholar') return;
-        if (h.scope !== undefined && h.scope !== 'paper') return;
+        if (h.scope !== 'paper' || h.source !== 'semantic_scholar') return;
+        var returnedBase = normalizeReturnedBase(h.returned_arxiv_id);
+        if (returnedBase === null || returnedBase !== expectedBase) return;
         var observed = isMs(h.observed_at) ? h.observed_at : null;
         var deadline = isMs(h.freshness_deadline) ? h.freshness_deadline : null;
         if (observed === null || deadline === null || deadline <= observed) return;
-        var entry = {
-          count: isNonNegInt(h.count) ? h.count : null,
+        if (!isNonNegInt(h.count)) return;
+        history.push({
+          count: h.count,
           observedAt: observed,
           freshnessDeadline: deadline,
-          source: nonEmptyString(h.source, 128),
+          source: 'semantic_scholar',
           sourceVersion: boundedString(h.source_version, 128),
-          returnedArxivId: boundedString(h.returned_arxiv_id, MAX_ID_LENGTH)
-        };
-        if (entry.count !== null) history.push(entry);
+          returnedArxivId: h.returned_arxiv_id
+        });
       });
     }
     var count = isNonNegInt(raw.count) ? raw.count : null;
     var observedAt = isMs(raw.observed_at) ? raw.observed_at : null;
     var deadline = isMs(raw.freshness_deadline) ? raw.freshness_deadline : null;
-    var claimedCurrent = raw.current === true && state === 'current';
-    var validCurrent = claimedCurrent && count !== null && observedAt !== null &&
-      deadline !== null && deadline > observedAt;
+    var claimedCurrent = currentFlag && state === 'current';
+    var validCurrent = envelopeOk && claimedCurrent && count !== null &&
+      observedAt !== null && deadline !== null && deadline > observedAt;
     var reason = nonEmptyString(raw.unavailable_reason, 128) || nonEmptyString(raw.reason, 128);
-    if (!validCurrent) {
+    if (!envelopeOk) {
+      reason = 'invalid_evidence_field';
+      count = null;
+      observedAt = null;
+      deadline = null;
+    } else if (!validCurrent) {
       if (claimedCurrent && count === null) reason = reason || 'matched_without_count';
       else if (claimedCurrent && observedAt === null) reason = 'observation_missing';
       else if (claimedCurrent && (deadline === null || deadline <= observedAt)) reason = 'freshness_unknown';
@@ -256,6 +280,10 @@
     rawList.slice(0, 128).forEach(function (h) {
       if (!isObj(h)) return;
       if (h.scope !== 'version' || h.source !== 'arxiv') return;
+      if (!Object.prototype.hasOwnProperty.call(h, 'identity_provenance')) return;
+      if (h.identity_provenance !== 'verified_exact' &&
+          h.identity_provenance !== 'legacy_unverified' &&
+          h.identity_provenance !== null) return;
       if (h.version !== undefined && parseVersionNumber(h.version) !== expectedVersion) return;
       var observed = isMs(h.observed_at) ? h.observed_at : null;
       var deadline = isMs(h.freshness_deadline) ? h.freshness_deadline : null;
@@ -287,15 +315,17 @@
     }
     var state = nonEmptyString(raw.state, 32) || 'unavailable';
     var history = sanitizePublicationHistory(raw.history, expectedVersion);
+    var hasProvenance = Object.prototype.hasOwnProperty.call(raw, 'provenance');
+    var hasIdentityProvenance = Object.prototype.hasOwnProperty.call(raw, 'identity_provenance');
     var identityProvenance = raw.identity_provenance;
-    var provenanceOk = identityProvenance === undefined ||
-      identityProvenance === null ||
-      identityProvenance === 'verified_exact' ||
-      identityProvenance === 'legacy_unverified';
+    var provenanceOk = hasIdentityProvenance &&
+      (identityProvenance === null ||
+       identityProvenance === 'verified_exact' ||
+       identityProvenance === 'legacy_unverified');
     var envelopeOk = raw.scope === 'version' &&
       raw.source === 'arxiv' &&
       parseVersionNumber(raw.version) === expectedVersion &&
-      (raw.provenance === undefined || raw.provenance === 'arxiv_recorded_author_supplied') &&
+      hasProvenance && raw.provenance === 'arxiv_recorded_author_supplied' &&
       provenanceOk &&
       VALID_STATES[state] === true;
     var currentFlag = raw.current === true;
@@ -312,9 +342,9 @@
       reason = 'invalid_evidence_field';
       comments = journalRef = doi = null;
     } else if (currentFlag) {
-      if (identityProvenance !== undefined &&
-          identityProvenance !== 'verified_exact') {
-        reason = 'unverified_version_provenance';
+      if (identityProvenance !== 'verified_exact') {
+        reason = identityProvenance === 'legacy_unverified'
+          ? 'unverified_version_provenance' : 'invalid_evidence_field';
       } else if (!hasSupporting) {
         reason = 'no_recorded_publication_info';
       } else if (observedAt === null) {
@@ -333,9 +363,7 @@
       }
     }
     var valid = envelopeOk && stateConsistent &&
-      (!currentFlag || (hasSupporting &&
-        (identityProvenance === undefined ||
-         identityProvenance === 'verified_exact')));
+      (!currentFlag || (hasSupporting && identityProvenance === 'verified_exact'));
     return {
       present: true,
       valid: valid,
@@ -357,9 +385,11 @@
     if (!Array.isArray(rawList)) return history;
     rawList.slice(0, 128).forEach(function (h) {
       if (!isObj(h)) return;
-      if (h.scope !== undefined && h.scope !== 'version') return;
-      if (h.source !== undefined && h.source !== 'github') return;
-      if (h.facts_scope !== undefined && h.facts_scope !== 'repository') return;
+      if (h.scope !== 'version' || h.source !== 'github') return;
+      if (h.facts_scope !== 'repository') return;
+      if (h.fact_provenance !== 'verified_exact' &&
+          h.fact_provenance !== 'legacy_unverified' &&
+          h.fact_provenance !== null) return;
       var observed = isMs(h.observed_at) ? h.observed_at : null;
       var deadline = isMs(h.freshness_deadline) ? h.freshness_deadline : null;
       if (observed === null || deadline === null || deadline <= observed) return;
@@ -373,8 +403,8 @@
         stars: isNonNegInt(h.stars) ? h.stars : null,
         forks: isNonNegInt(h.forks) ? h.forks : null,
         pushedAt: pushed,
-        source: nonEmptyString(h.source, 128),
-        factsScope: boundedString(h.facts_scope, 64),
+        source: 'github',
+        factsScope: 'repository',
         factProvenance: boundedString(h.fact_provenance, 64)
       });
     });
@@ -406,11 +436,12 @@
         if (d) declHistory.push(d);
       });
     }
+    var hasDeclarationProvenance = Object.prototype.hasOwnProperty.call(raw, 'declaration_provenance');
     var declarationProvenance = raw.declaration_provenance;
-    var declarationProvenanceOk = declarationProvenance === undefined ||
-      declarationProvenance === null ||
-      declarationProvenance === 'verified_exact' ||
-      declarationProvenance === 'legacy_unverified';
+    var declarationProvenanceOk = hasDeclarationProvenance &&
+      (declarationProvenance === null ||
+       declarationProvenance === 'verified_exact' ||
+       declarationProvenance === 'legacy_unverified');
     var factProvenance = raw.fact_provenance;
     var factProvenanceOk = factProvenance === undefined ||
       factProvenance === null ||
@@ -419,13 +450,13 @@
     var envelopeOk = raw.scope === 'version' &&
       raw.source === 'github' &&
       parseVersionNumber(raw.version) === expectedVersion &&
-      (raw.facts_scope === undefined || raw.facts_scope === 'repository') &&
+      raw.facts_scope === 'repository' &&
+      (raw.declaration_state === 'current' || raw.declaration_state === 'removed') &&
       declarationProvenanceOk &&
       factProvenanceOk &&
       VALID_STATES[state] === true;
     var declarationCurrent = raw.declaration_state === 'current' &&
-      (declarationProvenance === undefined ||
-       declarationProvenance === 'verified_exact');
+      declarationProvenance === 'verified_exact';
     var declarationRemoved = raw.declaration_state === 'removed';
     var identity = repoPair(raw.repo_key, raw.declared_url);
     var observedAt = isMs(raw.observed_at) ? raw.observed_at : null;
@@ -600,10 +631,10 @@
     return sawMismatch ? { mismatch: true } : null;
   }
 
-  function firstCitation(candidates) {
+  function firstCitation(candidates, base) {
     for (var i = 0; i < candidates.length; i++) {
       if (!isObj(candidates[i])) continue;
-      var sanitized = sanitizeCitation(candidates[i]);
+      var sanitized = sanitizeCitation(candidates[i], base);
       if (sanitized) return sanitized;
     }
     return null;
@@ -669,7 +700,7 @@
         if (isObj(sidecar.members) && isObj(sidecar.members[identity.base])) {
           citCandidates.push(sidecar.members[identity.base].citations);
         }
-        citation = firstCitation(citCandidates);
+        citation = firstCitation(citCandidates, identity.base);
       }
       if (!citation) {
         citation = {

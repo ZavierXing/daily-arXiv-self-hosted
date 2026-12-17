@@ -5,12 +5,32 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${ENV_FILE:-$ROOT/.env.local}"
 
 CREATE_STORE=0
+PREFLIGHT_MODE="shared"
 declare -a OVERRIDES=()
 declare -a COMMAND=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --create-store)
             CREATE_STORE=1
+            shift
+            ;;
+        --llm)
+            if [ "$PREFLIGHT_MODE" != "shared" ]; then
+                echo "ERROR: preflight mode may only be selected once" >&2
+                exit 1
+            fi
+            PREFLIGHT_MODE="llm"
+            shift
+            ;;
+        --collector)
+            if [ "$PREFLIGHT_MODE" != "shared" ]; then
+                echo "ERROR: preflight mode may only be selected once" >&2
+                exit 1
+            fi
+            PREFLIGHT_MODE="collector"
+            shift
+            ;;
+        --common)
             shift
             ;;
         --set)
@@ -178,36 +198,6 @@ if ! (cd "$ROOT" && "$PY_BIN" -c 'from storage.net import validate_review_bind; 
     exit 1
 fi
 
-HARNESS_VAL="$(resolve_var LLM_HARNESS "$(resolve_var LLM_PROVIDER codex)")"
-HARNESS_VAL="${HARNESS_VAL,,}"
-case "$HARNESS_VAL" in
-    codex|opencode) ;;
-    *)
-        echo "ERROR: LLM_HARNESS/LLM_PROVIDER must be 'codex' or 'opencode', got '$HARNESS_VAL'" >&2
-        exit 1
-        ;;
-esac
-
-if [ "$HARNESS_VAL" = "codex" ]; then
-    CLI_PATH="$(resolve_var CODEX_CLI_PATH "")"
-    if [ -z "$CLI_PATH" ] || [[ "$CLI_PATH" != /* ]] || [ ! -f "$CLI_PATH" ] || [ ! -x "$CLI_PATH" ]; then
-        echo "ERROR: CODEX_CLI_PATH must point to an absolute executable file: '$CLI_PATH'" >&2
-        exit 1
-    fi
-
-    CODEX_HOME_VAL="$(resolve_var CODEX_HOME "")"
-    if [ -z "$CODEX_HOME_VAL" ] || [[ "$CODEX_HOME_VAL" != /* ]] || [ ! -d "$CODEX_HOME_VAL" ]; then
-        echo "ERROR: CODEX_HOME must point to an existing absolute directory: '$CODEX_HOME_VAL'" >&2
-        exit 1
-    fi
-else
-    CLI_PATH="$(resolve_var OPENCODE_CLI_PATH "$(command -v opencode || true)")"
-    if [ -z "$CLI_PATH" ] || [[ "$CLI_PATH" != /* ]] || [ ! -f "$CLI_PATH" ] || [ ! -x "$CLI_PATH" ]; then
-        echo "ERROR: OPENCODE_CLI_PATH must point to an absolute executable file: '$CLI_PATH'" >&2
-        exit 1
-    fi
-fi
-
 # Pass validated file values to child commands without mutating preflight's
 # invocation state (file wins over a dirty parent environment, like the
 # service EnvironmentFile).
@@ -218,26 +208,58 @@ for key in "${!ENV_MAP[@]}"; do
         *) CHILD_ENV+=("$key=${ENV_MAP[$key]}") ;;
     esac
 done
-# Validate independent quality collector settings/credentials without network.
-# Disabled is the default and performs no collection; malformed values still fail.
-if ! (cd "$ROOT" && env "${CHILD_ENV[@]}" "$PY_BIN" -c '
+
+if [ "$PREFLIGHT_MODE" = "collector" ]; then
+    # Collector-only validation stays local and never runs LLM CLI/auth checks.
+    if ! (cd "$ROOT" && env "${CHILD_ENV[@]}" "$PY_BIN" -c '
 from quality.collector import CollectorConfig
 CollectorConfig.from_env()
 ') 2>/dev/null; then
-    echo "ERROR: quality collector configuration validation failed" >&2
-    exit 1
-fi
-if command -v timeout >/dev/null 2>&1; then
-    CLI_PROBE=(timeout 30 "$CLI_PATH" --version)
-else
-    CLI_PROBE=("$CLI_PATH" --version)
-fi
-if ! CLI_PROBE_OUT="$(env "${CHILD_ENV[@]}" "${CLI_PROBE[@]}" 2>&1)"; then
-    echo "ERROR: configured LLM CLI failed to run --version in the configured service environment: $CLI_PATH" >&2
-    printf '%s\n' "$CLI_PROBE_OUT" >&2
-    exit 1
-fi
-if ! (cd "$ROOT" && env "${CHILD_ENV[@]}" "$PY_BIN" -c '
+        echo "ERROR: quality collector configuration validation failed" >&2
+        exit 1
+    fi
+elif [ "$PREFLIGHT_MODE" = "llm" ]; then
+    HARNESS_VAL="$(resolve_var LLM_HARNESS "$(resolve_var LLM_PROVIDER codex)")"
+    HARNESS_VAL="${HARNESS_VAL,,}"
+    case "$HARNESS_VAL" in
+        codex|opencode) ;;
+        *)
+            echo "ERROR: LLM_HARNESS/LLM_PROVIDER must be 'codex' or 'opencode', got '$HARNESS_VAL'" >&2
+            exit 1
+            ;;
+    esac
+
+    if [ "$HARNESS_VAL" = "codex" ]; then
+        CLI_PATH="$(resolve_var CODEX_CLI_PATH "")"
+        if [ -z "$CLI_PATH" ] || [[ "$CLI_PATH" != /* ]] || [ ! -f "$CLI_PATH" ] || [ ! -x "$CLI_PATH" ]; then
+            echo "ERROR: CODEX_CLI_PATH must point to an absolute executable file: '$CLI_PATH'" >&2
+            exit 1
+        fi
+
+        CODEX_HOME_VAL="$(resolve_var CODEX_HOME "")"
+        if [ -z "$CODEX_HOME_VAL" ] || [[ "$CODEX_HOME_VAL" != /* ]] || [ ! -d "$CODEX_HOME_VAL" ]; then
+            echo "ERROR: CODEX_HOME must point to an existing absolute directory: '$CODEX_HOME_VAL'" >&2
+            exit 1
+        fi
+    else
+        CLI_PATH="$(resolve_var OPENCODE_CLI_PATH "$(command -v opencode || true)")"
+        if [ -z "$CLI_PATH" ] || [[ "$CLI_PATH" != /* ]] || [ ! -f "$CLI_PATH" ] || [ ! -x "$CLI_PATH" ]; then
+            echo "ERROR: OPENCODE_CLI_PATH must point to an absolute executable file: '$CLI_PATH'" >&2
+            exit 1
+        fi
+    fi
+
+    if command -v timeout >/dev/null 2>&1; then
+        CLI_PROBE=(timeout 30 "$CLI_PATH" --version)
+    else
+        CLI_PROBE=("$CLI_PATH" --version)
+    fi
+    if ! CLI_PROBE_OUT="$(env "${CHILD_ENV[@]}" "${CLI_PROBE[@]}" 2>&1)"; then
+        echo "ERROR: configured LLM CLI failed to run --version in the configured service environment: $CLI_PATH" >&2
+        printf '%s\n' "$CLI_PROBE_OUT" >&2
+        exit 1
+    fi
+    if ! (cd "$ROOT" && env "${CHILD_ENV[@]}" "$PY_BIN" -c '
 import os
 from pathlib import Path
 from ai.llm import load_llm_config
@@ -250,8 +272,9 @@ if cfg.provider == "codex" and cfg.requires_openai_auth:
             f"Missing Codex credentials: {auth} or OPENAI_API_KEY is required"
         )
 '); then
-    echo "ERROR: LLM harness config/auth validation failed (run 'codex login' or 'opencode auth login' as the service user)" >&2
-    exit 1
+        echo "ERROR: LLM harness config/auth validation failed (run 'codex login' or 'opencode auth login' as the service user)" >&2
+        exit 1
+    fi
 fi
 
 if [ "${#COMMAND[@]}" -eq 0 ]; then

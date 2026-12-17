@@ -215,10 +215,11 @@ def test_collector_default_displayed_selection_and_persisted_resume(
         assert report["targets"][0]["outcome"] == "displayed"
         assert report["backlog"]["work_count"] >= 2
         assert report["stale_coverage"]["targets"] == 1
-        assert report["stale_coverage"]["incomplete_items"] >= 1
+        assert report["job_completion"]["incomplete_items"] >= 1
         persisted = load_target_set(c)
         assert persisted is not None and persisted.mode == "displayed"
-        # A second call resumes the persisted target set even if a new displayed paper exists.
+        # A second call resumes the unfinished family work and may also select
+        # newly displayed records within its bounded fresh share.
         _seed_versioned_paper(c, "2612.81002", version=1, now_ms=NOW)
         _add_analysis(c, "2612.81002", 1, relevance=8, now_ms=NOW + 2)
         clock[0] = NOW + 100_000
@@ -231,7 +232,7 @@ def test_collector_default_displayed_selection_and_persisted_resume(
         )
         assert second["resumed_target_set"] is True
         assert second["target_mode"] == "displayed"
-        assert [t["arxiv_id"] for t in second["targets"]] == [aid]
+        assert {t["arxiv_id"] for t in second["targets"]} == {aid, "2612.81002"}
 
         # Explicit bounded targets (including missing) are persisted and resumed; no rows inserted.
         explicit = run_quality_collection(
@@ -343,7 +344,7 @@ def test_collector_adapters_trace_redirects_redaction_and_typed_settlement(
         assert report["run"]["claimed_count"] >= 3
         assert report["run"]["settled_count"] >= 3
         assert report["backlog"]["remaining_items"] == 0
-        assert report["stale_coverage"]["incomplete_items"] == 0
+        assert report["job_completion"]["incomplete_items"] == 0
         assert report["credentials"] == {
             "semantic_scholar_configured": True,
             "github_configured": True,
@@ -371,7 +372,7 @@ def test_collector_adapters_trace_redirects_redaction_and_typed_settlement(
         assert [obs.citation_count for obs in list_citation_observations(c, aid)] == [7]
         assert len(list_repository_observations(c, "org/collector")) == 1
         assert report["backlog"]["budgets"][SEMANTIC_SCHOLAR_SOURCE]["used"] == 1
-        assert report["backlog"]["budgets"][GITHUB_SOURCE]["used"] == 1
+        assert report["backlog"]["budgets"][GITHUB_SOURCE]["used"] == 2
     finally:
         c.close()
 
@@ -557,7 +558,12 @@ def test_collector_retry_resume_expiry_and_bounded_cleanup(
             max_runs=10,
             max_cache_rows=10,
         )
-        assert cleaned["expired_cache_rows_deleted"] == 1
+        assert cleaned["expired_cache_rows_deleted"] == 0
+        assert cleaned["expired_cache_rows_expired"] == 1
+        # Logical expiry keeps the durable latest attempt/token ordering guard.
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_citation_attempts WHERE last_outcome='not_indexed'"
+        ).fetchone()[0] == 1
         assert len(list_citation_observations(c, aid)) == 1
 
         # Transient failure then resume on retry settles the same persisted targets.
@@ -741,12 +747,12 @@ def test_collector_completed_runs_rotate_and_resume_latest_and_explicit_changes(
         assert second["resumed_target_set"] is False
         assert second["new_run_after_completion"] is True
         assert {t["arxiv_id"] for t in second["targets"]} == {aid1, aid2}
-        assert second["stale_coverage"]["incomplete_items"] > 0
+        assert second["job_completion"]["incomplete_items"] > 0
         second_jobs = {job["source"]: job for job in second["targets"][1]["jobs"]}
         assert second_jobs["citation"]["last_outcome"] == "retryable"
 
         # Another scheduled pass resumes the latest incomplete rotated run
-        # even if the displayed selection would now include a new paper.
+        # while also allocating the bounded fresh share for newly displayed aid3.
         _seed_versioned_paper(c, aid3, version=1, now_ms=NOW)
         _add_analysis(c, aid3, 1, relevance=7, now_ms=NOW + 3)
         clock[0] = NOW + 2 * 3600 * 1000
@@ -758,10 +764,18 @@ def test_collector_completed_runs_rotate_and_resume_latest_and_explicit_changes(
             transports=transports,
             clock_ms=lambda: clock[0],
         )
-        assert third["run_id"] == rotated_run_id
+        assert third["run_id"] != rotated_run_id
+        assert third["run_id"].startswith("rotate_runs-")
         assert third["resumed_target_set"] is True
-        assert third["new_run_after_completion"] is False
-        assert {t["arxiv_id"] for t in third["targets"]} == {aid1, aid2}
+        assert third["new_run_after_completion"] is True
+        assert {t["arxiv_id"] for t in third["targets"]} == {aid1, aid2, aid3}
+        third_jobs = {
+            (t["arxiv_id"], j["source"]): j
+            for t in third["targets"]
+            for j in t["jobs"]
+        }
+        assert third_jobs[(aid3, "citation")]["last_outcome"] == "accepted"
+        assert third_jobs[(aid2, "citation")]["last_outcome"] == "accepted"
 
         # Explicit selector changes allocate a fresh run for the new persisted
         # target set instead of reusing the previous terminal run.
@@ -838,9 +852,9 @@ def test_collector_completed_runs_rotate_and_resume_latest_and_explicit_changes(
         )
         assert exp1["run_id"] == "explicit_resume"
         assert exp2["run_id"].startswith("explicit_resume")
-        assert exp2["resumed_target_set"] is False
+        assert exp2["resumed_target_set"] is True
         assert [t["arxiv_id"] for t in exp2["targets"]] == [aid4]
-        assert exp2["stale_coverage"]["incomplete_items"] > 0
-        assert semantic_bases == [aid1, aid2, aid2]
+        assert exp2["job_completion"]["incomplete_items"] > 0
+        assert semantic_bases == [aid1, aid2, aid3, aid2]
     finally:
         c.close()

@@ -9,5 +9,5 @@ EnvironmentFile=-%h/daily-arXiv-self-hosted/.env.local
 CPUWeight=50
 Nice=10
 TimeoutStartSec=2h
-ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh
+ExecStartPre=%h/daily-arXiv-self-hosted/scripts/check-env.sh --llm
 ExecStart=%h/daily-arXiv-self-hosted/scripts/producer-wrapper.sh

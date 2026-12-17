@@ -352,6 +352,24 @@ def _atomic_write(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         yield conn
 
 
+def build_displayed_target_set(
+    records: Sequence[Mapping[str, Any]],
+) -> TargetSet:
+    """Build a displayed target set from ordered displayed-record mappings."""
+    records_list = list(records)
+    if len(records_list) > MAX_TARGET_SET_SIZE:
+        raise TargetSetLimitError(
+            f"displayed selection exceeds {MAX_TARGET_SET_SIZE} targets"
+        )
+    return TargetSet(
+        mode="displayed",
+        targets=tuple(
+            _displayed_target(position, record)
+            for position, record in enumerate(records_list)
+        ),
+    )
+
+
 def build_target_set(
     conn: sqlite3.Connection,
     context: SelectionContext,

@@ -58,6 +58,46 @@ class _HandlerRpc:
             return frame[3]
 
 
+class _RpcArxivAttemptState:
+    """Child-side attempt state facade backed only by parent RPC."""
+
+    def __init__(self, rpc: _HandlerRpc) -> None:
+        self._rpc = rpc
+
+    def read(self, **kwargs: Any) -> dict[str, Any]:
+        deadline = kwargs.get("deadline_mono")
+        reply = (
+            self._rpc.call("arxiv_state_read", deadline_mono=deadline)
+            if deadline is not None
+            else self._rpc.call("arxiv_state_read")
+        )
+        if not isinstance(reply, dict):
+            raise RuntimeError("invalid remote arxiv state")
+        return dict(reply)
+
+    def write(
+        self,
+        state: dict[str, Any],
+        *,
+        deadline_mono: float | None = None,
+        mono_fn: Any = None,
+    ) -> None:
+        del mono_fn
+        reply = self._rpc.call(
+            "arxiv_state_write",
+            state=dict(state),
+            deadline_mono=deadline_mono,
+        )
+        if not isinstance(reply, dict) or reply.get("ok") is not True:
+            from acquisition.arxiv import ArxivStorageBusy
+
+            raise ArxivStorageBusy("remote article attempt state write failed")
+
+    def allocate_token(self, now_ms: int, **kwargs: Any) -> int:
+        del now_ms, kwargs
+        raise RuntimeError("child token allocation requires parent admission")
+
+
 class HandlerContextProxy:
     """WorkerContext-compatible child proxy whose admission RPCs stay in parent."""
 
@@ -81,6 +121,10 @@ class HandlerContextProxy:
             "send_tokens": list(state.get("send_tokens", [])),
             "grants": list(state.get("grants", [])),
         }
+
+    @property
+    def policy(self) -> Any:
+        return self._policy
 
     @property
     def fetch_token(self) -> int | None:
@@ -190,6 +234,52 @@ class HandlerContextProxy:
         return result
 
 
+    def admit_send(
+        self,
+        provider: str | None = None,
+        *,
+        binding: tuple[int, str] | list[Any] | None = None,
+        association_id: int | None = None,
+        repo_key: str | None = None,
+        operation_deadline_mono: float | None = None,
+    ) -> dict[str, Any]:
+        reply = self._rpc.call(
+            "admit_send",
+            provider=provider,
+            binding=binding,
+            association_id=association_id,
+            repo_key=repo_key,
+            operation_deadline_mono=operation_deadline_mono,
+        )
+        state = reply.pop("state", None)
+        if isinstance(state, dict):
+            self._apply_state(state)
+        return reply
+
+    def refund_attempt(self, token: int) -> bool:
+        reply = self._rpc.call("refund_send", token=int(token))
+        state = reply.get("state")
+        if isinstance(state, dict):
+            self._apply_state(state)
+        return bool(reply.get("ok"))
+
+    def storage_connection(self) -> Any:
+        raise RuntimeError("handler child cannot open SQLite directly")
+
+    def prepare_repository_target(
+        self, association_id: int, repo_key: str
+    ) -> dict[str, Any] | None:
+        reply = self._rpc.call(
+            "prepare_repository_target",
+            association_id=int(association_id),
+            repo_key=str(repo_key),
+        )
+        return dict(reply) if isinstance(reply, dict) else None
+
+    def arxiv_state_backend(self) -> _RpcArxivAttemptState:
+        return _RpcArxivAttemptState(self._rpc)
+
+
 def _send_state_snapshot(ctx: Any) -> dict[str, Any]:
     return {
         "fetch_token": ctx.fetch_token,
@@ -279,16 +369,117 @@ def _handle_rpc(
         return {"result": bool(result), "state": _send_state_snapshot(ctx)}
     if method == "authorize_send":
         return _authorize_remote_send(ctx, kwargs)
+    if method == "admit_send":
+        from quality.worker import _admit_worker_send
+
+        result = _admit_worker_send(
+            ctx,
+            kwargs.get("provider"),
+            binding=kwargs.get("binding"),
+            association_id=kwargs.get("association_id"),
+            repo_key=kwargs.get("repo_key"),
+            operation_deadline_mono=kwargs.get("operation_deadline_mono"),
+        )
+        result = dict(result)
+        result["state"] = _send_state_snapshot(ctx)
+        return result
     if method == "refund_send":
         send_id = kwargs.get("send_id")
+        token = kwargs.get("token")
         grant = None
-        if send_id is not None and outstanding is not None:
+        if token is not None:
+            try:
+                wanted_token = int(token)
+            except (TypeError, ValueError):
+                wanted_token = -1
+            grant = next(
+                (g for g in ctx.grants if int(g.token) == wanted_token),
+                None,
+            )
+        if grant is None and send_id is not None and outstanding is not None:
             grant = outstanding.pop(send_id, None)
-        if grant is None:
+        if grant is None and token is None:
             grant = ctx.current_grant
+        ok = False
         if grant is not None:
             _refund_unstarted_send(ctx, grant, now_ms=int(ctx._clock()))
-        return {"state": _send_state_snapshot(ctx)}
+            ok = int(grant.token) not in ctx.send_tokens
+        return {"ok": ok, "state": _send_state_snapshot(ctx)}
+    if method == "prepare_repository_target":
+        return ctx.prepare_repository_target(
+            kwargs.get("association_id"),
+            kwargs.get("repo_key"),
+        )
+    if method == "arxiv_state_read":
+        from acquisition.arxiv import _read_attempt_state
+
+        deadline = kwargs.get("deadline_mono")
+        if deadline is not None and not isinstance(deadline, bool) and isinstance(deadline, (int, float)):
+            from storage.db import apply_busy_timeout
+
+            previous = int(ctx._conn.execute("PRAGMA busy_timeout").fetchone()[0])
+            try:
+                apply_busy_timeout(
+                    ctx._conn, float(deadline), mono_fn=time.monotonic
+                )
+                return dict(_read_attempt_state(ctx._conn))
+            finally:
+                try:
+                    ctx._conn.execute(f"PRAGMA busy_timeout={previous}")
+                except Exception:
+                    pass
+        return dict(_read_attempt_state(ctx._conn))
+    if method == "arxiv_state_write":
+        import sqlite3
+
+        from acquisition.arxiv import (
+            _write_attempt_state,
+            ARXIV_ATTEMPT_STATE_KEY,
+        )
+        from storage.db import write_tx
+
+        state = kwargs.get("state")
+        if not isinstance(state, dict):
+            return {"ok": False}
+        expected_keys = {
+            "next_permitted_at_ms",
+            "cooldown_until_ms",
+            "active_mode",
+            "active_token",
+            "active_until_ms",
+        }
+        if set(state.keys()) != expected_keys:
+            return {"ok": False}
+        for key in ("next_permitted_at_ms", "cooldown_until_ms", "active_until_ms"):
+            value = state.get(key)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                return {"ok": False}
+        if state.get("active_mode") not in (None, "producer", "backfill"):
+            return {"ok": False}
+        active_token = state.get("active_token")
+        if active_token is not None and (
+            isinstance(active_token, bool)
+            or not isinstance(active_token, int)
+            or active_token <= 0
+        ):
+            return {"ok": False}
+        deadline = kwargs.get("deadline_mono")
+        if deadline is not None and (
+            isinstance(deadline, bool)
+            or not isinstance(deadline, (int, float))
+            or deadline != deadline
+        ):
+            deadline = None
+        try:
+            with write_tx(
+                ctx._conn,
+                deadline_mono=float(deadline) if deadline is not None else None,
+                mono_fn=time.monotonic,
+            ):
+                _write_attempt_state(ctx._conn, dict(state))
+            return {"ok": True}
+        except Exception:
+            return {"ok": False}
     if method == "dispatch_deadline":
         return ctx.dispatch_deadline_mono
     if method == "remaining_dispatch_ms":

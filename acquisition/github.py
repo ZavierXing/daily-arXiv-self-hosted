@@ -42,6 +42,7 @@ from quality.storage import (
 )
 from storage.db import write_tx
 
+from acquisition.admission import SendRefused
 from acquisition.budget import ProviderBudget
 from acquisition.transport import (
     HttpRequest,
@@ -336,6 +337,192 @@ class GitHubAdapter:
             received_at_ms=received_at_ms,
         )
 
+    def _fetch_admitted(
+        self,
+        identity: CanonicalRepository,
+        *,
+        now_ms: int,
+        clock: Callable[[], int] | None,
+        deadline_mono: float | None,
+        admission: Callable[[float], int],
+        refund: Callable[[int], Any] | None,
+    ) -> GitHubFetchResult:
+        start_monotonic = self.monotonic()
+        deadline = start_monotonic + self.config.total_timeout_ms / 1000.0
+        if deadline_mono is not None:
+            if isinstance(deadline_mono, bool):
+                raise ValueError("deadline_mono must be a finite float or None")
+            requested_deadline = float(deadline_mono)
+            if requested_deadline != requested_deadline or requested_deadline in (
+                float("inf"),
+                float("-inf"),
+            ):
+                raise ValueError("deadline_mono must be a finite float or None")
+            deadline = min(deadline, requested_deadline)
+        effective_limit = min(
+            self.config.max_response_bytes, MAX_PROVIDER_RESPONSE_BYTES
+        )
+        headers = self._headers()
+        current_path = f"/repos/{identity.owner}/{identity.repo}"
+        initial_url = f"https://{GITHUB_API_HOST}{current_path}"
+        visited = {initial_url}
+        redirects_followed = 0
+        sent_count = 0
+        last_received_at = now_ms
+        last_token: int | None = None
+        outcome: SourceOutcome | None = None
+        while True:
+            remaining_seconds = deadline - self.monotonic()
+            remaining_ms = int(remaining_seconds * 1000)
+            if remaining_seconds <= 0 or remaining_ms <= 0:
+                return self._stopped_result(
+                    repo_key=identity.key,
+                    status="stopped_deadline",
+                    sent=sent_count > 0,
+                    fetch_token=last_token if sent_count > 0 else None,
+                    sent_count=sent_count,
+                    received_at_ms=last_received_at,
+                )
+            try:
+                token = admission(deadline)
+            except SendRefused as exc:
+                return self._stopped_result(
+                    repo_key=identity.key,
+                    status=exc.stopped_status(sent=sent_count > 0),
+                    sent=sent_count > 0,
+                    fetch_token=last_token if sent_count > 0 else None,
+                    sent_count=sent_count,
+                    received_at_ms=last_received_at,
+                    wait_until=exc.wait_until_ms,
+                )
+            if isinstance(token, bool) or not isinstance(token, int) or token <= 0:
+                raise ValueError("admission returned an invalid fetch token")
+            token = int(token)
+            remaining_seconds = deadline - self.monotonic()
+            remaining_ms = int(remaining_seconds * 1000)
+            if remaining_seconds <= 0 or remaining_ms <= 0:
+                if refund is not None:
+                    try:
+                        refund(token)
+                    except Exception:
+                        pass
+                return self._stopped_result(
+                    repo_key=identity.key,
+                    status="stopped_deadline",
+                    sent=sent_count > 0,
+                    fetch_token=last_token if sent_count > 0 else None,
+                    sent_count=sent_count,
+                    received_at_ms=last_received_at,
+                )
+            send_timeout_ms = max(1, min(self.config.timeout_ms, remaining_ms))
+            request = _repository_request(
+                path=current_path,
+                headers=headers,
+                max_response_bytes=effective_limit,
+            )
+            transport_error: str | None = None
+            raw_response: Any = None
+            try:
+                raw_response = self.transport(request, send_timeout_ms)
+            except (TimeoutError, socket.timeout):
+                transport_error = "timeout"
+            except Exception:
+                transport_error = "network_error"
+            sent_count += 1
+            last_token = token
+            received_within_deadline = self.monotonic() <= deadline
+            last_received_at = self._sample_receipt_time(clock)
+            if transport_error is not None:
+                response: ProviderResponse | None = ProviderResponse(
+                    status=None, error_class=transport_error
+                )
+                outcome = None
+            else:
+                response, outcome = _normalize_github_transport_result(
+                    raw_response,
+                    max_response_bytes=effective_limit,
+                    requested=identity,
+                )
+            if outcome is None:
+                if response is None:
+                    outcome = SourceOutcome(
+                        outcome=PROVIDER_MALFORMED,
+                        category="protocol_failure",
+                        reason="response_too_large",
+                        canonical_repo=identity.key,
+                        requested_repo=identity.key,
+                    )
+                else:
+                    outcome = classify_github_repository_response(
+                        response, identity, now_ms=last_received_at
+                    )
+            if outcome.outcome != REPOSITORY_REDIRECT_ALLOWED:
+                if (
+                    not received_within_deadline
+                    and outcome.outcome not in _PROVIDER_WAIT_OUTCOMES
+                ):
+                    return self._stopped_result(
+                        repo_key=identity.key,
+                        status="stopped_deadline",
+                        sent=True,
+                        fetch_token=last_token,
+                        sent_count=sent_count,
+                        received_at_ms=last_received_at,
+                    )
+                if outcome.accepted and self.monotonic() > deadline:
+                    return self._stopped_result(
+                        repo_key=identity.key,
+                        status="stopped_deadline",
+                        sent=True,
+                        fetch_token=last_token,
+                        sent_count=sent_count,
+                        received_at_ms=last_received_at,
+                    )
+                break
+            redirect_url = outcome.redirect_url
+            if (
+                not redirect_url
+                or redirect_url in visited
+                or redirects_followed >= self.config.max_redirects
+            ):
+                outcome = replace(
+                    outcome,
+                    outcome=REPOSITORY_REDIRECT_REJECTED,
+                    accepted=False,
+                    category="protocol_failure",
+                    reason="unapproved_redirect",
+                    redirect_url=None,
+                    requested_repo=identity.key,
+                )
+                break
+            visited.add(redirect_url)
+            redirects_followed += 1
+            prefix = f"https://{GITHUB_API_HOST}"
+            if not isinstance(redirect_url, str) or not redirect_url.startswith(prefix):
+                outcome = replace(
+                    outcome,
+                    outcome=REPOSITORY_REDIRECT_REJECTED,
+                    accepted=False,
+                    category="protocol_failure",
+                    reason="unapproved_redirect",
+                    redirect_url=None,
+                    requested_repo=identity.key,
+                )
+                break
+            current_path = redirect_url[len(prefix) :]
+        assert outcome is not None
+        return GitHubFetchResult(
+            repo_key=identity.key,
+            status="dispatched",
+            sent=sent_count > 0,
+            fetch_token=last_token,
+            source_outcome=outcome,
+            commit_result=None,
+            wait_until=None,
+            sent_count=sent_count,
+            received_at_ms=last_received_at,
+        )
+
     def fetch(
         self,
         conn: Any,
@@ -348,7 +535,17 @@ class GitHubAdapter:
         preauthorized_token: int | None = None,
         commit: bool = True,
         deadline_mono: float | None = None,
+        admission: Callable[[float], int] | None = None,
+        refund: Callable[[int], Any] | None = None,
     ) -> GitHubFetchResult:
+        if admission is not None and not callable(admission):
+            raise ValueError("admission must be callable or None")
+        if refund is not None and not callable(refund):
+            raise ValueError("refund must be callable or None")
+        if admission is not None and preauthorized_token is not None:
+            raise ValueError("admission and preauthorized_token are mutually exclusive")
+        if admission is not None and commit:
+            raise ValueError("admission requires commit=False")
         if preauthorized_token is not None and (
             isinstance(preauthorized_token, bool)
             or not isinstance(preauthorized_token, int)
@@ -391,6 +588,30 @@ class GitHubAdapter:
                 sent=False,
             )
 
+        if admission is not None:
+            if target_identity is None:
+                return GitHubFetchResult(
+                    repo_key=None,
+                    status="invalid_repository",
+                    sent=False,
+                )
+            if association_id is not None and (
+                isinstance(association_id, bool)
+                or not isinstance(association_id, int)
+            ):
+                return GitHubFetchResult(
+                    repo_key=target_identity.key,
+                    status="skipped_declaration_mismatch",
+                    sent=False,
+                )
+            return self._fetch_admitted(
+                target_identity,
+                now_ms=now_ms,
+                clock=clock,
+                deadline_mono=deadline_mono,
+                admission=admission,
+                refund=refund,
+            )
         if conn.in_transaction:
             return GitHubFetchResult(
                 repo_key=target_identity.key if target_identity else None,
@@ -789,6 +1010,8 @@ def fetch_github_repository(
     preauthorized_token: int | None = None,
     commit: bool = True,
     deadline_mono: float | None = None,
+    admission: Callable[[float], int] | None = None,
+    refund: Callable[[int], Any] | None = None,
 ) -> GitHubFetchResult:
     adapter = GitHubAdapter(
         transport=transport,
@@ -807,4 +1030,6 @@ def fetch_github_repository(
         preauthorized_token=preauthorized_token,
         commit=commit,
         deadline_mono=deadline_mono,
+        admission=admission,
+        refund=refund,
     )
