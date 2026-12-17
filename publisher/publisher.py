@@ -60,9 +60,10 @@ from quality.publication_state import (
     process_due_freshness_transitions,
     promote_staged_membership,
     reconcile_freshness_events,
-    recover_staged_membership,
+    recover_staged_membership_report,
     replace_staged_membership,
     resolve_effective_policy,
+    save_staged_membership_intent,
 )
 from publisher.delivery import (
     ActiveManifest,
@@ -1367,9 +1368,31 @@ def _bootstrap_publication_state(
     policy: FreshnessPolicy | None,
 ) -> FreshnessPolicy:
     with write_tx(c):
-        recovered_dates = recover_staged_membership(c)
+        recovered_dates, _changed_dates, replay_dates = (
+            recover_staged_membership_report(c)
+        )
         if recovered_dates:
-            mark_dates_dirty(c, recovered_dates, as_of_ms)
+            pending_row = c.execute(
+                "SELECT value FROM schema_meta WHERE key='publisher_rebuild_pending'"
+            ).fetchone()
+            rebuild_pending = bool(
+                pending_row is not None
+                and str(pending_row["value"]).strip().lower()
+                in ("1", "true", "yes")
+            )
+            if not rebuild_pending:
+                existing_dirty = {
+                    pdate for pdate, _token in _read_dirty_tokens(c)
+                }
+                replay = [
+                    pdate
+                    for pdate in replay_dates
+                    if pdate not in existing_dirty
+                ]
+                if replay:
+                    mark_dates_dirty(
+                        c, replay, as_of_ms, evidence_only=True
+                    )
         legacy_membership = legacy_manifest_membership(
             preserved_zh,
             preserved_en,
@@ -1411,6 +1434,7 @@ def rebuild_all_from_db(
     legacy_profiles: list[str] | None = None,
     now_ms: int | None = None,
     policy: FreshnessPolicy | None = None,
+    operation_start_mono: float | None = None,
 ) -> RebuildReport:
     """Rebuild all managed summary and evidence files from one guarded snapshot."""
     (
@@ -1442,7 +1466,11 @@ def rebuild_all_from_db(
         observed_dirty: list[tuple[str, int]] = []
         rendered_memberships: dict[str, Any] = {}
         as_of_ms = int(now_ms if now_ms is not None else time.time() * 1000)
-        operation_start_mono = time.monotonic()
+        start_mono = (
+            float(operation_start_mono)
+            if operation_start_mono is not None
+            else time.monotonic()
+        )
         captured: CapturedManifestState | None = None
 
         try:
@@ -1553,7 +1581,7 @@ def rebuild_all_from_db(
                 affected_dates=snapshot_dates,
                 replace_digest_all=True,
                 as_of_ms=as_of_ms,
-                operation_start_mono=operation_start_mono,
+                operation_start_mono=start_mono,
                 selection_fingerprints=captured.selection_fingerprints,
             )
             return report

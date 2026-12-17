@@ -834,10 +834,11 @@ def https_transport(
         timeout_int = int(timeout_ms)
     except (TypeError, ValueError):
         return HttpResponse(status=None, error_class="network_error")
-    if timeout_int <= 0 and deadline_mono is None:
+    if timeout_int <= 0:
         return HttpResponse(status=None, error_class="timeout")
-    timeout_seconds = max(0.0, timeout_int / 1000.0)
+    timeout_seconds = timeout_int / 1000.0
     mono = monotonic if monotonic is not None else time.monotonic
+    now_real = time.monotonic()
     if deadline_mono is not None:
         try:
             absolute_deadline = float(deadline_mono)
@@ -845,19 +846,19 @@ def https_transport(
             return HttpResponse(status=None, error_class="network_error")
         if not math.isfinite(absolute_deadline):
             return HttpResponse(status=None, error_class="network_error")
-        remaining = absolute_deadline - time.monotonic()
+        remaining = absolute_deadline - now_real
         if remaining <= 0:
             return HttpResponse(status=None, error_class="timeout")
-        timeout_seconds = min(timeout_seconds, remaining)
-        real_deadline = absolute_deadline
-        logical_deadline = min(
-            mono() + max(0.0, remaining), absolute_deadline
-        )
-    else:
-        if timeout_seconds <= 0:
+        effective_seconds = min(timeout_seconds, remaining)
+        if effective_seconds <= 0:
             return HttpResponse(status=None, error_class="timeout")
-        real_deadline = time.monotonic() + timeout_seconds
-        logical_deadline = mono() + timeout_seconds
+        real_deadline = now_real + effective_seconds
+        logical_deadline = mono() + effective_seconds
+    else:
+        effective_seconds = timeout_seconds
+        real_deadline = now_real + effective_seconds
+        logical_deadline = mono() + effective_seconds
+    timeout_seconds = effective_seconds
     try:
         read_fd, write_fd = os.pipe()
     except OSError:
@@ -882,7 +883,7 @@ def https_transport(
                 timeout_seconds,
                 effective_limit,
                 write_fd,
-                deadline_mono=real_deadline if deadline_mono is not None else None,
+                deadline_mono=real_deadline,
             )
         except BaseException:
             pass

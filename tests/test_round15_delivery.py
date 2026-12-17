@@ -764,6 +764,9 @@ def test_task8a_direct_writer_helper_fences_concurrent_digest_switch(
 
     # Successful plaintext path updates atomically under the shared lock.
     manifest.write_bytes(legacy_bytes)
+    (
+        isolated_env["data_dir"] / "2026-12-01_AI_enhanced_English.jsonl"
+    ).write_bytes(b'{"id":"2612.99999"}\n')
     assert plaintext_manifest_module.update_plaintext_manifest(
         manifest,
         store_dir=isolated_env["store_dir"],

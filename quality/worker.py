@@ -1598,36 +1598,6 @@ def _handler_timeout_result() -> WorkerFetchResult:
     )
 
 
-def _cancel_handler_thread(thread: Any, token: Any) -> None:
-    import ctypes
-
-    token.cancel()
-    ident = getattr(thread, "ident", None)
-    if ident is not None:
-        try:
-            set_async = ctypes.pythonapi.PyThreadState_SetAsyncExc
-            set_async.argtypes = [ctypes.c_ulong, ctypes.py_object]
-            set_async.restype = ctypes.c_int
-            set_async(
-                ctypes.c_ulong(int(ident)),
-                ctypes.py_object(_WorkerDeadlineExceeded),
-            )
-        except Exception:
-            pass
-    thread.join(timeout=0.25)
-    if not thread.is_alive():
-        return
-    if ident is not None:
-        try:
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                ctypes.c_ulong(int(ident)),
-                ctypes.py_object(_WorkerDeadlineExceeded),
-            )
-            thread.join(timeout=0.1)
-        except Exception:
-            pass
-
-
 def _run_handler_with_deadline(
     ctx: WorkerContext, handler: WorkerSourceHandler
 ) -> WorkerFetchResult:
@@ -1664,56 +1634,9 @@ def _run_handler_with_deadline(
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
                 signal.signal(signal.SIGALRM, previous_handler)
-    from quality.worker_sender import (
-        SleepCancellation,
-        register_sleep_token,
-        sleep_cancellation_hook,
-        unregister_sleep_token,
-    )
+    from quality.worker_handler import run_handler_in_child
 
-    result_box: dict[str, Any] = {}
-    error_box: dict[str, BaseException] = {}
-    done = threading.Event()
-    token = SleepCancellation(_WorkerDeadlineExceeded, deadline)
-
-    def invoke() -> None:
-        register_sleep_token(token)
-        try:
-            result_box["result"] = handler(ctx)
-        except BaseException as exc:  # transport/child errors are isolated below
-            error_box["error"] = exc
-        finally:
-            unregister_sleep_token()
-            done.set()
-
-    thread = threading.Thread(
-        target=invoke,
-        name=f"quality-worker-{ctx.item.work_id}",
-        daemon=True,
-    )
-    with sleep_cancellation_hook():
-        thread.start()
-        if not done.wait(timeout=max(0.0, remaining)):
-            _cancel_handler_thread(thread, token)
-            return _handler_timeout_result()
-    thread.join(timeout=0.05)
-    if "error" in error_box:
-        error = error_box["error"]
-        if isinstance(error, _WorkerDeadlineExceeded):
-            return _handler_timeout_result()
-        if not isinstance(error, Exception):
-            raise error
-        return WorkerFetchResult(
-            outcome=WORK_OUTCOME_FAILED,
-            error_class="handler_error",
-        )
-    return result_box.get(
-        "result",
-        WorkerFetchResult(
-            outcome=WORK_OUTCOME_FAILED,
-            error_class="handler_error",
-        ),
-    )
+    return run_handler_in_child(ctx, handler, deadline_mono=deadline)
 
 
 def run_quality_worker(

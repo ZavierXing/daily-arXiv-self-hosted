@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1064,13 +1065,16 @@ def test_competing_workers_single_lease_and_expired_lease_recovery_discards_stal
             lease_ms=100,
             retry_delay_ms=1000,
         )
-        claimed_first = threading.Event()
-        release_first = threading.Event()
+        claimed_first = isolated_env["root"] / "w1_claimed"
+        release_first = isolated_env["root"] / "w1_release"
         worker1_commit_called = {"n": 0}
 
         def handler1(ctx: Any) -> WorkerFetchResult:
-            claimed_first.set()
-            assert release_first.wait(timeout=3.0)
+            claimed_first.write_text("claimed", encoding="utf-8")
+            deadline_wait = time.monotonic() + 3.0
+            while not release_first.exists():
+                assert time.monotonic() < deadline_wait
+                time.sleep(0.005)
             if not ctx.consume_send():
                 return WorkerFetchResult(
                     outcome=WORK_OUTCOME_FAILED,
@@ -1119,7 +1123,10 @@ def test_competing_workers_single_lease_and_expired_lease_recovery_discards_stal
 
         thread = threading.Thread(target=run_worker1)
         thread.start()
-        assert claimed_first.wait(timeout=2.0)
+        wait_deadline = time.monotonic() + 2.0
+        while not claimed_first.exists():
+            assert time.monotonic() < wait_deadline
+            time.sleep(0.005)
         leased = inspect_worker_run(c2, "leases").items[0]
         assert leased.status == WORK_STATUS_LEASED
         assert leased.lease_owner == "owner-1"
@@ -1185,7 +1192,7 @@ def test_competing_workers_single_lease_and_expired_lease_recovery_discards_stal
         assert [o.citation_count for o in list_citation_observations(c2, aid)] == [42]
 
         # The stale first worker can no longer settle or commit evidence.
-        release_first.set()
+        release_first.write_text("release", encoding="utf-8")
         thread.join(timeout=3.0)
         assert not thread.is_alive()
         r1 = result_box["r1"]

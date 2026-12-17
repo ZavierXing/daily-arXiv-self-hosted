@@ -123,16 +123,17 @@ def test_task5b_caller_thread_blocked_handler_is_reaped(
             retry_delay_ms=500,
             budgets={SEMANTIC_SCHOLAR_SOURCE: 1},
         )
-        handler_threads: list[threading.Thread] = []
-        state = {"entered": False, "finished": False}
+        entered_file = isolated_env["root"] / "caller_entered"
+        finished_file = isolated_env["root"] / "caller_finished"
+        pid_file = isolated_env["root"] / "caller_handler_pid"
         result_box: dict[str, Any] = {}
 
         def blocked_handler(ctx: Any) -> WorkerFetchResult:
             assert ctx.consume_send() is True
-            handler_threads.append(threading.current_thread())
-            state["entered"] = True
+            pid_file.write_text(str(os.getpid()), encoding="utf-8")
+            entered_file.write_text("entered", encoding="utf-8")
             time.sleep(0.4)
-            state["finished"] = True
+            finished_file.write_text("finished", encoding="utf-8")
             return WorkerFetchResult(outcome=WORK_OUTCOME_ACCEPTED)
 
         def runner() -> None:
@@ -155,10 +156,12 @@ def test_task5b_caller_thread_blocked_handler_is_reaped(
         elapsed = time.monotonic() - started
         assert not outer.is_alive()
         assert "error" not in result_box, result_box.get("error")
-        assert state["entered"] is True
-        assert state["finished"] is False
+        assert entered_file.is_file()
+        assert not finished_file.exists()
         assert elapsed < 0.3
-        assert handler_threads and not handler_threads[0].is_alive()
+        handler_pid = int(pid_file.read_text(encoding="utf-8"))
+        with pytest.raises(ProcessLookupError):
+            os.kill(handler_pid, 0)
         result = result_box["result"]
         assert result.state.budgets[SEMANTIC_SCHOLAR_SOURCE].used == 1
         assert result.discarded_count == 1
@@ -440,24 +443,26 @@ def test_task5b_caller_thread_direct_blocked_transport_is_reaped(
             budgets={SEMANTIC_SCHOLAR_SOURCE: 1},
         )
         _, port, accepted, release = _blocking_server()
-        child_pids: list[int] = []
         original_fork = transport_module.os.fork
+
+        entered_file = isolated_env["root"] / "transport_entered"
+        handler_pid_file = isolated_env["root"] / "transport_handler_pid"
+        transport_pid_file = isolated_env["root"] / "transport_child_pid"
 
         def recording_fork() -> int:
             pid = original_fork()
             if pid != 0:
-                child_pids.append(pid)
+                with transport_pid_file.open("a", encoding="utf-8") as handle:
+                    handle.write(f"{pid}\n")
             return pid
 
         monkeypatch.setattr(transport_module.os, "fork", recording_fork)
-        handler_threads: list[threading.Thread] = []
-        state = {"entered": False}
         result_box: dict[str, Any] = {}
 
         def handler(ctx: Any) -> WorkerFetchResult:
             assert ctx.consume_send() is True
-            handler_threads.append(threading.current_thread())
-            state["entered"] = True
+            handler_pid_file.write_text(str(os.getpid()), encoding="utf-8")
+            entered_file.write_text("entered", encoding="utf-8")
             request = HttpRequest(
                 method="GET",
                 scheme="http",
@@ -495,18 +500,23 @@ def test_task5b_caller_thread_direct_blocked_transport_is_reaped(
         release.set()
         assert not outer.is_alive()
         assert "error" not in result_box, result_box.get("error")
-        assert state["entered"] is True
+        assert entered_file.is_file()
         assert elapsed < 0.45
-        assert handler_threads and not handler_threads[0].is_alive()
-        assert child_pids
-        for pid in child_pids:
+        handler_pid = int(handler_pid_file.read_text(encoding="utf-8"))
+        transport_pids = [
+            int(line)
+            for line in transport_pid_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert transport_pids
+        for pid in [handler_pid, *transport_pids]:
             deadline = time.monotonic() + 0.5
             while True:
                 try:
                     os.kill(pid, 0)
                 except ProcessLookupError:
                     break
-                assert time.monotonic() < deadline, f"transport child {pid} still alive"
+                assert time.monotonic() < deadline, f"child {pid} still alive"
                 time.sleep(0.01)
     finally:
         c.close()

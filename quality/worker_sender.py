@@ -1,193 +1,30 @@
-"""Process-supervised sender helper for the quality worker (no network imports)."""
+"""Process-supervised sender and frame IPC helpers for the quality worker."""
 
 from __future__ import annotations
 
+import inspect
+import math
 import os
 import pickle
-import select
 import signal
 import stat
 import time
-import threading
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator
 
-_MAX_FRAME_BYTES = 4 * 1024 * 1024
-
-_SLEEP_PATCH_LOCK = threading.RLock()
-_ORIGINAL_SLEEP = time.sleep
-_ORIGINAL_SELECT = select.select
-_ORIGINAL_EVENT_WAIT = threading.Event.wait
-_SLEEP_PATCH_DEPTH = 0
-_SLEEP_TOKENS: dict[int, "SleepCancellation"] = {}
+_MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 
-class SleepCancellation:
-    def __init__(self, exception_class: type[BaseException], deadline_mono: float) -> None:
-        self.exception_class = exception_class
-        self.deadline_mono = float(deadline_mono)
-        self.event = threading.Event()
-        self.cancelled = False
-
-    def cancel(self) -> None:
-        self.cancelled = True
-        self.event.set()
-
-    def raise_if_cancelled(self) -> None:
-        if self.cancelled:
-            raise self.exception_class()
-        if time.monotonic() >= self.deadline_mono:
-            raise self.exception_class()
+class FrameError(RuntimeError):
+    """Invalid or oversized worker/sender IPC frame."""
 
 
-def register_sleep_token(token: SleepCancellation) -> None:
-    _SLEEP_TOKENS[threading.get_ident()] = token
+class SenderNotStartedError(TimeoutError):
+    """The supervised sender deadline elapsed before the child was authorized."""
 
 
-def unregister_sleep_token() -> None:
-    _SLEEP_TOKENS.pop(threading.get_ident(), None)
-
-
-def _intercepted_sleep(seconds: float) -> None:
-    token = _SLEEP_TOKENS.get(threading.get_ident())
-    if token is None:
-        _ORIGINAL_SLEEP(seconds)
-        return
-    try:
-        duration = max(0.0, float(seconds))
-    except (TypeError, ValueError):
-        _ORIGINAL_SLEEP(seconds)
-        return
-    end = time.monotonic() + duration
-    while True:
-        token.raise_if_cancelled()
-        remaining = min(end, token.deadline_mono) - time.monotonic()
-        if remaining <= 0:
-            token.raise_if_cancelled()
-            return
-        if token.event.wait(timeout=remaining):
-            token.raise_if_cancelled()
-
-
-def _intercepted_select(rlist: Any, wlist: Any, xlist: Any, timeout: Any = None) -> Any:
-    token = _SLEEP_TOKENS.get(threading.get_ident())
-    if token is None:
-        return _ORIGINAL_SELECT(rlist, wlist, xlist, timeout)
-    if timeout == 0:
-        return _ORIGINAL_SELECT(rlist, wlist, xlist, 0)
-    try:
-        wait_seconds = (
-            None if timeout is None else max(0.0, float(timeout))
-        )
-    except (TypeError, ValueError):
-        return _ORIGINAL_SELECT(rlist, wlist, xlist, timeout)
-    end = (
-        token.deadline_mono
-        if wait_seconds is None
-        else min(token.deadline_mono, time.monotonic() + wait_seconds)
-    )
-    while True:
-        token.raise_if_cancelled()
-        remaining = end - time.monotonic()
-        if remaining <= 0:
-            return ([], [], [])
-        try:
-            readable, writable, exceptional = _ORIGINAL_SELECT(
-                rlist, wlist, xlist, min(remaining, 0.02)
-            )
-        except InterruptedError:
-            continue
-        if readable or writable or exceptional:
-            return (readable, writable, exceptional)
-        if token.event.is_set():
-            token.raise_if_cancelled()
-
-
-def _intercepted_event_wait(self: Any, timeout: Any = None) -> bool:
-    token = _SLEEP_TOKENS.get(threading.get_ident())
-    if token is None or self is token.event:
-        return _ORIGINAL_EVENT_WAIT(self, timeout)
-    if self.is_set():
-        return True
-    try:
-        wait_seconds = (
-            None if timeout is None else max(0.0, float(timeout))
-        )
-    except (TypeError, ValueError):
-        return _ORIGINAL_EVENT_WAIT(self, timeout)
-    end = (
-        token.deadline_mono
-        if wait_seconds is None
-        else min(token.deadline_mono, time.monotonic() + wait_seconds)
-    )
-    while True:
-        if self.is_set():
-            return True
-        token.raise_if_cancelled()
-        remaining = end - time.monotonic()
-        if remaining <= 0:
-            return self.is_set()
-        try:
-            if _ORIGINAL_EVENT_WAIT(self, min(remaining, 0.02)):
-                return True
-        except InterruptedError:
-            continue
-
-
-@contextmanager
-def sleep_cancellation_hook() -> Iterator[None]:
-    global _SLEEP_PATCH_DEPTH
-    with _SLEEP_PATCH_LOCK:
-        if _SLEEP_PATCH_DEPTH == 0:
-            time.sleep = _intercepted_sleep  # type: ignore[assignment]
-            select.select = _intercepted_select  # type: ignore[assignment]
-            threading.Event.wait = _intercepted_event_wait  # type: ignore[assignment]
-        _SLEEP_PATCH_DEPTH += 1
-    try:
-        yield
-    finally:
-        with _SLEEP_PATCH_LOCK:
-            _SLEEP_PATCH_DEPTH -= 1
-            if _SLEEP_PATCH_DEPTH == 0:
-                time.sleep = _ORIGINAL_SLEEP  # type: ignore[assignment]
-                select.select = _ORIGINAL_SELECT  # type: ignore[assignment]
-                threading.Event.wait = _ORIGINAL_EVENT_WAIT  # type: ignore[assignment]
-
-
-@contextmanager
-def defer_sigalrm() -> Iterator[None]:
-    """Defer SIGALRM and handler sleep cancellation during a short DB section."""
-    import signal as signal_module
-
-    ident = threading.get_ident()
-    token = _SLEEP_TOKENS.pop(ident, None)
-    try:
-        if (
-            threading.current_thread() is not threading.main_thread()
-            or not hasattr(signal_module, "pthread_sigmask")
-            or not hasattr(signal_module, "sigtimedwait")
-            or not hasattr(signal_module, "SIGALRM")
-        ):
-            yield
-            return
-        old_mask = signal_module.pthread_sigmask(
-            signal_module.SIG_BLOCK, {signal_module.SIGALRM}
-        )
-        try:
-            yield
-        finally:
-            try:
-                while (
-                    signal_module.sigtimedwait({signal_module.SIGALRM}, 0)
-                    is not None
-                ):
-                    pass
-            except (InterruptedError, OSError):
-                pass
-            signal_module.pthread_sigmask(signal_module.SIG_SETMASK, old_mask)
-    finally:
-        if token is not None:
-            _SLEEP_TOKENS[ident] = token
+class SenderLaunchError(RuntimeError):
+    """The supervised sender process could not be created."""
 
 
 def _write_all(fd: int, payload: bytes) -> None:
@@ -198,11 +35,125 @@ def _write_all(fd: int, payload: bytes) -> None:
         except InterruptedError:
             continue
         if written <= 0:
-            raise OSError("short sender IPC write")
+            raise OSError("short IPC write")
         view = view[written:]
 
 
-def _close_extra_fds(keep: set[int]) -> None:
+def write_frame(fd: int, frame: tuple[Any, ...]) -> None:
+    try:
+        payload = pickle.dumps(frame, protocol=4)
+    except Exception:
+        payload = pickle.dumps(("error", "unserializable", ""), protocol=4)
+    if len(payload) > _MAX_FRAME_BYTES:
+        payload = pickle.dumps(("error", "frame_too_large", ""), protocol=4)
+    _write_all(fd, len(payload).to_bytes(4, "big") + payload)
+
+
+def extract_frame(buffer: bytearray) -> tuple[Any, ...] | None:
+    if len(buffer) < 4:
+        return None
+    length = int.from_bytes(buffer[:4], "big")
+    if length <= 0 or length > _MAX_FRAME_BYTES:
+        raise FrameError("invalid worker frame length")
+    if len(buffer) < 4 + length:
+        return None
+    payload = bytes(buffer[4 : 4 + length])
+    del buffer[: 4 + length]
+    try:
+        frame = pickle.loads(payload)
+    except Exception as exc:
+        raise FrameError("invalid worker frame payload") from exc
+    if not isinstance(frame, tuple) or not frame:
+        raise FrameError("invalid worker frame")
+    return frame
+
+
+class FrameReader:
+    """Buffered frame reader with optional monotonic deadline."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        self.buffer = bytearray()
+
+    def read_frame(
+        self, deadline: float | None = None, *, poll_available: bool = False
+    ) -> tuple[Any, ...]:
+        import select
+
+        while True:
+            frame = extract_frame(self.buffer)
+            if frame is not None:
+                return frame
+            if deadline is None:
+                try:
+                    chunk = os.read(self.fd, 65536)
+                except InterruptedError:
+                    continue
+                if not chunk:
+                    raise EOFError("worker IPC closed")
+                self.buffer.extend(chunk)
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if not poll_available:
+                    raise TimeoutError("IPC deadline exceeded")
+                poll_available = False
+                readable = select.select([self.fd], [], [], 0)[0]
+                if not readable:
+                    raise TimeoutError("IPC deadline exceeded")
+            else:
+                readable = select.select(
+                    [self.fd], [], [], min(remaining, 0.05)
+                )[0]
+                if not readable:
+                    continue
+            try:
+                chunk = os.read(self.fd, 65536)
+            except InterruptedError:
+                continue
+            if not chunk:
+                raise EOFError("worker IPC closed")
+            self.buffer.extend(chunk)
+
+
+@contextmanager
+def defer_sigalrm() -> Iterator[None]:
+    """Suspend a pending handler SIGALRM timer during a short DB/IPC section."""
+    import signal as signal_module
+
+    if not hasattr(signal_module, "getitimer") or not hasattr(
+        signal_module, "setitimer"
+    ):
+        yield
+        return
+    try:
+        remaining, interval = signal_module.getitimer(signal_module.ITIMER_REAL)
+    except Exception:
+        yield
+        return
+    if remaining <= 0:
+        yield
+        return
+    signal_module.setitimer(signal_module.ITIMER_REAL, 0)
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        elapsed = time.monotonic() - started
+        signal_module.setitimer(
+            signal_module.ITIMER_REAL,
+            max(0.001, remaining - elapsed),
+            interval,
+        )
+
+
+def threading_main_thread() -> bool:
+    import threading
+
+    return threading.current_thread() is threading.main_thread()
+
+
+def close_extra_fds(keep: set[int]) -> None:
     try:
         entries = os.listdir("/proc/self/fd")
     except OSError:
@@ -226,13 +177,16 @@ def _close_extra_fds(keep: set[int]) -> None:
             pass
 
 
-def _terminate_and_reap(pid: int) -> None:
+def terminate_process_group(pid: int) -> None:
     try:
-        os.kill(pid, signal.SIGKILL)
+        os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
     except OSError:
-        pass
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
     while True:
         try:
             os.waitpid(pid, 0)
@@ -243,118 +197,193 @@ def _terminate_and_reap(pid: int) -> None:
             return
 
 
-class SenderNotStartedError(TimeoutError):
-    """The supervised sender deadline elapsed before the child started."""
+def invoke_sender(sender: Callable[..., Any], deadline_mono: float) -> Any:
+    """Invoke a sender, supplying the fixed deadline when its signature accepts it."""
+    try:
+        signature = inspect.signature(sender)
+    except (TypeError, ValueError):
+        return sender()
+    params = list(signature.parameters.values())
+    positional = [
+        p
+        for p in params
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    has_varargs = any(
+        p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+    )
+    if positional or has_varargs:
+        return sender(deadline_mono)
+    keyword_only = [
+        p for p in params if p.kind == inspect.Parameter.KEYWORD_ONLY
+    ]
+    if keyword_only:
+        name = (
+            "deadline_mono"
+            if any(p.name == "deadline_mono" for p in keyword_only)
+            else keyword_only[0].name
+        )
+        return sender(**{name: deadline_mono})
+    return sender()
 
 
-class SenderLaunchError(RuntimeError):
-    """The supervised sender process could not be created."""
+def _set_child_process_group() -> None:
+    try:
+        os.setsid()
+    except OSError:
+        pass
 
 
 def run_supervised_sender(
-    sender: Callable[[], Any], *, deadline_mono: float
+    sender: Callable[[], Any],
+    *,
+    deadline_mono: float,
+    authorize: Callable[[], bool] | None = None,
 ) -> Any:
-    """Run a transport-like sender in a child process bounded by an absolute deadline."""
+    """Wait for child readiness, authorize once in the parent, then start sender."""
     try:
         deadline = float(deadline_mono)
     except (TypeError, ValueError) as exc:
         raise SenderNotStartedError("sender deadline is invalid") from exc
-    if not (deadline == deadline) or deadline - time.monotonic() <= 0:
+    if not math.isfinite(deadline) or deadline - time.monotonic() <= 0:
         raise SenderNotStartedError("sender deadline exceeded")
     try:
-        read_fd, write_fd = os.pipe()
+        result_r, result_w = os.pipe()
+        start_r, start_w = os.pipe()
     except OSError as exc:
         raise SenderLaunchError("cannot create sender IPC pipe") from exc
     try:
         pid = os.fork()
     except OSError as exc:
-        os.close(read_fd)
-        os.close(write_fd)
+        for fd in (result_r, result_w, start_r, start_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         raise SenderLaunchError("cannot fork supervised sender") from exc
+
     if pid == 0:
         try:
-            os.close(read_fd)
-            _SLEEP_TOKENS.clear()
-            time.sleep = _ORIGINAL_SLEEP  # type: ignore[assignment]
-            select.select = _ORIGINAL_SELECT  # type: ignore[assignment]
-            threading.Event.wait = _ORIGINAL_EVENT_WAIT  # type: ignore[assignment]
-            _close_extra_fds({write_fd})
-            try:
-                result = sender()
-                payload = pickle.dumps(("ok", result), protocol=4)
-            except BaseException as exc:
+            os.close(result_r)
+            os.close(start_w)
+            _set_child_process_group()
+            close_extra_fds({result_w, start_r})
+            write_frame(result_w, ("ready",))
+            received = b""
+            while not received:
                 try:
-                    payload = pickle.dumps(
-                        ("error", type(exc).__name__, str(exc)[:512]),
-                        protocol=4,
-                    )
-                except Exception:
-                    payload = pickle.dumps(
-                        ("error", "sender_error", ""), protocol=4
-                    )
-            if len(payload) > _MAX_FRAME_BYTES:
-                payload = pickle.dumps(
-                    ("error", "sender_result_too_large", ""), protocol=4
+                    received = os.read(start_r, 1)
+                except InterruptedError:
+                    continue
+                if not received:
+                    os._exit(0)
+            if time.monotonic() >= deadline:
+                write_frame(result_w, ("not_started", "deadline"))
+                os._exit(0)
+            write_frame(result_w, ("started",))
+            try:
+                result = invoke_sender(sender, deadline)
+                write_frame(result_w, ("ok", result))
+            except BaseException as exc:
+                write_frame(
+                    result_w,
+                    (
+                        "error",
+                        type(exc).__name__,
+                        str(exc)[:512],
+                    ),
                 )
-            _write_all(write_fd, len(payload).to_bytes(4, "big") + payload)
         except BaseException:
             pass
         finally:
-            try:
-                os.close(write_fd)
-            except OSError:
-                pass
+            for fd in (result_w, start_r):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             os._exit(0)
 
-    os.close(write_fd)
+    os.close(result_w)
+    os.close(start_r)
+    reader = FrameReader(result_r)
+    started = False
     reaped = False
     try:
-        buffer = bytearray()
-        expected: int | None = None
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("sender deadline exceeded")
-            if expected is None and len(buffer) >= 4:
-                expected = int.from_bytes(buffer[:4], "big")
-                if expected <= 0 or expected > _MAX_FRAME_BYTES:
-                    raise RuntimeError("invalid sender frame")
-            if expected is not None and len(buffer) >= 4 + expected:
-                payload = bytes(buffer[4 : 4 + expected])
-                frame = pickle.loads(payload)
-                if not isinstance(frame, tuple) or not frame:
-                    raise RuntimeError("invalid sender frame")
-                if frame[0] == "ok" and len(frame) == 2:
-                    result = frame[1]
-                    break
-                if frame[0] == "error" and len(frame) == 3:
-                    raise RuntimeError(
-                        f"supervised sender failed: {frame[1]}"
-                    )
-                raise RuntimeError("invalid sender frame")
+        try:
+            frame = reader.read_frame(deadline)
+        except (TimeoutError, EOFError, FrameError) as exc:
+            raise SenderNotStartedError("sender child did not become ready") from exc
+        if frame[0] != "ready":
+            raise SenderNotStartedError("sender child failed before ready")
+        if time.monotonic() >= deadline:
+            raise SenderNotStartedError("sender deadline exceeded before authorization")
+        if authorize is not None:
             try:
-                readable, _, _ = select.select([read_fd], [], [], remaining)
-            except InterruptedError:
-                continue
-            if not readable:
-                raise TimeoutError("sender deadline exceeded")
-            chunk = os.read(read_fd, 65536)
-            if not chunk:
-                raise RuntimeError("supervised sender exited without a result")
-            buffer.extend(chunk)
+                allowed = bool(authorize())
+            except Exception:
+                allowed = False
+            if not allowed or time.monotonic() >= deadline:
+                raise SenderNotStartedError("sender authorization refused")
         try:
-            os.waitpid(pid, 0)
-            reaped = True
-        except ChildProcessError:
-            reaped = True
-        return result
-    finally:
+            _write_all(start_w, b"1")
+        except OSError as exc:
+            raise SenderNotStartedError("sender start authorization failed") from exc
         try:
-            os.close(read_fd)
+            os.close(start_w)
         except OSError:
             pass
+        start_w = -1
+        while True:
+            try:
+                frame = reader.read_frame(deadline, poll_available=True)
+            except TimeoutError as exc:
+                if started:
+                    raise TimeoutError("sender deadline exceeded") from exc
+                raise SenderNotStartedError(
+                    "sender deadline exceeded before start"
+                ) from exc
+            except (EOFError, FrameError) as exc:
+                if started:
+                    raise RuntimeError("supervised sender exited without result") from exc
+                raise SenderNotStartedError(
+                    "supervised sender failed before start"
+                ) from exc
+            kind = frame[0]
+            if kind == "started":
+                started = True
+                continue
+            if kind == "not_started":
+                raise SenderNotStartedError("sender expired before invocation")
+            if kind == "ok" and len(frame) == 2:
+                while True:
+                    try:
+                        os.waitpid(pid, 0)
+                        break
+                    except InterruptedError:
+                        continue
+                    except ChildProcessError:
+                        break
+                reaped = True
+                return frame[1]
+            if kind == "error":
+                if started:
+                    reason = frame[1] if len(frame) > 1 else "error"
+                    raise RuntimeError(f"supervised sender failed: {reason}")
+                raise SenderNotStartedError("sender failed before start")
+            raise SenderNotStartedError("invalid sender response")
+    finally:
+        for fd in (result_r, start_r, start_w):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         if not reaped:
-            _terminate_and_reap(pid)
+            terminate_process_group(pid)
 
 
 def _drop_send_state_grant(ctx: Any, grant: Any) -> None:
@@ -367,9 +396,7 @@ def _drop_send_state_grant(ctx: Any, grant: Any) -> None:
     ctx._send_state["send_tokens"] = tokens
     ctx._send_state["grants"] = grants
     if ctx._send_state.get("fetch_token") == int(grant.token):
-        ctx._send_state["fetch_token"] = (
-            int(tokens[-1]) if tokens else None
-        )
+        ctx._send_state["fetch_token"] = int(tokens[-1]) if tokens else None
 
 
 def _refund_unstarted_send(ctx: Any, grant: Any, *, now_ms: int) -> None:
@@ -400,77 +427,123 @@ def supervised_context_sender(
     repo_key: str | None = None,
     operation_deadline_mono: float | None = None,
 ) -> Any:
-    """Perform final admission in the parent, then run the sender in a reaped child."""
+    """Perform final admission in the parent, then authorize a reaped child."""
     from quality.worker import WorkerError, _dispatch_grant_allowed
 
     if not callable(sender):
         raise WorkerError("sender must be callable")
     chosen_provider = ctx.item.provider if provider is None else provider
-    if not ctx.consume_send(
-        provider,
-        binding=binding,
-        association_id=association_id,
-        repo_key=repo_key,
-        operation_deadline_mono=operation_deadline_mono,
-    ):
-        return None
-    grant = ctx.current_grant
-    if grant is None:
-        return None
-    deadline_mono = ctx._operation_deadline_mono(operation_deadline_mono)
-    if time.monotonic() >= deadline_mono:
-        _refund_unstarted_send(ctx, grant, now_ms=int(ctx._clock()))
-        return None
-    # Recheck durable admission and both clocks immediately before the child
-    # is launched, after any delay between grant approval and sender handoff.
     with defer_sigalrm():
-        final_ms = int(ctx._clock())
-        allowed = (
-            final_ms < int(grant.lease_expires_at_ms)
-            and time.monotonic() < deadline_mono
-        )
-        if allowed:
-            try:
-                allowed = bool(
-                    _dispatch_grant_allowed(
-                        ctx._conn,
-                        run_id=ctx.run_id,
-                        work_id=ctx.item.work_id,
-                        owner_id=ctx.owner_id,
-                        lease_token=ctx.lease_token,
-                        provider=chosen_provider,
-                        grant=grant,
-                        now_ms=final_ms,
-                        policy=ctx._policy,
-                    )
-                )
-            except Exception:
-                allowed = False
-        after_ms = int(ctx._clock())
-        if (
-            not allowed
-            or after_ms >= int(grant.lease_expires_at_ms)
-            or time.monotonic() >= deadline_mono
+        if not ctx.consume_send(
+            provider,
+            binding=binding,
+            association_id=association_id,
+            repo_key=repo_key,
+            operation_deadline_mono=operation_deadline_mono,
         ):
-            _refund_unstarted_send(ctx, grant, now_ms=after_ms)
             return None
+        grant = ctx.current_grant
+        if grant is None:
+            return None
+        deadline_mono = ctx._operation_deadline_mono(operation_deadline_mono)
+
+        def authorize() -> bool:
+            final_ms = int(ctx._clock())
+            allowed = (
+                final_ms < int(grant.lease_expires_at_ms)
+                and time.monotonic() < deadline_mono
+            )
+            if allowed:
+                try:
+                    allowed = bool(
+                        _dispatch_grant_allowed(
+                            ctx._conn,
+                            run_id=ctx.run_id,
+                            work_id=ctx.item.work_id,
+                            owner_id=ctx.owner_id,
+                            lease_token=ctx.lease_token,
+                            provider=chosen_provider,
+                            grant=grant,
+                            now_ms=final_ms,
+                            policy=ctx._policy,
+                        )
+                    )
+                except Exception:
+                    allowed = False
+            after_ms = int(ctx._clock())
+            return bool(
+                allowed
+                and after_ms < int(grant.lease_expires_at_ms)
+                and time.monotonic() < deadline_mono
+            )
+
+        try:
+            return run_supervised_sender(
+                sender, deadline_mono=deadline_mono, authorize=authorize
+            )
+        except (SenderNotStartedError, SenderLaunchError):
+            _refund_unstarted_send(ctx, grant, now_ms=int(ctx._clock()))
+            return None
+        except TimeoutError:
+            return None
+
+
+def run_sender_in_process(
+    sender: Callable[[], Any], *, deadline_mono: float
+) -> Any:
+    """Run a sender callback inside an already-isolated handler child process."""
+    if time.monotonic() >= deadline_mono:
+        return None
+    previous_handler = None
+    use_alarm = False
+
+    class _SenderDeadline(BaseException):
+        pass
+
+    if threading_main_thread():
+        try:
+            import signal as signal_module
+
+            if hasattr(signal_module, "setitimer"):
+                previous_handler = signal_module.getsignal(signal_module.SIGALRM)
+
+                def _interrupt(signum: int, frame: Any) -> None:
+                    raise _SenderDeadline()
+
+                signal_module.signal(signal_module.SIGALRM, _interrupt)
+                signal_module.setitimer(
+                    signal_module.ITIMER_REAL,
+                    max(0.001, deadline_mono - time.monotonic()),
+                )
+                use_alarm = True
+        except Exception:
+            use_alarm = False
     try:
-        return run_supervised_sender(sender, deadline_mono=deadline_mono)
-    except (SenderNotStartedError, SenderLaunchError):
-        _refund_unstarted_send(ctx, grant, now_ms=int(ctx._clock()))
+        return invoke_sender(sender, deadline_mono)
+    except _SenderDeadline:
         return None
-    except TimeoutError:
-        return None
+    finally:
+        if use_alarm:
+            import signal as signal_module
+
+            signal_module.setitimer(signal_module.ITIMER_REAL, 0)
+            if previous_handler is not None:
+                signal_module.signal(signal_module.SIGALRM, previous_handler)
 
 
 __all__ = [
+    "FrameError",
+    "FrameReader",
     "SenderLaunchError",
     "SenderNotStartedError",
-    "SleepCancellation",
+    "close_extra_fds",
     "defer_sigalrm",
-    "register_sleep_token",
+    "extract_frame",
+    "invoke_sender",
+    "run_sender_in_process",
     "run_supervised_sender",
-    "sleep_cancellation_hook",
     "supervised_context_sender",
-    "unregister_sleep_token",
+    "terminate_process_group",
+    "threading_main_thread",
+    "write_frame",
 ]

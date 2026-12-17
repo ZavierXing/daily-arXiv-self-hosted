@@ -796,12 +796,13 @@ def run_retention(
                             )
                         else:
                             validate_existing_managed_jsonl(resolved_data_dir)
+                        lock_now_ms = int(now_ms_fn())
                         sync_manifest_object_state(
                             c,
                             data_dir=resolved_data_dir,
                             file_list_path=file_list_path,
                             active=active_manifest,
-                            now_ms=now_ms,
+                            now_ms=lock_now_ms,
                         )
                     except Exception as exc:
                         err_msg = f"Managed JSONL pre-delete validation failed: {exc}"
@@ -1004,6 +1005,8 @@ def run_retention(
 
                     if needs_rebuild:
                         try:
+                            rebuild_start_mono = time.monotonic()
+                            rebuild_now_ms = int(now_ms_fn())
                             rep = rebuild_all_from_db(
                                 c,
                                 db_path=resolved_db_path,
@@ -1011,7 +1014,8 @@ def run_retention(
                                 data_dir=resolved_data_dir,
                                 assets_dir=resolved_assets_dir,
                                 assume_locked=True,
-                                now_ms=now_ms,
+                                now_ms=rebuild_now_ms,
+                                operation_start_mono=rebuild_start_mono,
                             )
                         except Exception as exc:
                             err_msg = f"Publisher rebuild failed after retention commit: {exc}"
@@ -1051,11 +1055,12 @@ def run_retention(
                         retention_days=eff_retention_days,
                     )
                     try:
+                        prune_now_ms = int(now_ms_fn())
                         prune_unreferenced_objects(
                             c,
                             data_dir=resolved_data_dir,
                             file_list_path=resolved_assets_dir / "file-list.txt",
-                            now_ms=now_ms,
+                            now_ms=prune_now_ms,
                             grace_ms=eff_object_grace_ms,
                         )
                     except DeliveryError as exc:

@@ -156,8 +156,20 @@ def prepare_guarded_publication(
             staged[pdate] = pub.merge_membership_sources(
                 final_rows, final_paths
             )
+        replay_dates = (
+            sorted(
+                pdate
+                for pdate in staged
+                if pdate not in carry_sorted or pdate in planned_map
+            )
+            if mode == "cutover"
+            else sorted(staged)
+        )
         with write_tx(conn):
             pub.replace_staged_membership(conn, staged)
+            pub.save_staged_membership_intent(
+                conn, mode=mode, replay_dates=replay_dates
+            )
 
         retry_data: tuple[list[str], dict[str, list[dict[str, Any]]]] | None = None
         with read_tx(conn):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -328,17 +329,20 @@ def test_worker_global_fetch_tokens_fence_out_of_order_runs_and_require_matching
             now_ms=clock_box[0],
             lease_ms=10_000,
         )
-        admitted = threading.Event()
-        release = threading.Event()
-        old_token_box: dict[str, int] = {}
+        admitted = isolated_env["root"] / "older_admitted"
+        release = isolated_env["root"] / "older_release"
+        old_token_file = isolated_env["root"] / "older_token"
 
         def old_handler(ctx: Any) -> WorkerFetchResult:
             assert ctx.consume_send() is True
             token = ctx.fetch_token
             assert token is not None
-            old_token_box["token"] = token
-            admitted.set()
-            assert release.wait(timeout=3.0)
+            old_token_file.write_text(str(token), encoding="utf-8")
+            admitted.write_text("admitted", encoding="utf-8")
+            deadline_wait = time.monotonic() + 3.0
+            while not release.exists():
+                assert time.monotonic() < deadline_wait
+                time.sleep(0.005)
 
             def commit(conn: sqlite3.Connection) -> Any:
                 return record_citation_observation(
@@ -379,8 +383,11 @@ def test_worker_global_fetch_tokens_fence_out_of_order_runs_and_require_matching
 
         thread = threading.Thread(target=run_old)
         thread.start()
-        assert admitted.wait(timeout=2.0)
-        old_token = old_token_box["token"]
+        wait_deadline = time.monotonic() + 2.0
+        while not admitted.exists():
+            assert time.monotonic() < wait_deadline
+            time.sleep(0.005)
+        old_token = int(old_token_file.read_text(encoding="utf-8"))
 
         clock_box[0] = NOW + 20
         initialize_worker_run(
@@ -429,7 +436,7 @@ def test_worker_global_fetch_tokens_fence_out_of_order_runs_and_require_matching
             o.citation_count for o in list_citation_observations(c2, aid)
         ] == [2]
 
-        release.set()
+        release.write_text("release", encoding="utf-8")
         thread.join(timeout=3.0)
         assert not thread.is_alive()
         old_worker = old_result["r"]
@@ -653,12 +660,15 @@ def test_successor_run_fences_active_leases_and_is_idempotent(
         initialize_worker_run(
             c, run_id="active_prev", now_ms=NOW + 10, lease_ms=1000
         )
-        claimed = threading.Event()
-        release = threading.Event()
+        claimed = isolated_env["root"] / "successor_claimed"
+        release = isolated_env["root"] / "successor_release"
 
         def blocking_handler(ctx: Any) -> WorkerFetchResult:
-            claimed.set()
-            assert release.wait(timeout=3.0)
+            claimed.write_text("claimed", encoding="utf-8")
+            deadline_wait = time.monotonic() + 3.0
+            while not release.exists():
+                assert time.monotonic() < deadline_wait
+                time.sleep(0.005)
             return WorkerFetchResult(outcome=WORK_OUTCOME_TERMINAL)
 
         result_box: dict[str, Any] = {}
@@ -683,7 +693,10 @@ def test_successor_run_fences_active_leases_and_is_idempotent(
 
         thread = threading.Thread(target=run_worker)
         thread.start()
-        assert claimed.wait(timeout=2.0)
+        wait_deadline = time.monotonic() + 2.0
+        while not claimed.exists():
+            assert time.monotonic() < wait_deadline
+            time.sleep(0.005)
         with pytest.raises(WorkerError):
             create_successor_worker_run(
                 c,
@@ -691,7 +704,7 @@ def test_successor_run_fences_active_leases_and_is_idempotent(
                 run_id="active_next",
                 now_ms=NOW + 10,
             )
-        release.set()
+        release.write_text("release", encoding="utf-8")
         thread.join(timeout=3.0)
         assert not thread.is_alive()
         assert result_box["r"].state.items[0].status == WORK_STATUS_TERMINAL

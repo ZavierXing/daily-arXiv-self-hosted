@@ -22,6 +22,7 @@ from storage.schema import dumps_json_strict, is_valid_date_str, parse_json_stri
 PUBLICATION_STATE_VERSION = 1
 MEMBERSHIP_ACTIVE_KEY = "quality_publication_membership_v1"
 MEMBERSHIP_STAGED_KEY = "quality_publication_staged_membership_v1"
+STAGED_INTENT_KEY = "quality_publication_staged_intent_v1"
 FRESHNESS_EVENTS_KEY = "quality_freshness_events_v1"
 FRESHNESS_SUBJECT_PREFIX = "quality_freshness_event_v1:subject:"
 FRESHNESS_DUE_PREFIX = "quality_freshness_due_v1:"
@@ -381,6 +382,57 @@ def replace_staged_membership(
     save_membership_map(conn, normalized, MEMBERSHIP_STAGED_KEY)
 
 
+def save_staged_membership_intent(
+    conn: sqlite3.Connection,
+    *,
+    mode: str,
+    replay_dates: Iterable[str],
+) -> None:
+    if mode not in ("full", "dirty", "cutover"):
+        raise PublicationStateError("invalid staged publication mode")
+    dates = sorted(
+        {
+            str(date_str)
+            for date_str in replay_dates
+            if isinstance(date_str, str) and is_valid_date_str(date_str)
+        }
+    )
+    _save_json_object(
+        conn,
+        STAGED_INTENT_KEY,
+        {"version": PUBLICATION_STATE_VERSION, "mode": mode, "replay_dates": dates},
+    )
+
+
+def load_staged_membership_intent(
+    conn: sqlite3.Connection,
+) -> dict[str, Any] | None:
+    raw = _load_json_object(conn, STAGED_INTENT_KEY)
+    if raw is None:
+        return None
+    if (
+        set(raw.keys()) != {"version", "mode", "replay_dates"}
+        or raw.get("version") != PUBLICATION_STATE_VERSION
+        or raw.get("mode") not in ("full", "dirty", "cutover")
+        or not isinstance(raw.get("replay_dates"), list)
+    ):
+        raise PublicationStateError("invalid staged publication intent")
+    dates: list[str] = []
+    for item in raw["replay_dates"]:
+        if not isinstance(item, str) or not is_valid_date_str(item):
+            raise PublicationStateError("invalid staged publication intent")
+        dates.append(item)
+    return {
+        "version": PUBLICATION_STATE_VERSION,
+        "mode": str(raw["mode"]),
+        "replay_dates": sorted(set(dates)),
+    }
+
+
+def _delete_staged_membership_intent(conn: sqlite3.Connection) -> None:
+    conn.execute("DELETE FROM schema_meta WHERE key=?", (STAGED_INTENT_KEY,))
+
+
 @_transactional_write
 def register_staged_membership(
     conn: sqlite3.Connection,
@@ -396,19 +448,37 @@ def register_staged_membership(
 
 
 @_transactional_write
-def recover_staged_membership(conn: sqlite3.Connection) -> list[str]:
-    """Merge any interrupted staged membership into active and clear staged."""
+def recover_staged_membership_report(
+    conn: sqlite3.Connection,
+) -> tuple[list[str], list[str], list[str]]:
+    """Merge interrupted staged membership and report staged/changed/replay dates."""
     staged = load_membership_map(conn, MEMBERSHIP_STAGED_KEY)
     if not staged:
-        return []
+        _delete_staged_membership_intent(conn)
+        return [], [], []
+    intent = load_staged_membership_intent(conn)
     active = load_membership_map(conn, MEMBERSHIP_ACTIVE_KEY) or {}
+    changed: list[str] = []
     for date_str, entry in staged.items():
-        active[date_str] = merge_membership_entries(
-            active.get(date_str), entry
-        )
+        normalized = normalize_membership(entry)
+        merged = merge_membership_entries(active.get(date_str), normalized)
+        if active.get(date_str) != merged:
+            changed.append(date_str)
+        active[date_str] = merged
+    replay_dates = (
+        list(intent["replay_dates"]) if intent is not None else sorted(staged)
+    )
     save_membership_map(conn, active, MEMBERSHIP_ACTIVE_KEY)
     save_membership_map(conn, {}, MEMBERSHIP_STAGED_KEY)
-    return sorted(staged)
+    _delete_staged_membership_intent(conn)
+    return sorted(staged), sorted(changed), sorted(replay_dates)
+
+
+@_transactional_write
+def recover_staged_membership(conn: sqlite3.Connection) -> list[str]:
+    """Merge any interrupted staged membership into active and clear staged."""
+    recovered, _changed, _replay = recover_staged_membership_report(conn)
+    return recovered
 
 
 @_transactional_write
@@ -423,6 +493,7 @@ def promote_staged_membership(
         load_membership_map(conn, MEMBERSHIP_ACTIVE_KEY) or {}
     )
     staged = load_membership_map(conn, MEMBERSHIP_STAGED_KEY) or {}
+    promoted = set()
     for date_str, entry in memberships.items():
         normalized = normalize_membership(entry)
         if not normalized["papers"]:
@@ -430,12 +501,29 @@ def promote_staged_membership(
         else:
             active[date_str] = normalized
         staged.pop(date_str, None)
+        promoted.add(str(date_str))
     save_membership_map(conn, active, MEMBERSHIP_ACTIVE_KEY)
     save_membership_map(
         conn,
         {} if replace_all else staged,
         MEMBERSHIP_STAGED_KEY,
     )
+    if replace_all:
+        _delete_staged_membership_intent(conn)
+    else:
+        intent = load_staged_membership_intent(conn)
+        if intent is not None:
+            remaining = [
+                date_str
+                for date_str in intent["replay_dates"]
+                if date_str not in promoted
+            ]
+            if remaining:
+                save_staged_membership_intent(
+                    conn, mode=intent["mode"], replay_dates=remaining
+                )
+            else:
+                _delete_staged_membership_intent(conn)
     return sorted(memberships)
 
 
@@ -1255,6 +1343,7 @@ __all__ = [
     "MAX_DUE_EVENTS_PER_SWEEP",
     "MEMBERSHIP_ACTIVE_KEY",
     "MEMBERSHIP_STAGED_KEY",
+    "STAGED_INTENT_KEY",
     "PUBLICATION_STATE_VERSION",
     "PublicationStateError",
     "FRESHNESS_EVIDENCE_DIRTY_PREFIX",
@@ -1266,6 +1355,7 @@ __all__ = [
     "load_effective_policy",
     "load_fanout_membership",
     "load_membership_map",
+    "load_staged_membership_intent",
     "mark_dates_dirty",
     "mark_freshness_reconciled",
     "membership_dates_for_paper",
@@ -1279,6 +1369,7 @@ __all__ = [
     "promote_staged_membership",
     "reconcile_freshness_events",
     "recover_staged_membership",
+    "recover_staged_membership_report",
     "record_evidence_dirty",
     "register_staged_membership",
     "remember_effective_policy",
@@ -1286,5 +1377,6 @@ __all__ = [
     "replace_staged_membership",
     "resolve_effective_policy",
     "save_membership_map",
+    "save_staged_membership_intent",
     "upsert_freshness_event",
 ]
