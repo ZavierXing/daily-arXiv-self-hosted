@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -28,11 +30,22 @@ from quality.models import (
     GITHUB_SOURCE,
     SEMANTIC_SCHOLAR_SOURCE,
 )
-from quality.storage import get_provider_state
+from quality.storage import (
+    allocate_fetch_token,
+    get_provider_state,
+    get_repository_attempt,
+    list_repository_associations,
+    list_repository_observations,
+    record_arxiv_metadata_observation,
+)
 from quality.storage_provider import _safe_retry_after_ms
 from quality.targets import load_target_set
 from quality.worker import SOURCE_ARXIV, SOURCE_CITATION, SOURCE_REPOSITORY, inspect_worker_run
-from quality.worker_state import WORKER_NAMESPACE, WORK_STATUS_TERMINAL
+from quality.worker_state import (
+    WORKER_NAMESPACE,
+    WORK_STATUS_RETRY_WAIT,
+    WORK_STATUS_TERMINAL,
+)
 from tests.test_arxiv_attempts import _client_with_adapter
 from tests.test_round21_collector import (
     _github_ok,
@@ -839,6 +852,51 @@ def test_date_reset_resumes_existing_unfinished_default_selector_run(
     finally:
         c.close()
 
+def _github_repo_ok(
+    full_name: str, *, archived: bool = False, stars: int = 5
+) -> HttpResponse:
+    return HttpResponse(
+        status=200,
+        body=json.dumps(
+            {
+                "full_name": full_name,
+                "visibility": "public",
+                "private": False,
+                "archived": archived,
+                "stargazers_count": stars,
+                "forks_count": 1,
+                "pushed_at": "2026-12-01T12:00:00Z",
+            }
+        ).encode("utf-8"),
+    )
+
+
+def _seed_two_repo_metadata(
+    c: Any,
+    aid: str,
+    repos: tuple[str, ...] = ("org/repo-a", "org/repo-b"),
+) -> dict[str, int]:
+    token = allocate_fetch_token(c, 1_765_200_000_005)
+    links = " and ".join(f"https://github.com/{repo}" for repo in repos)
+    observed = record_arxiv_metadata_observation(
+        c,
+        arxiv_id=aid,
+        version=1,
+        returned_id=f"{aid}v1",
+        returned_version=1,
+        comments=f"Accepted at MLSys 2026. Code: {links}",
+        journal_ref=None,
+        doi=None,
+        now_ms=1_765_200_000_005,
+        fetch_token=token,
+    )
+    assert observed.accepted is True
+    return {
+        assoc.repo_key: assoc.association_id
+        for assoc in list_repository_associations(c, aid, 1)
+    }
+
+
 def test_safe_retry_after_rejects_nonpositive_waits() -> None:
     assert _safe_retry_after_ms(0) is None
     assert _safe_retry_after_ms(-1) is None
@@ -1175,3 +1233,425 @@ def test_github_transient_failures_degrade_provider_and_stop(
             assert state.budgets[GITHUB_SOURCE].used == 1, label
         finally:
             c.close()
+
+def test_multi_repository_accessible_and_archived_complete_in_one_pass(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    for label, archived_a in (("accessible", False), ("archived", True)):
+        env = _make_env(
+            isolated_env["root"], f"multi_repo_{label}", isolated_env["focus_file"]
+        )
+        c = _init_store(env)
+        try:
+            aid = "2612.99501"
+            _seed_papers(c, [aid])
+            associations = _seed_two_repo_metadata(c, aid)
+            calls: list[str] = []
+
+            def github_transport(
+                request: Any, timeout_ms: int, *, archived_a: bool = archived_a
+            ) -> HttpResponse:
+                calls.append(request.path)
+                repo_key = request.path.rsplit("/repos/", 1)[-1]
+                return _github_repo_ok(
+                    repo_key,
+                    archived=bool(archived_a and repo_key == "org/repo-a"),
+                )
+
+            config = _base_config(
+                f"multi_repo_{label}",
+                citation=0,
+                arxiv=0,
+                repo=5,
+                github_token="gh-key",
+            )
+            clock = [1_765_200_000_010]
+            report = run_quality_collection(
+                c,
+                config=config,
+                store_dir=env["store_dir"],
+                context=_context(),
+                transports={GITHUB_SOURCE: github_transport},
+                clock_ms=lambda: clock[0],
+            )
+            assert set(calls) == {"/repos/org/repo-a", "/repos/org/repo-b"}, label
+            assert len(calls) == 2, label
+            state = inspect_worker_run(c, report["run_id"])
+            item = next(i for i in state.items if i.source == SOURCE_REPOSITORY)
+            assert item.status == WORK_STATUS_TERMINAL, label
+            assert item.error_class is None, label
+            assert set(item.completed_bindings) == {
+                (associations["org/repo-a"], "org/repo-a"),
+                (associations["org/repo-b"], "org/repo-b"),
+            }, label
+            obs_a = list_repository_observations(c, "org/repo-a")
+            obs_b = list_repository_observations(c, "org/repo-b")
+            assert len(obs_a) == 1, label
+            assert len(obs_b) == 1, label
+            assert obs_a[0].archived is archived_a, label
+            assert obs_b[0].archived is False, label
+            assert not any(
+                job["error_class"] == "commit_mismatch"
+                for target in report["targets"]
+                for job in target["jobs"]
+            ), label
+        finally:
+            c.close()
+
+
+def test_multi_repository_mixed_inaccessible_persists_sibling(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(
+        isolated_env["root"], "multi_repo_inaccessible", isolated_env["focus_file"]
+    )
+    c = _init_store(env)
+    try:
+        aid = "2612.99511"
+        _seed_papers(c, [aid])
+        associations = _seed_two_repo_metadata(c, aid)
+        calls: list[str] = []
+
+        def github_transport(request: Any, timeout_ms: int) -> HttpResponse:
+            calls.append(request.path)
+            if request.path == "/repos/org/repo-b":
+                return HttpResponse(status=404, body=b'{"message":"Not Found"}')
+            return _github_repo_ok("org/repo-a")
+
+        config = _base_config(
+            "multi_repo_inaccessible",
+            citation=0,
+            arxiv=0,
+            repo=5,
+            github_token="gh-key",
+        )
+        clock = [1_765_200_000_010]
+        report = run_quality_collection(
+            c,
+            config=config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports={GITHUB_SOURCE: github_transport},
+            clock_ms=lambda: clock[0],
+        )
+        assert len(calls) == 2
+        assert set(calls) == {"/repos/org/repo-a", "/repos/org/repo-b"}
+        assert len(list_repository_observations(c, "org/repo-a")) == 1
+        assert list_repository_observations(c, "org/repo-b") == []
+        attempt_b = get_repository_attempt(c, "org/repo-b")
+        assert attempt_b is not None
+        assert attempt_b.last_outcome == "inaccessible"
+        assert attempt_b.definitive_outcome == "inaccessible"
+        state = inspect_worker_run(c, report["run_id"])
+        item = next(i for i in state.items if i.source == SOURCE_REPOSITORY)
+        assert item.status == WORK_STATUS_TERMINAL
+        assert item.error_class is None
+        assert set(item.completed_bindings) == {
+            (associations["org/repo-a"], "org/repo-a"),
+            (associations["org/repo-b"], "org/repo-b"),
+        }
+    finally:
+        c.close()
+
+
+def test_multi_repository_budget_resumes_remaining_binding_without_duplicate(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(
+        isolated_env["root"], "multi_repo_budget", isolated_env["focus_file"]
+    )
+    c = _init_store(env)
+    try:
+        aid = "2612.99521"
+        _seed_papers(c, [aid])
+        associations = _seed_two_repo_metadata(c, aid)
+        calls: list[str] = []
+
+        def github_transport(request: Any, timeout_ms: int) -> HttpResponse:
+            calls.append(request.path)
+            return _github_repo_ok(request.path.rsplit("/repos/", 1)[-1])
+
+        clock = [1_765_200_000_010]
+        config1 = _base_config(
+            "multi_repo_budget",
+            citation=0,
+            arxiv=0,
+            repo=1,
+            github_token="gh-key",
+        )
+        first = run_quality_collection(
+            c,
+            config=config1,
+            store_dir=env["store_dir"],
+            context=_context(),
+            targets=[f"{aid}@1"],
+            transports={GITHUB_SOURCE: github_transport},
+            clock_ms=lambda: clock[0],
+        )
+        assert calls == ["/repos/org/repo-a"]
+        assert len(list_repository_observations(c, "org/repo-a")) == 1
+        assert list_repository_observations(c, "org/repo-b") == []
+        first_item = next(
+            i
+            for i in inspect_worker_run(c, first["run_id"]).items
+            if i.source == SOURCE_REPOSITORY
+        )
+        assert first_item.status == WORK_STATUS_RETRY_WAIT
+        assert first_item.last_outcome == "budget_stopped"
+        assert first_item.completed_bindings == (
+            (associations["org/repo-a"], "org/repo-a"),
+        )
+
+        clock[0] += 120_000
+        config2 = _base_config(
+            "multi_repo_budget",
+            citation=0,
+            arxiv=0,
+            repo=1,
+            github_token="gh-key",
+        )
+        second = run_quality_collection(
+            c,
+            config=config2,
+            store_dir=env["store_dir"],
+            context=_context(),
+            targets=[f"{aid}@1"],
+            transports={GITHUB_SOURCE: github_transport},
+            clock_ms=lambda: clock[0],
+        )
+        assert calls == ["/repos/org/repo-a", "/repos/org/repo-b"]
+        assert second["run_id"] != first["run_id"]
+        assert second["resumed_target_set"] is True
+        second_item = next(
+            i
+            for i in inspect_worker_run(c, second["run_id"]).items
+            if i.source == SOURCE_REPOSITORY
+        )
+        assert second_item.status == WORK_STATUS_TERMINAL
+        assert set(second_item.completed_bindings) == {
+            (associations["org/repo-a"], "org/repo-a"),
+            (associations["org/repo-b"], "org/repo-b"),
+        }
+        assert len(list_repository_observations(c, "org/repo-a")) == 1
+        assert len(list_repository_observations(c, "org/repo-b")) == 1
+    finally:
+        c.close()
+
+
+def test_multi_repository_provider_failure_preserves_committed_sibling(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(
+        isolated_env["root"], "multi_repo_provider_failure", isolated_env["focus_file"]
+    )
+    c = _init_store(env)
+    try:
+        aid = "2612.99531"
+        _seed_papers(c, [aid])
+        associations = _seed_two_repo_metadata(c, aid)
+        calls: list[str] = []
+
+        def github_transport(request: Any, timeout_ms: int) -> HttpResponse:
+            calls.append(request.path)
+            if request.path == "/repos/org/repo-b":
+                return HttpResponse(status=500, body=b"{}")
+            return _github_repo_ok("org/repo-a")
+
+        config = _base_config(
+            "multi_repo_provider_failure",
+            citation=0,
+            arxiv=0,
+            repo=5,
+            github_token="gh-key",
+        )
+        clock = [1_765_200_000_010]
+        report = run_quality_collection(
+            c,
+            config=config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports={GITHUB_SOURCE: github_transport},
+            clock_ms=lambda: clock[0],
+        )
+        assert len(calls) == 2
+        assert set(calls) == {"/repos/org/repo-a", "/repos/org/repo-b"}
+        assert len(list_repository_observations(c, "org/repo-a")) == 1
+        assert list_repository_observations(c, "org/repo-b") == []
+        provider = get_provider_state(c, GITHUB_SOURCE)
+        assert provider is not None
+        assert provider.health == "degraded"
+        assert provider.retry_at == (
+            clock[0] + int(DEFAULT_FRESHNESS_POLICY.transient_retry_ms)
+        )
+        attempt_b = get_repository_attempt(c, "org/repo-b")
+        assert attempt_b is not None
+        assert attempt_b.last_outcome == "server_error"
+        assert attempt_b.next_retry_at == provider.retry_at
+        state = inspect_worker_run(c, report["run_id"])
+        item = next(i for i in state.items if i.source == SOURCE_REPOSITORY)
+        assert item.status == WORK_STATUS_RETRY_WAIT
+        assert item.completed_bindings == (
+            (associations["org/repo-a"], "org/repo-a"),
+        )
+        assert not any(
+            job["error_class"] == "commit_mismatch"
+            for target in report["targets"]
+            for job in target["jobs"]
+        )
+    finally:
+        c.close()
+
+
+def test_multi_repository_rejected_redirect_backs_off_without_starving_sibling(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(
+        isolated_env["root"], "multi_repo_redirect", isolated_env["focus_file"]
+    )
+    c = _init_store(env)
+    try:
+        aid = "2612.99541"
+        _seed_papers(c, [aid])
+        associations = _seed_two_repo_metadata(
+            c, aid, repos=("org/a-bad-redirect", "org/b-good")
+        )
+        calls: list[str] = []
+
+        def github_transport(request: Any, timeout_ms: int) -> HttpResponse:
+            calls.append(request.path)
+            if request.path == "/repos/org/a-bad-redirect":
+                return HttpResponse(
+                    status=302,
+                    headers={"Location": "https://evil.example/repos/org/x"},
+                )
+            if request.path == "/repos/org/b-good":
+                return _github_repo_ok("org/b-good")
+            raise AssertionError(f"unexpected GitHub path: {request.path}")
+
+        config = _base_config(
+            "multi_repo_redirect",
+            citation=0,
+            arxiv=0,
+            repo=5,
+            github_token="gh-key",
+        )
+        clock = [1_765_200_000_010]
+        report = run_quality_collection(
+            c,
+            config=config,
+            store_dir=env["store_dir"],
+            context=_context(),
+            transports={GITHUB_SOURCE: github_transport},
+            clock_ms=lambda: clock[0],
+        )
+        assert calls.count("/repos/org/a-bad-redirect") == 1
+        assert calls.count("/repos/org/b-good") == 1
+        assert len(calls) == 2
+        bad_attempt = get_repository_attempt(c, "org/a-bad-redirect")
+        assert bad_attempt is not None
+        assert bad_attempt.last_outcome == "redirect_rejected"
+        expected_retry = clock[0] + int(config.retry_delay_ms)
+        assert expected_retry > clock[0]
+        assert bad_attempt.next_retry_at == expected_retry
+        assert list_repository_observations(c, "org/a-bad-redirect") == []
+        assert len(list_repository_observations(c, "org/b-good")) == 1
+        state = inspect_worker_run(c, report["run_id"])
+        item = next(i for i in state.items if i.source == SOURCE_REPOSITORY)
+        assert item.status == WORK_STATUS_RETRY_WAIT
+        assert item.next_retry_at == expected_retry
+        assert item.completed_bindings == (
+            (associations["org/b-good"], "org/b-good"),
+        )
+    finally:
+        c.close()
+
+
+def test_multi_repository_collection_succeeds_in_worker_thread(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLISH_PROFILE", "prof_curr")
+    env = _make_env(
+        isolated_env["root"], "multi_repo_thread", isolated_env["focus_file"]
+    )
+    c = _init_store(env)
+    try:
+        aid = "2612.99551"
+        _seed_papers(c, [aid])
+        associations = _seed_two_repo_metadata(c, aid)
+        calls_log = env["root"] / "github_calls.log"
+        calls_log.write_text("", encoding="utf-8")
+
+        def github_transport(request: Any, timeout_ms: int) -> HttpResponse:
+            with open(calls_log, "a", encoding="utf-8") as handle:
+                handle.write(request.path + "\n")
+                handle.flush()
+            return _github_repo_ok(request.path.rsplit("/repos/", 1)[-1])
+
+        config = _base_config(
+            "multi_repo_thread",
+            citation=0,
+            arxiv=0,
+            repo=5,
+            github_token="gh-key",
+        )
+        clock = [1_765_200_000_010]
+        box: dict[str, Any] = {}
+
+        def worker() -> None:
+            try:
+                box["report"] = run_quality_collection(
+                    c,
+                    config=config,
+                    store_dir=env["store_dir"],
+                    context=_context(),
+                    transports={GITHUB_SOURCE: github_transport},
+                    clock_ms=lambda: clock[0],
+                )
+            except BaseException as exc:
+                box["error"] = exc
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=30)
+        assert not thread.is_alive(), "threaded collector did not finish"
+        if "error" in box:
+            raise AssertionError(f"threaded collector failed: {box['error']!r}")
+        report = box["report"]
+        reopened = _reopen(env)
+        try:
+            state = inspect_worker_run(reopened, report["run_id"])
+            item = next(i for i in state.items if i.source == SOURCE_REPOSITORY)
+            assert item.status == WORK_STATUS_TERMINAL
+            assert item.error_class is None
+            assert set(item.completed_bindings) == {
+                (associations["org/repo-a"], "org/repo-a"),
+                (associations["org/repo-b"], "org/repo-b"),
+            }
+            assert len(list_repository_observations(reopened, "org/repo-a")) == 1
+            assert len(list_repository_observations(reopened, "org/repo-b")) == 1
+            calls = calls_log.read_text(encoding="utf-8").splitlines()
+            assert set(calls) == {
+                "/repos/org/repo-a",
+                "/repos/org/repo-b",
+            }
+            assert len(calls) == 2
+            assert not any(
+                job["error_class"] == "commit_mismatch"
+                for target in report["targets"]
+                for job in target["jobs"]
+            )
+        finally:
+            reopened.close()
+    finally:
+        c.close()

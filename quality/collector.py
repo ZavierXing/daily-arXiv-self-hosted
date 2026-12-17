@@ -603,6 +603,7 @@ def _settlement_result(
     provider_outcome: str | None = None,
     error_class: str | None = None,
     retry_after_ms: int | None = None,
+    completed_bindings: tuple[tuple[int, str], ...] | None = None,
 ) -> WorkerFetchResult:
     return WorkerFetchResult(
         outcome=outcome,
@@ -612,6 +613,7 @@ def _settlement_result(
         retry_after_ms=retry_after_ms,
         fetch_token=token,
         received_at_ms=received_at_ms,
+        completed_bindings=completed_bindings,
     )
 
 
@@ -884,6 +886,9 @@ def _repository_result(
     result: Any,
     config: CollectorConfig,
     gate: _CollectorSendGate | None = None,
+    *,
+    binding: tuple[int, str] | None = None,
+    has_more_bindings: bool = False,
 ) -> WorkerFetchResult:
     source = getattr(result, "source_outcome", None)
     if source is None:
@@ -904,6 +909,7 @@ def _repository_result(
         received = _ctx_now_ms(ctx)
     outcome_name = str(source.outcome)
     error_class = _safe_error_class(source.reason or outcome_name)
+    completed = (binding,) if binding is not None else None
     if outcome_name in (REPOSITORY_ACCESSIBLE, REPOSITORY_ARCHIVED):
         facts = source.facts if isinstance(source.facts, Mapping) else {}
         settlement = WorkerSettlement(
@@ -918,9 +924,17 @@ def _repository_result(
             pushed_at=facts.get("pushed_at"),
             source_version=config.github_config.source_version,
         )
+        if has_more_bindings:
+            return _settlement_result(
+                ctx=ctx, token=token, received_at_ms=received,
+                settlement=settlement, outcome=WORK_OUTCOME_RETRYABLE,
+                error_class="partial_bindings", retry_after_ms=0,
+                completed_bindings=completed,
+            )
         return _settlement_result(
             ctx=ctx, token=token, received_at_ms=received,
             settlement=settlement, outcome=WORK_OUTCOME_ACCEPTED,
+            completed_bindings=completed,
         )
     if outcome_name == REPOSITORY_INACCESSIBLE:
         settlement = WorkerSettlement(
@@ -933,7 +947,7 @@ def _repository_result(
         return _settlement_result(
             ctx=ctx, token=token, received_at_ms=received,
             settlement=settlement, outcome=WORK_OUTCOME_TERMINAL,
-            error_class=error_class,
+            error_class=error_class, completed_bindings=completed,
         )
     if outcome_name in PROVIDER_FAILURE_OUTCOMES:
         retry_after_positive = _positive_int_ms(source.retry_after_ms)
@@ -969,17 +983,20 @@ def _repository_result(
             retry_after_ms=retry_after if retry_after is not None else int(config.retry_delay_ms),
         )
     if outcome_name in REPOSITORY_ATTEMPT_OUTCOMES:
+        delay_ms = int(config.retry_delay_ms)
         settlement = WorkerSettlement(
             fetch_token=token,
             received_at_ms=received,
             outcome=outcome_name,
             error_class=error_class,
+            next_retry_at=received + delay_ms,
             source_version=config.github_config.source_version,
         )
         return _settlement_result(
             ctx=ctx, token=token, received_at_ms=received,
             settlement=settlement, outcome=WORK_OUTCOME_RETRYABLE,
-            error_class=error_class, retry_after_ms=int(config.retry_delay_ms),
+            error_class=error_class,
+            retry_after_ms=0 if has_more_bindings else delay_ms,
         )
     return _unavailable_outcome(
         ctx, "unexpected_provider_outcome", result, config, budget_retry=True
@@ -1069,6 +1086,7 @@ def build_collector_handlers(
             )
         binding = candidates[0]
         association_id, repo_key = binding
+        has_more_bindings = len(candidates) > 1
         prepared = ctx.prepare_repository_target(
             int(association_id), str(repo_key)
         )
@@ -1100,7 +1118,10 @@ def build_collector_handlers(
                 error_class="adapter_error",
                 retry_after_ms=int(config.retry_delay_ms),
             )
-        return _repository_result(ctx, None, result, config, gate)
+        return _repository_result(
+            ctx, None, result, config, gate,
+            binding=binding, has_more_bindings=has_more_bindings,
+        )
 
     return {
         SOURCE_CITATION: citation_handler,
