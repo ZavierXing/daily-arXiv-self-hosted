@@ -1222,6 +1222,44 @@ def _preflight_output_destination(
         )
 
 
+def _copy_fd_bytes(src_path: str, dst_path: str, dir_fd: int, mode: int) -> None:
+    src_fd = os.open(
+        src_path, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd
+    )
+    try:
+        dst_fd = os.open(
+            dst_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            mode,
+            dir_fd=dir_fd,
+        )
+    except BaseException:
+        os.close(src_fd)
+        raise
+    try:
+        try:
+            while True:
+                chunk = os.read(src_fd, 65536)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(dst_fd, view)
+                    if written <= 0:
+                        raise OSError("short write while backing up output")
+                    view = view[written:]
+            os.fsync(dst_fd)
+        except BaseException:
+            try:
+                os.unlink(dst_path, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(src_fd)
+        os.close(dst_fd)
+
+
 def _write_outputs_safely(
     output_dir: str | Path,
     payloads: Mapping[str, str],
@@ -1250,7 +1288,9 @@ def _write_outputs_safely(
         raise ScreeningInputError("invalid_output_dir", str(exc)) from exc
     names = list(payloads)
     staged: list[tuple[str, str]] = []
+    backups: dict[str, str] = {}
     pending_stages: set[str] = set()
+    committed: list[str] = []
     try:
         for name in names:
             _preflight_output_destination(dir_fd, name, protected_inputs)
@@ -1282,19 +1322,62 @@ def _write_outputs_safely(
             staged.append((stage_name, name))
         for name in names:
             _preflight_output_destination(dir_fd, name, protected_inputs)
-        for stage_name, name in staged:
+        for name in names:
             try:
-                os.replace(
-                    stage_name,
+                existing_info = os.stat(
+                    name, dir_fd=dir_fd, follow_symlinks=False
+                )
+            except FileNotFoundError:
+                continue
+            backup_name = f".{name}.backup.{os.getpid()}.{secrets.token_hex(8)}"
+            try:
+                _copy_fd_bytes(
                     name,
-                    src_dir_fd=dir_fd,
-                    dst_dir_fd=dir_fd,
+                    backup_name,
+                    dir_fd,
+                    stat.S_IMODE(existing_info.st_mode),
                 )
             except OSError as exc:
                 raise ScreeningInputError("output_failed", str(exc)) from exc
-            pending_stages.discard(stage_name)
-    except Exception:
-        for stage_name in pending_stages:
+            pending_stages.add(backup_name)
+            backups[name] = backup_name
+        try:
+            for stage_name, name in staged:
+                try:
+                    os.replace(
+                        stage_name,
+                        name,
+                        src_dir_fd=dir_fd,
+                        dst_dir_fd=dir_fd,
+                    )
+                except OSError as exc:
+                    raise ScreeningInputError("output_failed", str(exc)) from exc
+                pending_stages.discard(stage_name)
+                committed.append(name)
+        except BaseException:
+            for name in reversed(committed):
+                try:
+                    if name in backups:
+                        os.replace(
+                            backups[name],
+                            name,
+                            src_dir_fd=dir_fd,
+                            dst_dir_fd=dir_fd,
+                        )
+                        pending_stages.discard(backups[name])
+                    else:
+                        os.unlink(name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            raise
+        for backup_name in backups.values():
+            try:
+                os.unlink(backup_name, dir_fd=dir_fd)
+                pending_stages.discard(backup_name)
+            except OSError:
+                pass
+    except BaseException:
+        for stage_name in list(pending_stages):
             try:
                 os.unlink(stage_name, dir_fd=dir_fd)
             except OSError:
@@ -1302,7 +1385,6 @@ def _write_outputs_safely(
         raise
     finally:
         os.close(dir_fd)
-
 
 def screen_fixture(
     fixture_path: str | Path,
