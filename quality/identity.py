@@ -9,6 +9,7 @@ pinned inputs and emit canonical fingerprints.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Mapping, Sequence
 
 from quality.identity_models import (
@@ -97,9 +98,33 @@ def _validate_cutoff(evidence_cutoff_ms: Any) -> int | None:
 def _observation_included(
     observation: WorkObservation, evidence_cutoff_ms: int | None
 ) -> bool:
-    if evidence_cutoff_ms is None or observation.observed_at is None:
+    if evidence_cutoff_ms is None:
         return True
+    if observation.observed_at is None:
+        return False
     return observation.observed_at <= evidence_cutoff_ms
+
+
+def _work_observation_traceable(observation: WorkObservation) -> bool:
+    if observation.observation_id is None or observation.fetch_token is None:
+        return False
+    if not isinstance(observation.source_version, str) or not observation.source_version.strip():
+        return False
+    return True
+
+
+def _work_envelope(observation: WorkObservation) -> tuple[str | None, int | None, str]:
+    if observation.arxiv_id is None or observation.version is None:
+        if observation.arxiv_id is None and observation.version is None:
+            return None, None, "missing"
+        return None, None, "missing"
+    try:
+        base, version = canonical_arxiv_identity(
+            observation.arxiv_id, observation.version
+        )
+    except IdentityContractError:
+        return None, None, "invalid"
+    return base, version, "ok"
 
 
 def _work_dois(observation: WorkObservation) -> set[str]:
@@ -489,12 +514,12 @@ def _supplemental_check(
 ) -> tuple[str, set[str], set[str], set[str]]:
     if not supplemental_observations:
         return SUPPLEMENTAL_NOT_PROVIDED, set(), set(), set()
-    exact = [
+    provenance_exact = [
         observation
         for observation in supplemental_observations
         if observation.identity_provenance == IDENTITY_PROVENANCE_VERIFIED_EXACT
     ]
-    if not exact:
+    if not provenance_exact:
         return (
             SUPPLEMENTAL_IGNORED_UNVERIFIED,
             set(),
@@ -504,6 +529,22 @@ def _supplemental_check(
     conflicts: set[str] = set()
     notes: set[str] = set()
     unresolved_entities: set[str] = set()
+    exact: list[WorkObservation] = []
+    for observation in provenance_exact:
+        if not _work_observation_traceable(observation):
+            notes.add("supplemental_identity_missing")
+            continue
+        env_base, env_version, env_status = _work_envelope(observation)
+        if env_status != "ok" or env_base != view.arxiv_id or env_version != view.version:
+            notes.add(
+                "supplemental_envelope_mismatch"
+                if env_status == "ok"
+                else f"supplemental_envelope_{env_status}"
+            )
+            continue
+        exact.append(observation)
+    if not exact:
+        return SUPPLEMENTAL_INCOMPLETE, set(), notes, unresolved_entities
     meta_title = normalize_identity_text(view.title)
     for observation in exact:
         title = normalize_identity_text(observation.title)
@@ -535,22 +576,26 @@ def _supplemental_check(
                     author, registry, position
                 )
                 supplemental_org_ids = {match.openalex_id for match in orgs}
+                supplemental_org_ids.update(
+                    match.organization_id for match in labs
+                )
                 supplemental_lab_ids = {match.lab_id for match in labs}
                 primary_orgs = relied_org_ids_by_position.get(position, set())
+                primary_labs = relied_lab_ids_by_position.get(position, set())
+                affiliation_relied = bool(primary_orgs or primary_labs)
                 if (
                     primary_orgs
                     and supplemental_org_ids
                     and supplemental_org_ids.isdisjoint(primary_orgs)
                 ):
                     conflicts.add("supplemental_affiliation_conflict")
-                primary_labs = relied_lab_ids_by_position.get(position, set())
                 if (
                     primary_labs
                     and supplemental_lab_ids
                     and supplemental_lab_ids.isdisjoint(primary_labs)
                 ):
                     conflicts.add("supplemental_lab_conflict")
-                if aff_conflicts and position in relied_on_positions:
+                if aff_conflicts and affiliation_relied:
                     conflicts.add("supplemental_affiliation_conflict")
                 if aff_unresolved:
                     notes.add("supplemental_affiliation_unresolved")
@@ -875,15 +920,36 @@ def resolve_identity(
             IDENTITY_STATUS_UNVERIFIED,
             reasons=("metadata_not_verified_exact",),
         )
+    if (
+        view.observation_id is None
+        or view.fetch_token is None
+        or not view.source.strip()
+        or not view.source_version.strip()
+    ):
+        return empty(
+            IDENTITY_STATUS_UNVERIFIED,
+            reasons=("metadata_observation_identity_missing",),
+        )
+    if cutoff is not None:
+        if view.observed_at is None:
+            return empty(
+                IDENTITY_STATUS_UNVERIFIED,
+                reasons=("metadata_observation_undated",),
+            )
+        if view.observed_at > cutoff:
+            return empty(
+                IDENTITY_STATUS_UNVERIFIED,
+                reasons=("metadata_observation_after_cutoff",),
+            )
 
     included = [
         observation
         for observation in observations
         if _observation_included(observation, cutoff)
     ]
-    primary_all = [
+    primary_original = [
         observation
-        for observation in included
+        for observation in observations
         if observation.provider == PROVIDER_OPENALEX
     ]
     supplemental_all = [
@@ -891,16 +957,46 @@ def resolve_identity(
         for observation in included
         if observation.provider == PROVIDER_SEMANTIC_SCHOLAR
     ]
-    primary_exact = [
+    primary_included = [
         observation
-        for observation in primary_all
-        if observation.identity_provenance == IDENTITY_PROVENANCE_VERIFIED_EXACT
+        for observation in included
+        if observation.provider == PROVIDER_OPENALEX
     ]
-    if not primary_exact:
-        if primary_all:
+    primary_usable: list[WorkObservation] = []
+    unusable_reasons: set[str] = set()
+    for observation in primary_included:
+        if observation.identity_provenance != IDENTITY_PROVENANCE_VERIFIED_EXACT:
+            unusable_reasons.add("work_observation_not_verified_exact")
+            continue
+        if not _work_observation_traceable(observation):
+            unusable_reasons.add("work_observation_identity_missing")
+            continue
+        env_base, env_version, env_status = _work_envelope(observation)
+        if env_status == "missing":
+            unusable_reasons.add("work_envelope_missing")
+            continue
+        if env_status == "invalid":
+            unusable_reasons.add("work_envelope_invalid")
+            continue
+        if env_base != view.arxiv_id or env_version != view.version:
+            return empty(
+                IDENTITY_STATUS_CONFLICT,
+                conflicts=("work_envelope_mismatch",),
+            )
+        primary_usable.append(observation)
+    if not primary_usable:
+        excluded_reasons: set[str] = set()
+        if cutoff is not None:
+            for observation in primary_original:
+                if observation.observed_at is None:
+                    excluded_reasons.add("work_observation_undated")
+                elif observation.observed_at > cutoff:
+                    excluded_reasons.add("work_observation_after_cutoff")
+        reasons = unusable_reasons | excluded_reasons
+        if reasons:
             return empty(
                 IDENTITY_STATUS_UNVERIFIED,
-                reasons=("work_observation_not_verified_exact",),
+                reasons=tuple(reasons),
             )
         return empty(
             IDENTITY_STATUS_UNVERIFIED,
@@ -908,13 +1004,23 @@ def resolve_identity(
         )
 
     arxiv_doi = canonical_arxiv_doi(view.arxiv_id)
+    if view.doi_normalized.startswith("10.48550/arxiv.") and view.doi_normalized != arxiv_doi:
+        return empty(
+            IDENTITY_STATUS_CONFLICT,
+            conflicts=("arxiv_doi_conflict",),
+        )
     linked: list[tuple[WorkObservation, str]] = []
     mismatched: list[WorkObservation] = []
     missing_doi: list[WorkObservation] = []
-    for observation in primary_exact:
+    conflicting_arxiv: list[WorkObservation] = []
+    for observation in primary_usable:
         dois = _work_dois(observation)
         if not dois:
             missing_doi.append(observation)
+            continue
+        work_arxiv_dois = {doi for doi in dois if doi.startswith("10.48550/arxiv.")}
+        if work_arxiv_dois and work_arxiv_dois != {arxiv_doi}:
+            conflicting_arxiv.append(observation)
             continue
         if arxiv_doi in dois:
             linked.append((observation, "openalex_work_doi_authorships"))
@@ -924,6 +1030,11 @@ def resolve_identity(
             )
         else:
             mismatched.append(observation)
+    if conflicting_arxiv:
+        return empty(
+            IDENTITY_STATUS_CONFLICT,
+            conflicts=("arxiv_doi_conflict",),
+        )
     if mismatched:
         return empty(
             IDENTITY_STATUS_CONFLICT,
@@ -1267,43 +1378,110 @@ def build_analysis_authorization(
     )
 
 
+_FINGERPRINT_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+
+
+def _valid_authorization(authorization: Any) -> bool:
+    if not isinstance(authorization, AnalysisAuthorization):
+        return False
+    for field in (
+        "batch_id",
+        "report_id",
+        "analysis_profile",
+        "identity_rule_version",
+        "eligibility_rule_version",
+        "state",
+    ):
+        value = getattr(authorization, field)
+        if not isinstance(value, str) or not value.strip():
+            return False
+    if not isinstance(authorization.arxiv_id, str) or not authorization.arxiv_id.strip():
+        return False
+    if (
+        isinstance(authorization.version, bool)
+        or not isinstance(authorization.version, int)
+        or authorization.version < 1
+    ):
+        return False
+    try:
+        base, version = canonical_arxiv_identity(
+            authorization.arxiv_id, authorization.version
+        )
+    except IdentityContractError:
+        return False
+    if authorization.arxiv_id != base or authorization.version != version:
+        return False
+    for field in (
+        "resolution_fingerprint",
+        "metadata_observation_fingerprint",
+        "registry_snapshot_id",
+    ):
+        value = getattr(authorization, field)
+        if not isinstance(value, str) or not _FINGERPRINT_RE.match(value):
+            return False
+    if authorization.expires_at_ms is not None and (
+        isinstance(authorization.expires_at_ms, bool)
+        or not isinstance(authorization.expires_at_ms, int)
+    ):
+        return False
+    return True
+
+
+def _authorization_tuple(
+    authorization: AnalysisAuthorization,
+) -> tuple[Any, ...]:
+    return (
+        authorization.batch_id,
+        authorization.report_id,
+        authorization.arxiv_id,
+        authorization.version,
+        authorization.analysis_profile,
+        authorization.resolution_fingerprint,
+        authorization.metadata_observation_fingerprint,
+        authorization.registry_snapshot_id,
+        authorization.identity_rule_version,
+        authorization.eligibility_rule_version,
+        authorization.expires_at_ms,
+        authorization.state,
+    )
+
+
 def analysis_authorized(
     metadata: PaperMetadata,
     registry: RegistryBundle,
     work_observations: Sequence[WorkObservation],
     authorization: AnalysisAuthorization,
     *,
+    trusted_authorization: AnalysisAuthorization | None = None,
     analysis_profile: str,
     evidence_cutoff_ms: int | None = None,
     now_ms: int | None = None,
 ) -> bool:
-    if not isinstance(authorization, AnalysisAuthorization):
+    if not _valid_authorization(authorization):
         return False
+    if not _valid_authorization(trusted_authorization):
+        return False
+    assert trusted_authorization is not None
     if not isinstance(analysis_profile, str) or not analysis_profile.strip():
         return False
-    if not all(
-        isinstance(value, str) and value.strip()
-        for value in (
-            authorization.batch_id,
-            authorization.report_id,
-            authorization.analysis_profile,
-        )
+    if _authorization_tuple(authorization) != _authorization_tuple(
+        trusted_authorization
     ):
         return False
-    if authorization.state != AUTHORIZATION_STATE_ACTIVE:
+    if trusted_authorization.state != AUTHORIZATION_STATE_ACTIVE:
         return False
-    if authorization.expires_at_ms is not None:
+    if trusted_authorization.expires_at_ms is not None:
         if now_ms is None or isinstance(now_ms, bool) or not isinstance(now_ms, int):
             return False
-        if now_ms >= authorization.expires_at_ms:
+        if now_ms >= trusted_authorization.expires_at_ms:
             return False
     if (
-        authorization.identity_rule_version
+        trusted_authorization.identity_rule_version
         != IDENTITY_RESOLUTION_RULE_VERSION
-        or authorization.eligibility_rule_version
+        or trusted_authorization.eligibility_rule_version
         != PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION
-        or authorization.registry_snapshot_id != registry.snapshot_id
-        or authorization.analysis_profile != analysis_profile
+        or trusted_authorization.registry_snapshot_id != registry.snapshot_id
+        or trusted_authorization.analysis_profile != analysis_profile
     ):
         return False
     try:
@@ -1311,8 +1489,8 @@ def analysis_authorized(
     except IdentityContractError:
         return False
     if (
-        authorization.arxiv_id != view.arxiv_id
-        or authorization.version != view.version
+        trusted_authorization.arxiv_id != view.arxiv_id
+        or trusted_authorization.version != view.version
     ):
         return False
     eligibility = pre_analysis_eligible(
@@ -1324,12 +1502,11 @@ def analysis_authorized(
     if not eligibility.eligible:
         return False
     return (
-        authorization.resolution_fingerprint
+        trusted_authorization.resolution_fingerprint
         == eligibility.resolution_fingerprint
-        and authorization.metadata_observation_fingerprint
+        and trusted_authorization.metadata_observation_fingerprint
         == eligibility.metadata_observation_fingerprint
     )
-
 
 def select_publication_winner(
     candidates: Sequence[AnalysisCandidate],

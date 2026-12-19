@@ -62,6 +62,7 @@ _GITHUB_URL_RE = re.compile(
 _DOI_PREFIXES = (
     "https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/", "doi:"
 )
+_DOI_RE = re.compile(r"\A10\.[0-9]{4,9}/[A-Za-z0-9._;()/:+\-]+\Z")
 
 
 class IdentityContractError(ValueError):
@@ -88,12 +89,12 @@ class PaperMetadata:
     journal_ref: str | None = None
     doi: str | None = None
     observation_id: int | str | None = None
-    source: str = "arxiv"
-    source_version: str = "v1"
+    source: str = ""
+    source_version: str = ""
     fetch_token: int | None = None
     revision: int | None = None
     observed_at: int | None = None
-    identity_provenance: str = IDENTITY_PROVENANCE_VERIFIED_EXACT
+    identity_provenance: str = ""
 
 
 @dataclass(frozen=True)
@@ -115,6 +116,8 @@ class WorkAuthor:
 class WorkObservation:
     provider: str
     work_id: str
+    arxiv_id: str | None = None
+    version: int | None = None
     title: str = ""
     authors: Sequence[WorkAuthor] = ()
     linked_dois: Sequence[str] = ()
@@ -124,8 +127,8 @@ class WorkObservation:
     observation_id: int | str | None = None
     fetch_token: int | None = None
     revision: int | None = None
-    source_version: str = "v1"
-    identity_provenance: str = IDENTITY_PROVENANCE_VERIFIED_EXACT
+    source_version: str = ""
+    identity_provenance: str = ""
 
 
 @dataclass(frozen=True)
@@ -308,7 +311,10 @@ def normalize_doi(value: Any) -> str:
                 break
         else:
             break
-    return text.lower()
+    normalized = text.lower()
+    if len(normalized) > 512 or not _DOI_RE.match(normalized):
+        return ""
+    return normalized
 
 
 def canonical_arxiv_identity(arxiv_id: Any, version: Any) -> tuple[str, int]:
@@ -414,15 +420,15 @@ def _metadata_view(metadata: PaperMetadata) -> _MetadataView:
     source = metadata.source
     source_version = metadata.source_version
     identity_provenance = metadata.identity_provenance
-    if not isinstance(source, str) or not source.strip():
-        raise IdentityContractError("invalid_metadata", "source must be non-empty")
-    if not isinstance(source_version, str) or not source_version.strip():
+    if not isinstance(source, str):
+        raise IdentityContractError("invalid_metadata", "source must be a string")
+    if not isinstance(source_version, str):
         raise IdentityContractError(
-            "invalid_metadata", "source_version must be non-empty"
+            "invalid_metadata", "source_version must be a string"
         )
-    if not isinstance(identity_provenance, str) or not identity_provenance.strip():
+    if not isinstance(identity_provenance, str):
         raise IdentityContractError(
-            "invalid_metadata", "identity_provenance must be non-empty"
+            "invalid_metadata", "identity_provenance must be a string"
         )
     observation_id = _require_observation_id(metadata.observation_id)
     fetch_token = _require_optional_int(metadata.fetch_token, "fetch_token")
@@ -485,6 +491,24 @@ def _work_observation_payload(observation: WorkObservation) -> dict[str, Any]:
         )
     if not isinstance(observation.work_id, str):
         raise IdentityContractError("invalid_observation", "work_id must be a string")
+    if observation.arxiv_id is not None and not isinstance(observation.arxiv_id, str):
+        raise IdentityContractError(
+            "invalid_observation", "observation arxiv_id must be a string or null"
+        )
+    if observation.version is not None and (
+        isinstance(observation.version, bool)
+        or not isinstance(observation.version, int)
+    ):
+        raise IdentityContractError(
+            "invalid_observation", "observation version must be an integer or null"
+        )
+    if observation.arxiv_id is not None and observation.version is not None:
+        envelope_arxiv_id, envelope_version = canonical_arxiv_identity(
+            observation.arxiv_id, observation.version
+        )
+    else:
+        envelope_arxiv_id = observation.arxiv_id
+        envelope_version = observation.version
     if not isinstance(observation.title, str):
         raise IdentityContractError(
             "invalid_observation", "work title must be a string"
@@ -590,21 +614,22 @@ def _work_observation_payload(observation: WorkObservation) -> dict[str, Any]:
     observation_id = _require_observation_id(observation.observation_id)
     fetch_token = _require_optional_int(observation.fetch_token, "fetch_token")
     revision = _require_optional_int(observation.revision, "revision")
-    if not isinstance(observation.source_version, str) or not observation.source_version:
+    if not isinstance(observation.source_version, str):
         raise IdentityContractError(
-            "invalid_observation", "source_version must be non-empty"
+            "invalid_observation", "source_version must be a string"
         )
-    if (
-        not isinstance(observation.identity_provenance, str)
-        or not observation.identity_provenance
-    ):
+    if not isinstance(observation.identity_provenance, str):
         raise IdentityContractError(
-            "invalid_observation", "identity_provenance must be non-empty"
+            "invalid_observation", "identity_provenance must be a string"
         )
     return {
         "provider": observation.provider,
         "work_id": observation.work_id,
-        "doi": normalize_doi(observation.doi) if observation.doi is not None else None,
+        "arxiv_id": envelope_arxiv_id,
+        "version": envelope_version,
+        "doi": (normalize_doi(observation.doi) or None)
+        if observation.doi is not None
+        else None,
         "linked_dois": sorted(linked_dois),
         "title": observation.title,
         "authors": authors_payload,

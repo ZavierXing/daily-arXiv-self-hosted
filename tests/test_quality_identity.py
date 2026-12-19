@@ -106,6 +106,8 @@ def _work(**overrides) -> WorkObservation:
     values = {
         "provider": PROVIDER_OPENALEX,
         "work_id": "W1",
+        "arxiv_id": ARXIV_ID,
+        "version": 1,
         "title": TITLE,
         "authors": (_work_author(),),
         "linked_dois": (ARXIV_DOI,),
@@ -320,6 +322,7 @@ def test_verified_identity_and_pre_analysis_eligibility_are_circularity_free() -
         registry,
         [work],
         authorization,
+        trusted_authorization=authorization,
         analysis_profile="current",
     ) is True
 
@@ -532,7 +535,7 @@ def test_canonical_arxiv_identity_and_version_rules() -> None:
 
     registry = _fixture_registry()
     metadata = _metadata(arxiv_id="2605.12345v2", version=2)
-    assert pre_analysis_eligible(metadata, registry, [_work()]).eligible is True
+    assert pre_analysis_eligible(metadata, registry, [_work(version=2)]).eligible is True
 
 
 def test_journal_doi_alias_requires_work_linkage_and_normalizes_doi() -> None:
@@ -1188,6 +1191,128 @@ def test_mixed_coauthors_collectives_and_supplemental_conflicts() -> None:
     no_supplemental = resolve_identity(_metadata(), registry, [_work()])
     assert no_supplemental.supplemental_status == SUPPLEMENTAL_NOT_PROVIDED
 
+    lab_parent_supplemental = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        authors=(
+            _work_author(
+                institutions=(),
+                raw_affiliations=("Dao Lab",),
+            ),
+        ),
+    )
+    lab_parent_conflict = resolve_identity(
+        _metadata(), registry, [_work(), lab_parent_supplemental]
+    )
+    assert lab_parent_conflict.identity_status == IDENTITY_STATUS_CONFLICT
+    assert "supplemental_affiliation_conflict" in lab_parent_conflict.conflicts
+    assert pre_analysis_eligible(
+        _metadata(), registry, [_work(), lab_parent_supplemental]
+    ).eligible is False
+
+    author_only_primary = _work(
+        authors=(
+            _work_author(institutions=(), raw_affiliations=()),
+        )
+    )
+    author_only_supplemental = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        authors=(
+            _work_author(
+                institutions=(WorkInstitution("I1003", "Princeton University"),),
+                raw_affiliations=("Stanford University",),
+            ),
+        ),
+    )
+    author_only = resolve_identity(
+        _metadata(), registry, [author_only_primary, author_only_supplemental]
+    )
+    assert author_only.identity_status == IDENTITY_STATUS_VERIFIED
+    assert author_only.supplemental_status == SUPPLEMENTAL_CONSISTENT
+    assert author_only.conflicts == ()
+    assert pre_analysis_eligible(
+        _metadata(), registry, [author_only_primary, author_only_supplemental]
+    ).eligible is True
+
+    primary_lab = _work(
+        authors=(
+            _work_author(
+                institutions=(),
+                raw_affiliations=("Dao Lab",),
+            ),
+        )
+    )
+    parent_matching_supplemental = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        authors=(
+            _work_author(
+                institutions=(),
+                raw_affiliations=("Stanford University",),
+            ),
+        ),
+    )
+    parent_matching = resolve_identity(
+        _metadata(), registry, [primary_lab, parent_matching_supplemental]
+    )
+    assert parent_matching.identity_status == IDENTITY_STATUS_VERIFIED
+    assert parent_matching.supplemental_status == SUPPLEMENTAL_CONSISTENT
+    assert parent_matching.conflicts == ()
+    assert pre_analysis_eligible(
+        _metadata(), registry, [primary_lab, parent_matching_supplemental]
+    ).eligible is True
+
+    unrelated_meta = _metadata(authors=("Tri Dao", "External Author"))
+    unrelated_primary = _work(
+        authors=(
+            _work_author(),
+            _work_author(
+                name="External Author",
+                author_id="A9999",
+                institutions=(),
+                raw_affiliations=(),
+            ),
+        )
+    )
+    unrelated_supplemental = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        authors=(
+            _work_author(),
+            _work_author(
+                name="External Author",
+                author_id=None,
+                institutions=(),
+                raw_affiliations=("NVIDIA",),
+            ),
+        ),
+    )
+    unrelated = resolve_identity(
+        unrelated_meta, registry, [unrelated_primary, unrelated_supplemental]
+    )
+    assert unrelated.identity_status == IDENTITY_STATUS_VERIFIED
+    assert unrelated.supplemental_status == SUPPLEMENTAL_CONSISTENT
+    assert pre_analysis_eligible(
+        unrelated_meta, registry, [unrelated_primary, unrelated_supplemental]
+    ).eligible is True
+
+    untraceable_supplemental = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        observation_id=None,
+        fetch_token=None,
+    )
+    preserve_primary = resolve_identity(
+        _metadata(), registry, [_work(), untraceable_supplemental]
+    )
+    assert preserve_primary.identity_status == IDENTITY_STATUS_VERIFIED
+    assert preserve_primary.supplemental_status == SUPPLEMENTAL_INCOMPLETE
+    assert preserve_primary.conflicts == ()
+    assert pre_analysis_eligible(
+        _metadata(), registry, [_work(), untraceable_supplemental]
+    ).eligible is True
+
 
 def test_fingerprints_change_on_pinned_evidence_metadata_and_rules(
     monkeypatch: pytest.MonkeyPatch,
@@ -1290,6 +1415,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         registry,
         [work],
         authorization,
+        trusted_authorization=authorization,
         analysis_profile="current",
     ) is True
     assert analysis_authorized(
@@ -1297,6 +1423,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         registry,
         [work],
         authorization,
+        trusted_authorization=authorization,
         analysis_profile="other",
     ) is False
     assert analysis_authorized(
@@ -1304,6 +1431,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         registry,
         [work],
         replace(authorization, resolution_fingerprint="sha256:" + "0" * 64),
+        trusted_authorization=authorization,
         analysis_profile="current",
     ) is False
     assert analysis_authorized(
@@ -1314,6 +1442,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
             authorization,
             metadata_observation_fingerprint="sha256:" + "1" * 64,
         ),
+        trusted_authorization=authorization,
         analysis_profile="current",
     ) is False
 
@@ -1323,6 +1452,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         registry,
         [work],
         authorization,
+        trusted_authorization=authorization,
         analysis_profile="current",
     ) is False
     changed_journal = replace(metadata, journal_ref="Journal Ref")
@@ -1331,6 +1461,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         registry,
         [work],
         authorization,
+        trusted_authorization=authorization,
         analysis_profile="current",
     ) is False
     changed_version = replace(metadata, version=2)
@@ -1339,6 +1470,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         registry,
         [work],
         authorization,
+        trusted_authorization=authorization,
         analysis_profile="current",
     ) is False
     new_conflict = _work(
@@ -1358,6 +1490,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         registry,
         [work, new_conflict],
         authorization,
+        trusted_authorization=authorization,
         analysis_profile="current",
     ) is False
 
@@ -1366,6 +1499,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         registry,
         [work],
         authorization,
+        trusted_authorization=authorization,
         analysis_profile="current",
         evidence_cutoff_ms=2000,
     ) is False
@@ -1374,6 +1508,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         registry,
         [work],
         authorization,
+        trusted_authorization=authorization,
         analysis_profile="current",
         evidence_cutoff_ms=500,
     ) is False
@@ -1394,6 +1529,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         other_registry,
         [work],
         authorization,
+        trusted_authorization=authorization,
         analysis_profile="current",
     ) is False
 
@@ -1411,6 +1547,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         registry,
         [work],
         expiring,
+        trusted_authorization=expiring,
         analysis_profile="current",
         now_ms=999,
     ) is True
@@ -1419,6 +1556,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         registry,
         [work],
         expiring,
+        trusted_authorization=expiring,
         analysis_profile="current",
         now_ms=1000,
     ) is False
@@ -1427,6 +1565,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         registry,
         [work],
         replace(expiring, state="revoked"),
+        trusted_authorization=replace(expiring, state="revoked"),
         analysis_profile="current",
         now_ms=999,
     ) is False
@@ -1476,6 +1615,7 @@ def test_analysis_authorization_binds_freshness_and_pre_analysis_eligibility() -
         registry,
         [tier_b_work],
         forged,
+        trusted_authorization=forged,
         analysis_profile="current",
     ) is False
 
@@ -1602,7 +1742,7 @@ def test_publication_winner_rule_and_curated_publishable() -> None:
         },
         observations_by_version={
             (ARXIV_ID, 1): [work],
-            (ARXIV_ID, 2): [work],
+            (ARXIV_ID, 2): [replace(work, version=2)],
         },
         current_profile="current",
         decisions=("INCLUDE",),
