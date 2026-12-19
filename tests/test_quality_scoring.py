@@ -6,7 +6,11 @@ from dataclasses import replace
 import pytest
 import test_quality_identity as base
 
-from quality.identity import resolve_identity
+from quality.identity import (
+    AnalysisCandidate,
+    curated_publishable,
+    resolve_identity,
+)
 from quality.identity_models import MatchedAuthor
 from quality.registry import create_registry_bundle
 from quality.scoring import (
@@ -315,6 +319,20 @@ def test_inferred_credit_and_multiple_repository_max() -> None:
     )
     assert capped.components[COMPONENT_CODE].effective_value == 0.25
     assert capped.quality_score == 2.5
+    below_cap = score_components(
+        {
+            COMPONENT_CODE: ComponentInput(
+                name=COMPONENT_CODE,
+                state="inferred",
+                value=0.4,
+                source="repository_evidence",
+            )
+        }
+    )
+    assert below_cap.components[COMPONENT_CODE].effective_value == 0.2
+    assert below_cap.components[COMPONENT_CODE].contribution == 2.0
+    assert below_cap.quality_score == 2.0
+    assert below_cap.quality_coverage == 0.0
 
     multi_registry = _two_project_registry()
     multi = project_quality(
@@ -427,6 +445,7 @@ def test_overlapping_lab_org_and_duplicate_author_contributions_score_once() -> 
     assert organization.contribution == 10.0
     assert organization.weight == 10
     assert set(organization.matched) == {"flash-attention-lab", "I1003"}
+    assert "verified_lab" in projection.quality_tags
     assert projection.quality_coverage == 0.5
 
     duplicate_author = resolution.matched_authors[0]
@@ -538,6 +557,7 @@ def test_venue_doi_only_and_controlled_checks() -> None:
         VenueEvidence("NeurIPS", 2025, "doi", True, True, 900),
         VenueEvidence("NeurIPS", 2025, "comments", False, True, 900),
         VenueEvidence("NeurIPS", 2025, "comments", True, False, 900),
+        VenueEvidence("NeurIPS", 2025, "comments"),
     ):
         projection = project_quality(
             _unknown_input(venues=(evidence,), evidence_cutoff_ms=1000), registry
@@ -882,6 +902,169 @@ def test_decision_and_relevance_passthrough_unchanged() -> None:
     assert included.quality_score == excluded.quality_score == 60.5
     assert included.quality_coverage == excluded.quality_coverage == 0.65
     assert included.input_fingerprint != excluded.input_fingerprint
+
+
+def test_fingerprint_canonicalizes_evidence_order_duplicates_and_stale_inputs() -> None:
+    registry = _two_project_registry()
+    repo_a = RepositoryEvidence("p1", "accessible", True, 900)
+    repo_b = RepositoryEvidence("p2", "archived", True, 900)
+    venue_a = VenueEvidence("NeurIPS", 2025, "comments", True, True, 900)
+    venue_b = VenueEvidence("ICML", 2025, "journal_ref", True, True, 900)
+    first = project_quality(
+        _unknown_input(
+            repositories=(repo_a, repo_b),
+            venues=(venue_a, venue_b),
+            evidence_cutoff_ms=1000,
+        ),
+        registry,
+    )
+    reordered = project_quality(
+        _unknown_input(
+            repositories=(repo_b, repo_a, repo_a),
+            venues=(venue_b, venue_a, venue_b),
+            evidence_cutoff_ms=1000,
+        ),
+        registry,
+    )
+    assert first.input_fingerprint == reordered.input_fingerprint
+    assert first.quality_score == reordered.quality_score
+
+    stale_a = project_quality(
+        _unknown_input(
+            repositories=(RepositoryEvidence("p1", "accessible", True, 900),),
+            evidence_cutoff_ms=800,
+        ),
+        registry,
+    )
+    stale_b = project_quality(
+        _unknown_input(
+            repositories=(RepositoryEvidence("p1", "accessible", True, 901),),
+            evidence_cutoff_ms=800,
+        ),
+        registry,
+    )
+    assert stale_a.components[COMPONENT_CODE].state == COMPONENT_UNKNOWN
+    assert stale_b.components[COMPONENT_CODE].state == COMPONENT_UNKNOWN
+    assert stale_a.input_fingerprint != stale_b.input_fingerprint
+
+
+def test_negative_scoring_api_inputs_and_display_isolation() -> None:
+    registry, resolution = _resolution()
+    valid = _mixed_input(registry, resolution)
+    for bad_cutoff in ("1000", True, 1.5):
+        with pytest.raises(ScoringInputError) as exc_info:
+            project_quality(_mixed_input(registry, resolution, evidence_cutoff_ms=bad_cutoff), registry)
+        assert exc_info.value.code == "invalid_evidence_cutoff"
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(_mixed_input(registry, resolution, decision=5), registry)
+    assert exc_info.value.code == "invalid_decision"
+    for bad_arxiv, bad_version in (("bad", 1), (ARXIV_ID, 0), (ARXIV_ID, True)):
+        with pytest.raises(ScoringInputError) as exc_info:
+            project_quality(_unknown_input(arxiv_id=bad_arxiv, version=bad_version), registry)
+        assert exc_info.value.code == "invalid_arxiv_identity"
+
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(_mixed_input(registry, resolution, repositories=None), registry)
+    assert exc_info.value.code == "invalid_evidence"
+    for field in ("repositories", "venues"):
+        with pytest.raises(ScoringInputError) as exc_info:
+            project_quality(_mixed_input(registry, resolution, **{field: "bad"}), registry)
+        assert exc_info.value.code in {"invalid_repositories", "invalid_venues"}
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(_mixed_input(registry, resolution, venues=(object(),)), registry)
+    assert exc_info.value.code == "invalid_venues"
+
+    repo_cases = (
+        (RepositoryEvidence("flash-attention", "accessible", True, "900"), "invalid_repository_observed_at"),
+        (RepositoryEvidence("flash-attention", "accessible", "yes", 900), "invalid_repository_verified"),
+        (RepositoryEvidence("flash-attention", "bad", True, 900), "invalid_repository_state"),
+        (RepositoryEvidence("flash-attention", "declared", True, 900), "invalid_repository_state"),
+        (RepositoryEvidence("flash-attention", "accessible", False, 900), "invalid_repository_state"),
+    )
+    for evidence, code in repo_cases:
+        with pytest.raises(ScoringInputError) as exc_info:
+            project_quality(_mixed_input(registry, resolution, repositories=(evidence,)), registry)
+        assert exc_info.value.code == code
+    venue_cases = (
+        (VenueEvidence("NeurIPS", 2025, "comments", True, True, "900"), "invalid_venue_observed_at"),
+        (VenueEvidence("NeurIPS", 2025, "comments", "yes", True, 900), "invalid_venue_flags"),
+        (VenueEvidence("NeurIPS", 2025, "comments", True, "yes", 900), "invalid_venue_flags"),
+        (VenueEvidence("NeurIPS", 0, "comments", True, True, 900), "invalid_venue_year"),
+        (VenueEvidence("NeurIPS", 9999, "comments", True, True, 900), "invalid_venue_year"),
+    )
+    for evidence, code in venue_cases:
+        with pytest.raises(ScoringInputError) as exc_info:
+            project_quality(_mixed_input(registry, resolution, venues=(evidence,)), registry)
+        assert exc_info.value.code == code
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(_mixed_input(registry, resolution, stage_b_values="bad"), registry)
+    assert exc_info.value.code == "invalid_stage_b_values"
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(_mixed_input(registry, resolution, identity=object()), registry)
+    assert exc_info.value.code == "invalid_identity"
+    with pytest.raises(ScoringInputError) as exc_info:
+        score_components(
+            {
+                COMPONENT_RELEVANCE: ComponentInput(
+                    COMPONENT_RELEVANCE, "known", 10**400
+                )
+            }
+        )
+    assert exc_info.value.code == "invalid_component_value"
+    with pytest.raises(ScoringInputError) as exc_info:
+        score_components(
+            {
+                COMPONENT_RELEVANCE: ComponentInput(
+                    COMPONENT_RELEVANCE, ["known"], 1.0
+                )
+            }
+        )
+    assert exc_info.value.code == "invalid_component_state"
+    with pytest.raises(ScoringInputError) as exc_info:
+        score_components(
+            {
+                COMPONENT_RELEVANCE: ComponentInput(
+                    COMPONENT_RELEVANCE, "known", 1.0, matched=5
+                )
+            }
+        )
+    assert exc_info.value.code == "invalid_component_matched"
+
+    projection = project_quality(valid, registry)
+    for thresholds in (
+        DisplayThresholds(min_score=True),
+        DisplayThresholds(min_score=-1),
+        DisplayThresholds(min_score=101),
+        DisplayThresholds(min_score=10**400),
+        DisplayThresholds(min_coverage=False),
+        DisplayThresholds(min_coverage=-0.1),
+        DisplayThresholds(min_coverage=1.1),
+        "bad",
+    ):
+        with pytest.raises(ScoringInputError) as exc_info:
+            passes_display_thresholds(projection, thresholds)
+        assert exc_info.value.code == "invalid_thresholds"
+    with pytest.raises(ScoringInputError) as exc_info:
+        passes_display_thresholds("bad")
+    assert exc_info.value.code == "invalid_projection"
+    for invalid_batch in ("bad", [object()]):
+        with pytest.raises(ScoringInputError) as exc_info:
+            rank_quality_projections(invalid_batch)
+        assert exc_info.value.code == "invalid_projections"
+        with pytest.raises(ScoringInputError) as exc_info:
+            filter_for_display(invalid_batch)
+        assert exc_info.value.code == "invalid_projections"
+
+    below_threshold = filter_for_display(
+        [projection], DisplayThresholds(min_score=61)
+    )
+    assert below_threshold == ()
+    assert projection.quality_score == 60.5
+    assert projection.quality_coverage == 0.65
+    winner = AnalysisCandidate(ARXIV_ID, 1, "current", "INCLUDE", 9, 1)
+    assert curated_publishable(
+        winner, _metadata(), registry, [_work()]
+    ) is True
 
 
 def test_quality_package_lazy_exports_scoring() -> None:

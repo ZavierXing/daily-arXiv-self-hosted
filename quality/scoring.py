@@ -16,7 +16,11 @@ from decimal import Decimal, ROUND_HALF_UP
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
-from quality.identity_models import IdentityResolution, canonical_arxiv_identity
+from quality.identity_models import (
+    IdentityContractError,
+    IdentityResolution,
+    canonical_arxiv_identity,
+)
 from quality.registry import RegistryBundle
 
 QUALITY_RULE_VERSION = "v1"
@@ -101,8 +105,8 @@ class VenueEvidence:
     venue_id: str
     year: int
     basis: str
-    controlled: bool = True
-    verified: bool = True
+    controlled: bool = False
+    verified: bool = False
     observed_at: int | None = None
 
 
@@ -229,7 +233,12 @@ def _as_decimal(value: float | int) -> Decimal:
 def _validate_numeric_unit(value: Any, path: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ScoringInputError("invalid_component_value", f"{path} must be numeric")
-    number = float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ScoringInputError(
+            "invalid_component_value", f"{path} must be finite and within [0, 1]"
+        ) from exc
     if not math.isfinite(number) or number < 0.0 or number > 1.0:
         raise ScoringInputError(
             "invalid_component_value",
@@ -252,11 +261,13 @@ def _validate_component_input(item: Any, expected_name: str | None = None) -> Co
             "component_name_mismatch",
             f"component key {expected_name!r} does not match {item.name!r}",
         )
-    if item.state not in COMPONENT_STATES:
+    if not isinstance(item.state, str) or item.state not in COMPONENT_STATES:
         raise ScoringInputError(
             "invalid_component_state", f"invalid state {item.state!r}"
         )
-    if item.matched is None or isinstance(item.matched, (str, bytes, bytearray)):
+    if isinstance(item.matched, (str, bytes, bytearray)) or not isinstance(
+        item.matched, (list, tuple)
+    ):
         raise ScoringInputError("invalid_component_matched", "matched must be a sequence")
     if any(not isinstance(value, str) for value in item.matched):
         raise ScoringInputError("invalid_component_matched", "matched must contain strings")
@@ -606,8 +617,15 @@ def _validate_venue_evidence(input_value: ScoringInput) -> tuple[VenueEvidence, 
             raise ScoringInputError(
                 "invalid_venue_id", "venue_id must be non-empty"
             )
-        if isinstance(item.year, bool) or not isinstance(item.year, int):
-            raise ScoringInputError("invalid_venue_year", "year must be an integer")
+        if (
+            isinstance(item.year, bool)
+            or not isinstance(item.year, int)
+            or item.year < 1900
+            or item.year > 2100
+        ):
+            raise ScoringInputError(
+                "invalid_venue_year", "year must be an integer within [1900, 2100]"
+            )
         if not isinstance(item.basis, str):
             raise ScoringInputError("invalid_venue_basis", "basis must be a string")
         if not isinstance(item.controlled, bool) or not isinstance(item.verified, bool):
@@ -765,12 +783,14 @@ def _venue_payload(item: VenueEvidence) -> dict[str, Any]:
 
 
 def _canonical_sorted_items(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    return sorted(
-        (dict(item) for item in items),
-        key=lambda item: json.dumps(
-            item, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-        ),
-    )
+    canonical: dict[str, dict[str, Any]] = {}
+    for item in items:
+        payload = dict(item)
+        key = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        canonical[key] = payload
+    return [canonical[key] for key in sorted(canonical)]
 
 
 def project_quality(
@@ -781,9 +801,14 @@ def project_quality(
         raise ScoringInputError("invalid_scoring_input", "expected ScoringInput")
     if not isinstance(registry, RegistryBundle):
         raise ScoringInputError("invalid_registry", "expected RegistryBundle")
-    base_id, version = canonical_arxiv_identity(
-        input_value.arxiv_id, input_value.version
-    )
+    try:
+        base_id, version = canonical_arxiv_identity(
+            input_value.arxiv_id, input_value.version
+        )
+    except IdentityContractError as exc:
+        raise ScoringInputError(
+            "invalid_arxiv_identity", str(exc)
+        ) from exc
     profile = _validate_profile(input_value.analysis_profile)
     revision = _validate_revision(input_value.analysis_revision)
     cutoff = _validate_cutoff(input_value.evidence_cutoff_ms)
@@ -941,7 +966,12 @@ def _validate_thresholds(thresholds: DisplayThresholds | None) -> tuple[float | 
     if min_score is not None:
         if isinstance(min_score, bool) or not isinstance(min_score, (int, float)):
             raise ScoringInputError("invalid_thresholds", "min_score must be numeric")
-        min_score = float(min_score)
+        try:
+            min_score = float(min_score)
+        except (OverflowError, ValueError) as exc:
+            raise ScoringInputError(
+                "invalid_thresholds", "min_score must be finite and within [0, 100]"
+            ) from exc
         if not math.isfinite(min_score) or min_score < 0.0 or min_score > 100.0:
             raise ScoringInputError(
                 "invalid_thresholds", "min_score must be within [0, 100]"
@@ -951,7 +981,12 @@ def _validate_thresholds(thresholds: DisplayThresholds | None) -> tuple[float | 
             raise ScoringInputError(
                 "invalid_thresholds", "min_coverage must be numeric"
             )
-        min_coverage = float(min_coverage)
+        try:
+            min_coverage = float(min_coverage)
+        except (OverflowError, ValueError) as exc:
+            raise ScoringInputError(
+                "invalid_thresholds", "min_coverage must be finite and within [0, 1]"
+            ) from exc
         if not math.isfinite(min_coverage) or min_coverage < 0.0 or min_coverage > 1.0:
             raise ScoringInputError(
                 "invalid_thresholds", "min_coverage must be within [0, 1]"
