@@ -119,6 +119,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "quality.identity",
         "normalize_identity_text",
     ),
+    "pre_analysis_eligibility_invariants": (
+        "quality.identity",
+        "pre_analysis_eligibility_invariants",
+    ),
     "pre_analysis_eligible": ("quality.identity", "pre_analysis_eligible"),
     "recall_candidate": ("quality.identity", "recall_candidate"),
     "resolve_identity": ("quality.identity", "resolve_identity"),

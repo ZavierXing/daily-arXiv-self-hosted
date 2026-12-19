@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import runpy
 import shutil
 import sqlite3
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,10 @@ from quality.identity import (
     AuthorizationError,
     build_analysis_authorization,
     pre_analysis_eligible,
+)
+from quality.identity_models import (
+    IDENTITY_RESOLUTION_RULE_VERSION,
+    PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
 )
 from quality.identity_storage import (
     IdentityStorageError,
@@ -32,7 +37,8 @@ from storage.migrate import (
     _validate_target_schema,
     initialize_database,
 )
-from storage.schema import TARGET_SCHEMA_VERSION, TARGET_TABLES
+from quality.registry import create_registry_bundle
+from storage.schema import TARGET_SCHEMA_VERSION, TARGET_TABLES, dumps_json_strict
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 V5_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "schema_v5_populated.sql"
@@ -971,3 +977,565 @@ def test_identity_storage_observations_resolutions_and_authorization_contracts(
         ).fetchone()[0] == 1
     finally:
         c.close()
+
+
+def _authorization_from_eligibility(
+    eligibility,
+    *,
+    batch_id: str,
+    report_id: str,
+    profile: str = "current",
+) -> AnalysisAuthorization:
+    return AnalysisAuthorization(
+        batch_id=batch_id,
+        report_id=report_id,
+        arxiv_id=eligibility.identity.arxiv_id,
+        version=eligibility.identity.version,
+        analysis_profile=profile,
+        resolution_fingerprint=eligibility.resolution_fingerprint,
+        metadata_observation_fingerprint=(
+            eligibility.metadata_observation_fingerprint
+        ),
+        registry_snapshot_id=eligibility.registry_snapshot_id,
+        identity_rule_version=IDENTITY_RESOLUTION_RULE_VERSION,
+        eligibility_rule_version=PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+        state="active",
+        expires_at_ms=None,
+    )
+
+
+def _direct_insert_resolution(
+    c: sqlite3.Connection,
+    eligibility,
+    *,
+    eligible_flag: int,
+    evidence_fingerprint: str,
+):
+    resolution = eligibility.identity
+    provenance = (
+        resolution.identity_provenance
+        if resolution.identity_provenance in ("legacy_unverified", "verified_exact")
+        else "legacy_unverified"
+    )
+    return c.execute(
+        """INSERT INTO quality_identity_resolutions (
+               arxiv_id, version, identity_rule_version,
+               eligibility_rule_version, registry_snapshot_id,
+               evidence_fingerprint, resolution_fingerprint,
+               metadata_observation_fingerprint, identity_status,
+               identity_provenance, pre_analysis_eligible,
+               eligibility_reasons_json, conflicts_json, resolution_json,
+               observed_at, evidence_cutoff_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            resolution.arxiv_id,
+            resolution.version,
+            IDENTITY_RESOLUTION_RULE_VERSION,
+            PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+            resolution.registry_snapshot_id,
+            evidence_fingerprint,
+            resolution.resolution_fingerprint,
+            eligibility.metadata_observation_fingerprint,
+            resolution.identity_status,
+            provenance,
+            int(eligible_flag),
+            dumps_json_strict(list(eligibility.reasons)),
+            dumps_json_strict(list(resolution.conflicts)),
+            dumps_json_strict(asdict(resolution)),
+            1000,
+            resolution.evidence_cutoff_ms,
+        ),
+    )
+
+
+def _fingerprint_for(label: str) -> str:
+    return "sha256:" + hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+def test_persisted_eligibility_invariants_and_member_insertion_rejections(
+    tmp_path: Path,
+) -> None:
+    c, _, _ = _fresh_v6(tmp_path, "eligibility_invariants")
+    try:
+        _seed_paper_version(c, ARXIV_ID, VERSION)
+        fixture_registry = identity_base._fixture_registry()
+        valid_work = identity_base._work()
+        valid_metadata = identity_base._metadata()
+        valid_eligibility = pre_analysis_eligible(
+            valid_metadata, fixture_registry, [valid_work], evidence_cutoff_ms=1000
+        )
+        assert valid_eligibility.eligible is True
+
+        tier_b_registry = create_registry_bundle(
+            authors=[
+                {
+                    "openalex_id": "A9001",
+                    "name": "Bob Builder",
+                    "aliases": [],
+                    "tier": "B",
+                    "provenance": ["reviewed_seed"],
+                    "confidence": 0.8,
+                    "updated_at": "2026-12-19",
+                }
+            ],
+            organizations=[],
+            labs=[],
+            projects=[],
+            sources=["reviewed_seed"],
+            generated_at="2026-12-19",
+        )
+        tier_b_metadata = identity_base._metadata(authors=("Bob Builder",))
+        tier_b_work = identity_base._work(
+            authors=(
+                identity_base._work_author(
+                    name="Bob Builder",
+                    author_id="A9001",
+                    institutions=(),
+                    raw_affiliations=(),
+                ),
+            )
+        )
+        tier_b_eligibility = pre_analysis_eligible(
+            tier_b_metadata,
+            tier_b_registry,
+            [tier_b_work],
+            evidence_cutoff_ms=1000,
+        )
+        conflict_work = replace(valid_work, title="Different Work")
+        conflict_eligibility = pre_analysis_eligible(
+            valid_metadata,
+            fixture_registry,
+            [conflict_work],
+            evidence_cutoff_ms=1000,
+        )
+        legacy_metadata = identity_base._metadata(
+            identity_provenance="legacy_unverified"
+        )
+        legacy_eligibility = pre_analysis_eligible(
+            legacy_metadata,
+            fixture_registry,
+            [valid_work],
+            evidence_cutoff_ms=1000,
+        )
+        missing_eligibility = pre_analysis_eligible(
+            valid_metadata,
+            fixture_registry,
+            [],
+            evidence_cutoff_ms=1000,
+        )
+        cases = {
+            "missing_work": missing_eligibility,
+            "tier_b": tier_b_eligibility,
+            "conflict": conflict_eligibility,
+            "legacy": legacy_eligibility,
+        }
+        for name, eligibility in cases.items():
+            assert eligibility.eligible is False, name
+            forged = replace(eligibility, eligible=True)
+            with pytest.raises(IdentityStorageError) as exc_info:
+                record_identity_resolution(c, forged, observed_at=1000)
+            assert exc_info.value.code == "inconsistent_eligibility"
+            assert c.execute(
+                "SELECT COUNT(*) FROM quality_identity_resolutions "
+                "WHERE resolution_fingerprint=?",
+                (eligibility.resolution_fingerprint,),
+            ).fetchone()[0] == 0
+
+            resolution_id = record_identity_resolution(
+                c, eligibility, observed_at=1000
+            )
+            assert resolution_id > 0
+            authorization = _authorization_from_eligibility(
+                eligibility,
+                batch_id=f"batch-{name}",
+                report_id=f"report-{name}",
+            )
+            with pytest.raises(IdentityStorageError) as exc_info:
+                persist_authorization_batch(
+                    c,
+                    batch_id=authorization.batch_id,
+                    report_id=authorization.report_id,
+                    registry_snapshot_id=authorization.registry_snapshot_id,
+                    identity_rule_version=authorization.identity_rule_version,
+                    eligibility_rule_version=(
+                        authorization.eligibility_rule_version
+                    ),
+                    authorizations=[authorization],
+                    now_ms=1000,
+                )
+            assert exc_info.value.code == "ineligible_resolution"
+            assert c.execute(
+                "SELECT COUNT(*) FROM quality_authorization_batches WHERE batch_id=?",
+                (authorization.batch_id,),
+            ).fetchone()[0] == 0
+            assert c.execute(
+                "SELECT COUNT(*) FROM quality_authorization_members WHERE batch_id=?",
+                (authorization.batch_id,),
+            ).fetchone()[0] == 0
+            direct_batch = f"direct-{name}"
+            c.execute(
+                """INSERT INTO quality_authorization_batches (
+                       batch_id, report_id, registry_snapshot_id,
+                       identity_rule_version, eligibility_rule_version,
+                       state, created_at, updated_at, revoked_at
+                   ) VALUES (?, ?, ?, 'v1', 'v1', 'active', 1000, 1000, NULL)""",
+                (
+                    direct_batch,
+                    f"direct-report-{name}",
+                    eligibility.registry_snapshot_id,
+                ),
+            )
+            with pytest.raises(sqlite3.IntegrityError):
+                c.execute(
+                    """INSERT INTO quality_authorization_members (
+                           batch_id, arxiv_id, version, analysis_profile,
+                           report_id, resolution_id, resolution_fingerprint,
+                           metadata_observation_fingerprint,
+                           registry_snapshot_id, identity_rule_version,
+                           eligibility_rule_version, created_at, updated_at
+                       ) VALUES (?, ?, 1, 'current', ?, ?, ?, ?, ?, 'v1',
+                                 'v1', 1000, 1000)""",
+                    (
+                        direct_batch,
+                        ARXIV_ID,
+                        f"direct-report-{name}",
+                        resolution_id,
+                        eligibility.resolution_fingerprint,
+                        eligibility.metadata_observation_fingerprint,
+                        eligibility.registry_snapshot_id,
+                    ),
+                )
+
+            with pytest.raises(sqlite3.IntegrityError):
+                _direct_insert_resolution(
+                    c,
+                    forged,
+                    eligible_flag=1,
+                    evidence_fingerprint=_fingerprint_for(f"forged-{name}"),
+                )
+
+        # Valid eligible resolution replay and contradictory false-flag rejection.
+        valid_resolution_id = record_identity_resolution(
+            c, valid_eligibility, observed_at=1000
+        )
+        assert record_identity_resolution(
+            c, valid_eligibility, observed_at=1000
+        ) == valid_resolution_id
+        with pytest.raises(IdentityStorageError) as exc_info:
+            record_identity_resolution(
+                c, replace(valid_eligibility, eligible=False), observed_at=1000
+            )
+        assert exc_info.value.code == "inconsistent_eligibility"
+        with pytest.raises(sqlite3.IntegrityError):
+            _direct_insert_resolution(
+                c,
+                replace(valid_eligibility, eligible=False),
+                eligible_flag=0,
+                evidence_fingerprint=_fingerprint_for("valid-ineligible"),
+            )
+
+        authorization = _authorization_from_eligibility(
+            valid_eligibility, batch_id="batch-valid", report_id="report-valid"
+        )
+        assert persist_authorization_batch(
+            c,
+            batch_id=authorization.batch_id,
+            report_id=authorization.report_id,
+            registry_snapshot_id=authorization.registry_snapshot_id,
+            identity_rule_version=authorization.identity_rule_version,
+            eligibility_rule_version=authorization.eligibility_rule_version,
+            authorizations=[authorization],
+            now_ms=1000,
+        ) == {"members_inserted": 1, "members_total": 1}
+        assert persist_authorization_batch(
+            c,
+            batch_id=authorization.batch_id,
+            report_id=authorization.report_id,
+            registry_snapshot_id=authorization.registry_snapshot_id,
+            identity_rule_version=authorization.identity_rule_version,
+            eligibility_rule_version=authorization.eligibility_rule_version,
+            authorizations=[authorization],
+            now_ms=1001,
+        ) == {"members_inserted": 0, "members_total": 1}
+
+        # Mixed valid+ineligible batch rolls back with no partial membership.
+        mixed_valid = replace(
+            authorization, batch_id="batch-mixed", report_id="report-mixed"
+        )
+        mixed_ineligible = _authorization_from_eligibility(
+            missing_eligibility,
+            batch_id="batch-mixed",
+            report_id="report-mixed",
+            profile="secondary",
+        )
+        with pytest.raises(IdentityStorageError):
+            persist_authorization_batch(
+                c,
+                batch_id="batch-mixed",
+                report_id="report-mixed",
+                registry_snapshot_id=authorization.registry_snapshot_id,
+                identity_rule_version=authorization.identity_rule_version,
+                eligibility_rule_version=authorization.eligibility_rule_version,
+                authorizations=[mixed_valid, mixed_ineligible],
+                now_ms=1000,
+            )
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_authorization_batches "
+            "WHERE batch_id='batch-mixed'"
+        ).fetchone()[0] == 0
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_authorization_members "
+            "WHERE batch_id='batch-mixed'"
+        ).fetchone()[0] == 0
+    finally:
+        c.close()
+
+
+def _populated_v6_db(
+    tmp_path: Path, name: str
+) -> tuple[Path, Path, int, int, AnalysisAuthorization]:
+    db_path, store = _create_v5_fixture_db(tmp_path, name)
+    initialize_database(db_path=db_path, store_dir=store)
+    c = conn(db_path=db_path, store_dir=store)
+    try:
+        eligibility, authorization = _eligible_fixture()
+        obs_id = record_identity_observation(
+            c,
+            arxiv_id=ARXIV_ID,
+            version=VERSION,
+            provider="openalex",
+            fetch_token=51,
+            observed_at=1000,
+            source="openalex",
+            source_version="openalex_work_v1",
+            identity_provenance="verified_exact",
+            normalized_payload={"works": [{"work_id": "W1"}]},
+        )
+        resolution_id = record_identity_resolution(
+            c, eligibility, observed_at=1000
+        )
+        persist_authorization_batch(
+            c,
+            batch_id=authorization.batch_id,
+            report_id=authorization.report_id,
+            registry_snapshot_id=authorization.registry_snapshot_id,
+            identity_rule_version=authorization.identity_rule_version,
+            eligibility_rule_version=authorization.eligibility_rule_version,
+            authorizations=[authorization],
+            now_ms=1000,
+        )
+    finally:
+        c.close()
+    return db_path, store, obs_id, resolution_id, authorization
+
+
+def test_v6_trigger_validation_and_repair_preserves_schema_and_data(
+    tmp_path: Path,
+) -> None:
+    db_path, store, obs_id, resolution_id, _ = _populated_v6_db(
+        tmp_path, "trigger_repair"
+    )
+    c = conn(db_path=db_path, store_dir=store)
+    try:
+        _assert_canonical_v6(c)
+    finally:
+        c.close()
+
+    # 1. Missing observation immutability trigger is detected and repaired.
+    _exec_sql(db_path, "DROP TRIGGER trg_q_identity_obs_immutable;")
+    c = conn(db_path=db_path, store_dir=store)
+    ref = _build_reference_db()
+    try:
+        errors = _validate_target_schema(c, ref)
+        assert any("quality_identity_observations: trigger mismatch" in e for e in errors)
+    finally:
+        ref.close()
+        c.close()
+    repair = initialize_database(db_path=db_path, store_dir=store)
+    assert repair.actions["quality_identity_observations"] == "ALTER"
+    c = conn(db_path=db_path, store_dir=store)
+    try:
+        _assert_canonical_v6(c)
+        with pytest.raises(sqlite3.IntegrityError):
+            c.execute(
+                "UPDATE quality_identity_observations SET source='tampered' "
+                "WHERE observation_id=?",
+                (obs_id,),
+            )
+        assert c.execute(
+            "SELECT source FROM quality_identity_observations WHERE observation_id=?",
+            (obs_id,),
+        ).fetchone()[0] == "openalex"
+        assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        c.close()
+    rerun = initialize_database(db_path=db_path, store_dir=store)
+    assert all(action == "UNCHANGED" for action in rerun.actions.values())
+
+    # 2. Ineffective resolution trigger definition is detected and replaced.
+    _exec_sql(
+        db_path,
+        """
+        DROP TRIGGER trg_q_identity_res_immutable;
+        CREATE TRIGGER trg_q_identity_res_immutable
+        BEFORE UPDATE ON quality_identity_resolutions
+        WHEN 0 BEGIN SELECT RAISE(ABORT, 'weakened'); END;
+        """,
+    )
+    c = conn(db_path=db_path, store_dir=store)
+    ref = _build_reference_db()
+    try:
+        errors = _validate_target_schema(c, ref)
+        assert any("quality_identity_resolutions: trigger mismatch" in e for e in errors)
+    finally:
+        ref.close()
+        c.close()
+    repair = initialize_database(db_path=db_path, store_dir=store)
+    assert repair.actions["quality_identity_resolutions"] == "ALTER"
+    c = conn(db_path=db_path, store_dir=store)
+    try:
+        _assert_canonical_v6(c)
+        with pytest.raises(sqlite3.IntegrityError):
+            c.execute(
+                "UPDATE quality_identity_resolutions SET pre_analysis_eligible=0 "
+                "WHERE resolution_id=?",
+                (resolution_id,),
+            )
+        assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        c.close()
+    rerun = initialize_database(db_path=db_path, store_dir=store)
+    assert all(action == "UNCHANGED" for action in rerun.actions.values())
+
+    # 3. Individual missing indexes on both populated tables repair without trigger replay errors.
+    for table, index_name in (
+        ("quality_identity_observations", "idx_q_identity_obs_latest"),
+        ("quality_identity_resolutions", "idx_q_identity_res_paper"),
+    ):
+        _exec_sql(db_path, f"DROP INDEX {index_name};")
+        repair = initialize_database(db_path=db_path, store_dir=store)
+        assert repair.actions[table] == "ALTER"
+        c = conn(db_path=db_path, store_dir=store)
+        try:
+            _assert_canonical_v6(c)
+            assert c.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                (index_name,),
+            ).fetchone() is not None
+            with pytest.raises(sqlite3.IntegrityError):
+                if table == "quality_identity_observations":
+                    c.execute(
+                        "UPDATE quality_identity_observations SET source='x' "
+                        "WHERE observation_id=?",
+                        (obs_id,),
+                    )
+                else:
+                    c.execute(
+                        "UPDATE quality_identity_resolutions SET pre_analysis_eligible=0 "
+                        "WHERE resolution_id=?",
+                        (resolution_id,),
+                    )
+            assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert c.execute(
+                "SELECT COUNT(*) FROM quality_authorization_members "
+                "WHERE batch_id='batch-1'"
+            ).fetchone()[0] == 1
+            assert c.execute(
+                "SELECT fact_provenance FROM quality_repository_observations"
+            ).fetchone()[0] == "verified_exact"
+        finally:
+            c.close()
+        rerun = initialize_database(db_path=db_path, store_dir=store)
+        assert all(action == "UNCHANGED" for action in rerun.actions.values())
+
+    # 4. A same-named trigger on the wrong owning table is rejected and repaired.
+    _exec_sql(
+        db_path,
+        """
+        DROP TRIGGER trg_q_identity_obs_immutable;
+        CREATE TRIGGER trg_q_identity_obs_immutable
+        BEFORE UPDATE ON marks BEGIN SELECT 1; END;
+        """,
+    )
+    c = conn(db_path=db_path, store_dir=store)
+    ref = _build_reference_db()
+    try:
+        errors = _validate_target_schema(c, ref)
+        assert any("quality_identity_observations: trigger mismatch" in e for e in errors)
+        assert any("marks: trigger mismatch" in e for e in errors)
+    finally:
+        ref.close()
+        c.close()
+    repair = initialize_database(db_path=db_path, store_dir=store)
+    assert repair.actions["quality_identity_observations"] == "ALTER"
+    assert repair.actions["marks"] == "ALTER"
+    c = conn(db_path=db_path, store_dir=store)
+    try:
+        _assert_canonical_v6(c)
+        owners = {
+            r["tbl_name"]
+            for r in c.execute(
+                "SELECT tbl_name FROM sqlite_master WHERE type='trigger' "
+                "AND name='trg_q_identity_obs_immutable'"
+            ).fetchall()
+        }
+        assert owners == {"quality_identity_observations"}
+    finally:
+        c.close()
+    rerun = initialize_database(db_path=db_path, store_dir=store)
+    assert all(action == "UNCHANGED" for action in rerun.actions.values())
+
+
+def test_v6_fast_path_rejects_dangling_members_and_accepts_clean_rerun(
+    tmp_path: Path,
+) -> None:
+    db_path, store, _, resolution_id, _ = _populated_v6_db(
+        tmp_path, "dangling_member"
+    )
+    clean = initialize_database(db_path=db_path, store_dir=store)
+    assert all(action == "UNCHANGED" for action in clean.actions.values())
+    c = conn(db_path=db_path, store_dir=store)
+    try:
+        member_before = dict(
+            c.execute(
+                "SELECT * FROM quality_authorization_members WHERE batch_id='batch-1'"
+            ).fetchone()
+        )
+        assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        c.close()
+
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.execute("PRAGMA foreign_keys=OFF")
+        raw.execute(
+            "DELETE FROM quality_identity_resolutions WHERE resolution_id=?",
+            (resolution_id,),
+        )
+        raw.commit()
+        assert raw.execute("PRAGMA foreign_key_check").fetchall() != []
+    finally:
+        raw.close()
+
+    with pytest.raises(MigrationError, match="PRAGMA foreign_key_check failed"):
+        initialize_database(db_path=db_path, store_dir=store)
+
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.row_factory = sqlite3.Row
+        assert raw.execute(
+            "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+        ).fetchone()[0] == "6"
+        member_after = dict(
+            raw.execute(
+                "SELECT * FROM quality_authorization_members WHERE batch_id='batch-1'"
+            ).fetchone()
+        )
+        assert member_after == member_before
+        assert raw.execute(
+            "SELECT 1 FROM quality_identity_resolutions WHERE resolution_id=?",
+            (resolution_id,),
+        ).fetchone() is None
+        assert raw.execute("PRAGMA foreign_key_check").fetchall() != []
+    finally:
+        raw.close()

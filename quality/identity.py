@@ -1296,22 +1296,11 @@ def resolve_identity(
     )
 
 
-def pre_analysis_eligible(
-    metadata: PaperMetadata,
-    registry: RegistryBundle,
-    work_observations: Sequence[WorkObservation] = (),
-    *,
-    evidence_cutoff_ms: int | None = None,
-) -> PreAnalysisEligibility:
-    view = _metadata_view(metadata)
-    resolution = resolve_identity(
-        metadata,
-        registry,
-        work_observations,
-        evidence_cutoff_ms=evidence_cutoff_ms,
-    )
+def _pre_analysis_eligibility_outcome(
+    resolution: IdentityResolution, *, identity_provenance: str
+) -> tuple[bool, tuple[str, ...]]:
     reasons: set[str] = set()
-    if view.identity_provenance != IDENTITY_PROVENANCE_VERIFIED_EXACT:
+    if identity_provenance != IDENTITY_PROVENANCE_VERIFIED_EXACT:
         reasons.add("metadata_not_verified_exact")
     if resolution.identity_status == IDENTITY_STATUS_CONFLICT:
         if resolution.conflicts:
@@ -1330,13 +1319,49 @@ def pre_analysis_eligible(
         reasons.update(resolution.conflicts)
     eligible = (
         not reasons
-        and view.identity_provenance == IDENTITY_PROVENANCE_VERIFIED_EXACT
+        and identity_provenance == IDENTITY_PROVENANCE_VERIFIED_EXACT
         and resolution.identity_status == IDENTITY_STATUS_VERIFIED
         and bool(resolution.endorsements)
     )
+    return eligible, tuple(sorted(reasons))
+
+
+def pre_analysis_eligibility_invariants(
+    eligibility: PreAnalysisEligibility,
+) -> tuple[bool, tuple[str, ...]]:
+    """Return the pure eligible flag and reasons implied by a stored resolution."""
+    if not isinstance(eligibility, PreAnalysisEligibility) or not isinstance(
+        eligibility.identity, IdentityResolution
+    ):
+        raise IdentityContractError(
+            "invalid_eligibility", "eligibility must be a PreAnalysisEligibility"
+        )
+    return _pre_analysis_eligibility_outcome(
+        eligibility.identity,
+        identity_provenance=eligibility.identity.identity_provenance,
+    )
+
+
+def pre_analysis_eligible(
+    metadata: PaperMetadata,
+    registry: RegistryBundle,
+    work_observations: Sequence[WorkObservation] = (),
+    *,
+    evidence_cutoff_ms: int | None = None,
+) -> PreAnalysisEligibility:
+    view = _metadata_view(metadata)
+    resolution = resolve_identity(
+        metadata,
+        registry,
+        work_observations,
+        evidence_cutoff_ms=evidence_cutoff_ms,
+    )
+    eligible, reason_tuple = _pre_analysis_eligibility_outcome(
+        resolution, identity_provenance=view.identity_provenance
+    )
     return PreAnalysisEligibility(
         eligible=eligible,
-        reasons=tuple(sorted(reasons)),
+        reasons=reason_tuple,
         resolution_fingerprint=resolution.resolution_fingerprint,
         metadata_observation_fingerprint=view.metadata_fingerprint,
         registry_snapshot_id=registry.snapshot_id,

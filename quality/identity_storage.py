@@ -11,6 +11,7 @@ from typing import Any, Iterator, Mapping, Sequence
 from storage.db import write_tx
 from storage.schema import dumps_json_strict, parse_json_strict
 
+from quality.identity import pre_analysis_eligibility_invariants
 from quality.identity_models import (
     AUTHORIZATION_STATE_ACTIVE,
     IDENTITY_PROVENANCE_VERIFIED_EXACT,
@@ -224,6 +225,28 @@ def record_identity_resolution(
             "invalid_resolution", "eligibility must be a PreAnalysisEligibility"
         )
     resolution = eligibility.identity
+    if not isinstance(eligibility.eligible, bool):
+        raise IdentityStorageError("invalid_resolution", "eligible must be boolean")
+    if isinstance(eligibility.reasons, (str, bytes, bytearray)) or not isinstance(
+        eligibility.reasons, (tuple, list)
+    ) or any(not isinstance(item, str) for item in eligibility.reasons):
+        raise IdentityStorageError(
+            "invalid_resolution", "eligibility reasons must be a tuple of strings"
+        )
+    try:
+        expected_eligible, expected_reasons = pre_analysis_eligibility_invariants(
+            eligibility
+        )
+    except IdentityContractError as exc:
+        raise IdentityStorageError("invalid_resolution", str(exc)) from exc
+    if (
+        eligibility.eligible != expected_eligible
+        or tuple(sorted(eligibility.reasons)) != expected_reasons
+    ):
+        raise IdentityStorageError(
+            "inconsistent_eligibility",
+            "eligibility flag or reasons disagree with the resolution invariants",
+        )
     base, canonical_version = _canonical_identity(
         resolution.arxiv_id, resolution.version
     )
@@ -262,9 +285,7 @@ def record_identity_resolution(
         resolution.identity_provenance
     )
     eligible_flag = 1 if eligibility.eligible else 0
-    if not isinstance(eligibility.eligible, bool):
-        raise IdentityStorageError("invalid_resolution", "eligible must be boolean")
-    reasons = [str(item) for item in eligibility.reasons]
+    reasons = list(eligibility.reasons)
     conflicts = [str(item) for item in resolution.conflicts]
     try:
         resolution_json = dumps_json_strict(asdict(resolution))

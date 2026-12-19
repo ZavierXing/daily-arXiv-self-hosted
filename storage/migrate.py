@@ -233,6 +233,15 @@ def _table_index_sqls(c: sqlite3.Connection, table: str) -> dict[str, str]:
     return {r["name"]: _normalize_sql(r["sql"]) for r in rows}
 
 
+def _table_trigger_sqls(c: sqlite3.Connection, table: str) -> dict[str, str]:
+    rows = c.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type='trigger' "
+        "AND tbl_name=? COLLATE NOCASE AND sql IS NOT NULL",
+        (table,),
+    ).fetchall()
+    return {r["name"]: _normalize_sql(r["sql"]) for r in rows}
+
+
 def _table_fks(c: sqlite3.Connection, table: str) -> list[tuple[str, str, str, str, str]]:
     rows = c.execute(f"PRAGMA foreign_key_list({_quote_ident(table)})").fetchall()
     return sorted(
@@ -277,6 +286,8 @@ def _build_reference_db() -> sqlite3.Connection:
         ref.execute(spec.create_sql)
         for idx_sql in spec.indexes_sql:
             ref.execute(idx_sql)
+        for trigger_sql in spec.triggers_sql:
+            ref.execute(trigger_sql)
     return ref
 
 
@@ -301,6 +312,13 @@ def _validate_target_schema(c: sqlite3.Connection, ref: sqlite3.Connection) -> l
         if got_idx_sqls != exp_idx_sqls:
             errors.append(
                 f"{name}: index SQL mismatch got={got_idx_sqls} expected={exp_idx_sqls}"
+            )
+
+        got_triggers = _table_trigger_sqls(c, name)
+        exp_triggers = _table_trigger_sqls(ref, name)
+        if got_triggers != exp_triggers:
+            errors.append(
+                f"{name}: trigger mismatch got={got_triggers} expected={exp_triggers}"
             )
 
         got_fks = _table_fks(c, name)
@@ -332,10 +350,18 @@ def _drop_table_indexes(c: sqlite3.Connection, table: str) -> None:
         c.execute(f"DROP INDEX IF EXISTS {_quote_ident(r['name'])}")
 
 
-def _create_table_and_indexes(c: sqlite3.Connection, spec: TableSpec) -> None:
-    c.execute(spec.create_sql)
+def _create_table_auxiliary_objects(
+    c: sqlite3.Connection, spec: TableSpec
+) -> None:
     for idx_sql in spec.indexes_sql:
         c.execute(idx_sql)
+    for trigger_sql in spec.triggers_sql:
+        c.execute(trigger_sql)
+
+
+def _create_table_and_indexes(c: sqlite3.Connection, spec: TableSpec) -> None:
+    c.execute(spec.create_sql)
+    _create_table_auxiliary_objects(c, spec)
 
 
 def _read_sequence(c: sqlite3.Connection, table_name: str) -> int:
@@ -452,6 +478,8 @@ def _plan_table_action(
     exp_idx, exp_uniq = _table_indexes(ref, name)
     got_idx_sqls = _table_index_sqls(c, name)
     exp_idx_sqls = _table_index_sqls(ref, name)
+    got_triggers = _table_trigger_sqls(c, name)
+    exp_triggers = _table_trigger_sqls(ref, name)
     got_fks = _table_fks(c, name)
     exp_fks = _table_fks(ref, name)
     got_sql = _table_sql(c, name)
@@ -467,6 +495,7 @@ def _plan_table_action(
         table_matches
         and got_idx == exp_idx
         and got_idx_sqls == exp_idx_sqls
+        and got_triggers == exp_triggers
     )
 
     if name == "marks" and (not table_matches or _needs_marks_normalization(c)):
@@ -549,8 +578,7 @@ def _rebuild_generic(
     _drop_table_indexes(c, name)
     c.execute(f'DROP TABLE "{name}"')
     c.execute(f'ALTER TABLE "{tmp_name}" RENAME TO "{name}"')
-    for idx_sql in spec.indexes_sql:
-        c.execute(idx_sql)
+    _create_table_auxiliary_objects(c, spec)
 
 
 def _rebuild_papers(c: sqlite3.Connection, spec: TableSpec, report: MigrationReport) -> None:
@@ -789,8 +817,7 @@ def _rebuild_llm_attempts(
     _drop_table_indexes(c, "llm_attempts")
     c.execute("DROP TABLE llm_attempts")
     c.execute(f'ALTER TABLE "{tmp_name}" RENAME TO llm_attempts')
-    for idx_sql in spec.indexes_sql:
-        c.execute(idx_sql)
+    _create_table_auxiliary_objects(c, spec)
     _ensure_sequence_at_least(c, "llm_attempts", max(old_seq, old_max_id))
 
 
@@ -828,8 +855,7 @@ def _rebuild_marks(c: sqlite3.Connection, spec: TableSpec, report: MigrationRepo
     _drop_table_indexes(c, "marks")
     c.execute("DROP TABLE marks")
     c.execute(f'ALTER TABLE "{tmp_name}" RENAME TO marks')
-    for idx_sql in spec.indexes_sql:
-        c.execute(idx_sql)
+    _create_table_auxiliary_objects(c, spec)
 
 
 def _normalize_review_recommend(
@@ -897,8 +923,7 @@ def _rebuild_reviews(c: sqlite3.Connection, spec: TableSpec, report: MigrationRe
     _drop_table_indexes(c, "reviews")
     c.execute("DROP TABLE reviews")
     c.execute(f'ALTER TABLE "{tmp_name}" RENAME TO reviews')
-    for idx_sql in spec.indexes_sql:
-        c.execute(idx_sql)
+    _create_table_auxiliary_objects(c, spec)
 
 
 def _rebuild_review_inflight(c: sqlite3.Connection, spec: TableSpec) -> None:
@@ -935,8 +960,7 @@ def _rebuild_review_inflight(c: sqlite3.Connection, spec: TableSpec) -> None:
     _drop_table_indexes(c, "review_inflight")
     c.execute("DROP TABLE review_inflight")
     c.execute(f'ALTER TABLE "{tmp_name}" RENAME TO review_inflight')
-    for idx_sql in spec.indexes_sql:
-        c.execute(idx_sql)
+    _create_table_auxiliary_objects(c, spec)
 
 
 def _count_orphan_job_attempts(c: sqlite3.Connection, existing: set[str]) -> int:
@@ -1034,6 +1058,36 @@ def _drop_displaced_or_drifted_indexes(
                 c.execute(f"DROP INDEX IF EXISTS {_quote_ident(idx_name)}")
         elif tbl_name in TARGET_TABLE_MAP and planned.get(tbl_name) in ("ALTER", "REBUILD"):
             c.execute(f"DROP INDEX IF EXISTS {_quote_ident(idx_name)}")
+
+    target_trigger_owner_and_sql: dict[str, tuple[str, str, str]] = {}
+    for spec in TARGET_TABLES:
+        for trigger_name, trigger_sql in _table_trigger_sqls(ref, spec.name).items():
+            target_trigger_owner_and_sql[trigger_name.lower()] = (
+                trigger_name,
+                spec.name,
+                trigger_sql,
+            )
+
+    existing_triggers = c.execute(
+        "SELECT name, tbl_name, sql FROM sqlite_master "
+        "WHERE type='trigger' AND sql IS NOT NULL"
+    ).fetchall()
+    for r in existing_triggers:
+        trigger_name = r["name"]
+        tbl_name = r["tbl_name"]
+        trig_key = trigger_name.lower()
+        trig_sql_norm = _normalize_sql(r["sql"])
+        if trig_key in target_trigger_owner_and_sql:
+            exp_name, exp_tbl, exp_sql = target_trigger_owner_and_sql[trig_key]
+            if (
+                trigger_name != exp_name
+                or tbl_name.lower() != exp_tbl.lower()
+                or trig_sql_norm != exp_sql
+                or planned.get(exp_tbl) == "REBUILD"
+            ):
+                c.execute(f"DROP TRIGGER IF EXISTS {_quote_ident(trigger_name)}")
+        elif tbl_name in TARGET_TABLE_MAP and planned.get(tbl_name) in ("ALTER", "REBUILD"):
+            c.execute(f"DROP TRIGGER IF EXISTS {_quote_ident(trigger_name)}")
 
 
 def _capture_id_stats(
@@ -1561,8 +1615,18 @@ def initialize_database(
                         and _test_fail_hook is None
                     ):
                         c.execute("BEGIN IMMEDIATE")
-                        c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
-                        c.execute("COMMIT")
+                        try:
+                            fk_errors = c.execute("PRAGMA foreign_key_check").fetchall()
+                            if fk_errors:
+                                raise MigrationError(
+                                    f"PRAGMA foreign_key_check failed with {len(fk_errors)} violation(s)"
+                                )
+                            c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+                            c.execute("COMMIT")
+                        except BaseException:
+                            if c.in_transaction:
+                                c.execute("ROLLBACK")
+                            raise
                         _enforce_private_permissions(resolved_store_dir, resolved_db_path)
                         report.actions = {spec.name: "UNCHANGED" for spec in TARGET_TABLES}
                         return report
@@ -1609,6 +1673,16 @@ def initialize_database(
                                 idx_name = (m.group(1) or m.group(2)) if m else idx_sql.split()[2]
                                 if idx_name.lower() not in current_idx_keys:
                                     c.execute(idx_sql)
+                            current_trigger_keys = {k.lower() for k in _table_trigger_sqls(c, spec.name).keys()}
+                            for trigger_sql in spec.triggers_sql:
+                                tm = re.match(
+                                    r'^\s*CREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|([^\s(]+))',
+                                    trigger_sql,
+                                    flags=re.IGNORECASE,
+                                )
+                                trigger_name = (tm.group(1) or tm.group(2)) if tm else trigger_sql.split()[2]
+                                if trigger_name.lower() not in current_trigger_keys:
+                                    c.execute(trigger_sql)
                         elif action == "REBUILD":
                             if spec.name == "papers":
                                 _rebuild_papers(c, spec, report)

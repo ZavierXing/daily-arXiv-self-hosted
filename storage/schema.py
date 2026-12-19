@@ -30,6 +30,7 @@ class TableSpec:
     name: str
     create_sql: str
     indexes_sql: tuple[str, ...] = ()
+    triggers_sql: tuple[str, ...] = ()
 
 
 TARGET_TABLES: tuple[TableSpec, ...] = (
@@ -437,6 +438,8 @@ CREATE TABLE quality_identity_observations (
         indexes_sql=(
             "CREATE INDEX idx_q_identity_obs_latest ON quality_identity_observations(arxiv_id, version, provider, observed_at DESC, observation_id DESC)",
             "CREATE INDEX idx_q_identity_obs_token ON quality_identity_observations(provider, fetch_token)",
+        ),
+        triggers_sql=(
             "CREATE TRIGGER trg_q_identity_obs_immutable BEFORE UPDATE ON quality_identity_observations BEGIN SELECT RAISE(ABORT, 'quality_identity_observations rows are immutable'); END",
         ),
     ),
@@ -462,6 +465,40 @@ CREATE TABLE quality_identity_resolutions (
     resolution_json TEXT NOT NULL CHECK (length(trim(resolution_json)) > 0),
     observed_at    INTEGER NOT NULL,
     evidence_cutoff_ms INTEGER,
+    CHECK (json_valid(eligibility_reasons_json) = 1),
+    CHECK (json_valid(conflicts_json) = 1),
+    CHECK (json_valid(resolution_json) = 1),
+    CHECK (json_type(eligibility_reasons_json) IS 'array'),
+    CHECK (json_type(conflicts_json) IS 'array'),
+    CHECK (json_type(resolution_json) IS 'object'),
+    CHECK (
+        pre_analysis_eligible = 0
+        OR (
+            identity_status = 'identity_verified'
+            AND identity_provenance = 'verified_exact'
+            AND json_array_length(eligibility_reasons_json) = 0
+            AND json_array_length(conflicts_json) = 0
+            AND json_extract(resolution_json, '$.identity_status') IS 'identity_verified'
+            AND json_extract(resolution_json, '$.identity_provenance') IS 'verified_exact'
+            AND json_type(json_extract(resolution_json, '$.endorsements')) IS 'array'
+            AND json_array_length(json_extract(resolution_json, '$.endorsements')) > 0
+            AND json_type(json_extract(resolution_json, '$.conflicts')) IS 'array'
+            AND json_array_length(json_extract(resolution_json, '$.conflicts')) = 0
+        )
+    ),
+    CHECK (
+        pre_analysis_eligible = 1
+        OR identity_status != 'identity_verified'
+        OR identity_provenance != 'verified_exact'
+        OR json_array_length(eligibility_reasons_json) > 0
+        OR json_array_length(conflicts_json) > 0
+        OR json_type(json_extract(resolution_json, '$.endorsements')) IS NOT 'array'
+        OR json_array_length(json_extract(resolution_json, '$.endorsements')) = 0
+        OR json_extract(resolution_json, '$.identity_status') IS NOT 'identity_verified'
+        OR json_extract(resolution_json, '$.identity_provenance') IS NOT 'verified_exact'
+        OR json_type(json_extract(resolution_json, '$.conflicts')) IS NOT 'array'
+        OR json_array_length(json_extract(resolution_json, '$.conflicts')) > 0
+    ),
     UNIQUE (arxiv_id, version, identity_rule_version, eligibility_rule_version, registry_snapshot_id, evidence_fingerprint),
     UNIQUE (
         resolution_id, arxiv_id, version, resolution_fingerprint,
@@ -475,6 +512,8 @@ CREATE TABLE quality_identity_resolutions (
         indexes_sql=(
             "CREATE INDEX idx_q_identity_res_paper ON quality_identity_resolutions(arxiv_id, version, observed_at DESC, resolution_id DESC)",
             "CREATE INDEX idx_q_identity_res_eligible ON quality_identity_resolutions(arxiv_id, version, pre_analysis_eligible, identity_status)",
+        ),
+        triggers_sql=(
             "CREATE TRIGGER trg_q_identity_res_immutable BEFORE UPDATE ON quality_identity_resolutions BEGIN SELECT RAISE(ABORT, 'quality_identity_resolutions rows are immutable'); END",
         ),
     ),
