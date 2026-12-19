@@ -12,11 +12,17 @@ from quality.registry import (
     ALIAS_STATUS_AMBIGUOUS,
     ALIAS_STATUS_RESOLVED,
     ALIAS_STATUS_UNRESOLVED,
+    AuthorRecord,
     KIND_AUTHORS,
     KIND_LABS,
     KIND_ORGANIZATIONS,
     KIND_PROJECTS,
+    MAX_ALIAS_LENGTH,
+    MAX_ALIASES_PER_ENTITY,
+    MAX_JSON_FILE_BYTES,
+    REGISTRY_ENTITY_KINDS,
     REGISTRY_SCHEMA_VERSION,
+    RegistryBundle,
     RegistryFormatError,
     RegistryValidationError,
     RegistryVersionError,
@@ -57,6 +63,164 @@ def _assert_validation_error(docs: dict, code: str) -> None:
     with pytest.raises(RegistryValidationError) as exc_info:
         parse_registry_bundle(docs)
     assert exc_info.value.code == code
+
+
+def _single_entity_bundle(kind: str, name: str, aliases: list[str]):
+    common = {
+        "name": name,
+        "aliases": aliases,
+        "provenance": ["reviewed_seed"],
+        "confidence": 0.5,
+        "updated_at": "2026-12-19",
+    }
+    organizations = []
+    authors = []
+    labs = []
+    projects = []
+    if kind == KIND_ORGANIZATIONS:
+        organizations.append(
+            {"openalex_id": "I1", "type": "company", **common}
+        )
+    elif kind == KIND_AUTHORS:
+        authors.append(
+            {"openalex_id": "A1", "tier": "B", **common}
+        )
+    elif kind == KIND_LABS:
+        organizations.append(
+            {
+                "openalex_id": "I1",
+                "name": "Example Organization",
+                "aliases": [],
+                "type": "company",
+                "provenance": ["reviewed_seed"],
+                "confidence": 0.5,
+                "updated_at": "2026-12-19",
+            }
+        )
+        labs.append(
+            {"id": "lab1", "organization_id": "I1", **common}
+        )
+    else:
+        projects.append(
+            {
+                "project_id": "project1",
+                "repo": "example/project",
+                "core_contributors": [],
+                **common,
+            }
+        )
+    return create_registry_bundle(
+        authors=authors,
+        organizations=organizations,
+        labs=labs,
+        projects=projects,
+        sources=["reviewed_seed"],
+        generated_at="2026-12-19",
+    )
+
+
+def _encode_document(document: dict) -> bytes:
+    return (
+        json.dumps(
+            document,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n"
+    ).encode("utf-8")
+
+
+def _canonical_authors_document(raw_authors: list[dict]) -> dict:
+    records = []
+    for raw in raw_authors:
+        aliases = sorted(
+            set(raw["aliases"]) | {normalize_registry_alias(raw["name"])}
+        )
+        records.append(
+            {
+                "aliases": aliases,
+                "confidence": float(raw["confidence"]),
+                "github_login": raw.get("github_login"),
+                "lab_ids": sorted(set(raw.get("lab_ids", []))),
+                "name": raw["name"],
+                "openalex_id": raw["openalex_id"],
+                "organization_ids": sorted(
+                    set(raw.get("organization_ids", []))
+                ),
+                "provenance": sorted(set(raw["provenance"])),
+                "project_ids": sorted(set(raw.get("project_ids", []))),
+                "tier": raw["tier"],
+                "updated_at": raw["updated_at"],
+            }
+        )
+    return {
+        "schema_version": REGISTRY_SCHEMA_VERSION,
+        "ambiguous_aliases": [],
+        "authors": records,
+    }
+
+
+def _authors_bundle_at_size(
+    target_size: int, *, multibyte: bool = False
+) -> tuple:
+    if target_size > 1_000_000:
+        author_count = 1006
+        padding = 45
+    else:
+        author_count = 1
+        padding = 0
+    alias_count = 60
+    raw_authors = []
+    for index in range(author_count):
+        name = f"Person {index}"
+        if multibyte and index == author_count - 1:
+            name = f"Person é {index}"
+        raw_authors.append(
+            {
+                "openalex_id": f"A{index + 1}",
+                "name": name,
+                "aliases": [
+                    f"x{index} {alias_index}" + "a" * padding
+                    for alias_index in range(alias_count)
+                ],
+                "organization_ids": [],
+                "lab_ids": [],
+                "project_ids": [],
+                "tier": "B",
+                "provenance": ["p"],
+                "confidence": 0.5,
+                "updated_at": "2026-12-19",
+            }
+        )
+    expected_document = _canonical_authors_document(raw_authors)
+    current_size = len(_encode_document(expected_document))
+    delta = target_size - current_size
+    assert 0 <= delta
+    last_aliases = raw_authors[-1]["aliases"]
+    remaining = delta
+    for index, alias in enumerate(last_aliases):
+        if remaining == 0:
+            break
+        room = MAX_ALIAS_LENGTH - len(alias)
+        if room <= 0:
+            continue
+        added = min(room, remaining)
+        last_aliases[index] = alias + "a" * added
+        remaining -= added
+    assert remaining == 0
+    bundle = create_registry_bundle(
+        authors=raw_authors,
+        organizations=[],
+        labs=[],
+        projects=[],
+        sources=["reviewed_seed"],
+        generated_at="2026-12-19",
+    )
+    payload = _encode_document(bundle.to_documents()[KIND_AUTHORS])
+    assert len(payload) == target_size
+    return bundle, payload
 
 
 def test_reviewed_seed_loads_with_linked_records_and_manifest() -> None:
@@ -757,6 +921,169 @@ def test_loading_fails_closed_for_missing_malformed_and_oversized_files(
     with pytest.raises(RegistryValidationError) as exc_info:
         load_registry_bundle(surrogate)
     assert exc_info.value.code == "invalid_field"
+
+
+def test_normalized_alias_union_is_bounded_for_every_entity_kind(
+    tmp_path: Path,
+) -> None:
+    for kind in REGISTRY_ENTITY_KINDS:
+        raw_with_room = [f"alias-{index}" for index in range(63)]
+        bundle = _single_entity_bundle(kind, "Person", raw_with_room)
+        entity_id = bundle.entity_ids(kind)[0]
+        if kind == KIND_AUTHORS:
+            record = bundle.get_author(entity_id)
+        elif kind == KIND_ORGANIZATIONS:
+            record = bundle.get_organization(entity_id)
+        elif kind == KIND_LABS:
+            record = bundle.get_lab(entity_id)
+        else:
+            record = bundle.get_project(entity_id)
+        assert record is not None
+        assert len(record.aliases) == MAX_ALIASES_PER_ENTITY
+        assert "person" in record.aliases
+
+        destination = tmp_path / kind
+        write_registry_bundle(destination, bundle)
+        reloaded = load_registry_bundle(destination)
+        assert reloaded.snapshot_id == bundle.snapshot_id
+        assert reloaded.canonical_payload() == bundle.canonical_payload()
+
+        raw_including_name = ["Person"] + [
+            f"alias-{index}" for index in range(63)
+        ]
+        including = _single_entity_bundle(kind, "Person", raw_including_name)
+        including_record = None
+        if kind == KIND_AUTHORS:
+            including_record = including.get_author(
+                including.entity_ids(kind)[0]
+            )
+        elif kind == KIND_ORGANIZATIONS:
+            including_record = including.get_organization(
+                including.entity_ids(kind)[0]
+            )
+        elif kind == KIND_LABS:
+            including_record = including.get_lab(
+                including.entity_ids(kind)[0]
+            )
+        else:
+            including_record = including.get_project(
+                including.entity_ids(kind)[0]
+            )
+        assert including_record is not None
+        assert len(including_record.aliases) == MAX_ALIASES_PER_ENTITY
+
+        raw_without_room = [f"alias-{index}" for index in range(64)]
+        with pytest.raises(RegistryValidationError) as exc_info:
+            _single_entity_bundle(kind, "Person", raw_without_room)
+        assert exc_info.value.code == "too_many_entries"
+        assert exc_info.value.path.endswith(".aliases")
+
+
+def _direct_oversized_bundle() -> RegistryBundle:
+    authors = []
+    for index in range(1007):
+        aliases = sorted(
+            {f"person {index}"}
+            | {
+                f"x{index} {alias_index}" + "a" * 45
+                for alias_index in range(60)
+            }
+        )
+        authors.append(
+            AuthorRecord(
+                openalex_id=f"A{index + 1}",
+                name=f"Person {index}",
+                aliases=tuple(aliases),
+                organization_ids=(),
+                lab_ids=(),
+                project_ids=(),
+                github_login=None,
+                tier="B",
+                provenance=("p",),
+                confidence=0.5,
+                updated_at="2026-12-19",
+            )
+        )
+    return RegistryBundle(
+        schema_version=REGISTRY_SCHEMA_VERSION,
+        snapshot_id="sha256:" + "0" * 64,
+        generated_at="2026-12-19",
+        sources=("reviewed_seed",),
+        authors=tuple(authors),
+        organizations=(),
+        labs=(),
+        projects=(),
+        ambiguous_aliases={},
+        alias_index={},
+        author_map={},
+        organization_map={},
+        lab_map={},
+        project_map={},
+    )
+
+
+def test_writer_enforces_serialized_byte_ceiling_and_reloads_identically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    small_limit = 10000
+    monkeypatch.setattr("quality.registry.MAX_JSON_FILE_BYTES", small_limit)
+
+    exact_bundle, exact_payload = _authors_bundle_at_size(small_limit)
+    exact_dir = tmp_path / "exact"
+    write_registry_bundle(exact_dir, exact_bundle)
+    assert (exact_dir / "authors.json").read_bytes() == exact_payload
+    reloaded = load_registry_bundle(exact_dir)
+    assert reloaded.snapshot_id == exact_bundle.snapshot_id
+    assert reloaded.canonical_payload() == exact_bundle.canonical_payload()
+
+    multibyte_bundle, multibyte_payload = _authors_bundle_at_size(
+        small_limit, multibyte=True
+    )
+    assert len(multibyte_payload.decode("utf-8")) < len(multibyte_payload)
+    multibyte_dir = tmp_path / "multibyte"
+    write_registry_bundle(multibyte_dir, multibyte_bundle)
+    assert (multibyte_dir / "authors.json").read_bytes() == multibyte_payload
+    reloaded_multibyte = load_registry_bundle(multibyte_dir)
+    assert reloaded_multibyte.snapshot_id == multibyte_bundle.snapshot_id
+    assert (
+        reloaded_multibyte.canonical_payload()
+        == multibyte_bundle.canonical_payload()
+    )
+
+    existing_dir = tmp_path / "existing"
+    write_registry_bundle(existing_dir, load_registry_bundle(FIXTURE_DIR))
+    before = {
+        path.name: path.read_bytes() for path in existing_dir.iterdir()
+    }
+    oversized_bundle, _ = _authors_bundle_at_size(small_limit + 1)
+    with pytest.raises(RegistryFormatError) as exc_info:
+        write_registry_bundle(existing_dir, oversized_bundle)
+    assert exc_info.value.code == "file_too_large"
+    assert exc_info.value.path == "authors.json"
+    after = {
+        path.name: path.read_bytes() for path in existing_dir.iterdir()
+    }
+    assert after == before
+
+    missing_dir = tmp_path / "not-created"
+    with pytest.raises(RegistryFormatError) as exc_info:
+        write_registry_bundle(missing_dir, oversized_bundle)
+    assert exc_info.value.code == "file_too_large"
+    assert not missing_dir.exists()
+
+    monkeypatch.undo()
+    real_dir = tmp_path / "real-limit-existing"
+    write_registry_bundle(real_dir, load_registry_bundle(FIXTURE_DIR))
+    real_before = {
+        path.name: path.read_bytes() for path in real_dir.iterdir()
+    }
+    with pytest.raises(RegistryFormatError) as exc_info:
+        write_registry_bundle(real_dir, _direct_oversized_bundle())
+    assert exc_info.value.code == "file_too_large"
+    assert exc_info.value.path == "authors.json"
+    assert {
+        path.name: path.read_bytes() for path in real_dir.iterdir()
+    } == real_before
 
 
 def test_create_bundle_rejects_malformed_inputs_and_normalizes_zero() -> None:

@@ -602,6 +602,34 @@ def _parse_aliases(obj: Mapping[str, Any], path: str) -> tuple[str, ...]:
     return tuple(sorted(normalized))
 
 
+def _parse_name_and_aliases(
+    obj: Mapping[str, Any], path: str
+) -> tuple[str, tuple[str, ...]]:
+    name = _parse_required_text(obj, "name", path, max_len=MAX_NAME_LENGTH)
+    normalized_name = normalize_registry_alias(name)
+    if not normalized_name:
+        raise RegistryValidationError(
+            ERROR_INVALID_ALIAS,
+            "name normalizes to empty",
+            path=f"{path}.name",
+        )
+    if len(normalized_name) > MAX_ALIAS_LENGTH:
+        raise RegistryValidationError(
+            ERROR_INVALID_ALIAS,
+            f"normalized name exceeds maximum alias length {MAX_ALIAS_LENGTH}",
+            path=f"{path}.name",
+        )
+    aliases = _parse_aliases(obj, path)
+    final_aliases = tuple(sorted(set(aliases) | {normalized_name}))
+    if len(final_aliases) > MAX_ALIASES_PER_ENTITY:
+        raise RegistryValidationError(
+            ERROR_TOO_MANY_ENTRIES,
+            f"normalized aliases exceed maximum size {MAX_ALIASES_PER_ENTITY}",
+            path=f"{path}.aliases",
+        )
+    return name, final_aliases
+
+
 def _parse_provenance(
     obj: Mapping[str, Any], path: str
 ) -> tuple[str, ...]:
@@ -921,21 +949,7 @@ def _parse_author(raw: Any, path: str) -> AuthorRecord:
     obj = _check_object(raw, path)
     _check_allowed_keys(obj, allowed, path)
     openalex_id = _parse_openalex_id(obj, "openalex_id", path, author=True)
-    name = _parse_required_text(obj, "name", path, max_len=MAX_NAME_LENGTH)
-    normalized_name = normalize_registry_alias(name)
-    if not normalized_name:
-        raise RegistryValidationError(
-            ERROR_INVALID_ALIAS,
-            "name normalizes to empty",
-            path=f"{path}.name",
-        )
-    if len(normalized_name) > MAX_ALIAS_LENGTH:
-        raise RegistryValidationError(
-            ERROR_INVALID_ALIAS,
-            f"normalized name exceeds maximum alias length {MAX_ALIAS_LENGTH}",
-            path=f"{path}.name",
-        )
-    aliases = _parse_aliases(obj, path)
+    name, aliases = _parse_name_and_aliases(obj, path)
     tier = _parse_required_text(obj, "tier", path, max_len=8)
     if tier not in AUTHOR_TIERS:
         raise RegistryValidationError(
@@ -947,7 +961,7 @@ def _parse_author(raw: Any, path: str) -> AuthorRecord:
     return AuthorRecord(
         openalex_id=openalex_id,
         name=name,
-        aliases=tuple(sorted(set(aliases) | {normalize_registry_alias(name)})),
+        aliases=aliases,
         organization_ids=_parse_optional_reference_list(
             obj, "organization_ids", path
         ),
@@ -979,21 +993,7 @@ def _parse_organization(raw: Any, path: str) -> OrganizationRecord:
     openalex_id = _parse_openalex_id(
         obj, "openalex_id", path, author=False
     )
-    name = _parse_required_text(obj, "name", path, max_len=MAX_NAME_LENGTH)
-    normalized_name = normalize_registry_alias(name)
-    if not normalized_name:
-        raise RegistryValidationError(
-            ERROR_INVALID_ALIAS,
-            "name normalizes to empty",
-            path=f"{path}.name",
-        )
-    if len(normalized_name) > MAX_ALIAS_LENGTH:
-        raise RegistryValidationError(
-            ERROR_INVALID_ALIAS,
-            f"normalized name exceeds maximum alias length {MAX_ALIAS_LENGTH}",
-            path=f"{path}.name",
-        )
-    aliases = _parse_aliases(obj, path)
+    name, aliases = _parse_name_and_aliases(obj, path)
     organization_type = _parse_required_text(obj, "type", path, max_len=64)
     if organization_type not in ORGANIZATION_TYPES:
         raise RegistryValidationError(
@@ -1004,7 +1004,7 @@ def _parse_organization(raw: Any, path: str) -> OrganizationRecord:
     return OrganizationRecord(
         openalex_id=openalex_id,
         name=name,
-        aliases=tuple(sorted(set(aliases) | {normalize_registry_alias(name)})),
+        aliases=aliases,
         organization_type=organization_type,
         focus=_parse_focus(obj, path),
         provenance=_parse_provenance(obj, path),
@@ -1031,28 +1031,14 @@ def _parse_lab(raw: Any, path: str) -> LabRecord:
     obj = _check_object(raw, path)
     _check_allowed_keys(obj, allowed, path)
     lab_id = _parse_entity_id(obj, "id", path)
-    name = _parse_required_text(obj, "name", path, max_len=MAX_NAME_LENGTH)
-    normalized_name = normalize_registry_alias(name)
-    if not normalized_name:
-        raise RegistryValidationError(
-            ERROR_INVALID_ALIAS,
-            "name normalizes to empty",
-            path=f"{path}.name",
-        )
-    if len(normalized_name) > MAX_ALIAS_LENGTH:
-        raise RegistryValidationError(
-            ERROR_INVALID_ALIAS,
-            f"normalized name exceeds maximum alias length {MAX_ALIAS_LENGTH}",
-            path=f"{path}.name",
-        )
-    aliases = _parse_aliases(obj, path)
+    name, aliases = _parse_name_and_aliases(obj, path)
     organization_id = _parse_required_text(
         obj, "organization_id", path, max_len=MAX_ID_LENGTH
     )
     return LabRecord(
         lab_id=lab_id,
         name=name,
-        aliases=tuple(sorted(set(aliases) | {normalize_registry_alias(name)})),
+        aliases=aliases,
         organization_id=organization_id,
         leader_ids=_parse_optional_reference_list(obj, "leader_ids", path),
         member_ids=_parse_optional_reference_list(obj, "member_ids", path),
@@ -1081,25 +1067,11 @@ def _parse_project(raw: Any, path: str) -> ProjectRecord:
     obj = _check_object(raw, path)
     _check_allowed_keys(obj, allowed, path)
     project_id = _parse_entity_id(obj, "project_id", path)
-    name = _parse_required_text(obj, "name", path, max_len=MAX_NAME_LENGTH)
-    normalized_name = normalize_registry_alias(name)
-    if not normalized_name:
-        raise RegistryValidationError(
-            ERROR_INVALID_ALIAS,
-            "name normalizes to empty",
-            path=f"{path}.name",
-        )
-    if len(normalized_name) > MAX_ALIAS_LENGTH:
-        raise RegistryValidationError(
-            ERROR_INVALID_ALIAS,
-            f"normalized name exceeds maximum alias length {MAX_ALIAS_LENGTH}",
-            path=f"{path}.name",
-        )
-    aliases = _parse_aliases(obj, path)
+    name, aliases = _parse_name_and_aliases(obj, path)
     return ProjectRecord(
         project_id=project_id,
         name=name,
-        aliases=tuple(sorted(set(aliases) | {normalize_registry_alias(name)})),
+        aliases=aliases,
         repo=_parse_repository(obj, path),
         urls=_parse_urls(obj, path),
         organization_id=_parse_optional_organization_reference(obj, path),
@@ -1759,32 +1731,46 @@ def load_registry_bundle(path: str | Path) -> RegistryBundle:
     return parse_registry_bundle(documents)
 
 
+def _encode_registry_document(document: Mapping[str, Any]) -> bytes:
+    text = (
+        json.dumps(
+            document,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n"
+    )
+    return text.encode("utf-8")
+
+
 def write_registry_bundle(directory: str | Path, bundle: RegistryBundle) -> None:
     """Write canonical registry documents for deterministic reload."""
     if not isinstance(bundle, RegistryBundle):
         raise RegistryValidationError(
             ERROR_INVALID_FIELD, "bundle must be a RegistryBundle"
         )
-    target = Path(directory)
-    target.mkdir(parents=True, exist_ok=True)
     documents = bundle.to_documents()
     ordered = [("manifest", documents["manifest"])]
     ordered.extend(
         (kind, documents[kind]) for kind in REGISTRY_ENTITY_KINDS
     )
+    encoded: list[tuple[str, bytes]] = []
     for name, document in ordered:
         filename = _MANIFEST_FILENAME if name == "manifest" else f"{name}.json"
-        payload = (
-            json.dumps(
-                document,
-                ensure_ascii=False,
-                allow_nan=False,
-                sort_keys=True,
-                indent=2,
+        payload = _encode_registry_document(document)
+        if len(payload) > MAX_JSON_FILE_BYTES:
+            raise RegistryFormatError(
+                ERROR_FILE_TOO_LARGE,
+                f"registry file exceeds maximum size {MAX_JSON_FILE_BYTES}",
+                path=filename,
             )
-            + "\n"
-        )
-        (target / filename).write_text(payload, encoding="utf-8")
+        encoded.append((filename, payload))
+    target = Path(directory)
+    target.mkdir(parents=True, exist_ok=True)
+    for filename, payload in encoded:
+        (target / filename).write_bytes(payload)
 
 
 def _require_kind(kind: str) -> None:
