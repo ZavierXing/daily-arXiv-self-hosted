@@ -5,9 +5,10 @@ from __future__ import annotations
 import re
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import Any, Iterator, Mapping, Sequence
 
+from quality.storage_core import allocate_fetch_token
 from storage.db import write_tx
 from storage.schema import dumps_json_strict, parse_json_strict
 
@@ -642,9 +643,389 @@ def revoke_authorization_batch(
         return int(cur.rowcount if cur.rowcount is not None else 0)
 
 
+@dataclass(frozen=True)
+class IdentityProviderState:
+    provider: str
+    health: str
+    paused_until: int | None
+    retry_at: int | None
+    last_attempt_at: int | None
+    last_success_at: int | None
+    last_outcome: str | None
+    last_error_class: str | None
+    last_failure_token: int | None
+    consecutive_failures: int
+    revision: int
+    updated_at: int
+    failure_token_cutoff: int | None
+
+
+@dataclass(frozen=True)
+class IdentityProviderAdmission:
+    fetch_token: int | None
+    wait_until_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class IdentityProviderCommitResult:
+    accepted: bool
+    outcome: str
+    fetch_token: int
+    duplicate: bool = False
+    stale: bool = False
+    conflict: bool = False
+    pause_until: int | None = None
+    retry_at: int | None = None
+    revision: int | None = None
+    wait_until_ms: int | None = None
+    error_class: str | None = None
+
+
+_SAFE_ERROR_CLASS_RE = re.compile(r"\A[a-z][a-z0-9_]{0,63}\Z")
+
+
+def _require_identity_provider(provider: Any) -> str:
+    if provider not in IDENTITY_PROVIDERS:
+        raise IdentityStorageError("invalid_provider", f"unsupported provider {provider!r}")
+    return str(provider)
+
+
+def _safe_provider_error_class(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if _SAFE_ERROR_CLASS_RE.fullmatch(text):
+        return text
+    normalized = re.sub(r"[^a-z0-9_]+", "_", text).strip("_")[:63]
+    return normalized if normalized and _SAFE_ERROR_CLASS_RE.fullmatch(normalized) else "provider_error"
+
+
+def _provider_row_to_state(row: sqlite3.Row) -> IdentityProviderState:
+    return IdentityProviderState(
+        provider=str(row["provider"]),
+        health=str(row["health"]),
+        paused_until=row["paused_until"],
+        retry_at=row["retry_at"],
+        last_attempt_at=row["last_attempt_at"],
+        last_success_at=row["last_success_at"],
+        last_outcome=row["last_outcome"],
+        last_error_class=row["last_error_class"],
+        last_failure_token=row["last_failure_token"],
+        consecutive_failures=int(row["consecutive_failures"]),
+        revision=int(row["revision"]),
+        updated_at=int(row["updated_at"]),
+        failure_token_cutoff=row["failure_token_cutoff"],
+    )
+
+
+def _ensure_identity_provider_row(
+    conn: sqlite3.Connection, provider: str, now_ms: int
+) -> sqlite3.Row:
+    conn.execute(
+        """INSERT OR IGNORE INTO quality_identity_provider_state (
+               provider, health, paused_until, retry_at, last_attempt_at,
+               last_success_at, last_outcome, last_error_class,
+               last_failure_token, consecutive_failures, revision,
+               updated_at, failure_token_cutoff
+           ) VALUES (?, 'ok', NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0, ?, NULL)""",
+        (provider, int(now_ms)),
+    )
+    row = conn.execute(
+        "SELECT * FROM quality_identity_provider_state WHERE provider=?",
+        (provider,),
+    ).fetchone()
+    assert row is not None
+    return row
+
+
+def get_identity_provider_state(
+    conn: sqlite3.Connection, provider: str
+) -> IdentityProviderState | None:
+    provider = _require_identity_provider(provider)
+    row = conn.execute(
+        "SELECT * FROM quality_identity_provider_state WHERE provider=?",
+        (provider,),
+    ).fetchone()
+    return _provider_row_to_state(row) if row is not None else None
+
+
+def _provider_wait_until_from_row(
+    row: sqlite3.Row, now_ms: int, min_interval_ms: int
+) -> int | None:
+    candidates = [
+        int(value)
+        for value in (row["paused_until"], row["retry_at"])
+        if value is not None and int(value) > now_ms
+    ]
+    if row["last_attempt_at"] is not None and min_interval_ms > 0:
+        spacing_until = int(row["last_attempt_at"]) + int(min_interval_ms)
+        if spacing_until > now_ms:
+            candidates.append(spacing_until)
+    return max(candidates) if candidates else None
+
+
+def identity_provider_wait_until(
+    conn: sqlite3.Connection,
+    provider: str,
+    now_ms: int,
+    *,
+    min_interval_ms: int = 0,
+) -> int | None:
+    provider = _require_identity_provider(provider)
+    now = _require_int(now_ms, "now_ms")
+    interval = _require_int(min_interval_ms, "min_interval_ms", minimum=0)
+    row = conn.execute(
+        "SELECT * FROM quality_identity_provider_state WHERE provider=?",
+        (provider,),
+    ).fetchone()
+    if row is None:
+        return None
+    return _provider_wait_until_from_row(row, now, interval)
+
+
+def admit_identity_provider_request(
+    conn: sqlite3.Connection,
+    *,
+    provider: str,
+    now_ms: int,
+    min_interval_ms: int = 0,
+) -> IdentityProviderAdmission:
+    provider = _require_identity_provider(provider)
+    now = _require_int(now_ms, "now_ms")
+    interval = _require_int(min_interval_ms, "min_interval_ms", minimum=0)
+    with _atomic_write(conn) as c:
+        row = _ensure_identity_provider_row(c, provider, now)
+        wait_until = _provider_wait_until_from_row(row, now, interval)
+        if wait_until is not None:
+            return IdentityProviderAdmission(fetch_token=None, wait_until_ms=wait_until)
+        token = allocate_fetch_token(c, now)
+        c.execute(
+            """UPDATE quality_identity_provider_state
+               SET last_attempt_at=?, revision=?, updated_at=?
+               WHERE provider=?""",
+            (now, int(token), now, provider),
+        )
+        return IdentityProviderAdmission(fetch_token=int(token), wait_until_ms=None)
+
+
+def commit_identity_provider_result(
+    conn: sqlite3.Connection,
+    *,
+    provider: str,
+    fetch_token: int,
+    outcome: str,
+    received_at_ms: int,
+    success: bool,
+    retry_after_ms: int | None = None,
+    error_class: str | None = None,
+    base_backoff_ms: int = 60_000,
+    max_backoff_ms: int = 900_000,
+    rate_limit_backoff_ms: int = 60_000,
+) -> IdentityProviderCommitResult:
+    """Persist an admitted provider result with revision/fetch-token fencing."""
+    provider = _require_identity_provider(provider)
+    token = _require_int(fetch_token, "fetch_token", minimum=1)
+    outcome_text = _require_text(outcome, "outcome")
+    received = _require_int(received_at_ms, "received_at_ms")
+    if not isinstance(success, bool):
+        raise IdentityStorageError("invalid_input", "success must be boolean")
+    base = _require_int(base_backoff_ms, "base_backoff_ms", minimum=0)
+    maximum = _require_int(max_backoff_ms, "max_backoff_ms", minimum=base)
+    rate_limit = _require_int(
+        rate_limit_backoff_ms, "rate_limit_backoff_ms", minimum=0
+    )
+    explicit_wait = None
+    if retry_after_ms is not None:
+        candidate_wait = _require_int(retry_after_ms, "retry_after_ms", minimum=0)
+        if 0 < candidate_wait <= 365 * 24 * 60 * 60 * 1000:
+            explicit_wait = candidate_wait
+    safe_error = None if success else _safe_provider_error_class(
+        error_class if error_class is not None else outcome_text
+    )
+    with _atomic_write(conn) as c:
+        state_row = c.execute(
+            "SELECT * FROM quality_identity_provider_state WHERE provider=?",
+            (provider,),
+        ).fetchone()
+        if state_row is None:
+            raise IdentityStorageError(
+                "provider_not_admitted", "provider state row is required before commit"
+            )
+        existing = c.execute(
+            """SELECT * FROM quality_identity_provider_attempts
+               WHERE provider=? AND fetch_token=?""",
+            (provider, token),
+        ).fetchone()
+        if existing is not None:
+            same = (
+                existing["outcome"] == outcome_text
+                and existing["error_class"] == (None if success else safe_error)
+            )
+            if same:
+                wait_values = [
+                    int(v)
+                    for v in (existing["pause_until"], existing["retry_at"])
+                    if v is not None
+                ]
+                return IdentityProviderCommitResult(
+                    accepted=False,
+                    outcome=outcome_text,
+                    fetch_token=token,
+                    duplicate=True,
+                    pause_until=existing["pause_until"],
+                    retry_at=existing["retry_at"],
+                    revision=int(existing["revision"]),
+                    wait_until_ms=max(wait_values) if wait_values else None,
+                    error_class=existing["error_class"],
+                )
+            return IdentityProviderCommitResult(
+                accepted=False,
+                outcome=outcome_text,
+                fetch_token=token,
+                conflict=True,
+                stale=True,
+                pause_until=existing["pause_until"],
+                retry_at=existing["retry_at"],
+                revision=int(existing["revision"]),
+                error_class=existing["error_class"],
+            )
+        current_revision = int(state_row["revision"])
+        if current_revision > token:
+            return IdentityProviderCommitResult(
+                accepted=False,
+                outcome=outcome_text,
+                fetch_token=token,
+                stale=True,
+                pause_until=state_row["paused_until"],
+                retry_at=state_row["retry_at"],
+                revision=current_revision,
+                error_class=state_row["last_error_class"],
+            )
+        cutoff = state_row["failure_token_cutoff"]
+        if cutoff is not None and token <= int(cutoff):
+            return IdentityProviderCommitResult(
+                accepted=False,
+                outcome=outcome_text,
+                fetch_token=token,
+                stale=True,
+                pause_until=state_row["paused_until"],
+                retry_at=state_row["retry_at"],
+                revision=current_revision,
+                error_class=state_row["last_error_class"],
+            )
+        last_attempt = state_row["last_attempt_at"]
+        if last_attempt is None:
+            last_attempt = received
+        if success:
+            c.execute(
+                """UPDATE quality_identity_provider_state
+                   SET health='ok', paused_until=NULL, retry_at=NULL,
+                       last_attempt_at=?, last_success_at=?, last_outcome=?,
+                       last_error_class=NULL, consecutive_failures=0,
+                       revision=?, updated_at=?
+                   WHERE provider=?""",
+                (
+                    int(last_attempt),
+                    received,
+                    outcome_text,
+                    token,
+                    received,
+                    provider,
+                ),
+            )
+            c.execute(
+                """INSERT INTO quality_identity_provider_attempts (
+                       provider, fetch_token, outcome, error_class, received_at,
+                       pause_until, retry_at, revision
+                   ) VALUES (?, ?, ?, NULL, ?, NULL, NULL, ?)""",
+                (provider, token, outcome_text, received, token),
+            )
+            return IdentityProviderCommitResult(
+                accepted=True,
+                outcome=outcome_text,
+                fetch_token=token,
+                revision=token,
+            )
+        failures = int(state_row["consecutive_failures"]) + 1
+        if explicit_wait is not None:
+            delay = explicit_wait
+        elif outcome_text == "rate_limited":
+            delay = rate_limit
+        else:
+            exponent = min(failures - 1, 30)
+            delay = min(maximum, base * (2**exponent))
+        if outcome_text in ("rate_limited", "authorization_failure"):
+            health = "paused"
+            pause_until = received + delay
+            retry_at = pause_until
+        else:
+            health = "degraded"
+            pause_until = None
+            retry_at = received + delay
+        wait_values = [
+            int(v) for v in (pause_until, retry_at) if v is not None
+        ]
+        wait_until = max(wait_values) if wait_values else None
+        c.execute(
+            """UPDATE quality_identity_provider_state
+               SET health=?, paused_until=?, retry_at=?, last_attempt_at=?,
+                   last_outcome=?, last_error_class=?, last_failure_token=?,
+                   consecutive_failures=?, revision=?, updated_at=?,
+                   failure_token_cutoff=?
+               WHERE provider=?""",
+            (
+                health,
+                pause_until,
+                retry_at,
+                int(last_attempt),
+                outcome_text,
+                safe_error,
+                token,
+                failures,
+                token,
+                received,
+                token,
+                provider,
+            ),
+        )
+        c.execute(
+            """INSERT INTO quality_identity_provider_attempts (
+                   provider, fetch_token, outcome, error_class, received_at,
+                   pause_until, retry_at, revision
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                provider,
+                token,
+                outcome_text,
+                safe_error,
+                received,
+                pause_until,
+                retry_at,
+                token,
+            ),
+        )
+        return IdentityProviderCommitResult(
+            accepted=True,
+            outcome=outcome_text,
+            fetch_token=token,
+            pause_until=pause_until,
+            retry_at=retry_at,
+            revision=token,
+            wait_until_ms=wait_until,
+            error_class=safe_error,
+        )
+
+
 __all__ = [
     "IDENTITY_PROVIDERS",
+    "IdentityProviderAdmission",
+    "IdentityProviderCommitResult",
+    "IdentityProviderState",
     "IdentityStorageError",
+    "admit_identity_provider_request",
+    "commit_identity_provider_result",
+    "get_identity_provider_state",
+    "identity_provider_wait_until",
     "persist_authorization_batch",
     "record_identity_observation",
     "record_identity_resolution",

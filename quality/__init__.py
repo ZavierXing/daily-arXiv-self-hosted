@@ -33,6 +33,58 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "rank_quality_projections",
     ),
     "score_components": ("quality.scoring", "score_components"),
+    "IdentityProviderAdmission": (
+        "quality.identity_storage",
+        "IdentityProviderAdmission",
+    ),
+    "IdentityProviderCommitResult": (
+        "quality.identity_storage",
+        "IdentityProviderCommitResult",
+    ),
+    "IdentityProviderState": (
+        "quality.identity_storage",
+        "IdentityProviderState",
+    ),
+    "admit_identity_provider_request": (
+        "quality.identity_storage",
+        "admit_identity_provider_request",
+    ),
+    "commit_identity_provider_result": (
+        "quality.identity_storage",
+        "commit_identity_provider_result",
+    ),
+    "get_identity_provider_state": (
+        "quality.identity_storage",
+        "get_identity_provider_state",
+    ),
+    "identity_provider_wait_until": (
+        "quality.identity_storage",
+        "identity_provider_wait_until",
+    ),
+    "IdentityWorkerConfig": (
+        "quality.identity_worker",
+        "IdentityWorkerConfig",
+    ),
+    "IdentityWorkerError": (
+        "quality.identity_worker",
+        "IdentityWorkerError",
+    ),
+    "IdentityWorkerOutcome": (
+        "quality.identity_worker",
+        "IdentityWorkerOutcome",
+    ),
+    "IdentityWorkerResult": (
+        "quality.identity_worker",
+        "IdentityWorkerResult",
+    ),
+    "disabled_report": (
+        "quality.identity_worker",
+        "disabled_report",
+    ),
+    "run_identity_worker": (
+        "quality.identity_worker",
+        "run_identity_worker",
+    ),
     "IdentityStorageError": (
         "quality.identity_storage",
         "IdentityStorageError",
