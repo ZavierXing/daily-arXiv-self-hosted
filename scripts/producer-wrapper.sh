@@ -14,4 +14,8 @@ if [ -f "$ROOT/.venv/bin/activate" ]; then
     source "$ROOT/.venv/bin/activate"
 fi
 
+if [ "$#" -eq 0 ]; then
+    set -- --once
+fi
+
 exec python -m producer.producer "$@"
