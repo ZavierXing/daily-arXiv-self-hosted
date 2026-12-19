@@ -1,0 +1,64 @@
+{
+  "ambiguous_aliases": [],
+  "organizations": [
+    {
+      "aliases": [
+        "nvidia",
+        "nvidia corporation",
+        "nvidia united states"
+      ],
+      "confidence": 0.95,
+      "focus": [
+        "gpu_architecture",
+        "inference",
+        "kernels"
+      ],
+      "name": "NVIDIA",
+      "openalex_id": "I1001",
+      "provenance": [
+        "openalex",
+        "reviewed_seed"
+      ],
+      "type": "company",
+      "updated_at": "2026-12-19"
+    },
+    {
+      "aliases": [
+        "stanford",
+        "stanford university"
+      ],
+      "confidence": 0.98,
+      "focus": [
+        "machine_learning",
+        "systems"
+      ],
+      "name": "Stanford University",
+      "openalex_id": "I1002",
+      "provenance": [
+        "openalex",
+        "reviewed_seed"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-19"
+    },
+    {
+      "aliases": [
+        "princeton",
+        "princeton university"
+      ],
+      "confidence": 0.98,
+      "focus": [
+        "machine_learning"
+      ],
+      "name": "Princeton University",
+      "openalex_id": "I1003",
+      "provenance": [
+        "openalex",
+        "reviewed_seed"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-19"
+    }
+  ],
+  "schema_version": 1
+}

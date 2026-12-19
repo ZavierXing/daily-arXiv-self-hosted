@@ -1,0 +1,31 @@
+{
+  "ambiguous_aliases": [],
+  "labs": [
+    {
+      "aliases": [
+        "dao lab",
+        "flashattention lab"
+      ],
+      "confidence": 0.9,
+      "focus": [
+        "attention",
+        "gpu_kernel"
+      ],
+      "id": "flash-attention-lab",
+      "leader_ids": [
+        "A1001"
+      ],
+      "member_ids": [
+        "A1001"
+      ],
+      "name": "FlashAttention Lab",
+      "organization_id": "I1002",
+      "provenance": [
+        "openalex",
+        "reviewed_seed"
+      ],
+      "updated_at": "2026-12-19"
+    }
+  ],
+  "schema_version": 1
+}

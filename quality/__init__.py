@@ -6,6 +6,33 @@ from importlib import import_module
 from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "AliasResolution": ("quality.registry", "AliasResolution"),
+    "AmbiguousAliasDeclaration": (
+        "quality.registry",
+        "AmbiguousAliasDeclaration",
+    ),
+    "AuthorRecord": ("quality.registry", "AuthorRecord"),
+    "LabRecord": ("quality.registry", "LabRecord"),
+    "OrganizationRecord": ("quality.registry", "OrganizationRecord"),
+    "ProjectContributor": ("quality.registry", "ProjectContributor"),
+    "ProjectRecord": ("quality.registry", "ProjectRecord"),
+    "RegistryBundle": ("quality.registry", "RegistryBundle"),
+    "RegistryError": ("quality.registry", "RegistryError"),
+    "RegistryFormatError": ("quality.registry", "RegistryFormatError"),
+    "RegistryValidationError": (
+        "quality.registry",
+        "RegistryValidationError",
+    ),
+    "RegistryVersionError": ("quality.registry", "RegistryVersionError"),
+    "REGISTRY_SCHEMA_VERSION": ("quality.registry", "REGISTRY_SCHEMA_VERSION"),
+    "create_registry_bundle": ("quality.registry", "create_registry_bundle"),
+    "load_registry_bundle": ("quality.registry", "load_registry_bundle"),
+    "normalize_registry_alias": (
+        "quality.registry",
+        "normalize_registry_alias",
+    ),
+    "parse_registry_bundle": ("quality.registry", "parse_registry_bundle"),
+    "write_registry_bundle": ("quality.registry", "write_registry_bundle"),
     "ArxivMetadataAttempt": ("quality.models", "ArxivMetadataAttempt"),
     "ArxivMetadataObservation": ("quality.models", "ArxivMetadataObservation"),
     "CitationAttempt": ("quality.models", "CitationAttempt"),

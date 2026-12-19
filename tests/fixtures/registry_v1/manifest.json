@@ -1,0 +1,15 @@
+{
+  "counts": {
+    "authors": 4,
+    "labs": 1,
+    "organizations": 3,
+    "projects": 1
+  },
+  "generated_at": "2026-12-19",
+  "schema_version": 1,
+  "snapshot_id": "sha256:f4b79c08ab53288696b092a96fea54a3c97878897b957393678bd374fee9053c",
+  "sources": [
+    "openalex",
+    "reviewed_seed"
+  ]
+}

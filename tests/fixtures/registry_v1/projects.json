@@ -1,0 +1,33 @@
+{
+  "ambiguous_aliases": [],
+  "projects": [
+    {
+      "aliases": [
+        "flash attention",
+        "flashattention"
+      ],
+      "confidence": 0.97,
+      "core_contributors": [
+        {
+          "author_id": "A1001",
+          "evidence": "github_maintainer",
+          "github_login": "tri-dao",
+          "role": "maintainer"
+        }
+      ],
+      "name": "FlashAttention",
+      "organization_id": "I1002",
+      "project_id": "flash-attention",
+      "provenance": [
+        "github_api",
+        "reviewed_seed"
+      ],
+      "repo": "Dao-AILab/flash-attention",
+      "updated_at": "2026-12-19",
+      "urls": [
+        "https://github.com/Dao-AILab/flash-attention"
+      ]
+    }
+  ],
+  "schema_version": 1
+}

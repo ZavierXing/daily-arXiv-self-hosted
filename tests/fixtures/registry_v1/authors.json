@@ -1,0 +1,109 @@
+{
+  "ambiguous_aliases": [
+    {
+      "alias": "wei ming chen",
+      "provenance": [
+        "openalex_author_search",
+        "reviewed_seed"
+      ],
+      "targets": [
+        "A1002",
+        "A1003"
+      ]
+    }
+  ],
+  "authors": [
+    {
+      "aliases": [
+        "dao tri",
+        "tri dao"
+      ],
+      "confidence": 0.98,
+      "github_login": "tri-dao",
+      "lab_ids": [
+        "flash-attention-lab"
+      ],
+      "name": "Tri Dao",
+      "openalex_id": "A1001",
+      "organization_ids": [
+        "I1002",
+        "I1003"
+      ],
+      "project_ids": [
+        "flash-attention"
+      ],
+      "provenance": [
+        "github_contributor",
+        "openalex",
+        "reviewed_seed"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-19"
+    },
+    {
+      "aliases": [
+        "wei ming chen"
+      ],
+      "confidence": 0.8,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Wei-Ming Chen",
+      "openalex_id": "A1002",
+      "organization_ids": [
+        "I1002"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "reviewed_seed"
+      ],
+      "tier": "B",
+      "updated_at": "2026-12-19"
+    },
+    {
+      "aliases": [
+        "chen wei ming",
+        "wei ming chen"
+      ],
+      "confidence": 0.75,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Wei-Ming Chen",
+      "openalex_id": "A1003",
+      "organization_ids": [
+        "I1001"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "reviewed_seed"
+      ],
+      "tier": "B",
+      "updated_at": "2026-12-19"
+    },
+    {
+      "aliases": [
+        "j researcher",
+        "jane researcher"
+      ],
+      "confidence": 0.7,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Jane Researcher",
+      "openalex_id": "A1004",
+      "organization_ids": [
+        "I1001"
+      ],
+      "project_ids": [
+        "flash-attention"
+      ],
+      "provenance": [
+        "openalex",
+        "reviewed_seed"
+      ],
+      "tier": "B",
+      "updated_at": "2026-12-19"
+    }
+  ],
+  "schema_version": 1
+}
