@@ -12,7 +12,8 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, localcontext
+from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
@@ -241,8 +242,8 @@ def _hash_canonical(payload: Mapping[str, Any]) -> str:
     return f"sha256:{hashlib.sha256(data).hexdigest()}"
 
 
-def _as_decimal(value: float | int) -> Decimal:
-    return Decimal(str(value))
+def _as_fraction(value: float | int | str) -> Fraction:
+    return Fraction(str(value))
 
 
 @lru_cache(maxsize=1)
@@ -256,9 +257,15 @@ def load_venue_table(path: str | None = None) -> VenueTable:
         ) from exc
     if not isinstance(raw, Mapping):
         raise ScoringInputError("invalid_venue_table", "venue table must be an object")
-    if raw.get("schema_version") != 1:
+    schema_version = raw.get("schema_version")
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != 1
+    ):
         raise ScoringInputError("invalid_venue_table", "unsupported venue table schema")
-    if raw.get("table_version") != VENUE_TABLE_VERSION:
+    table_version = raw.get("table_version")
+    if not isinstance(table_version, str) or table_version != VENUE_TABLE_VERSION:
         raise ScoringInputError(
             "invalid_venue_table", "unsupported venue table version"
         )
@@ -288,9 +295,12 @@ def load_venue_table(path: str | None = None) -> VenueTable:
             )
         ):
             raise ScoringInputError("invalid_venue_table", "invalid venue years")
-        venues[venue_id] = tuple(sorted(set(years)))
+        if len(set(years)) != len(years):
+            raise ScoringInputError("invalid_venue_table", "duplicate venue years")
+        venues[venue_id] = tuple(sorted(years))
     canonical = {
-        "table_version": raw["table_version"],
+        "schema_version": 1,
+        "table_version": table_version,
         "venues": {key: list(venues[key]) for key in sorted(venues)},
     }
     return VenueTable(
@@ -401,7 +411,7 @@ def score_components(
         )
 
     scores: dict[str, ComponentScore] = {}
-    total = Decimal("0")
+    total = Fraction(0)
     known_weight = 0
     for name in COMPONENT_ORDER:
         weight = QUALITY_WEIGHTS[name]
@@ -416,27 +426,27 @@ def score_components(
                 reason="missing_component",
             )
         if item.state in {COMPONENT_KNOWN, COMPONENT_INFERRED}:
-            base_decimal = (
-                Decimal(item.decimal_value)
+            base_fraction = (
+                _as_fraction(item.decimal_value)
                 if item.decimal_value is not None
-                else _as_decimal(float(item.value))
+                else _as_fraction(float(item.value))
             )
         else:
-            base_decimal = None
+            base_fraction = None
         if item.state == COMPONENT_KNOWN:
-            base_value = float(base_decimal)
-            effective = base_decimal
+            base_value = float(base_fraction)
+            effective = base_fraction
             known = True
             known_weight += weight
         elif item.state == COMPONENT_INFERRED:
-            base_value = float(base_decimal)
-            effective = min(base_decimal, Decimal("0.5")) * Decimal("0.5")
+            base_value = float(base_fraction)
+            effective = min(base_fraction, Fraction(1, 2)) * Fraction(1, 2)
             known = False
         else:
             base_value = None
-            effective = Decimal("0")
+            effective = Fraction(0)
             known = False
-        contribution = Decimal(weight) * effective
+        contribution = Fraction(weight) * effective
         total += contribution
         scores[name] = ComponentScore(
             name=name,
@@ -450,8 +460,10 @@ def score_components(
             matched=tuple(sorted(set(item.matched))),
             reason=item.reason,
         )
-    rounded_score = total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    coverage = Decimal(known_weight) / Decimal(100)
+    scaled = total * 100
+    rounded_cents = int(scaled + Fraction(1, 2))
+    rounded_score = Fraction(rounded_cents, 100)
+    coverage = Fraction(known_weight, 100)
     return QualityBreakdown(
         components=MappingProxyType(scores),
         quality_score=float(rounded_score),
@@ -533,8 +545,10 @@ def _sanitize_relevance(
             None,
         )
     try:
-        number = float(relevance)
-    except (OverflowError, ValueError):
+        raw_decimal = Decimal(str(relevance))
+    except InvalidOperation:
+        raw_decimal = Decimal("NaN")
+    if not raw_decimal.is_finite():
         return (
             ComponentInput(
                 name=COMPONENT_RELEVANCE,
@@ -546,31 +560,22 @@ def _sanitize_relevance(
             None,
             None,
         )
-    if not math.isfinite(number):
-        return (
-            ComponentInput(
-                name=COMPONENT_RELEVANCE,
-                state=COMPONENT_UNKNOWN,
-                value=None,
-                source=source,
-                reason="invalid_relevance",
-            ),
-            None,
-            None,
-        )
-    raw_decimal = Decimal(str(relevance))
-    clamped = max(Decimal("0"), min(Decimal("10"), raw_decimal))
-    normalized = clamped / Decimal("10")
+    digits = len(raw_decimal.as_tuple().digits)
+    with localcontext() as context:
+        context.prec = max(60, digits + 20)
+        clamped = max(Decimal("0"), min(Decimal("10"), raw_decimal))
+        normalized = clamped / Decimal("10")
+        normalized_text = str(normalized)
     stored = relevance
     fingerprint_value: int | float = relevance
     return (
         ComponentInput(
             name=COMPONENT_RELEVANCE,
             state=COMPONENT_KNOWN,
-            value=float(normalized),
+            value=float(Decimal(normalized_text)),
             source=source,
             reason=None,
-            decimal_value=str(normalized),
+            decimal_value=normalized_text,
         ),
         stored,
         fingerprint_value,
@@ -948,7 +953,12 @@ def project_quality(
             raise ScoringInputError(
                 "invalid_identity", "identity must be an IdentityResolution or null"
             )
-        if identity.arxiv_id != base_id or identity.version != version:
+        if (
+            not isinstance(identity.version, int)
+            or isinstance(identity.version, bool)
+            or identity.arxiv_id != base_id
+            or identity.version != version
+        ):
             raise ScoringInputError(
                 "identity_version_mismatch",
                 "identity resolution must match the projected paper version",
@@ -958,7 +968,13 @@ def project_quality(
                 "identity_registry_mismatch",
                 "identity resolution must match the scoring registry snapshot",
             )
-        if identity.evidence_cutoff_ms != cutoff:
+        if (
+            identity.evidence_cutoff_ms is not None
+            and (
+                not isinstance(identity.evidence_cutoff_ms, int)
+                or isinstance(identity.evidence_cutoff_ms, bool)
+            )
+        ) or identity.evidence_cutoff_ms != cutoff:
             raise ScoringInputError(
                 "identity_cutoff_mismatch",
                 "identity resolution must be pinned to the projection cutoff",
@@ -1060,11 +1076,11 @@ def quality_sort_key(
         relevance_input, (int, float)
     ):
         try:
-            number = float(relevance_input)
-        except (OverflowError, ValueError):
-            number = float("nan")
-        if math.isfinite(number):
-            relevance_value = Decimal(str(relevance_input))
+            candidate = Decimal(str(relevance_input))
+        except InvalidOperation:
+            candidate = Decimal("NaN")
+        if candidate.is_finite():
+            relevance_value = candidate
     if relevance_value is None:
         return (
             -projection.quality_score,

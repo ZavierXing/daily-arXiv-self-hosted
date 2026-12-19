@@ -1382,6 +1382,200 @@ def test_repository_evidence_requires_explicit_verification_flag() -> None:
     assert true_accessible.quality_coverage == 0.1
 
 
+def test_strict_identity_cutoff_version_and_provenance_branches() -> None:
+    registry, resolution = _resolution()
+    assert resolution.evidence_cutoff_ms == 1000
+    unpinned = resolve_identity(_metadata(), registry, [_work()])
+    positive_unpinned = project_quality(
+        _unknown_input(identity=unpinned, evidence_cutoff_ms=None), registry
+    )
+    assert positive_unpinned.quality_score == 23.0
+    assert positive_unpinned.quality_coverage == 0.25
+
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(
+            _unknown_input(
+                identity=replace(resolution, evidence_cutoff_ms=True),
+                evidence_cutoff_ms=1,
+            ),
+            registry,
+        )
+    assert exc_info.value.code == "identity_cutoff_mismatch"
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(
+            _unknown_input(
+                identity=replace(resolution, evidence_cutoff_ms=1000.0),
+                evidence_cutoff_ms=1000,
+            ),
+            registry,
+        )
+    assert exc_info.value.code == "identity_cutoff_mismatch"
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(
+            _unknown_input(
+                identity=replace(resolution, version=True),
+                evidence_cutoff_ms=1000,
+            ),
+            registry,
+        )
+    assert exc_info.value.code == "identity_version_mismatch"
+
+    unverified = project_quality(
+        _unknown_input(
+            identity=replace(
+                resolution,
+                identity_status="identity_unverified",
+                conflicts=(),
+            ),
+            evidence_cutoff_ms=1000,
+        ),
+        registry,
+    )
+    assert unverified.quality_score == 0.0
+    assert unverified.components[COMPONENT_AUTHOR].reason == "identity_unverified"
+    assert unverified.components[COMPONENT_ORGANIZATION].reason == "identity_unverified"
+
+    provenance = project_quality(
+        _unknown_input(
+            identity=replace(
+                resolution,
+                identity_provenance="legacy_unverified",
+                conflicts=(),
+            ),
+            evidence_cutoff_ms=1000,
+        ),
+        registry,
+    )
+    assert provenance.quality_score == 0.0
+    assert (
+        provenance.components[COMPONENT_AUTHOR].reason
+        == "identity_provenance_not_verified_exact"
+    )
+    conflict_flag = project_quality(
+        _unknown_input(
+            identity=replace(
+                resolution,
+                conflicts=("unexpected_conflict",),
+                identity_status="identity_verified",
+            ),
+            evidence_cutoff_ms=1000,
+        ),
+        registry,
+    )
+    assert conflict_flag.components[COMPONENT_AUTHOR].reason == "identity_conflict"
+
+
+def test_venue_table_loader_rejects_malformed_tables(tmp_path) -> None:
+    base_table = {
+        "schema_version": 1,
+        "table_version": "v1",
+        "venues": [{"venue_id": "NeurIPS", "years": [2025]}],
+    }
+    malformed_variants = [
+        {**base_table, "schema_version": True},
+        {**base_table, "schema_version": 1.0},
+        {**base_table, "table_version": True},
+        {**base_table, "venues": [
+            {"venue_id": "NeurIPS", "years": [2025]},
+            {"venue_id": "NeurIPS", "years": [2025]},
+        ]},
+        {**base_table, "venues": [
+            {"venue_id": "NeurIPS", "years": [2025, 2025]},
+        ]},
+        {**base_table, "venues": [
+            {"venue_id": "NeurIPS", "years": ["2025"]},
+        ]},
+        {**base_table, "venues": [
+            {"venue_id": "NeurIPS", "years": [True]},
+        ]},
+        {**base_table, "venues": []},
+    ]
+    for index, payload in enumerate(malformed_variants):
+        path = tmp_path / f"invalid-{index}.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ScoringInputError) as exc_info:
+            load_venue_table(str(path))
+        assert exc_info.value.code == "invalid_venue_table"
+    load_venue_table.cache_clear()
+
+
+def test_fingerprint_sensitivity_to_venue_table_and_component_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = _registry()
+    accepted = _unknown_input(
+        venues=(VenueEvidence("NeurIPS", 2025, "comments", True, True, 900),),
+        evidence_cutoff_ms=1000,
+    )
+    base_projection = project_quality(accepted, registry)
+    table = load_venue_table()
+    monkeypatch.setattr(
+        "quality.scoring.load_venue_table",
+        lambda: replace(table, digest="sha256:" + "0" * 64),
+    )
+    changed_digest = project_quality(accepted, registry)
+    assert changed_digest.input_fingerprint != base_projection.input_fingerprint
+    monkeypatch.setattr(
+        "quality.scoring.load_venue_table",
+        lambda: replace(table, table_version="v2"),
+    )
+    changed_version = project_quality(accepted, registry)
+    assert changed_version.input_fingerprint != base_projection.input_fingerprint
+    monkeypatch.undo()
+
+    multi_registry = _two_project_registry()
+    p1 = project_quality(
+        _unknown_input(
+            repositories=(RepositoryEvidence("p1", "accessible", True, 900),)
+        ),
+        multi_registry,
+    )
+    p2 = project_quality(
+        _unknown_input(
+            repositories=(RepositoryEvidence("p2", "accessible", True, 900),)
+        ),
+        multi_registry,
+    )
+    assert p1.quality_score == p2.quality_score == 10.0
+    assert p1.quality_coverage == p2.quality_coverage == 0.1
+    assert p1.components[COMPONENT_CODE].matched == ("p1",)
+    assert p2.components[COMPONENT_CODE].matched == ("p2",)
+    assert p1.input_fingerprint != p2.input_fingerprint
+
+
+def test_huge_finite_relevance_clamps_and_exact_half_up_boundaries() -> None:
+    registry = _registry()
+    huge = 10**400
+    projection = project_quality(_unknown_input(relevance=huge), registry)
+    assert projection.quality_score == 25.0
+    assert projection.quality_coverage == 0.25
+    assert projection.relevance == huge
+    assert projection.components[COMPONENT_RELEVANCE].value == 1.0
+    json.dumps(projection.to_dict(), allow_nan=False)
+
+    exact_half = score_components(
+        {
+            COMPONENT_RELEVANCE: ComponentInput(
+                COMPONENT_RELEVANCE, "known", 0.0002, source="llm"
+            )
+        }
+    )
+    assert exact_half.quality_score == 0.01
+
+    long_decimal = score_components(
+        {
+            COMPONENT_RELEVANCE: ComponentInput(
+                COMPONENT_RELEVANCE,
+                "known",
+                0.0022,
+                source="llm",
+                decimal_value="0.0021999999999999999999999999999999",
+            )
+        }
+    )
+    assert long_decimal.quality_score == 0.05
+
+
 def test_quality_package_lazy_exports_scoring() -> None:
     import quality
 
