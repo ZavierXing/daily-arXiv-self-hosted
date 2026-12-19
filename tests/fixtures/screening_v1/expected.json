@@ -1,0 +1,250 @@
+{
+  "cases": {
+    "2605.10001": {
+      "curated": false,
+      "final_outcome": "pre_analysis_eligible",
+      "identity_conflicts": [],
+      "identity_status": "identity_verified",
+      "manifest_member": true,
+      "publication_reasons": [
+        "no_candidates"
+      ],
+      "quality": null,
+      "recall_reasons": [
+        "author_alias_resolved"
+      ],
+      "rejection_reasons": [],
+      "winner": null
+    },
+    "2605.10002": {
+      "curated": false,
+      "final_outcome": "pre_analysis_ineligible",
+      "identity_conflicts": [],
+      "identity_status": "identity_verified",
+      "manifest_member": false,
+      "publication_reasons": [
+        "no_candidates"
+      ],
+      "quality": null,
+      "recall_reasons": [
+        "author_alias_ambiguous"
+      ],
+      "rejection_reasons": [
+        "no_qualifying_endorsement",
+        "unresolved_ambiguous_author"
+      ],
+      "winner": null
+    },
+    "2605.10003": {
+      "curated": true,
+      "final_outcome": "pre_analysis_eligible",
+      "identity_conflicts": [],
+      "identity_status": "identity_verified",
+      "manifest_member": true,
+      "publication_reasons": [],
+      "quality": {
+        "quality_coverage": 0.5,
+        "quality_rank": 3,
+        "quality_score": 34.0,
+        "quality_tags": [
+          "abstract_only",
+          "verified_author",
+          "verified_organization"
+        ]
+      },
+      "recall_reasons": [
+        "author_alias_ambiguous"
+      ],
+      "rejection_reasons": [],
+      "winner": {
+        "analysis_profile": "current",
+        "analysis_revision": 1,
+        "decision": "INCLUDE",
+        "relevance": 8,
+        "version": 1
+      }
+    },
+    "2605.10004": {
+      "curated": true,
+      "final_outcome": "pre_analysis_eligible",
+      "identity_conflicts": [],
+      "identity_status": "identity_verified",
+      "manifest_member": true,
+      "publication_reasons": [],
+      "quality": {
+        "quality_coverage": 0.5,
+        "quality_rank": 1,
+        "quality_score": 45.5,
+        "quality_tags": [
+          "abstract_only",
+          "verified_organization",
+          "verified_repo",
+          "verified_venue"
+        ]
+      },
+      "recall_reasons": [
+        "author_alias_resolved"
+      ],
+      "rejection_reasons": [],
+      "winner": {
+        "analysis_profile": "current",
+        "analysis_revision": 2,
+        "decision": "INCLUDE",
+        "relevance": 9,
+        "version": 1
+      }
+    },
+    "2605.10005": {
+      "curated": true,
+      "final_outcome": "pre_analysis_eligible",
+      "identity_conflicts": [],
+      "identity_status": "identity_verified",
+      "manifest_member": true,
+      "publication_reasons": [],
+      "quality": {
+        "quality_coverage": 0.4,
+        "quality_rank": 2,
+        "quality_score": 40.0,
+        "quality_tags": [
+          "abstract_only",
+          "trusted_author",
+          "verified_author"
+        ]
+      },
+      "recall_reasons": [
+        "author_alias_resolved"
+      ],
+      "rejection_reasons": [],
+      "winner": {
+        "analysis_profile": "current",
+        "analysis_revision": 3,
+        "decision": "INCLUDE",
+        "relevance": 10,
+        "version": 1
+      }
+    },
+    "2605.10006": {
+      "curated": false,
+      "final_outcome": "pre_analysis_ineligible",
+      "identity_conflicts": [],
+      "identity_status": "identity_verified",
+      "manifest_member": false,
+      "publication_reasons": [
+        "declared_repository_url_hint",
+        "no_qualifying_endorsement"
+      ],
+      "quality": null,
+      "recall_reasons": [
+        "declared_repository_url",
+        "project_keyword"
+      ],
+      "rejection_reasons": [
+        "declared_repository_url_hint",
+        "no_qualifying_endorsement"
+      ],
+      "winner": {
+        "analysis_profile": "current",
+        "analysis_revision": 1,
+        "decision": "INCLUDE",
+        "relevance": 7,
+        "version": 1
+      }
+    },
+    "2605.10007": {
+      "curated": false,
+      "final_outcome": "identity_unverified",
+      "identity_conflicts": [],
+      "identity_status": "identity_unverified",
+      "manifest_member": false,
+      "publication_reasons": [
+        "no_candidates"
+      ],
+      "quality": null,
+      "recall_reasons": [
+        "author_alias_ambiguous"
+      ],
+      "rejection_reasons": [
+        "work_not_found"
+      ],
+      "winner": null
+    },
+    "2605.10008": {
+      "curated": false,
+      "final_outcome": "identity_conflict",
+      "identity_conflicts": [
+        "affiliation_conflict"
+      ],
+      "identity_status": "identity_conflict",
+      "manifest_member": false,
+      "publication_reasons": [
+        "affiliation_conflict"
+      ],
+      "quality": null,
+      "recall_reasons": [
+        "author_alias_resolved",
+        "declared_repository_url",
+        "project_keyword"
+      ],
+      "rejection_reasons": [
+        "affiliation_conflict"
+      ],
+      "winner": {
+        "analysis_profile": "current",
+        "analysis_revision": 1,
+        "decision": "INCLUDE",
+        "relevance": 9,
+        "version": 1
+      }
+    }
+  },
+  "counts": {
+    "analyzed_papers": 5,
+    "curated_records": 3,
+    "final_outcome_counts": {
+      "identity_conflict": 1,
+      "identity_unverified": 1,
+      "pre_analysis_eligible": 4,
+      "pre_analysis_ineligible": 2
+    },
+    "identity_status_counts": {
+      "identity_conflict": 1,
+      "identity_unverified": 1,
+      "identity_verified": 6
+    },
+    "lookup_status_counts": {
+      "found": 7,
+      "not_found": 1
+    },
+    "manifest_entries": 4,
+    "papers": 8,
+    "pre_analysis_eligible_versions": 4,
+    "recall_signal_counts": {
+      "author_alias_ambiguous": 3,
+      "author_alias_resolved": 4,
+      "declared_repository_url": 2,
+      "project_keyword": 2
+    },
+    "recalled_versions": 8,
+    "versions": 8
+  },
+  "curated_ids_by_rank": [
+    "2605.10004",
+    "2605.10005",
+    "2605.10003"
+  ],
+  "cutoff_ms": 1000,
+  "date_interval": {
+    "end": "2026-12-11",
+    "half_open": true,
+    "start": "2026-12-10"
+  },
+  "manifest_ids": [
+    "2605.10001",
+    "2605.10003",
+    "2605.10004",
+    "2605.10005"
+  ],
+  "profile": "current",
+  "schema_version": 1,
+  "snapshot_id": "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+}

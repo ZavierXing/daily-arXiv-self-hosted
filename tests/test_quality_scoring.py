@@ -1644,6 +1644,45 @@ def test_component_decimal_must_agree_with_numeric_value() -> None:
     assert long_precision.quality_score == 0.05
 
 
+def test_conflicted_declaration_reason_and_independent_repository_credit() -> None:
+    registry = _registry()
+    metadata = _metadata(
+        authors=("Tri Dao",),
+        summary="Code: https://github.com/Dao-AILab/flash-attention",
+    )
+    work = _work(
+        authors=(base._work_author(raw_affiliations=("Dao Lab",)),)
+    )
+    resolution = resolve_identity(
+        metadata, registry, [work], evidence_cutoff_ms=1000
+    )
+    assert resolution.identity_status == "identity_conflict"
+    conflicted = project_quality(
+        _unknown_input(identity=resolution, evidence_cutoff_ms=1000),
+        registry,
+    )
+    assert conflicted.components[COMPONENT_CODE].state == "unknown"
+    assert conflicted.components[COMPONENT_CODE].reason == "identity_conflict"
+    assert conflicted.components[COMPONENT_AUTHOR].reason == "identity_conflict"
+
+    independent = project_quality(
+        _unknown_input(
+            identity=resolution,
+            repositories=(
+                RepositoryEvidence(
+                    "flash-attention", "accessible", True, 900
+                ),
+            ),
+            evidence_cutoff_ms=1000,
+        ),
+        registry,
+    )
+    assert independent.components[COMPONENT_CODE].state == "known"
+    assert independent.components[COMPONENT_CODE].value == 1.0
+    assert independent.quality_score == 10.0
+    assert independent.quality_coverage == 0.1
+
+
 def test_quality_package_lazy_exports_scoring() -> None:
     import quality
 

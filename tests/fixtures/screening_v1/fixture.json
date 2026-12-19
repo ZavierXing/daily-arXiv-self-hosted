@@ -1,0 +1,572 @@
+{
+  "papers": [
+    {
+      "arxiv_id": "2605.10001",
+      "paper_date": "2026-12-10",
+      "versions": [
+        {
+          "analysis_results": [],
+          "lookup": {
+            "observation_id": 2001,
+            "observed_at": 900,
+            "provider": "openalex",
+            "status": "found",
+            "works": [
+              {
+                "arxiv_id": "2605.10001",
+                "authors": [
+                  {
+                    "author_id": "A1001",
+                    "collective": false,
+                    "institutions": [
+                      {
+                        "name": "Princeton University",
+                        "openalex_id": "I1003"
+                      }
+                    ],
+                    "name": "Tri Dao",
+                    "raw_affiliations": [
+                      "Princeton University"
+                    ]
+                  }
+                ],
+                "authors_truncated": false,
+                "doi": null,
+                "fetch_token": 3001,
+                "identity_provenance": "verified_exact",
+                "linked_dois": [
+                  "10.48550/arxiv.2605.10001"
+                ],
+                "observation_id": 3001,
+                "observed_at": 900,
+                "provider": "openalex",
+                "revision": 1,
+                "source_version": "v1",
+                "title": "Verified Author Kernels",
+                "version": 1,
+                "work_id": "W10001"
+              }
+            ]
+          },
+          "metadata": {
+            "authors": [
+              "Tri Dao"
+            ],
+            "comments": null,
+            "content_hash": "66b5cd8fb3b4db819588dcb0fc436f7703b33dcab53da00ad73583f8c84fad3b",
+            "doi": null,
+            "fetch_token": 1001,
+            "identity_provenance": "verified_exact",
+            "journal_ref": null,
+            "observation_id": 1001,
+            "observed_at": 900,
+            "revision": 1,
+            "source": "arxiv",
+            "source_version": "v1",
+            "summary": "Systems paper.",
+            "title": "Verified Author Kernels"
+          },
+          "repositories": [],
+          "venues": [],
+          "version": 1
+        }
+      ]
+    },
+    {
+      "arxiv_id": "2605.10002",
+      "paper_date": "2026-12-10",
+      "versions": [
+        {
+          "analysis_results": [],
+          "lookup": {
+            "observation_id": 2002,
+            "observed_at": 900,
+            "provider": "openalex",
+            "status": "found",
+            "works": [
+              {
+                "arxiv_id": "2605.10002",
+                "authors": [
+                  {
+                    "author_id": "A9999",
+                    "collective": false,
+                    "institutions": [],
+                    "name": "Wei-Ming Chen",
+                    "raw_affiliations": []
+                  }
+                ],
+                "authors_truncated": false,
+                "doi": null,
+                "fetch_token": 3002,
+                "identity_provenance": "verified_exact",
+                "linked_dois": [
+                  "10.48550/arxiv.2605.10002"
+                ],
+                "observation_id": 3002,
+                "observed_at": 900,
+                "provider": "openalex",
+                "revision": 1,
+                "source_version": "v1",
+                "title": "Namesake Unresolved",
+                "version": 1,
+                "work_id": "W10002"
+              }
+            ]
+          },
+          "metadata": {
+            "authors": [
+              "Wei-Ming Chen"
+            ],
+            "comments": null,
+            "content_hash": "713270b598a588b59b899807e279fe3b9f1c2b9c28e52cd14daf74b5c83e71a5",
+            "doi": null,
+            "fetch_token": 1002,
+            "identity_provenance": "verified_exact",
+            "journal_ref": null,
+            "observation_id": 1002,
+            "observed_at": 900,
+            "revision": 1,
+            "source": "arxiv",
+            "source_version": "v1",
+            "summary": "A paper.",
+            "title": "Namesake Unresolved"
+          },
+          "repositories": [],
+          "venues": [],
+          "version": 1
+        }
+      ]
+    },
+    {
+      "arxiv_id": "2605.10003",
+      "paper_date": "2026-12-10",
+      "versions": [
+        {
+          "analysis_results": [
+            {
+              "analysis_profile": "current",
+              "decision": "INCLUDE",
+              "relevance": 8,
+              "revision": 1,
+              "updated_at": 10
+            }
+          ],
+          "lookup": {
+            "observation_id": 2003,
+            "observed_at": 900,
+            "provider": "openalex",
+            "status": "found",
+            "works": [
+              {
+                "arxiv_id": "2605.10003",
+                "authors": [
+                  {
+                    "author_id": "A1002",
+                    "collective": false,
+                    "institutions": [],
+                    "name": "Wei-Ming Chen",
+                    "raw_affiliations": [
+                      "NVIDIA"
+                    ]
+                  }
+                ],
+                "authors_truncated": false,
+                "doi": null,
+                "fetch_token": 3003,
+                "identity_provenance": "verified_exact",
+                "linked_dois": [
+                  "10.48550/arxiv.2605.10003"
+                ],
+                "observation_id": 3003,
+                "observed_at": 900,
+                "provider": "openalex",
+                "revision": 1,
+                "source_version": "v1",
+                "title": "Namesake Resolved",
+                "version": 1,
+                "work_id": "W10003"
+              }
+            ]
+          },
+          "metadata": {
+            "authors": [
+              "Wei-Ming Chen"
+            ],
+            "comments": null,
+            "content_hash": "436ee1ca0ed527934bfc326b03a354a5dbdfe9a8185db0dee52eff15e29a4537",
+            "doi": null,
+            "fetch_token": 1003,
+            "identity_provenance": "verified_exact",
+            "journal_ref": null,
+            "observation_id": 1003,
+            "observed_at": 900,
+            "revision": 1,
+            "source": "arxiv",
+            "source_version": "v1",
+            "summary": "A paper.",
+            "title": "Namesake Resolved"
+          },
+          "repositories": [],
+          "venues": [],
+          "version": 1
+        }
+      ]
+    },
+    {
+      "arxiv_id": "2605.10004",
+      "paper_date": "2026-12-10",
+      "versions": [
+        {
+          "analysis_results": [
+            {
+              "analysis_profile": "current",
+              "decision": "INCLUDE",
+              "relevance": 9,
+              "revision": 2,
+              "updated_at": 20
+            }
+          ],
+          "lookup": {
+            "observation_id": 2004,
+            "observed_at": 900,
+            "provider": "openalex",
+            "status": "found",
+            "works": [
+              {
+                "arxiv_id": "2605.10004",
+                "authors": [
+                  {
+                    "author_id": "A9999",
+                    "collective": false,
+                    "institutions": [],
+                    "name": "Jane Researcher",
+                    "raw_affiliations": [
+                      "Stanford University"
+                    ]
+                  }
+                ],
+                "authors_truncated": false,
+                "doi": null,
+                "fetch_token": 3004,
+                "identity_provenance": "verified_exact",
+                "linked_dois": [
+                  "10.48550/arxiv.2605.10004"
+                ],
+                "observation_id": 3004,
+                "observed_at": 900,
+                "provider": "openalex",
+                "revision": 1,
+                "source_version": "v1",
+                "title": "Institution Only",
+                "version": 1,
+                "work_id": "W10004"
+              }
+            ]
+          },
+          "metadata": {
+            "authors": [
+              "Jane Researcher"
+            ],
+            "comments": "Accepted at NeurIPS 2025",
+            "content_hash": "dfa4ca7a642dda8f5df45f5b2ca8f4df05cc937f83ad01f70c4e94a5188ee1f0",
+            "doi": null,
+            "fetch_token": 1004,
+            "identity_provenance": "verified_exact",
+            "journal_ref": null,
+            "observation_id": 1004,
+            "observed_at": 900,
+            "revision": 1,
+            "source": "arxiv",
+            "source_version": "v1",
+            "summary": "A paper.",
+            "title": "Institution Only"
+          },
+          "repositories": [
+            {
+              "observed_at": 900,
+              "project_id": "flash-attention",
+              "state": "accessible",
+              "verified": true
+            }
+          ],
+          "venues": [
+            {
+              "basis": "comments",
+              "controlled": true,
+              "observed_at": 900,
+              "venue_id": "NeurIPS",
+              "verified": true,
+              "year": 2025
+            }
+          ],
+          "version": 1
+        }
+      ]
+    },
+    {
+      "arxiv_id": "2605.10005",
+      "paper_date": "2026-12-10",
+      "versions": [
+        {
+          "analysis_results": [
+            {
+              "analysis_profile": "current",
+              "decision": "INCLUDE",
+              "relevance": 10,
+              "revision": 3,
+              "updated_at": 30
+            }
+          ],
+          "lookup": {
+            "observation_id": 2005,
+            "observed_at": 900,
+            "provider": "openalex",
+            "status": "found",
+            "works": [
+              {
+                "arxiv_id": "2605.10005",
+                "authors": [
+                  {
+                    "author_id": "A1001",
+                    "collective": false,
+                    "institutions": [],
+                    "name": "Tri Dao",
+                    "raw_affiliations": []
+                  }
+                ],
+                "authors_truncated": false,
+                "doi": null,
+                "fetch_token": 3005,
+                "identity_provenance": "verified_exact",
+                "linked_dois": [
+                  "10.48550/arxiv.2605.10005"
+                ],
+                "observation_id": 3005,
+                "observed_at": 900,
+                "provider": "openalex",
+                "revision": 1,
+                "source_version": "v1",
+                "title": "Contributor Project",
+                "version": 1,
+                "work_id": "W10005"
+              }
+            ]
+          },
+          "metadata": {
+            "authors": [
+              "Tri Dao"
+            ],
+            "comments": null,
+            "content_hash": "49f3f4fb89efc9591b0bedb01ab20e9f0d040a5f5dbbdc70ac2434dd15955c41",
+            "doi": null,
+            "fetch_token": 1005,
+            "identity_provenance": "verified_exact",
+            "journal_ref": null,
+            "observation_id": 1005,
+            "observed_at": 900,
+            "revision": 1,
+            "source": "arxiv",
+            "source_version": "v1",
+            "summary": "Project work.",
+            "title": "Contributor Project"
+          },
+          "repositories": [],
+          "venues": [],
+          "version": 1
+        }
+      ]
+    },
+    {
+      "arxiv_id": "2605.10006",
+      "paper_date": "2026-12-10",
+      "versions": [
+        {
+          "analysis_results": [
+            {
+              "analysis_profile": "current",
+              "decision": "INCLUDE",
+              "relevance": 7,
+              "revision": 1,
+              "updated_at": 40
+            }
+          ],
+          "lookup": {
+            "observation_id": 2006,
+            "observed_at": 900,
+            "provider": "openalex",
+            "status": "found",
+            "works": [
+              {
+                "arxiv_id": "2605.10006",
+                "authors": [
+                  {
+                    "author_id": "A9999",
+                    "collective": false,
+                    "institutions": [],
+                    "name": "Unknown Author",
+                    "raw_affiliations": []
+                  }
+                ],
+                "authors_truncated": false,
+                "doi": null,
+                "fetch_token": 3006,
+                "identity_provenance": "verified_exact",
+                "linked_dois": [
+                  "10.48550/arxiv.2605.10006"
+                ],
+                "observation_id": 3006,
+                "observed_at": 900,
+                "provider": "openalex",
+                "revision": 1,
+                "source_version": "v1",
+                "title": "Code Only",
+                "version": 1,
+                "work_id": "W10006"
+              }
+            ]
+          },
+          "metadata": {
+            "authors": [
+              "Unknown Author"
+            ],
+            "comments": null,
+            "content_hash": "6464a82eb4faade6ffb91d3dcde4247f788016cd841d889e2be0af6393768803",
+            "doi": null,
+            "fetch_token": 1006,
+            "identity_provenance": "verified_exact",
+            "journal_ref": null,
+            "observation_id": 1006,
+            "observed_at": 900,
+            "revision": 1,
+            "source": "arxiv",
+            "source_version": "v1",
+            "summary": "Code: https://github.com/Dao-AILab/flash-attention",
+            "title": "Code Only"
+          },
+          "repositories": [],
+          "venues": [],
+          "version": 1
+        }
+      ]
+    },
+    {
+      "arxiv_id": "2605.10007",
+      "paper_date": "2026-12-10",
+      "versions": [
+        {
+          "analysis_results": [],
+          "lookup": {
+            "observation_id": 2007,
+            "observed_at": 900,
+            "provider": "openalex",
+            "status": "not_found",
+            "works": []
+          },
+          "metadata": {
+            "authors": [
+              "Wei-Ming Chen"
+            ],
+            "comments": null,
+            "content_hash": "b9108bc310571ea93ce4f7cd9055bb0cedd8b1acfa4cb41280d6b2c6269efb99",
+            "doi": null,
+            "fetch_token": 1007,
+            "identity_provenance": "verified_exact",
+            "journal_ref": null,
+            "observation_id": 1007,
+            "observed_at": 900,
+            "revision": 1,
+            "source": "arxiv",
+            "source_version": "v1",
+            "summary": "A paper.",
+            "title": "Missing Work"
+          },
+          "repositories": [],
+          "venues": [],
+          "version": 1
+        }
+      ]
+    },
+    {
+      "arxiv_id": "2605.10008",
+      "paper_date": "2026-12-10",
+      "versions": [
+        {
+          "analysis_results": [
+            {
+              "analysis_profile": "current",
+              "decision": "INCLUDE",
+              "relevance": 9,
+              "revision": 1,
+              "updated_at": 50
+            }
+          ],
+          "lookup": {
+            "observation_id": 2008,
+            "observed_at": 900,
+            "provider": "openalex",
+            "status": "found",
+            "works": [
+              {
+                "arxiv_id": "2605.10008",
+                "authors": [
+                  {
+                    "author_id": "A1001",
+                    "collective": false,
+                    "institutions": [
+                      {
+                        "name": "Princeton University",
+                        "openalex_id": "I1003"
+                      }
+                    ],
+                    "name": "Tri Dao",
+                    "raw_affiliations": [
+                      "Dao Lab"
+                    ]
+                  }
+                ],
+                "authors_truncated": false,
+                "doi": null,
+                "fetch_token": 3008,
+                "identity_provenance": "verified_exact",
+                "linked_dois": [
+                  "10.48550/arxiv.2605.10008"
+                ],
+                "observation_id": 3008,
+                "observed_at": 900,
+                "provider": "openalex",
+                "revision": 1,
+                "source_version": "v1",
+                "title": "Conflicting Affiliation",
+                "version": 1,
+                "work_id": "W10008"
+              }
+            ]
+          },
+          "metadata": {
+            "authors": [
+              "Tri Dao"
+            ],
+            "comments": null,
+            "content_hash": "8ce9c40339708dc6180487f5c63f3f8f1b68807cb2d6e26c81c681a93562c829",
+            "doi": null,
+            "fetch_token": 1008,
+            "identity_provenance": "verified_exact",
+            "journal_ref": null,
+            "observation_id": 1008,
+            "observed_at": 900,
+            "revision": 1,
+            "source": "arxiv",
+            "source_version": "v1",
+            "summary": "Code: https://github.com/Dao-AILab/flash-attention",
+            "title": "Conflicting Affiliation"
+          },
+          "repositories": [],
+          "venues": [],
+          "version": 1
+        }
+      ]
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_id": "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
+}

@@ -815,11 +815,19 @@ def _code_component(
             seen_declared.add(match.project_id)
             candidates.append((0.5, COMPONENT_INFERRED, match.project_id))
     if not candidates:
+        reason = "no_repository_evidence"
+        if input_value.identity is not None and any(
+            match.basis == "declared_repository_url" and not match.verified
+            for match in input_value.identity.matched_projects
+        ):
+            identity_reason = _identity_evidence_reason(input_value.identity)
+            if identity_reason is not None and identity_reason != "no_identity_resolution":
+                reason = identity_reason
         return ComponentInput(
             name=COMPONENT_CODE,
             state=COMPONENT_UNKNOWN,
             source="repository_evidence",
-            reason="no_repository_evidence",
+            reason=reason,
         )
     best_value = max(item[0] for item in candidates)
     best_states = {

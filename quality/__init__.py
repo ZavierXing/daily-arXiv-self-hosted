@@ -129,6 +129,20 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "RegistryVersionError": ("quality.registry", "RegistryVersionError"),
     "REGISTRY_SCHEMA_VERSION": ("quality.registry", "REGISTRY_SCHEMA_VERSION"),
+    "MANIFEST_SCHEMA_VERSION": ("quality.screening", "MANIFEST_SCHEMA_VERSION"),
+    "REPORT_SCHEMA_VERSION": ("quality.screening", "REPORT_SCHEMA_VERSION"),
+    "SCREENING_FIXTURE_SCHEMA_VERSION": (
+        "quality.screening",
+        "SCREENING_FIXTURE_SCHEMA_VERSION",
+    ),
+    "ScreeningFixture": ("quality.screening", "ScreeningFixture"),
+    "ScreeningInputError": ("quality.screening", "ScreeningInputError"),
+    "ScreeningRun": ("quality.screening", "ScreeningRun"),
+    "load_screening_fixture": (
+        "quality.screening",
+        "load_screening_fixture",
+    ),
+    "screen_fixture": ("quality.screening", "screen_fixture"),
     "create_registry_bundle": ("quality.registry", "create_registry_bundle"),
     "load_registry_bundle": ("quality.registry", "load_registry_bundle"),
     "normalize_registry_alias": (
