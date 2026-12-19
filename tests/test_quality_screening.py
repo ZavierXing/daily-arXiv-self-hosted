@@ -405,6 +405,34 @@ def test_half_open_interval_and_rejected_winner_no_fallback(tmp_path: Path) -> N
             lambda raw: raw["papers"].append(copy.deepcopy(raw["papers"][0])),
             "duplicate_paper",
         ),
+        (
+            "unhashable_lookup_status",
+            lambda raw: _paper(raw, "2605.10001")["versions"][0]["lookup"].__setitem__(
+                "status", []
+            ),
+            "invalid_lookup",
+        ),
+        (
+            "unhashable_decision",
+            lambda raw: _paper(raw, "2605.10003")["versions"][0]["analysis_results"][0].__setitem__(
+                "decision", {}
+            ),
+            "invalid_analysis_result",
+        ),
+        (
+            "bad_content_hash_format",
+            lambda raw: _paper(raw, "2605.10001")["versions"][0]["metadata"].__setitem__(
+                "content_hash", "not-a-sha256"
+            ),
+            "invalid_metadata",
+        ),
+        (
+            "mismatched_content_hash",
+            lambda raw: _paper(raw, "2605.10001")["versions"][0]["metadata"].__setitem__(
+                "content_hash", "0" * 64
+            ),
+            "invalid_metadata",
+        ),
     ],
 )
 def test_invalid_fixture_inputs_fail_closed_without_writing(

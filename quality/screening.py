@@ -91,6 +91,7 @@ ANALYSIS_DECISIONS = frozenset({"INCLUDE", "EXCLUDE", "UNCERTAIN"})
 
 _SNAPSHOT_ID_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 _FINGERPRINT_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 
 class ScreeningInputError(ValueError):
@@ -343,8 +344,20 @@ def _parse_metadata(
         raise ScreeningInputError(
             "invalid_metadata", f"{path}.content_hash must be a string"
         )
-    if not content_hash:
-        content_hash = compute_content_hash(title, summary, authors)
+    computed_content_hash = compute_content_hash(title, summary, authors)
+    if content_hash:
+        if not _SHA256_HEX_RE.match(content_hash):
+            raise ScreeningInputError(
+                "invalid_metadata",
+                f"{path}.content_hash must be 64 lowercase hex characters",
+            )
+        if content_hash != computed_content_hash:
+            raise ScreeningInputError(
+                "invalid_metadata",
+                f"{path}.content_hash does not match title/summary/authors",
+            )
+    else:
+        content_hash = computed_content_hash
     metadata = PaperMetadata(
         arxiv_id=arxiv_id,
         version=version,
@@ -581,7 +594,10 @@ def _parse_lookup(
             "invalid_lookup", f"{path}.provider must be {LOOKUP_PROVIDER_OPENALEX!r}"
         )
     status = obj["status"]
-    if status not in {LOOKUP_STATUS_FOUND, LOOKUP_STATUS_NOT_FOUND}:
+    if not isinstance(status, str) or status not in {
+        LOOKUP_STATUS_FOUND,
+        LOOKUP_STATUS_NOT_FOUND,
+    }:
         raise ScreeningInputError("invalid_lookup", f"{path}.status is invalid")
     observation_id = _observation_id(obj["observation_id"], f"{path}.observation_id")
     observed_at = obj["observed_at"]
@@ -658,7 +674,7 @@ def _parse_analysis_results(
                 "invalid_analysis_result", f"{item_path}.revision is invalid"
             )
         decision = obj["decision"]
-        if decision not in ANALYSIS_DECISIONS:
+        if not isinstance(decision, str) or decision not in ANALYSIS_DECISIONS:
             raise ScreeningInputError(
                 "invalid_analysis_result", f"{item_path}.decision is invalid"
             )
