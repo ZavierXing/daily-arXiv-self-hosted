@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -59,6 +60,63 @@ def _mutated_fixture(tmp_path: Path, name: str, mutate) -> Path:
 
 def _paper(raw: dict, arxiv_id: str) -> dict:
     return next(item for item in raw["papers"] if item["arxiv_id"] == arxiv_id)
+
+
+def _run_cli_plain(
+    tmp_path: Path,
+    output_dir: Path,
+    *,
+    fixture: Path = FIXTURE_PATH,
+    registry: Path = REGISTRY_PATH,
+    cutoff_ms: int = CUTOFF_MS,
+    legacy_profiles: tuple[str, ...] = (),
+):
+    command = [
+        sys.executable,
+        "-m",
+        "quality.screening",
+        "--fixture",
+        str(fixture),
+        "--registry",
+        str(registry),
+        "--start-date",
+        START_DATE,
+        "--end-date",
+        END_DATE,
+        "--profile",
+        PROFILE,
+        "--cutoff-ms",
+        str(cutoff_ms),
+        "--output-dir",
+        str(output_dir),
+    ]
+    for profile in legacy_profiles:
+        command.extend(["--legacy-profile", profile])
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": str(REPO_ROOT),
+        "ARXIV_STORE_DIR": str(tmp_path / "production-store"),
+    }
+    return subprocess.run(
+        command,
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _directory_snapshot(directory: Path) -> list[tuple[str, str, object]]:
+    snapshot: list[tuple[str, str, object]] = []
+    for path in sorted(directory.iterdir()):
+        if path.is_symlink():
+            snapshot.append((path.name, "symlink", os.readlink(path)))
+        elif path.is_dir():
+            snapshot.append((path.name, "dir", None))
+        else:
+            snapshot.append((path.name, "file", path.read_bytes()))
+    return snapshot
 
 
 def test_screening_slice_report_manifest_and_curated_jsonl(tmp_path: Path) -> None:
@@ -224,27 +282,43 @@ def test_cli_rerun_is_byte_identical_and_isolated(
     import consumer.queue
 
     monkeypatch.setattr(consumer.queue, "claim_jobs", forbidden)
-    original_write_text = Path.write_text
-    written_paths: list[Path] = []
+    input_before = {FIXTURE_PATH: FIXTURE_PATH.read_bytes()}
+    for filename in (
+        "manifest.json",
+        "authors.json",
+        "organizations.json",
+        "labs.json",
+        "projects.json",
+    ):
+        path = REGISTRY_PATH / filename
+        input_before[path] = path.read_bytes()
+    original_replace = os.replace
+    replaced_paths: list[Path] = []
 
-    def guarded_write_text(self, *args, **kwargs):
-        written_paths.append(self.resolve())
-        return original_write_text(self, *args, **kwargs)
+    def guarded_replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if dst_dir_fd is not None:
+            base = Path(os.readlink(f"/proc/self/fd/{dst_dir_fd}"))
+            replaced_paths.append((base / dst).resolve())
+        return original_replace(
+            src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd
+        )
 
-    monkeypatch.setattr(Path, "write_text", guarded_write_text)
+    monkeypatch.setattr(os, "replace", guarded_replace)
     first, first_dir = _run(tmp_path, output_name="first")
     second, second_dir = _run(tmp_path, output_name="second")
+    rerun, _ = _run(tmp_path, output_name="first")
     for filename in ("report.json", "manifest.json", "curated.jsonl"):
         assert (first_dir / filename).read_bytes() == (second_dir / filename).read_bytes()
+        assert (first_dir / filename).read_bytes() == (rerun.report_path.parent / filename).read_bytes()
     assert first.report == second.report
     assert not production_store.exists()
-    assert written_paths
-    for written in written_paths:
+    assert replaced_paths
+    for written in replaced_paths:
         assert written.is_relative_to(first_dir.resolve()) or written.is_relative_to(
             second_dir.resolve()
         )
-    monkeypatch.setattr(Path, "write_text", original_write_text)
-    assert FIXTURE_PATH.read_bytes() == FIXTURE_PATH.read_bytes()
+    for path, content in input_before.items():
+        assert path.read_bytes() == content
 
     cli_dir = tmp_path / "cli"
     env = {
@@ -252,11 +326,36 @@ def test_cli_rerun_is_byte_identical_and_isolated(
         "PYTHONPATH": str(REPO_ROOT),
         "ARXIV_STORE_DIR": str(production_store),
     }
+    subprocess_guard = """
+import builtins
+import socket
+import sys
+import urllib.request
+import quality.screening as screening
+def forbidden(*args, **kwargs):
+    raise AssertionError("external, production, queue or LLM access is forbidden")
+socket.create_connection = forbidden
+urllib.request.urlopen = forbidden
+original_import = builtins.__import__
+def guarded_import(name, *args, **kwargs):
+    blocked = (
+        name == "ai" or name.startswith("ai.")
+        or name == "consumer" or name.startswith("consumer.")
+        or name == "publisher" or name.startswith("publisher.")
+        or name == "storage.db" or name == "storage.config"
+        or name == "quality.collector"
+    )
+    if blocked:
+        forbidden()
+    return original_import(name, *args, **kwargs)
+builtins.__import__ = guarded_import
+raise SystemExit(screening.main(sys.argv[1:]))
+"""
     completed = subprocess.run(
         [
             sys.executable,
-            "-m",
-            "quality.screening",
+            "-c",
+            subprocess_guard,
             "--fixture",
             str(FIXTURE_PATH),
             "--registry",
@@ -287,6 +386,8 @@ def test_cli_rerun_is_byte_identical_and_isolated(
         "manifest.json",
         "report.json",
     ]
+    for path, content in input_before.items():
+        assert path.read_bytes() == content
 
 
 def test_half_open_interval_and_rejected_winner_no_fallback(tmp_path: Path) -> None:
@@ -526,6 +627,427 @@ def test_invalid_json_arguments_registry_and_output_fail_closed(
     )
     assert rc == 2
     assert not cli_out.exists()
+
+
+def test_work_provider_identifier_validation_and_conflict_preserved(
+    tmp_path: Path,
+) -> None:
+    def conflicting_duplicate(raw: dict, *, provider: str | None = None, work_id: str | None = None) -> None:
+        version = _paper(raw, "2605.10003")["versions"][0]
+        duplicate = copy.deepcopy(version["lookup"]["works"][0])
+        duplicate["title"] = "Wrong"
+        duplicate["work_id"] = "W99999"
+        duplicate["observation_id"] = 88888
+        duplicate["fetch_token"] = 88888
+        if provider is not None:
+            duplicate["provider"] = provider
+        if work_id is not None:
+            duplicate["work_id"] = work_id
+        version["lookup"]["works"].append(duplicate)
+
+    valid_conflict_fixture = _mutated_fixture(
+        tmp_path, "multi-work-conflict", conflicting_duplicate
+    )
+    conflict_run, _ = _run(
+        tmp_path,
+        fixture=valid_conflict_fixture,
+        output_name="multi-work-out",
+    )
+    paper = next(
+        item for item in conflict_run.report["papers"] if item["arxiv_id"] == "2605.10003"
+    )
+    version = paper["versions"][0]
+    assert version["final_outcome"] == "identity_conflict"
+    assert "multiple_works_conflict" in version["identity"]["conflicts"]
+    assert "title_mismatch" in version["identity"]["conflicts"]
+    assert "2605.10003" not in [
+        entry["arxiv_id"] for entry in conflict_run.manifest["entries"]
+    ]
+    assert "2605.10003" not in [
+        record["arxiv_id"] for record in conflict_run.curated_records
+    ]
+
+    spaced_provider_fixture = _mutated_fixture(
+        tmp_path,
+        "spaced-provider",
+        lambda raw: conflicting_duplicate(raw, provider="openalex "),
+    )
+    with pytest.raises(ScreeningInputError) as exc_info:
+        _run(
+            tmp_path,
+            fixture=spaced_provider_fixture,
+            output_name="spaced-provider-out",
+        )
+    assert exc_info.value.code == "invalid_work_observation"
+    assert not (tmp_path / "spaced-provider-out").exists()
+
+    unknown_provider_fixture = _mutated_fixture(
+        tmp_path,
+        "unknown-provider",
+        lambda raw: _paper(raw, "2605.10003")["versions"][0]["lookup"]["works"][0].__setitem__(
+            "provider", "github"
+        ),
+    )
+    with pytest.raises(ScreeningInputError) as exc_info:
+        _run(
+            tmp_path,
+            fixture=unknown_provider_fixture,
+            output_name="unknown-provider-out",
+        )
+    assert exc_info.value.code == "invalid_work_observation"
+
+    invalid_id_fixture = _mutated_fixture(
+        tmp_path,
+        "invalid-work-id",
+        lambda raw: _paper(raw, "2605.10003")["versions"][0]["lookup"]["works"][0].__setitem__(
+            "work_id", "bogus"
+        ),
+    )
+    with pytest.raises(ScreeningInputError) as exc_info:
+        _run(
+            tmp_path,
+            fixture=invalid_id_fixture,
+            output_name="invalid-work-id-out",
+        )
+    assert exc_info.value.code == "invalid_work_observation"
+
+    partial_fixture = _mutated_fixture(
+        tmp_path,
+        "partial-authors",
+        lambda raw: _paper(raw, "2605.10003")["versions"][0]["lookup"]["works"][0].__setitem__(
+            "authors_truncated", True
+        ),
+    )
+    partial_run, _ = _run(tmp_path, fixture=partial_fixture, output_name="partial-out")
+    partial_paper = next(
+        item for item in partial_run.report["papers"] if item["arxiv_id"] == "2605.10003"
+    )
+    partial_version = partial_paper["versions"][0]
+    assert partial_version["final_outcome"] == "identity_unverified"
+    assert "work_authors_truncated" in partial_version["rejection_reasons"]
+    assert partial_version["manifest_member"] is False
+
+
+def test_lookup_cutoff_and_observation_identity_reuse(tmp_path: Path) -> None:
+    baseline, baseline_dir = _run(tmp_path, output_name="baseline")
+    baseline_bytes = {
+        path.name: path.read_bytes() for path in baseline_dir.iterdir()
+    }
+
+    def future_found(raw: dict) -> None:
+        _paper(raw, "2605.10003")["versions"][0]["lookup"]["observed_at"] = 1001
+
+    future_found_fixture = _mutated_fixture(tmp_path, "future-found", future_found)
+    with pytest.raises(ScreeningInputError) as exc_info:
+        _run(
+            tmp_path,
+            fixture=future_found_fixture,
+            output_name="baseline",
+        )
+    assert exc_info.value.code == "lookup_after_cutoff"
+    assert {
+        path.name: path.read_bytes() for path in baseline_dir.iterdir()
+    } == baseline_bytes
+
+    def future_miss(raw: dict) -> None:
+        _paper(raw, "2605.10007")["versions"][0]["lookup"]["observed_at"] = 1001
+
+    future_miss_fixture = _mutated_fixture(tmp_path, "future-miss", future_miss)
+    with pytest.raises(ScreeningInputError) as exc_info:
+        _run(
+            tmp_path,
+            fixture=future_miss_fixture,
+            output_name="future-miss-out",
+        )
+    assert exc_info.value.code == "lookup_after_cutoff"
+    assert not (tmp_path / "future-miss-out").exists()
+
+    def exact_cutoff(raw: dict) -> None:
+        version = _paper(raw, "2605.10003")["versions"][0]
+        version["lookup"]["observed_at"] = 1000
+        version["lookup"]["works"][0]["observed_at"] = 1000
+
+    exact_fixture = _mutated_fixture(tmp_path, "exact-cutoff", exact_cutoff)
+    exact_run, _ = _run(tmp_path, fixture=exact_fixture, output_name="exact-out")
+    exact_paper = next(
+        item for item in exact_run.report["papers"] if item["arxiv_id"] == "2605.10003"
+    )
+    assert exact_paper["versions"][0]["final_outcome"] == "pre_analysis_eligible"
+    assert any(
+        record["arxiv_id"] == "2605.10003"
+        for record in exact_run.curated_records
+    )
+
+    def nested_future(raw: dict) -> None:
+        version = _paper(raw, "2605.10003")["versions"][0]
+        version["lookup"]["observed_at"] = 1000
+        version["lookup"]["works"][0]["observed_at"] = 1001
+
+    nested_future_fixture = _mutated_fixture(
+        tmp_path, "nested-future", nested_future
+    )
+    nested_run, _ = _run(
+        tmp_path, fixture=nested_future_fixture, output_name="nested-out"
+    )
+    nested_paper = next(
+        item for item in nested_run.report["papers"] if item["arxiv_id"] == "2605.10003"
+    )
+    nested_version = nested_paper["versions"][0]
+    assert nested_version["final_outcome"] == "identity_unverified"
+    assert "work_observation_after_cutoff" in nested_version["rejection_reasons"]
+    assert nested_version["manifest_member"] is False
+    assert nested_paper["publication"]["curated"] is False
+
+    def duplicate_metadata_id(raw: dict) -> None:
+        _paper(raw, "2605.10002")["versions"][0]["metadata"]["observation_id"] = 1001
+
+    duplicate_metadata_fixture = _mutated_fixture(
+        tmp_path, "duplicate-metadata-id", duplicate_metadata_id
+    )
+    with pytest.raises(ScreeningInputError) as exc_info:
+        _run(
+            tmp_path,
+            fixture=duplicate_metadata_fixture,
+            output_name="baseline",
+        )
+    assert exc_info.value.code == "duplicate_observation_id"
+    assert {
+        path.name: path.read_bytes() for path in baseline_dir.iterdir()
+    } == baseline_bytes
+
+    def duplicate_lookup_id(raw: dict) -> None:
+        _paper(raw, "2605.10002")["versions"][0]["lookup"]["observation_id"] = 2001
+
+    duplicate_lookup_fixture = _mutated_fixture(
+        tmp_path, "duplicate-lookup-id", duplicate_lookup_id
+    )
+    with pytest.raises(ScreeningInputError) as exc_info:
+        _run(
+            tmp_path,
+            fixture=duplicate_lookup_fixture,
+            output_name="duplicate-lookup-out",
+        )
+    assert exc_info.value.code == "duplicate_observation_id"
+
+    def duplicate_work_id(raw: dict) -> None:
+        _paper(raw, "2605.10002")["versions"][0]["lookup"]["works"][0][
+            "observation_id"
+        ] = 3001
+
+    duplicate_work_fixture = _mutated_fixture(
+        tmp_path, "duplicate-work-id", duplicate_work_id
+    )
+    with pytest.raises(ScreeningInputError) as exc_info:
+        _run(
+            tmp_path,
+            fixture=duplicate_work_fixture,
+            output_name="duplicate-work-out",
+        )
+    assert exc_info.value.code == "duplicate_observation_id"
+
+    def separate_namespace(raw: dict) -> None:
+        _paper(raw, "2605.10002")["versions"][0]["lookup"]["observation_id"] = 1001
+
+    namespace_fixture = _mutated_fixture(tmp_path, "namespace", separate_namespace)
+    namespace_run, _ = _run(
+        tmp_path, fixture=namespace_fixture, output_name="namespace-out"
+    )
+    namespace_paper = next(
+        item for item in namespace_run.report["papers"] if item["arxiv_id"] == "2605.10002"
+    )
+    assert namespace_paper["versions"][0]["lookup"]["observation_id"] == 1001
+
+
+@pytest.mark.parametrize("mode", ["api", "cli"])
+@pytest.mark.parametrize(
+    "case",
+    ["symlink_manifest", "hardlink_curated", "directory_curated", "registry_collision"],
+)
+def test_invalid_output_destinations_fail_closed(
+    tmp_path: Path, case: str, mode: str
+) -> None:
+    root = tmp_path / f"{case}-{mode}"
+    root.mkdir()
+    out = root / "out"
+    sentinel = root / "sentinel"
+    sentinel.write_bytes(b"sentinel-bytes")
+    baseline, _ = _run(tmp_path, output_name=str(out.relative_to(tmp_path)))
+    assert baseline.report["counts"]["curated_records"] == 3
+
+    registry_path = REGISTRY_PATH
+    if case == "symlink_manifest":
+        (out / "manifest.json").unlink()
+        os.symlink(sentinel, out / "manifest.json")
+    elif case == "hardlink_curated":
+        (out / "curated.jsonl").unlink()
+        os.link(sentinel, out / "curated.jsonl")
+    elif case == "directory_curated":
+        (out / "curated.jsonl").unlink()
+        (out / "curated.jsonl").mkdir()
+    else:
+        registry_copy = root / "registry-copy"
+        shutil.copytree(REGISTRY_PATH, registry_copy)
+        registry_path = registry_copy
+        out = registry_copy
+
+    before = _directory_snapshot(out)
+    sentinel_before = sentinel.read_bytes()
+    if mode == "api":
+        with pytest.raises(ScreeningInputError) as exc_info:
+            screen_fixture(
+                FIXTURE_PATH,
+                registry_path,
+                start_date=START_DATE,
+                end_date=END_DATE,
+                profile=PROFILE,
+                cutoff_ms=CUTOFF_MS,
+                output_dir=out,
+            )
+        assert exc_info.value.code == "invalid_output_destination"
+    else:
+        completed = _run_cli_plain(
+            tmp_path, out, registry=registry_path
+        )
+        assert completed.returncode == 2
+        assert "invalid_output_destination" in completed.stderr
+    assert _directory_snapshot(out) == before
+    assert sentinel.read_bytes() == sentinel_before
+    assert not any(".stage." in entry[0] for entry in before)
+    if case == "symlink_manifest":
+        assert (out / "manifest.json").is_symlink()
+    elif case == "hardlink_curated":
+        assert (out / "curated.jsonl").stat().st_nlink == 2
+    elif case == "directory_curated":
+        assert (out / "curated.jsonl").is_dir()
+    else:
+        assert load_registry_bundle(out).snapshot_id == load_registry_bundle(REGISTRY_PATH).snapshot_id
+        assert "report.json" not in {entry[0] for entry in before}
+
+
+def test_two_version_cli_rejected_newer_winner_then_older_evidence(
+    tmp_path: Path,
+) -> None:
+    def add_newer_version(raw: dict) -> None:
+        paper = _paper(raw, "2605.10004")
+        older = copy.deepcopy(paper["versions"][0])
+        newer = copy.deepcopy(older)
+        newer["version"] = 2
+        newer["metadata"]["title"] = "Institution Only v2"
+        newer["metadata"].pop("content_hash", None)
+        newer["metadata"]["observation_id"] = 1104
+        newer["metadata"]["fetch_token"] = 1104
+        newer["lookup"] = {
+            "provider": "openalex",
+            "status": "not_found",
+            "observation_id": 2104,
+            "observed_at": 900,
+            "works": [],
+        }
+        newer["analysis_results"] = [
+            {
+                "analysis_profile": "current",
+                "updated_at": 60,
+                "revision": 2,
+                "decision": "INCLUDE",
+                "relevance": 9,
+            }
+        ]
+        newer["repositories"] = []
+        newer["venues"] = []
+        paper["versions"].append(newer)
+
+    newer_fixture = _mutated_fixture(tmp_path, "two-version", add_newer_version)
+    first_dir = tmp_path / "two-version-newer-out"
+    first = _run_cli_plain(tmp_path, first_dir, fixture=newer_fixture)
+    assert first.returncode == 0, first.stderr
+    first_report = json.loads((first_dir / "report.json").read_text(encoding="utf-8"))
+    first_manifest = json.loads(
+        (first_dir / "manifest.json").read_text(encoding="utf-8")
+    )
+    first_curated = [
+        json.loads(line)
+        for line in (first_dir / "curated.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    paper = next(
+        item for item in first_report["papers"] if item["arxiv_id"] == "2605.10004"
+    )
+    assert len(paper["versions"]) == 2
+    assert paper["publication"]["winner"]["version"] == 2
+    assert paper["publication"]["curated"] is False
+    assert "work_not_found" in paper["publication"]["reasons"]
+    assert "2605.10004" not in [record["arxiv_id"] for record in first_curated]
+    assert [record["arxiv_id"] for record in first_curated] == [
+        "2605.10005",
+        "2605.10003",
+    ]
+    manifest_10004 = [
+        entry for entry in first_manifest["entries"] if entry["arxiv_id"] == "2605.10004"
+    ]
+    assert len(manifest_10004) == 1
+    assert manifest_10004[0]["version"] == 1
+
+    def remove_newer_analysis(raw: dict) -> None:
+        add_newer_version(raw)
+        _paper(raw, "2605.10004")["versions"][1]["analysis_results"] = []
+
+    older_fixture = _mutated_fixture(tmp_path, "older-winner", remove_newer_analysis)
+    second_dir = tmp_path / "two-version-older-out"
+    second = _run_cli_plain(tmp_path, second_dir, fixture=older_fixture)
+    assert second.returncode == 0, second.stderr
+    second_report = json.loads((second_dir / "report.json").read_text(encoding="utf-8"))
+    second_curated = [
+        json.loads(line)
+        for line in (second_dir / "curated.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    paper = next(
+        item for item in second_report["papers"] if item["arxiv_id"] == "2605.10004"
+    )
+    assert paper["publication"]["winner"]["version"] == 1
+    assert paper["publication"]["winner"]["analysis_revision"] == 2
+    assert paper["publication"]["curated"] is True
+    assert paper["publication"]["quality"]["quality_score"] == 45.5
+    record = next(
+        item for item in second_curated if item["arxiv_id"] == "2605.10004"
+    )
+    assert record["version"] == 1
+    assert record["analysis_revision"] == 2
+    assert record["quality_score"] == 45.5
+    assert [item["arxiv_id"] for item in second_curated] == [
+        "2605.10004",
+        "2605.10005",
+        "2605.10003",
+    ]
+
+
+def test_staging_files_are_cleaned_on_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output_dir = tmp_path / "stage-failure-out"
+    original_replace = os.replace
+    calls = {"count": 0}
+
+    def failing_replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("simulated replace failure")
+        return original_replace(
+            src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd
+        )
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    with pytest.raises(ScreeningInputError) as exc_info:
+        screen_fixture(
+            FIXTURE_PATH,
+            REGISTRY_PATH,
+            start_date=START_DATE,
+            end_date=END_DATE,
+            profile=PROFILE,
+            cutoff_ms=CUTOFF_MS,
+            output_dir=output_dir,
+        )
+    assert exc_info.value.code == "output_failed"
+    names = [path.name for path in output_dir.iterdir()]
+    assert not any(".stage." in name for name in names)
 
 
 def test_quality_package_lazy_exports_screening() -> None:

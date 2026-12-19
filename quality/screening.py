@@ -11,7 +11,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import secrets
+import stat
 import sys
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
@@ -27,6 +30,8 @@ from quality.identity import (
     IdentityResolution,
     PaperMetadata,
     PreAnalysisEligibility,
+    PROVIDER_OPENALEX,
+    PROVIDER_SEMANTIC_SCHOLAR,
     RecallDecision,
     WorkAuthor,
     WorkInstitution,
@@ -92,6 +97,14 @@ ANALYSIS_DECISIONS = frozenset({"INCLUDE", "EXCLUDE", "UNCERTAIN"})
 _SNAPSHOT_ID_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 _FINGERPRINT_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 _SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_OPENALEX_WORK_ID_RE = re.compile(r"\AW[0-9]+\Z")
+_REGISTRY_FILENAMES = (
+    "manifest.json",
+    "authors.json",
+    "organizations.json",
+    "labs.json",
+    "projects.json",
+)
 
 
 class ScreeningInputError(ValueError):
@@ -498,13 +511,26 @@ def _parse_work_observation(
     title = obj["title"]
     raw_arxiv_id = obj["arxiv_id"]
     raw_version = obj["version"]
-    if not isinstance(provider, str) or not provider:
+    if not isinstance(provider, str) or provider not in {
+        PROVIDER_OPENALEX,
+        PROVIDER_SEMANTIC_SCHOLAR,
+    }:
         raise ScreeningInputError(
-            "invalid_work_observation", f"{path}.provider must be non-empty"
+            "invalid_work_observation", f"{path}.provider is unsupported"
         )
-    if not isinstance(work_id, str):
+    if not isinstance(work_id, str) or not work_id.strip() or work_id != work_id.strip():
         raise ScreeningInputError(
-            "invalid_work_observation", f"{path}.work_id must be a string"
+            "invalid_work_observation", f"{path}.work_id must be a non-blank normalized string"
+        )
+    if provider == PROVIDER_OPENALEX and not _OPENALEX_WORK_ID_RE.match(work_id):
+        raise ScreeningInputError(
+            "invalid_work_observation",
+            f"{path}.work_id is not a normalized OpenAlex Work identifier",
+        )
+    if provider == PROVIDER_SEMANTIC_SCHOLAR and any(ch.isspace() for ch in work_id):
+        raise ScreeningInputError(
+            "invalid_work_observation",
+            f"{path}.work_id must not contain whitespace",
         )
     if not isinstance(raw_arxiv_id, str) or not isinstance(raw_version, int) or isinstance(
         raw_version, bool
@@ -890,6 +916,24 @@ def load_screening_fixture(
         raise ScreeningInputError("invalid_fixture", "papers must be a list")
     papers: list[FixturePaper] = []
     seen_ids: set[str] = set()
+    metadata_identity_index: dict[tuple[str, int | str], tuple[Any, ...]] = {}
+    lookup_identity_index: dict[tuple[str, int | str], tuple[Any, ...]] = {}
+    work_identity_index: dict[tuple[str, int | str], tuple[Any, ...]] = {}
+
+    def remember_identity(
+        index: dict[tuple[str, int | str], tuple[Any, ...]],
+        key: tuple[str, int | str],
+        signature: tuple[Any, ...],
+        description: str,
+    ) -> None:
+        previous = index.get(key)
+        if previous is not None and previous != signature:
+            raise ScreeningInputError(
+                "duplicate_observation_id",
+                f"observation identifier reused for conflicting {description}: {key!r}",
+            )
+        index[key] = signature
+
     for index, item in enumerate(papers_raw):
         paper_path = f"papers[{index}]"
         paper_obj = _mapping(item, paper_path)
@@ -940,6 +984,43 @@ def load_screening_fixture(
                     f"duplicate version {version.version} for {arxiv_id}",
                 )
             seen_versions.add(version.version)
+            metadata_fingerprint = metadata_observation_fingerprint(
+                version.metadata
+            )
+            remember_identity(
+                metadata_identity_index,
+                (version.metadata.source, version.metadata.observation_id),
+                (arxiv_id, version.version, metadata_fingerprint),
+                "metadata observation",
+            )
+            lookup_signature = (
+                arxiv_id,
+                version.version,
+                version.lookup_status,
+                version.lookup_observed_at,
+                tuple(
+                    work_observation_payload_hash(work)
+                    for work in version.work_observations
+                ),
+            )
+            remember_identity(
+                lookup_identity_index,
+                (LOOKUP_PROVIDER_OPENALEX, version.lookup_observation_id),
+                lookup_signature,
+                "lookup observation",
+            )
+            for work in version.work_observations:
+                if work.observation_id is not None:
+                    remember_identity(
+                        work_identity_index,
+                        (work.provider, work.observation_id),
+                        (
+                            arxiv_id,
+                            version.version,
+                            work_observation_payload_hash(work),
+                        ),
+                        "provider observation",
+                    )
             versions.append(version)
         versions.sort(key=lambda item: item.version)
         papers.append(
@@ -1093,6 +1174,136 @@ def _validate_run_arguments(
     return cutoff_ms, tuple(legacy)
 
 
+def _input_protected_identities(
+    fixture_path: str | Path, registry_path: str | Path
+) -> set[tuple[int, int]]:
+    protected: set[tuple[int, int]] = set()
+    paths = [Path(fixture_path)]
+    registry_dir = Path(registry_path)
+    paths.extend(registry_dir / name for name in _REGISTRY_FILENAMES)
+    for path in paths:
+        try:
+            info = os.stat(path)
+        except OSError:
+            continue
+        protected.add((info.st_dev, info.st_ino))
+    return protected
+
+
+def _preflight_output_destination(
+    dir_fd: int,
+    name: str,
+    protected_inputs: set[tuple[int, int]],
+) -> None:
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ScreeningInputError(
+            "invalid_output_destination", f"cannot inspect output {name}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise ScreeningInputError(
+            "invalid_output_destination", f"output {name} is a symbolic link"
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise ScreeningInputError(
+            "invalid_output_destination", f"output {name} is not a regular file"
+        )
+    if info.st_nlink > 1:
+        raise ScreeningInputError(
+            "invalid_output_destination", f"output {name} is a hard link"
+        )
+    if (info.st_dev, info.st_ino) in protected_inputs:
+        raise ScreeningInputError(
+            "invalid_output_destination",
+            f"output {name} collides with an input fixture or registry file",
+        )
+
+
+def _write_outputs_safely(
+    output_dir: str | Path,
+    payloads: Mapping[str, str],
+    protected_inputs: set[tuple[int, int]],
+) -> None:
+    target = Path(output_dir)
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ScreeningInputError("invalid_output_dir", str(exc)) from exc
+    except OSError as exc:
+        raise ScreeningInputError("invalid_output_dir", str(exc)) from exc
+    else:
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise ScreeningInputError(
+                "invalid_output_dir", "output_dir must be a real directory"
+            )
+    try:
+        dir_fd = os.open(
+            target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        )
+    except OSError as exc:
+        raise ScreeningInputError("invalid_output_dir", str(exc)) from exc
+    names = list(payloads)
+    staged: list[tuple[str, str]] = []
+    pending_stages: set[str] = set()
+    try:
+        for name in names:
+            _preflight_output_destination(dir_fd, name, protected_inputs)
+        for name in names:
+            data = payloads[name].encode("utf-8")
+            stage_name = f".{name}.stage.{os.getpid()}.{secrets.token_hex(8)}"
+            try:
+                fd = os.open(
+                    stage_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+            except OSError as exc:
+                raise ScreeningInputError("output_failed", str(exc)) from exc
+            pending_stages.add(stage_name)
+            try:
+                view = memoryview(data)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write while staging output")
+                    view = view[written:]
+                os.fsync(fd)
+            except OSError as exc:
+                raise ScreeningInputError("output_failed", str(exc)) from exc
+            finally:
+                os.close(fd)
+            staged.append((stage_name, name))
+        for name in names:
+            _preflight_output_destination(dir_fd, name, protected_inputs)
+        for stage_name, name in staged:
+            try:
+                os.replace(
+                    stage_name,
+                    name,
+                    src_dir_fd=dir_fd,
+                    dst_dir_fd=dir_fd,
+                )
+            except OSError as exc:
+                raise ScreeningInputError("output_failed", str(exc)) from exc
+            pending_stages.discard(stage_name)
+    except Exception:
+        for stage_name in pending_stages:
+            try:
+                os.unlink(stage_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        os.close(dir_fd)
+
+
 def screen_fixture(
     fixture_path: str | Path,
     registry_path: str | Path,
@@ -1196,6 +1407,11 @@ def screen_fixture(
         contexts: dict[int, _VersionContext] = {}
         version_reports: list[dict[str, Any]] = []
         for version in paper.versions:
+            if version.lookup_observed_at > cutoff:
+                raise ScreeningInputError(
+                    "lookup_after_cutoff",
+                    f"{paper.arxiv_id} v{version.version} lookup observed_at exceeds cutoff",
+                )
             counts_total_versions += 1
             try:
                 recall = recall_candidate(version.metadata, registry)
@@ -1465,15 +1681,9 @@ def screen_fixture(
         "papers": paper_reports,
     }
 
-    target_dir = Path(output_dir)
-    if target_dir.exists() and not target_dir.is_dir():
-        raise ScreeningInputError(
-            "invalid_output_dir", "output_dir exists and is not a directory"
-        )
-    target_dir.mkdir(parents=True, exist_ok=True)
-    report_path = target_dir / "report.json"
-    manifest_path = target_dir / "manifest.json"
-    curated_path = target_dir / "curated.jsonl"
+    report_path = Path(output_dir) / "report.json"
+    manifest_path = Path(output_dir) / "manifest.json"
+    curated_path = Path(output_dir) / "curated.jsonl"
     report_text = (
         json.dumps(
             report,
@@ -1505,9 +1715,16 @@ def screen_fixture(
         + "\n"
         for record in curated_records
     )
-    report_path.write_text(report_text, encoding="utf-8")
-    manifest_path.write_text(manifest_text, encoding="utf-8")
-    curated_path.write_text(curated_text, encoding="utf-8")
+    protected_inputs = _input_protected_identities(fixture_path, registry_path)
+    _write_outputs_safely(
+        output_dir,
+        {
+            "report.json": report_text,
+            "manifest.json": manifest_text,
+            "curated.jsonl": curated_text,
+        },
+        protected_inputs,
+    )
     return ScreeningRun(
         report=report,
         manifest=manifest,
