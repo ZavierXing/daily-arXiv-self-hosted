@@ -1,6 +1,7 @@
 # Self-hosted local config & generated data
 .env.local
 /data/*.jsonl
+/data/*.json
 /data/*.md
 /assets/file-list.txt
 *.log
