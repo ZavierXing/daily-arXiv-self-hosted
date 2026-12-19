@@ -123,6 +123,7 @@ _ALLOWED_NESTING: dict[str, set[str]] = {
     "schema_migration": set(),
     "consumer-scheduler": set(),
     "arxiv-admission": set(),
+    "collector": set(),
 }
 
 

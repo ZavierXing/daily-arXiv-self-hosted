@@ -74,7 +74,6 @@ from quality.worker_state import (
 )
 from quality.collector_schedule import (
     COLLECTOR_NAMESPACE,
-    DEFAULT_FRESH_SHARE,
     CollectorScheduleError,
     build_family_selection,
     explicit_target_set_from_selector,
@@ -1158,55 +1157,39 @@ def _select_for_collection_locked(
                 conn, config.run_id, now_ms
             )
     else:
-        cursor_page = cursor
-        limit = MAX_TARGET_SET_SIZE
-        if resumed_ids:
-            limit = DEFAULT_FRESH_SHARE
-        elif state is None or state.get("selector_id") != selector_id:
-            cursor_page = None
-            limit = MAX_TARGET_SET_SIZE
-        elif not has_more:
-            # With no unfinished family work, start a fresh full page so changes
-            # earlier in the stable order are captured. While retries are pending,
-            # continue past the last captured cursor to find newly displayed
-            # records (including new dates) within the bounded fresh share.
-            cursor_page = None
-            limit = MAX_TARGET_SET_SIZE
-        page_targets, new_cursor, new_has_more = page_displayed_targets(
-            conn,
-            context,
-            cursor=cursor_page,
-            limit=limit,
-            paper_date=selector.get("paper_date"),
-        )
-        if resumed_ids and cursor_page is not None and not page_targets.targets:
-            # Bounded wraparound: one or more unfinished runs keep the fresh
-            # share active. Once the forward cursor reaches the end, restart at
-            # the head so newly added higher-ranked records are not skipped.
+        # While an unfinished run for this selector exists, resume it instead of
+        # creating a fresh run for the same displayed targets. This prevents a
+        # timer firing during retry waits from multiplying identical work items.
+        if not resumed_ids:
+            cursor_page = (
+                cursor
+                if state is not None
+                and state.get("selector_id") == selector_id
+                and has_more
+                else None
+            )
             page_targets, new_cursor, new_has_more = page_displayed_targets(
                 conn,
                 context,
-                cursor=None,
-                limit=DEFAULT_FRESH_SHARE,
+                cursor=cursor_page,
+                limit=MAX_TARGET_SET_SIZE,
                 paper_date=selector.get("paper_date"),
             )
-        page_nonempty = bool(page_targets.targets)
-        cursor = new_cursor
-        has_more = new_has_more
-        if not resumed_ids or page_nonempty:
+            cursor = new_cursor
+            has_more = new_has_more
             fresh_target_set = page_targets
             fresh_run_id, allocated_new = _allocate_fresh_run_id(
                 conn, config.run_id, now_ms
             )
-        save_selection_progress(
-            conn,
-            family=family,
-            selector=selector,
-            selector_id=selector_id,
-            cursor=cursor,
-            has_more=has_more,
-            now_ms=now_ms,
-        )
+            save_selection_progress(
+                conn,
+                family=family,
+                selector=selector,
+                selector_id=selector_id,
+                cursor=cursor,
+                has_more=has_more,
+                now_ms=now_ms,
+            )
     if fresh_run_id is not None and fresh_target_set is not None:
         initialize_worker_run_from_target_set(
             conn,
@@ -1462,22 +1445,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not config.enabled:
             print(json.dumps(disabled_report(config), sort_keys=True))
             return 0
-        store_dir = args.store_dir
-        database = open_conn(
-            db_path=get_db_path(store_dir=store_dir), store_dir=store_dir
-        )
+        from storage.config import get_store_dir
+        from storage.locks import LockAcquisitionError, file_lock
+
+        store_dir = get_store_dir(args.store_dir)
         try:
-            report = run_quality_collection(
-                database,
-                config=config,
-                store_dir=store_dir,
-                targets=args.targets,
-                paper_date=args.date,
+            lock_cm = file_lock("collector", store_dir=store_dir, blocking=False)
+            lock_cm.__enter__()
+        except LockAcquisitionError:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "enabled": True,
+                        "error": "collector_already_running",
+                    },
+                    sort_keys=True,
+                )
             )
+            return 2
+        try:
+            database = open_conn(
+                db_path=get_db_path(store_dir=store_dir), store_dir=store_dir
+            )
+            try:
+                report = run_quality_collection(
+                    database,
+                    config=config,
+                    store_dir=store_dir,
+                    targets=args.targets,
+                    paper_date=args.date,
+                )
+            finally:
+                database.close()
+            print(json.dumps(report, sort_keys=True, default=str))
+            return 0 if report.get("ok") is True else 1
         finally:
-            database.close()
-        print(json.dumps(report, sort_keys=True, default=str))
-        return 0 if report.get("ok") is True else 1
+            lock_cm.__exit__(None, None, None)
     except (CollectorError, WorkerError, TargetSetError, ValueError) as exc:
         print(
             json.dumps(
