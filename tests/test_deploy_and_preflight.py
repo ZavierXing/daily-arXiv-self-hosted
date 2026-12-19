@@ -647,7 +647,7 @@ def test_systemd_unit_invariants() -> None:
     assert producer_service["Service"]["Nice"] == "10"
     assert producer_service["Service"]["TimeoutStartSec"] == "2h"
     producer_timer = _parse_unit(SYSTEMD_DIR / "arxiv-producer.timer")
-    assert producer_timer["Timer"]["OnCalendar"] == "*-*-* 09:00:00"
+    assert producer_timer["Timer"]["OnCalendar"] == "*-*-* 16:00:00 UTC"
     assert producer_timer["Timer"]["Persistent"] == "true"
     assert producer_timer["Timer"]["Unit"] == "arxiv-producer.service"
 
