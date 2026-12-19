@@ -1,0 +1,620 @@
+"""Transactional storage contracts for identity evidence and analysis approvals."""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import asdict
+from typing import Any, Iterator, Mapping, Sequence
+
+from storage.db import write_tx
+from storage.schema import dumps_json_strict, parse_json_strict
+
+from quality.identity_models import (
+    AUTHORIZATION_STATE_ACTIVE,
+    IDENTITY_PROVENANCE_VERIFIED_EXACT,
+    IDENTITY_RESOLUTION_RULE_VERSION,
+    IDENTITY_STATUS_CONFLICT,
+    IDENTITY_STATUS_UNVERIFIED,
+    IDENTITY_STATUS_VERIFIED,
+    PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+    AnalysisAuthorization,
+    IdentityResolution,
+    PreAnalysisEligibility,
+    canonical_arxiv_identity,
+    IdentityContractError,
+)
+
+IDENTITY_PROVIDERS = frozenset({"openalex", "semantic_scholar"})
+_IDENTITY_PROVENANCE_VALUES = frozenset({"legacy_unverified", "verified_exact"})
+_IDENTITY_STATUSES = frozenset(
+    {IDENTITY_STATUS_VERIFIED, IDENTITY_STATUS_UNVERIFIED, IDENTITY_STATUS_CONFLICT}
+)
+_BATCH_STATES = frozenset({"active", "revoked"})
+_FINGERPRINT_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+_SQLITE_MIN = -(1 << 63)
+_SQLITE_MAX = (1 << 63) - 1
+
+
+class IdentityStorageError(ValueError):
+    """Rejected identity evidence or authorization persistence operation."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        super().__init__(f"{code}: {message}")
+
+
+@contextmanager
+def _atomic_write(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    if not isinstance(conn, sqlite3.Connection):
+        raise IdentityStorageError("invalid_connection", "conn must be sqlite3.Connection")
+    if conn.in_transaction:
+        conn.execute("SAVEPOINT identity_storage")
+        try:
+            yield conn
+            conn.execute("RELEASE SAVEPOINT identity_storage")
+        except BaseException:
+            conn.execute("ROLLBACK TO SAVEPOINT identity_storage")
+            conn.execute("RELEASE SAVEPOINT identity_storage")
+            raise
+        return
+    with write_tx(conn):
+        yield conn
+
+
+def _require_text(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise IdentityStorageError("invalid_input", f"{field} must be a non-empty string")
+    return value
+
+
+def _require_fingerprint(value: Any, field: str) -> str:
+    _require_text(value, field)
+    if not _FINGERPRINT_RE.match(value):
+        raise IdentityStorageError(
+            "invalid_fingerprint", f"{field} must be a sha256 fingerprint"
+        )
+    return value
+
+
+def _require_int(
+    value: Any,
+    field: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = _SQLITE_MAX,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise IdentityStorageError("invalid_input", f"{field} must be an integer")
+    if value < _SQLITE_MIN or (maximum is not None and value > maximum):
+        raise IdentityStorageError("invalid_input", f"{field} is out of range")
+    if minimum is not None and value < minimum:
+        raise IdentityStorageError("invalid_input", f"{field} must be >= {minimum}")
+    return int(value)
+
+
+def _require_optional_int(
+    value: Any, field: str, *, minimum: int | None = None
+) -> int | None:
+    if value is None:
+        return None
+    return _require_int(value, field, minimum=minimum)
+
+
+def _normalize_identity_provenance(value: Any) -> str:
+    if value == IDENTITY_PROVENANCE_VERIFIED_EXACT:
+        return IDENTITY_PROVENANCE_VERIFIED_EXACT
+    return "legacy_unverified"
+
+
+def _strict_payload_json(payload: Any) -> str:
+    if isinstance(payload, str):
+        if not payload.strip():
+            raise IdentityStorageError("invalid_payload", "payload must not be empty")
+        try:
+            parsed = parse_json_strict(payload)
+            serialized = dumps_json_strict(parsed)
+        except (TypeError, ValueError) as exc:
+            raise IdentityStorageError(
+                "invalid_payload", "payload must be strict JSON"
+            ) from exc
+        return serialized
+    if not isinstance(payload, (Mapping, list, tuple)):
+        raise IdentityStorageError(
+            "invalid_payload", "payload must be a JSON object, array, or JSON string"
+        )
+    try:
+        serialized = dumps_json_strict(payload)
+        parse_json_strict(serialized)
+    except (TypeError, ValueError) as exc:
+        raise IdentityStorageError(
+            "invalid_payload", "payload must be strict JSON"
+        ) from exc
+    return serialized
+
+
+def _canonical_identity(arxiv_id: Any, version: Any) -> tuple[str, int]:
+    try:
+        return canonical_arxiv_identity(arxiv_id, version)
+    except IdentityContractError as exc:
+        raise IdentityStorageError("invalid_identity", str(exc)) from exc
+
+
+def record_identity_observation(
+    conn: sqlite3.Connection,
+    *,
+    arxiv_id: str,
+    version: int,
+    provider: str,
+    fetch_token: int,
+    observed_at: int,
+    source: str,
+    source_version: str,
+    identity_provenance: str,
+    normalized_payload: Any,
+) -> int:
+    """Persist one immutable normalized identity provider observation."""
+    base, canonical_version = _canonical_identity(arxiv_id, version)
+    if provider not in IDENTITY_PROVIDERS:
+        raise IdentityStorageError("invalid_provider", f"unsupported provider {provider!r}")
+    token = _require_int(fetch_token, "fetch_token", minimum=1)
+    observed = _require_int(observed_at, "observed_at")
+    source_text = _require_text(source, "source")
+    source_version_text = _require_text(source_version, "source_version")
+    if identity_provenance not in _IDENTITY_PROVENANCE_VALUES:
+        raise IdentityStorageError(
+            "invalid_provenance",
+            f"identity_provenance must be one of {sorted(_IDENTITY_PROVENANCE_VALUES)}",
+        )
+    payload_json = _strict_payload_json(normalized_payload)
+    with _atomic_write(conn) as c:
+        existing = c.execute(
+            """SELECT * FROM quality_identity_observations
+               WHERE arxiv_id=? AND version=? AND provider=? AND fetch_token=?""",
+            (base, canonical_version, provider, token),
+        ).fetchone()
+        if existing is not None:
+            matches = (
+                existing["observed_at"] == observed
+                and existing["source"] == source_text
+                and existing["source_version"] == source_version_text
+                and existing["identity_provenance"] == identity_provenance
+                and existing["normalized_payload_json"] == payload_json
+            )
+            if not matches:
+                raise IdentityStorageError(
+                    "conflicting_observation",
+                    "identity observation key already exists with different content",
+                )
+            return int(existing["observation_id"])
+        cur = c.execute(
+            """INSERT INTO quality_identity_observations (
+                   arxiv_id, version, provider, fetch_token, observed_at,
+                   source, source_version, identity_provenance,
+                   normalized_payload_json
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                base,
+                canonical_version,
+                provider,
+                token,
+                observed,
+                source_text,
+                source_version_text,
+                identity_provenance,
+                payload_json,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def record_identity_resolution(
+    conn: sqlite3.Connection,
+    eligibility: PreAnalysisEligibility,
+    *,
+    observed_at: int,
+    evidence_fingerprint: str | None = None,
+) -> int:
+    """Persist one deterministic derived pre-analysis identity resolution."""
+    if not isinstance(eligibility, PreAnalysisEligibility) or not isinstance(
+        eligibility.identity, IdentityResolution
+    ):
+        raise IdentityStorageError(
+            "invalid_resolution", "eligibility must be a PreAnalysisEligibility"
+        )
+    resolution = eligibility.identity
+    base, canonical_version = _canonical_identity(
+        resolution.arxiv_id, resolution.version
+    )
+    if base != resolution.arxiv_id or canonical_version != resolution.version:
+        raise IdentityStorageError(
+            "invalid_resolution", "resolution identity must use canonical base/version"
+        )
+    if resolution.registry_snapshot_id != eligibility.registry_snapshot_id:
+        raise IdentityStorageError(
+            "invalid_resolution", "resolution and eligibility registry snapshots disagree"
+        )
+    registry_snapshot_id = _require_fingerprint(
+        resolution.registry_snapshot_id, "registry_snapshot_id"
+    )
+    resolution_fingerprint = _require_fingerprint(
+        resolution.resolution_fingerprint, "resolution_fingerprint"
+    )
+    if eligibility.resolution_fingerprint != resolution_fingerprint:
+        raise IdentityStorageError(
+            "invalid_resolution", "resolution fingerprints disagree"
+        )
+    metadata_fingerprint = _require_fingerprint(
+        eligibility.metadata_observation_fingerprint,
+        "metadata_observation_fingerprint",
+    )
+    evidence_fp = (
+        resolution_fingerprint
+        if evidence_fingerprint is None
+        else _require_fingerprint(evidence_fingerprint, "evidence_fingerprint")
+    )
+    if resolution.identity_status not in _IDENTITY_STATUSES:
+        raise IdentityStorageError(
+            "invalid_resolution", f"unsupported identity status {resolution.identity_status!r}"
+        )
+    identity_provenance = _normalize_identity_provenance(
+        resolution.identity_provenance
+    )
+    eligible_flag = 1 if eligibility.eligible else 0
+    if not isinstance(eligibility.eligible, bool):
+        raise IdentityStorageError("invalid_resolution", "eligible must be boolean")
+    reasons = [str(item) for item in eligibility.reasons]
+    conflicts = [str(item) for item in resolution.conflicts]
+    try:
+        resolution_json = dumps_json_strict(asdict(resolution))
+        eligibility_reasons_json = dumps_json_strict(reasons)
+        conflicts_json = dumps_json_strict(conflicts)
+    except (TypeError, ValueError) as exc:
+        raise IdentityStorageError(
+            "invalid_resolution", "resolution payload must be strict JSON"
+        ) from exc
+    observed = _require_int(observed_at, "observed_at")
+    cutoff = _require_optional_int(
+        resolution.evidence_cutoff_ms, "evidence_cutoff_ms"
+    )
+    with _atomic_write(conn) as c:
+        existing = c.execute(
+            """SELECT * FROM quality_identity_resolutions
+               WHERE arxiv_id=? AND version=? AND identity_rule_version=?
+                 AND eligibility_rule_version=? AND registry_snapshot_id=?
+                 AND evidence_fingerprint=?""",
+            (
+                base,
+                canonical_version,
+                IDENTITY_RESOLUTION_RULE_VERSION,
+                PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+                registry_snapshot_id,
+                evidence_fp,
+            ),
+        ).fetchone()
+        if existing is not None:
+            matches = (
+                existing["resolution_fingerprint"] == resolution_fingerprint
+                and existing["metadata_observation_fingerprint"] == metadata_fingerprint
+                and existing["identity_status"] == resolution.identity_status
+                and existing["identity_provenance"] == identity_provenance
+                and int(existing["pre_analysis_eligible"]) == eligible_flag
+                and existing["eligibility_reasons_json"] == eligibility_reasons_json
+                and existing["conflicts_json"] == conflicts_json
+                and existing["resolution_json"] == resolution_json
+                and existing["observed_at"] == observed
+                and existing["evidence_cutoff_ms"] == cutoff
+            )
+            if not matches:
+                raise IdentityStorageError(
+                    "conflicting_resolution",
+                    "identity resolution key already exists with different content",
+                )
+            return int(existing["resolution_id"])
+        cur = c.execute(
+            """INSERT INTO quality_identity_resolutions (
+                   arxiv_id, version, identity_rule_version,
+                   eligibility_rule_version, registry_snapshot_id,
+                   evidence_fingerprint, resolution_fingerprint,
+                   metadata_observation_fingerprint, identity_status,
+                   identity_provenance, pre_analysis_eligible,
+                   eligibility_reasons_json, conflicts_json, resolution_json,
+                   observed_at, evidence_cutoff_ms
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                base,
+                canonical_version,
+                IDENTITY_RESOLUTION_RULE_VERSION,
+                PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+                registry_snapshot_id,
+                evidence_fp,
+                resolution_fingerprint,
+                metadata_fingerprint,
+                resolution.identity_status,
+                identity_provenance,
+                eligible_flag,
+                eligibility_reasons_json,
+                conflicts_json,
+                resolution_json,
+                observed,
+                cutoff,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def _validate_authorization(authorization: Any) -> tuple[str, int]:
+    if not isinstance(authorization, AnalysisAuthorization):
+        raise IdentityStorageError(
+            "invalid_authorization", "authorization must be AnalysisAuthorization"
+        )
+    for field in (
+        "batch_id",
+        "report_id",
+        "analysis_profile",
+        "identity_rule_version",
+        "eligibility_rule_version",
+        "state",
+    ):
+        _require_text(getattr(authorization, field), field)
+    base, version = _canonical_identity(
+        authorization.arxiv_id, authorization.version
+    )
+    if base != authorization.arxiv_id or version != authorization.version:
+        raise IdentityStorageError(
+            "invalid_authorization", "authorization must use canonical base/version"
+        )
+    _require_fingerprint(
+        authorization.resolution_fingerprint, "resolution_fingerprint"
+    )
+    _require_fingerprint(
+        authorization.metadata_observation_fingerprint,
+        "metadata_observation_fingerprint",
+    )
+    _require_fingerprint(
+        authorization.registry_snapshot_id, "registry_snapshot_id"
+    )
+    if authorization.expires_at_ms is not None:
+        _require_int(authorization.expires_at_ms, "expires_at_ms", minimum=0)
+    if authorization.state not in _BATCH_STATES:
+        raise IdentityStorageError(
+            "invalid_authorization", "authorization state must be active or revoked"
+        )
+    if authorization.state != AUTHORIZATION_STATE_ACTIVE:
+        raise IdentityStorageError(
+            "invalid_authorization", "only active authorizations may be stored"
+        )
+    return base, version
+
+
+def persist_authorization_batch(
+    conn: sqlite3.Connection,
+    *,
+    batch_id: str,
+    report_id: str,
+    registry_snapshot_id: str,
+    identity_rule_version: str,
+    eligibility_rule_version: str,
+    authorizations: Sequence[AnalysisAuthorization],
+    now_ms: int,
+) -> dict[str, int]:
+    """Atomically persist an eligibility-bound authorization batch and members."""
+    batch_id = _require_text(batch_id, "batch_id")
+    report_id = _require_text(report_id, "report_id")
+    registry_snapshot_id = _require_fingerprint(
+        registry_snapshot_id, "registry_snapshot_id"
+    )
+    identity_rule_version = _require_text(
+        identity_rule_version, "identity_rule_version"
+    )
+    eligibility_rule_version = _require_text(
+        eligibility_rule_version, "eligibility_rule_version"
+    )
+    now = _require_int(now_ms, "now_ms")
+    if isinstance(authorizations, (str, bytes, bytearray)) or not isinstance(
+        authorizations, Sequence
+    ):
+        raise IdentityStorageError(
+            "invalid_authorization", "authorizations must be a sequence"
+        )
+    prepared: list[tuple[AnalysisAuthorization, str, int, int]] = []
+    seen_keys: set[tuple[str, int, str]] = set()
+    for authorization in authorizations:
+        base, version = _validate_authorization(authorization)
+        if authorization.batch_id != batch_id:
+            raise IdentityStorageError(
+                "invalid_authorization", "authorization batch_id does not match batch"
+            )
+        if authorization.report_id != report_id:
+            raise IdentityStorageError(
+                "invalid_authorization", "authorization report_id does not match batch"
+            )
+        if authorization.registry_snapshot_id != registry_snapshot_id:
+            raise IdentityStorageError(
+                "invalid_authorization", "authorization registry snapshot differs"
+            )
+        if authorization.identity_rule_version != identity_rule_version:
+            raise IdentityStorageError(
+                "invalid_authorization", "authorization identity rule version differs"
+            )
+        if authorization.eligibility_rule_version != eligibility_rule_version:
+            raise IdentityStorageError(
+                "invalid_authorization", "authorization eligibility rule version differs"
+            )
+        key = (base, version, authorization.analysis_profile)
+        if key in seen_keys:
+            raise IdentityStorageError(
+                "invalid_authorization", "duplicate authorization member in batch"
+            )
+        seen_keys.add(key)
+        prepared.append((authorization, base, version, 0))
+
+    with _atomic_write(conn) as c:
+        batch_row = c.execute(
+            "SELECT * FROM quality_authorization_batches WHERE batch_id=?",
+            (batch_id,),
+        ).fetchone()
+        if batch_row is not None:
+            if (
+                batch_row["report_id"] != report_id
+                or batch_row["registry_snapshot_id"] != registry_snapshot_id
+                or batch_row["identity_rule_version"] != identity_rule_version
+                or batch_row["eligibility_rule_version"] != eligibility_rule_version
+            ):
+                raise IdentityStorageError(
+                    "batch_conflict", "existing batch metadata does not match"
+                )
+            if batch_row["state"] != "active":
+                raise IdentityStorageError(
+                    "batch_revoked", "batch is not active"
+                )
+        resolved_members: list[tuple[AnalysisAuthorization, str, int, int]] = []
+        for authorization, base, version, _ in prepared:
+            rows = c.execute(
+                """SELECT resolution_id FROM quality_identity_resolutions
+                   WHERE arxiv_id=? AND version=? AND identity_rule_version=?
+                     AND eligibility_rule_version=? AND registry_snapshot_id=?
+                     AND resolution_fingerprint=?
+                     AND metadata_observation_fingerprint=?
+                     AND pre_analysis_eligible=1
+                   ORDER BY resolution_id DESC""",
+                (
+                    base,
+                    version,
+                    identity_rule_version,
+                    eligibility_rule_version,
+                    registry_snapshot_id,
+                    authorization.resolution_fingerprint,
+                    authorization.metadata_observation_fingerprint,
+                ),
+            ).fetchall()
+            if not rows:
+                raise IdentityStorageError(
+                    "ineligible_resolution",
+                    "authorization requires a matching eligible stored resolution",
+                )
+            resolution_id = int(rows[0]["resolution_id"])
+            member_row = c.execute(
+                """SELECT * FROM quality_authorization_members
+                   WHERE batch_id=? AND arxiv_id=? AND version=?
+                     AND analysis_profile=?""",
+                (batch_id, base, version, authorization.analysis_profile),
+            ).fetchone()
+            if member_row is not None:
+                matches = (
+                    member_row["report_id"] == report_id
+                    and int(member_row["resolution_id"]) == resolution_id
+                    and member_row["resolution_fingerprint"]
+                    == authorization.resolution_fingerprint
+                    and member_row["metadata_observation_fingerprint"]
+                    == authorization.metadata_observation_fingerprint
+                    and member_row["registry_snapshot_id"] == registry_snapshot_id
+                    and member_row["identity_rule_version"] == identity_rule_version
+                    and member_row["eligibility_rule_version"]
+                    == eligibility_rule_version
+                    and member_row["state"] == "active"
+                    and member_row["expires_at_ms"] == authorization.expires_at_ms
+                )
+                if not matches:
+                    raise IdentityStorageError(
+                        "member_conflict",
+                        "authorization member already exists with different content",
+                    )
+            resolved_members.append((authorization, base, version, resolution_id))
+        if batch_row is None:
+            c.execute(
+                """INSERT INTO quality_authorization_batches (
+                       batch_id, report_id, registry_snapshot_id,
+                       identity_rule_version, eligibility_rule_version,
+                       state, created_at, updated_at, revoked_at
+                   ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, NULL)""",
+                (
+                    batch_id,
+                    report_id,
+                    registry_snapshot_id,
+                    identity_rule_version,
+                    eligibility_rule_version,
+                    now,
+                    now,
+                ),
+            )
+        inserted = 0
+        for authorization, base, version, resolution_id in resolved_members:
+            existing = c.execute(
+                """SELECT 1 FROM quality_authorization_members
+                   WHERE batch_id=? AND arxiv_id=? AND version=?
+                     AND analysis_profile=?""",
+                (batch_id, base, version, authorization.analysis_profile),
+            ).fetchone()
+            if existing is not None:
+                continue
+            c.execute(
+                """INSERT INTO quality_authorization_members (
+                       batch_id, arxiv_id, version, analysis_profile, report_id,
+                       resolution_id, resolution_fingerprint,
+                       metadata_observation_fingerprint, registry_snapshot_id,
+                       identity_rule_version, eligibility_rule_version,
+                       pre_analysis_eligible, state, expires_at_ms,
+                       created_at, updated_at, revoked_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active',
+                             ?, ?, ?, NULL)""",
+                (
+                    batch_id,
+                    base,
+                    version,
+                    authorization.analysis_profile,
+                    report_id,
+                    resolution_id,
+                    authorization.resolution_fingerprint,
+                    authorization.metadata_observation_fingerprint,
+                    registry_snapshot_id,
+                    identity_rule_version,
+                    eligibility_rule_version,
+                    authorization.expires_at_ms,
+                    now,
+                    now,
+                ),
+            )
+            inserted += 1
+        return {"members_inserted": inserted, "members_total": len(resolved_members)}
+
+
+def revoke_authorization_batch(
+    conn: sqlite3.Connection, batch_id: str, *, now_ms: int
+) -> int:
+    """Transactionally revoke an authorization batch and all of its members."""
+    batch_id = _require_text(batch_id, "batch_id")
+    now = _require_int(now_ms, "now_ms")
+    with _atomic_write(conn) as c:
+        batch = c.execute(
+            "SELECT state, revoked_at FROM quality_authorization_batches WHERE batch_id=?",
+            (batch_id,),
+        ).fetchone()
+        if batch is None:
+            raise IdentityStorageError("missing_batch", "authorization batch not found")
+        if batch["state"] == "revoked":
+            return 0
+        c.execute(
+            """UPDATE quality_authorization_batches
+               SET state='revoked', revoked_at=?, updated_at=?
+               WHERE batch_id=?""",
+            (now, now, batch_id),
+        )
+        cur = c.execute(
+            """UPDATE quality_authorization_members
+               SET state='revoked', revoked_at=?, updated_at=?
+               WHERE batch_id=? AND state='active'""",
+            (now, now, batch_id),
+        )
+        return int(cur.rowcount if cur.rowcount is not None else 0)
+
+
+__all__ = [
+    "IDENTITY_PROVIDERS",
+    "IdentityStorageError",
+    "persist_authorization_batch",
+    "record_identity_observation",
+    "record_identity_resolution",
+    "revoke_authorization_batch",
+]

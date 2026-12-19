@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable
 
-TARGET_SCHEMA_VERSION = "5"
+TARGET_SCHEMA_VERSION = "6"
 
 LEGACY_REC: dict[str, str] = {
     "接收": "accept",
@@ -415,6 +415,172 @@ CREATE TABLE quality_citation_attempts (
     PRIMARY KEY (arxiv_id, provider),
     FOREIGN KEY (arxiv_id) REFERENCES papers(arxiv_id) ON DELETE CASCADE
 )""".strip(),
+    ),
+    TableSpec(
+        name="quality_identity_observations",
+        create_sql="""
+CREATE TABLE quality_identity_observations (
+    observation_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    arxiv_id       TEXT NOT NULL,
+    version        INTEGER NOT NULL CHECK (version >= 1),
+    provider       TEXT NOT NULL CHECK (provider IN ('openalex','semantic_scholar')),
+    fetch_token    INTEGER NOT NULL CHECK (fetch_token > 0),
+    observed_at    INTEGER NOT NULL,
+    source         TEXT NOT NULL CHECK (length(trim(source)) > 0),
+    source_version TEXT NOT NULL CHECK (length(trim(source_version)) > 0),
+    identity_provenance TEXT NOT NULL CHECK (identity_provenance IN ('legacy_unverified','verified_exact')),
+    normalized_payload_json TEXT NOT NULL CHECK (length(normalized_payload_json) > 0),
+    UNIQUE (arxiv_id, version, provider, fetch_token),
+    FOREIGN KEY (arxiv_id, version)
+        REFERENCES paper_versions(arxiv_id, version) ON DELETE CASCADE
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_identity_obs_latest ON quality_identity_observations(arxiv_id, version, provider, observed_at DESC, observation_id DESC)",
+            "CREATE INDEX idx_q_identity_obs_token ON quality_identity_observations(provider, fetch_token)",
+            "CREATE TRIGGER trg_q_identity_obs_immutable BEFORE UPDATE ON quality_identity_observations BEGIN SELECT RAISE(ABORT, 'quality_identity_observations rows are immutable'); END",
+        ),
+    ),
+    TableSpec(
+        name="quality_identity_resolutions",
+        create_sql="""
+CREATE TABLE quality_identity_resolutions (
+    resolution_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    arxiv_id       TEXT NOT NULL,
+    version        INTEGER NOT NULL CHECK (version >= 1),
+    identity_rule_version TEXT NOT NULL CHECK (length(trim(identity_rule_version)) > 0),
+    eligibility_rule_version TEXT NOT NULL CHECK (length(trim(eligibility_rule_version)) > 0),
+    registry_snapshot_id TEXT NOT NULL CHECK (length(trim(registry_snapshot_id)) > 0),
+    evidence_fingerprint TEXT NOT NULL CHECK (length(trim(evidence_fingerprint)) > 0),
+    resolution_fingerprint TEXT NOT NULL CHECK (length(trim(resolution_fingerprint)) > 0),
+    metadata_observation_fingerprint TEXT NOT NULL CHECK (length(trim(metadata_observation_fingerprint)) > 0),
+    identity_status TEXT NOT NULL CHECK (identity_status IN (
+        'identity_verified','identity_unverified','identity_conflict')),
+    identity_provenance TEXT NOT NULL CHECK (identity_provenance IN ('legacy_unverified','verified_exact')),
+    pre_analysis_eligible INTEGER NOT NULL CHECK (pre_analysis_eligible IN (0,1)),
+    eligibility_reasons_json TEXT NOT NULL CHECK (length(trim(eligibility_reasons_json)) > 0),
+    conflicts_json TEXT NOT NULL CHECK (length(trim(conflicts_json)) > 0),
+    resolution_json TEXT NOT NULL CHECK (length(trim(resolution_json)) > 0),
+    observed_at    INTEGER NOT NULL,
+    evidence_cutoff_ms INTEGER,
+    UNIQUE (arxiv_id, version, identity_rule_version, eligibility_rule_version, registry_snapshot_id, evidence_fingerprint),
+    UNIQUE (
+        resolution_id, arxiv_id, version, resolution_fingerprint,
+        metadata_observation_fingerprint, registry_snapshot_id,
+        identity_rule_version, eligibility_rule_version,
+        pre_analysis_eligible
+    ),
+    FOREIGN KEY (arxiv_id, version)
+        REFERENCES paper_versions(arxiv_id, version) ON DELETE CASCADE
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_identity_res_paper ON quality_identity_resolutions(arxiv_id, version, observed_at DESC, resolution_id DESC)",
+            "CREATE INDEX idx_q_identity_res_eligible ON quality_identity_resolutions(arxiv_id, version, pre_analysis_eligible, identity_status)",
+            "CREATE TRIGGER trg_q_identity_res_immutable BEFORE UPDATE ON quality_identity_resolutions BEGIN SELECT RAISE(ABORT, 'quality_identity_resolutions rows are immutable'); END",
+        ),
+    ),
+    TableSpec(
+        name="quality_identity_provider_state",
+        create_sql="""
+CREATE TABLE quality_identity_provider_state (
+    provider             TEXT PRIMARY KEY CHECK (provider IN ('openalex','semantic_scholar')),
+    health               TEXT NOT NULL CHECK (health IN ('ok','degraded','paused')),
+    paused_until         INTEGER,
+    retry_at             INTEGER,
+    last_attempt_at      INTEGER,
+    last_success_at      INTEGER,
+    last_outcome         TEXT,
+    last_error_class     TEXT,
+    last_failure_token   INTEGER,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+    revision             INTEGER NOT NULL CHECK (revision >= 0),
+    updated_at           INTEGER NOT NULL,
+    failure_token_cutoff INTEGER
+)""".strip(),
+    ),
+    TableSpec(
+        name="quality_identity_provider_attempts",
+        create_sql="""
+CREATE TABLE quality_identity_provider_attempts (
+    provider     TEXT NOT NULL CHECK (provider IN ('openalex','semantic_scholar')),
+    fetch_token  INTEGER NOT NULL CHECK (fetch_token > 0),
+    outcome      TEXT NOT NULL CHECK (length(trim(outcome)) > 0),
+    error_class  TEXT,
+    received_at  INTEGER NOT NULL,
+    pause_until  INTEGER,
+    retry_at     INTEGER,
+    revision     INTEGER NOT NULL CHECK (revision >= 0),
+    PRIMARY KEY (provider, fetch_token),
+    FOREIGN KEY (provider)
+        REFERENCES quality_identity_provider_state(provider) ON DELETE CASCADE
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_identity_provider_attempts_retry ON quality_identity_provider_attempts(provider, retry_at)",
+        ),
+    ),
+    TableSpec(
+        name="quality_authorization_batches",
+        create_sql="""
+CREATE TABLE quality_authorization_batches (
+    batch_id TEXT PRIMARY KEY CHECK (length(trim(batch_id)) > 0),
+    report_id TEXT NOT NULL CHECK (length(trim(report_id)) > 0),
+    registry_snapshot_id TEXT NOT NULL CHECK (length(trim(registry_snapshot_id)) > 0),
+    identity_rule_version TEXT NOT NULL CHECK (length(trim(identity_rule_version)) > 0),
+    eligibility_rule_version TEXT NOT NULL CHECK (length(trim(eligibility_rule_version)) > 0),
+    state TEXT NOT NULL CHECK (state IN ('active','revoked')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    CHECK (state = 'revoked' OR revoked_at IS NULL),
+    UNIQUE (batch_id, report_id, registry_snapshot_id, identity_rule_version, eligibility_rule_version)
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_auth_batches_report ON quality_authorization_batches(report_id, state)",
+        ),
+    ),
+    TableSpec(
+        name="quality_authorization_members",
+        create_sql="""
+CREATE TABLE quality_authorization_members (
+    batch_id TEXT NOT NULL,
+    arxiv_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    analysis_profile TEXT NOT NULL CHECK (length(trim(analysis_profile)) > 0),
+    report_id TEXT NOT NULL CHECK (length(trim(report_id)) > 0),
+    resolution_id INTEGER NOT NULL,
+    resolution_fingerprint TEXT NOT NULL CHECK (length(trim(resolution_fingerprint)) > 0),
+    metadata_observation_fingerprint TEXT NOT NULL CHECK (length(trim(metadata_observation_fingerprint)) > 0),
+    registry_snapshot_id TEXT NOT NULL CHECK (length(trim(registry_snapshot_id)) > 0),
+    identity_rule_version TEXT NOT NULL CHECK (length(trim(identity_rule_version)) > 0),
+    eligibility_rule_version TEXT NOT NULL CHECK (length(trim(eligibility_rule_version)) > 0),
+    pre_analysis_eligible INTEGER NOT NULL DEFAULT 1 CHECK (pre_analysis_eligible = 1),
+    state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','revoked')),
+    expires_at_ms INTEGER CHECK (expires_at_ms IS NULL OR expires_at_ms >= 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    PRIMARY KEY (batch_id, arxiv_id, version, analysis_profile),
+    CHECK (state = 'revoked' OR revoked_at IS NULL),
+    FOREIGN KEY (batch_id, report_id, registry_snapshot_id, identity_rule_version, eligibility_rule_version)
+        REFERENCES quality_authorization_batches(
+            batch_id, report_id, registry_snapshot_id, identity_rule_version, eligibility_rule_version
+        ) ON DELETE CASCADE,
+    FOREIGN KEY (
+        resolution_id, arxiv_id, version, resolution_fingerprint,
+        metadata_observation_fingerprint, registry_snapshot_id,
+        identity_rule_version, eligibility_rule_version, pre_analysis_eligible
+    ) REFERENCES quality_identity_resolutions(
+        resolution_id, arxiv_id, version, resolution_fingerprint,
+        metadata_observation_fingerprint, registry_snapshot_id,
+        identity_rule_version, eligibility_rule_version, pre_analysis_eligible
+    ) ON DELETE CASCADE,
+    FOREIGN KEY (arxiv_id, version)
+        REFERENCES paper_versions(arxiv_id, version) ON DELETE CASCADE
+)""".strip(),
+        indexes_sql=(
+            "CREATE INDEX idx_q_auth_members_paper ON quality_authorization_members(arxiv_id, version, analysis_profile, state)",
+            "CREATE INDEX idx_q_auth_members_resolution ON quality_authorization_members(resolution_id)",
+            "CREATE INDEX idx_q_auth_members_batch_state ON quality_authorization_members(batch_id, state, expires_at_ms)",
+        ),
     ),
     TableSpec(
         name="producer_state",

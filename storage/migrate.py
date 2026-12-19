@@ -29,10 +29,10 @@ class MigrationError(RuntimeError):
     """Raised when schema migration or pre-commit validation fails."""
 
 
-# Released baseline is schema version 1 and the current canonical target is version 5.
+# Released baseline is schema version 1 and the current canonical target is version 6.
 # Legacy version "0" is the historical migration sentinel used by older stores/tests;
 # unreleased intermediate versions 2-4 remain advisory for existing upgrade coverage.
-_KNOWN_SCHEMA_VERSIONS = frozenset({"0", "1", "2", "3", "4", "5"})
+_KNOWN_SCHEMA_VERSIONS = frozenset({"0", "1", "2", "3", "4", "5", "6"})
 _QUALITY_TABLE_NAMES = frozenset(
     spec.name for spec in TARGET_TABLES if spec.name.startswith("quality_")
 )
@@ -1104,7 +1104,7 @@ def _migrate_quality_evidence_data(
                WHERE identity_provenance='legacy_unverified'"""
         )
 
-    if previous_version != "5":
+    if previous_version not in ("5", "6"):
         c.execute(
             """UPDATE quality_repository_declarations
                SET declaration_provenance='legacy_unverified'"""
