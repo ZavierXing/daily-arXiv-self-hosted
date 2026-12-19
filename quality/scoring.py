@@ -1,0 +1,992 @@
+"""Pure quality scoring, projection, ordering, and display-only thresholds.
+
+The scoring rule is frozen at v1 in docs/scoring-v1.md.  It consumes pinned
+identity/registry/repository/venue evidence and never mutates semantic decision
+or stored relevance values, never changes publication winner selection, and
+never turns score or coverage into an eligibility gate.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from dataclasses import dataclass
+from decimal import Decimal, ROUND_HALF_UP
+from types import MappingProxyType
+from typing import Any, Mapping, Sequence
+
+from quality.identity_models import IdentityResolution, canonical_arxiv_identity
+from quality.registry import RegistryBundle
+
+QUALITY_RULE_VERSION = "v1"
+
+COMPONENT_RELEVANCE = "relevance"
+COMPONENT_ENGINEERING_INNOVATION = "engineering_innovation"
+COMPONENT_EXPERIMENT_CREDIBILITY = "experiment_credibility"
+COMPONENT_AUTHOR = "author_track_record"
+COMPONENT_ORGANIZATION = "organization_lab"
+COMPONENT_CODE = "code_reproducibility"
+COMPONENT_VENUE = "venue"
+
+COMPONENT_ORDER = (
+    COMPONENT_RELEVANCE,
+    COMPONENT_ENGINEERING_INNOVATION,
+    COMPONENT_EXPERIMENT_CREDIBILITY,
+    COMPONENT_AUTHOR,
+    COMPONENT_ORGANIZATION,
+    COMPONENT_CODE,
+    COMPONENT_VENUE,
+)
+QUALITY_WEIGHTS = MappingProxyType(
+    {
+        COMPONENT_RELEVANCE: 25,
+        COMPONENT_ENGINEERING_INNOVATION: 20,
+        COMPONENT_EXPERIMENT_CREDIBILITY: 15,
+        COMPONENT_AUTHOR: 15,
+        COMPONENT_ORGANIZATION: 10,
+        COMPONENT_CODE: 10,
+        COMPONENT_VENUE: 5,
+    }
+)
+
+COMPONENT_KNOWN = "known"
+COMPONENT_INFERRED = "inferred"
+COMPONENT_UNKNOWN = "unknown"
+COMPONENT_STATES = frozenset(
+    {COMPONENT_KNOWN, COMPONENT_INFERRED, COMPONENT_UNKNOWN}
+)
+
+REPOSITORY_ACCESSIBLE = "accessible"
+REPOSITORY_ARCHIVED = "archived"
+REPOSITORY_INACCESSIBLE = "inaccessible"
+REPOSITORY_DECLARED = "declared"
+REPOSITORY_VERIFIED_STATES = frozenset(
+    {REPOSITORY_ACCESSIBLE, REPOSITORY_ARCHIVED, REPOSITORY_INACCESSIBLE}
+)
+
+VENUE_BASIS_COMMENTS = "comments"
+VENUE_BASIS_JOURNAL_REF = "journal_ref"
+VENUE_BASIS_DOI_ACCEPTANCE = "doi_acceptance"
+VENUE_ACCEPTANCE_BASES = frozenset(
+    {
+        VENUE_BASIS_COMMENTS,
+        VENUE_BASIS_JOURNAL_REF,
+        VENUE_BASIS_DOI_ACCEPTANCE,
+    }
+)
+VENUE_REJECTED_BASES = frozenset({"doi", "doi_only"})
+
+STAGE_B_DISABLED_REASON = "stage_b_llm_disabled"
+
+
+class ScoringInputError(ValueError):
+    """Invalid scoring/projection input."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        super().__init__(f"{code}: {message}")
+
+
+@dataclass(frozen=True)
+class RepositoryEvidence:
+    project_id: str
+    state: str
+    verified: bool = True
+    observed_at: int | None = None
+
+
+@dataclass(frozen=True)
+class VenueEvidence:
+    venue_id: str
+    year: int
+    basis: str
+    controlled: bool = True
+    verified: bool = True
+    observed_at: int | None = None
+
+
+@dataclass(frozen=True)
+class ScoringInput:
+    arxiv_id: str
+    version: int
+    analysis_profile: str
+    analysis_revision: int | str
+    relevance: int | float | None
+    decision: str | None = None
+    identity: IdentityResolution | None = None
+    repositories: Sequence[RepositoryEvidence] = ()
+    venues: Sequence[VenueEvidence] = ()
+    evidence_cutoff_ms: int | None = None
+    stage_b_values: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class ComponentInput:
+    name: str
+    state: str
+    value: float | None = None
+    source: str = ""
+    matched: Sequence[str] = ()
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class ComponentScore:
+    name: str
+    weight: int
+    state: str
+    value: float | None
+    effective_value: float
+    contribution: float
+    known: bool
+    source: str
+    matched: tuple[str, ...]
+    reason: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "weight": self.weight,
+            "state": self.state,
+            "value": self.value,
+            "effective_value": self.effective_value,
+            "contribution": self.contribution,
+            "known": self.known,
+            "source": self.source,
+            "matched": list(self.matched),
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class QualityBreakdown:
+    components: Mapping[str, ComponentScore]
+    quality_score: float
+    quality_coverage: float
+    quality_rule_version: str = QUALITY_RULE_VERSION
+
+
+@dataclass(frozen=True)
+class QualityProjection:
+    arxiv_id: str
+    version: int
+    analysis_profile: str
+    analysis_revision: int | str
+    decision: str | None
+    relevance: int | float | None
+    quality_score: float
+    quality_coverage: float
+    quality_rule_version: str
+    registry_snapshot_id: str
+    evidence_cutoff_ms: int | None
+    components: Mapping[str, ComponentScore]
+    quality_tags: tuple[str, ...]
+    input_fingerprint: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "arxiv_id": self.arxiv_id,
+            "version": self.version,
+            "analysis_profile": self.analysis_profile,
+            "analysis_revision": self.analysis_revision,
+            "decision": self.decision,
+            "relevance": self.relevance,
+            "quality_score": self.quality_score,
+            "quality_coverage": self.quality_coverage,
+            "quality_rule_version": self.quality_rule_version,
+            "registry_snapshot_id": self.registry_snapshot_id,
+            "evidence_cutoff_ms": self.evidence_cutoff_ms,
+            "quality_components": {
+                name: self.components[name].to_dict()
+                for name in COMPONENT_ORDER
+            },
+            "quality_tags": list(self.quality_tags),
+            "input_fingerprint": self.input_fingerprint,
+        }
+
+
+@dataclass(frozen=True)
+class DisplayThresholds:
+    min_score: float | None = None
+    min_coverage: float | None = None
+
+
+def _hash_canonical(payload: Mapping[str, Any]) -> str:
+    data = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return f"sha256:{hashlib.sha256(data).hexdigest()}"
+
+
+def _as_decimal(value: float | int) -> Decimal:
+    return Decimal(str(value))
+
+
+def _validate_numeric_unit(value: Any, path: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ScoringInputError("invalid_component_value", f"{path} must be numeric")
+    number = float(value)
+    if not math.isfinite(number) or number < 0.0 or number > 1.0:
+        raise ScoringInputError(
+            "invalid_component_value",
+            f"{path} must be finite and within [0, 1]",
+        )
+    return number
+
+
+def _validate_component_input(item: Any, expected_name: str | None = None) -> ComponentInput:
+    if not isinstance(item, ComponentInput):
+        raise ScoringInputError(
+            "invalid_component_input", "component must be a ComponentInput"
+        )
+    if not isinstance(item.name, str) or item.name not in QUALITY_WEIGHTS:
+        raise ScoringInputError(
+            "unknown_component", f"unknown component {item.name!r}"
+        )
+    if expected_name is not None and item.name != expected_name:
+        raise ScoringInputError(
+            "component_name_mismatch",
+            f"component key {expected_name!r} does not match {item.name!r}",
+        )
+    if item.state not in COMPONENT_STATES:
+        raise ScoringInputError(
+            "invalid_component_state", f"invalid state {item.state!r}"
+        )
+    if item.matched is None or isinstance(item.matched, (str, bytes, bytearray)):
+        raise ScoringInputError("invalid_component_matched", "matched must be a sequence")
+    if any(not isinstance(value, str) for value in item.matched):
+        raise ScoringInputError("invalid_component_matched", "matched must contain strings")
+    if item.source is None or not isinstance(item.source, str):
+        raise ScoringInputError("invalid_component_source", "source must be a string")
+    if item.reason is not None and not isinstance(item.reason, str):
+        raise ScoringInputError("invalid_component_reason", "reason must be a string or null")
+    if item.state in {COMPONENT_KNOWN, COMPONENT_INFERRED}:
+        _validate_numeric_unit(item.value, f"{item.name}.value")
+    return item
+
+
+def score_components(
+    components: Mapping[str, ComponentInput] | Sequence[ComponentInput],
+) -> QualityBreakdown:
+    """Score explicit component inputs using the frozen v1 formula."""
+    if sum(QUALITY_WEIGHTS.values()) != 100:
+        raise ScoringInputError("invalid_weights", "weights must total 100")
+    entries: dict[str, ComponentInput] = {}
+    if isinstance(components, Mapping):
+        for name, item in components.items():
+            if name not in QUALITY_WEIGHTS:
+                raise ScoringInputError(
+                    "unknown_component", f"unknown component {name!r}"
+                )
+            entries[name] = _validate_component_input(item, expected_name=name)
+    elif isinstance(components, Sequence) and not isinstance(
+        components, (str, bytes, bytearray)
+    ):
+        for item in components:
+            validated = _validate_component_input(item)
+            if validated.name in entries:
+                raise ScoringInputError(
+                    "duplicate_component",
+                    f"duplicate component {validated.name!r}",
+                )
+            entries[validated.name] = validated
+    else:
+        raise ScoringInputError(
+            "invalid_components", "components must be a mapping or sequence"
+        )
+
+    scores: dict[str, ComponentScore] = {}
+    total = Decimal("0")
+    known_weight = 0
+    for name in COMPONENT_ORDER:
+        weight = QUALITY_WEIGHTS[name]
+        item = entries.get(name)
+        if item is None:
+            item = ComponentInput(
+                name=name,
+                state=COMPONENT_UNKNOWN,
+                value=None,
+                source="",
+                matched=(),
+                reason="missing_component",
+            )
+        if item.state == COMPONENT_KNOWN:
+            base_value = float(item.value)
+            effective = _as_decimal(base_value)
+            known = True
+            known_weight += weight
+        elif item.state == COMPONENT_INFERRED:
+            base_value = float(item.value)
+            effective = min(_as_decimal(base_value), Decimal("0.5")) * Decimal("0.5")
+            known = False
+        else:
+            base_value = None
+            effective = Decimal("0")
+            known = False
+        contribution = Decimal(weight) * effective
+        total += contribution
+        scores[name] = ComponentScore(
+            name=name,
+            weight=weight,
+            state=item.state,
+            value=base_value,
+            effective_value=float(effective),
+            contribution=float(contribution),
+            known=known,
+            source=item.source,
+            matched=tuple(sorted(set(item.matched))),
+            reason=item.reason,
+        )
+    rounded_score = total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    coverage = Decimal(known_weight) / Decimal(100)
+    return QualityBreakdown(
+        components=MappingProxyType(scores),
+        quality_score=float(rounded_score),
+        quality_coverage=float(coverage),
+        quality_rule_version=QUALITY_RULE_VERSION,
+    )
+
+
+def _validate_revision(value: Any) -> int | str:
+    if isinstance(value, bool) or value is None:
+        raise ScoringInputError("missing_analysis_revision", "analysis_revision is required")
+    if isinstance(value, int):
+        if value < 0:
+            raise ScoringInputError(
+                "invalid_analysis_revision", "integer revision must be non-negative"
+            )
+        return value
+    if isinstance(value, str):
+        if not value.strip():
+            raise ScoringInputError(
+                "missing_analysis_revision", "analysis_revision must be non-blank"
+            )
+        return value
+    raise ScoringInputError(
+        "invalid_analysis_revision", "analysis_revision must be int or non-blank string"
+    )
+
+
+def _validate_profile(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ScoringInputError("missing_analysis_profile", "analysis_profile is required")
+    return value
+
+
+def _validate_cutoff(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ScoringInputError(
+            "invalid_evidence_cutoff", "evidence_cutoff_ms must be an integer or null"
+        )
+    return value
+
+
+def _observation_fresh(observed_at: int | None, cutoff: int | None) -> bool:
+    if cutoff is None:
+        return True
+    if observed_at is None:
+        return False
+    return observed_at <= cutoff
+
+
+def _sanitize_relevance(
+    relevance: Any,
+) -> tuple[ComponentInput, int | float | None, int | float | None]:
+    source = "llm"
+    if relevance is None:
+        return (
+            ComponentInput(
+                name=COMPONENT_RELEVANCE,
+                state=COMPONENT_UNKNOWN,
+                value=None,
+                source=source,
+                reason="missing_relevance",
+            ),
+            None,
+            None,
+        )
+    if isinstance(relevance, bool) or not isinstance(relevance, (int, float)):
+        return (
+            ComponentInput(
+                name=COMPONENT_RELEVANCE,
+                state=COMPONENT_UNKNOWN,
+                value=None,
+                source=source,
+                reason="invalid_relevance",
+            ),
+            None,
+            None,
+        )
+    try:
+        number = float(relevance)
+    except (OverflowError, ValueError):
+        return (
+            ComponentInput(
+                name=COMPONENT_RELEVANCE,
+                state=COMPONENT_UNKNOWN,
+                value=None,
+                source=source,
+                reason="invalid_relevance",
+            ),
+            None,
+            None,
+        )
+    if not math.isfinite(number):
+        return (
+            ComponentInput(
+                name=COMPONENT_RELEVANCE,
+                state=COMPONENT_UNKNOWN,
+                value=None,
+                source=source,
+                reason="invalid_relevance",
+            ),
+            None,
+            None,
+        )
+    clamped = max(0.0, min(10.0, number))
+    stored = relevance
+    fingerprint_value: int | float = relevance
+    return (
+        ComponentInput(
+            name=COMPONENT_RELEVANCE,
+            state=COMPONENT_KNOWN,
+            value=clamped / 10.0,
+            source=source,
+            reason=None,
+        ),
+        stored,
+        fingerprint_value,
+    )
+
+
+def _author_component(identity: IdentityResolution | None) -> ComponentInput:
+    if identity is None:
+        return ComponentInput(
+            name=COMPONENT_AUTHOR,
+            state=COMPONENT_UNKNOWN,
+            source="registry_identity",
+            reason="no_identity_resolution",
+        )
+    values: dict[str, float] = {}
+    for match in identity.matched_authors:
+        candidate: float | None = None
+        if match.tier == "A" or match.project_ids:
+            candidate = 1.0
+        elif match.tier == "B":
+            candidate = 0.4
+        if candidate is not None:
+            values[match.author_id] = max(values.get(match.author_id, 0.0), candidate)
+    for project in identity.matched_projects:
+        if project.verified and project.basis == "core_contributor":
+            if project.author_id:
+                values[project.author_id] = 1.0
+    if not values:
+        return ComponentInput(
+            name=COMPONENT_AUTHOR,
+            state=COMPONENT_UNKNOWN,
+            source="registry_identity",
+            reason="no_verified_author",
+        )
+    best = max(values.values())
+    return ComponentInput(
+        name=COMPONENT_AUTHOR,
+        state=COMPONENT_KNOWN,
+        value=best,
+        source="registry_identity",
+        matched=tuple(values.keys()),
+    )
+
+
+def _organization_component(identity: IdentityResolution | None) -> ComponentInput:
+    if identity is None:
+        return ComponentInput(
+            name=COMPONENT_ORGANIZATION,
+            state=COMPONENT_UNKNOWN,
+            source="registry_identity",
+            reason="no_identity_resolution",
+        )
+    lab_ids = sorted({match.lab_id for match in identity.matched_labs})
+    org_ids = sorted({match.openalex_id for match in identity.matched_organizations})
+    matched = tuple(sorted(set(lab_ids) | set(org_ids)))
+    if lab_ids:
+        return ComponentInput(
+            name=COMPONENT_ORGANIZATION,
+            state=COMPONENT_KNOWN,
+            value=1.0,
+            source="registry_identity",
+            matched=matched,
+        )
+    if org_ids:
+        return ComponentInput(
+            name=COMPONENT_ORGANIZATION,
+            state=COMPONENT_KNOWN,
+            value=0.8,
+            source="registry_identity",
+            matched=matched,
+        )
+    return ComponentInput(
+        name=COMPONENT_ORGANIZATION,
+        state=COMPONENT_UNKNOWN,
+        source="registry_identity",
+        reason="no_verified_affiliation",
+    )
+
+
+def _validate_repository_evidence(
+    input_value: ScoringInput, registry: RegistryBundle
+) -> tuple[RepositoryEvidence, ...]:
+    raw = input_value.repositories
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(
+        raw, (list, tuple)
+    ):
+        raise ScoringInputError(
+            "invalid_repositories", "repositories must be a sequence"
+        )
+    validated: list[RepositoryEvidence] = []
+    for item in raw:
+        if not isinstance(item, RepositoryEvidence):
+            raise ScoringInputError(
+                "invalid_repositories", "repositories must contain RepositoryEvidence"
+            )
+        if not isinstance(item.project_id, str) or not item.project_id.strip():
+            raise ScoringInputError(
+                "invalid_repository_project", "project_id must be non-empty"
+            )
+        if registry.get_project(item.project_id) is None:
+            raise ScoringInputError(
+                "unknown_repository_project",
+                f"project {item.project_id!r} is not in registry",
+            )
+        if not isinstance(item.verified, bool):
+            raise ScoringInputError(
+                "invalid_repository_verified", "verified must be boolean"
+            )
+        if not isinstance(item.state, str):
+            raise ScoringInputError(
+                "invalid_repository_state", "state must be a string"
+            )
+        if item.verified and item.state not in REPOSITORY_VERIFIED_STATES:
+            raise ScoringInputError(
+                "invalid_repository_state", f"invalid verified state {item.state!r}"
+            )
+        if not item.verified and item.state != REPOSITORY_DECLARED:
+            raise ScoringInputError(
+                "invalid_repository_state",
+                "unverified repository evidence must use state 'declared'",
+            )
+        if item.observed_at is not None and (
+            isinstance(item.observed_at, bool) or not isinstance(item.observed_at, int)
+        ):
+            raise ScoringInputError(
+                "invalid_repository_observed_at", "observed_at must be int or null"
+            )
+        validated.append(item)
+    return tuple(validated)
+
+
+def _validate_venue_evidence(input_value: ScoringInput) -> tuple[VenueEvidence, ...]:
+    raw = input_value.venues
+    if isinstance(raw, (str, bytes, bytearray)) or not isinstance(
+        raw, (list, tuple)
+    ):
+        raise ScoringInputError("invalid_venues", "venues must be a sequence")
+    validated: list[VenueEvidence] = []
+    for item in raw:
+        if not isinstance(item, VenueEvidence):
+            raise ScoringInputError(
+                "invalid_venues", "venues must contain VenueEvidence"
+            )
+        if not isinstance(item.venue_id, str) or not item.venue_id.strip():
+            raise ScoringInputError(
+                "invalid_venue_id", "venue_id must be non-empty"
+            )
+        if isinstance(item.year, bool) or not isinstance(item.year, int):
+            raise ScoringInputError("invalid_venue_year", "year must be an integer")
+        if not isinstance(item.basis, str):
+            raise ScoringInputError("invalid_venue_basis", "basis must be a string")
+        if not isinstance(item.controlled, bool) or not isinstance(item.verified, bool):
+            raise ScoringInputError(
+                "invalid_venue_flags", "controlled and verified must be boolean"
+            )
+        if item.observed_at is not None and (
+            isinstance(item.observed_at, bool) or not isinstance(item.observed_at, int)
+        ):
+            raise ScoringInputError(
+                "invalid_venue_observed_at", "observed_at must be int or null"
+            )
+        validated.append(item)
+    return tuple(validated)
+
+
+def _code_component(
+    input_value: ScoringInput,
+    registry: RegistryBundle,
+    repositories: tuple[RepositoryEvidence, ...],
+    cutoff: int | None,
+) -> ComponentInput:
+    fresh = [
+        item
+        for item in repositories
+        if _observation_fresh(item.observed_at, cutoff)
+    ]
+    verified_projects = {
+        item.project_id for item in fresh if item.verified
+    }
+    candidates: list[tuple[float, str, str]] = []
+    for item in fresh:
+        if not item.verified:
+            if item.project_id in verified_projects:
+                continue
+            candidates.append((0.5, COMPONENT_INFERRED, item.project_id))
+            continue
+        if item.state == REPOSITORY_ACCESSIBLE:
+            candidates.append((1.0, COMPONENT_KNOWN, item.project_id))
+        elif item.state == REPOSITORY_ARCHIVED:
+            candidates.append((0.25, COMPONENT_KNOWN, item.project_id))
+        else:
+            candidates.append((0.0, COMPONENT_KNOWN, item.project_id))
+    if input_value.identity is not None:
+        seen_declared = set()
+        for match in input_value.identity.matched_projects:
+            if match.verified or match.basis != "declared_repository_url":
+                continue
+            if match.project_id in verified_projects or match.project_id in seen_declared:
+                continue
+            if registry.get_project(match.project_id) is None:
+                continue
+            seen_declared.add(match.project_id)
+            candidates.append((0.5, COMPONENT_INFERRED, match.project_id))
+    if not candidates:
+        return ComponentInput(
+            name=COMPONENT_CODE,
+            state=COMPONENT_UNKNOWN,
+            source="repository_evidence",
+            reason="no_repository_evidence",
+        )
+    best_value = max(item[0] for item in candidates)
+    best_states = {
+        item[1]
+        for item in candidates
+        if item[0] == best_value
+    }
+    state = COMPONENT_KNOWN if COMPONENT_KNOWN in best_states else COMPONENT_INFERRED
+    return ComponentInput(
+        name=COMPONENT_CODE,
+        state=state,
+        value=best_value,
+        source="repository_evidence",
+        matched=tuple(sorted({item[2] for item in candidates})),
+    )
+
+
+def _venue_component(
+    venues: tuple[VenueEvidence, ...], cutoff: int | None
+) -> ComponentInput:
+    accepted = sorted(
+        {
+            item.venue_id
+            for item in venues
+            if _observation_fresh(item.observed_at, cutoff)
+            and item.controlled
+            and item.verified
+            and item.basis in VENUE_ACCEPTANCE_BASES
+        }
+    )
+    if not accepted:
+        return ComponentInput(
+            name=COMPONENT_VENUE,
+            state=COMPONENT_UNKNOWN,
+            source="venue_evidence",
+            reason="no_controlled_venue_acceptance",
+        )
+    return ComponentInput(
+        name=COMPONENT_VENUE,
+        state=COMPONENT_KNOWN,
+        value=1.0,
+        source="venue_evidence",
+        matched=tuple(accepted),
+    )
+
+
+def _quality_tags(components: Mapping[str, ComponentScore]) -> tuple[str, ...]:
+    tags: set[str] = set()
+    author = components[COMPONENT_AUTHOR]
+    organization = components[COMPONENT_ORGANIZATION]
+    code = components[COMPONENT_CODE]
+    venue = components[COMPONENT_VENUE]
+    if author.known:
+        tags.add("verified_author")
+        if author.value == 1.0:
+            tags.add("trusted_author")
+    if organization.known:
+        tags.add("verified_organization")
+        if organization.value == 1.0:
+            tags.add("verified_lab")
+    if code.known:
+        tags.add("verified_repo")
+    if code.state == COMPONENT_INFERRED:
+        tags.add("declared_repo")
+    if venue.known:
+        tags.add("verified_venue")
+    if (
+        components[COMPONENT_ENGINEERING_INNOVATION].state == COMPONENT_UNKNOWN
+        and components[COMPONENT_EXPERIMENT_CREDIBILITY].state == COMPONENT_UNKNOWN
+    ):
+        tags.add("abstract_only")
+    if any(component.state == COMPONENT_INFERRED for component in components.values()):
+        tags.add("inferred_evidence")
+    return tuple(sorted(tags))
+
+
+def _repository_payload(item: RepositoryEvidence) -> dict[str, Any]:
+    return {
+        "project_id": item.project_id,
+        "state": item.state,
+        "verified": item.verified,
+        "observed_at": item.observed_at,
+    }
+
+
+def _venue_payload(item: VenueEvidence) -> dict[str, Any]:
+    return {
+        "venue_id": item.venue_id,
+        "year": item.year,
+        "basis": item.basis,
+        "controlled": item.controlled,
+        "verified": item.verified,
+        "observed_at": item.observed_at,
+    }
+
+
+def _canonical_sorted_items(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        (dict(item) for item in items),
+        key=lambda item: json.dumps(
+            item, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ),
+    )
+
+
+def project_quality(
+    input_value: ScoringInput, registry: RegistryBundle
+) -> QualityProjection:
+    """Project frozen v1 component scores and fingerprint from pinned evidence."""
+    if not isinstance(input_value, ScoringInput):
+        raise ScoringInputError("invalid_scoring_input", "expected ScoringInput")
+    if not isinstance(registry, RegistryBundle):
+        raise ScoringInputError("invalid_registry", "expected RegistryBundle")
+    base_id, version = canonical_arxiv_identity(
+        input_value.arxiv_id, input_value.version
+    )
+    profile = _validate_profile(input_value.analysis_profile)
+    revision = _validate_revision(input_value.analysis_revision)
+    cutoff = _validate_cutoff(input_value.evidence_cutoff_ms)
+    if input_value.decision is not None and not isinstance(input_value.decision, str):
+        raise ScoringInputError("invalid_decision", "decision must be a string or null")
+    if input_value.stage_b_values is not None:
+        if not isinstance(input_value.stage_b_values, Mapping):
+            raise ScoringInputError(
+                "invalid_stage_b_values", "stage_b_values must be a mapping or null"
+            )
+        if input_value.stage_b_values:
+            raise ScoringInputError(
+                "stage_b_disabled", "Stage B values are unavailable while disabled"
+            )
+    identity = input_value.identity
+    if identity is not None:
+        if not isinstance(identity, IdentityResolution):
+            raise ScoringInputError(
+                "invalid_identity", "identity must be an IdentityResolution or null"
+            )
+        if identity.arxiv_id != base_id or identity.version != version:
+            raise ScoringInputError(
+                "identity_version_mismatch",
+                "identity resolution must match the projected paper version",
+            )
+        if identity.registry_snapshot_id != registry.snapshot_id:
+            raise ScoringInputError(
+                "identity_registry_mismatch",
+                "identity resolution must match the scoring registry snapshot",
+            )
+    if input_value.repositories is None or input_value.venues is None:
+        raise ScoringInputError(
+            "invalid_evidence", "repositories and venues must be sequences"
+        )
+    repositories = _validate_repository_evidence(input_value, registry)
+    venues = _validate_venue_evidence(input_value)
+
+    relevance_input, stored_relevance, fingerprint_relevance = _sanitize_relevance(
+        input_value.relevance
+    )
+    component_inputs: dict[str, ComponentInput] = {
+        COMPONENT_RELEVANCE: relevance_input,
+        COMPONENT_ENGINEERING_INNOVATION: ComponentInput(
+            name=COMPONENT_ENGINEERING_INNOVATION,
+            state=COMPONENT_UNKNOWN,
+            source="none",
+            reason=STAGE_B_DISABLED_REASON,
+        ),
+        COMPONENT_EXPERIMENT_CREDIBILITY: ComponentInput(
+            name=COMPONENT_EXPERIMENT_CREDIBILITY,
+            state=COMPONENT_UNKNOWN,
+            source="none",
+            reason=STAGE_B_DISABLED_REASON,
+        ),
+        COMPONENT_AUTHOR: _author_component(identity),
+        COMPONENT_ORGANIZATION: _organization_component(identity),
+        COMPONENT_CODE: _code_component(input_value, registry, repositories, cutoff),
+        COMPONENT_VENUE: _venue_component(venues, cutoff),
+    }
+    breakdown = score_components(component_inputs)
+    tags = _quality_tags(breakdown.components)
+    fingerprint_payload = {
+        "quality_rule_version": QUALITY_RULE_VERSION,
+        "registry_snapshot_id": registry.snapshot_id,
+        "registry_schema_version": registry.schema_version,
+        "evidence_cutoff_ms": cutoff,
+        "winner": {
+            "arxiv_id": base_id,
+            "version": version,
+            "analysis_profile": profile,
+            "analysis_revision": revision,
+        },
+        "semantic": {
+            "decision": input_value.decision,
+            "relevance": fingerprint_relevance,
+        },
+        "identity": {
+            "resolution_fingerprint": (
+                identity.resolution_fingerprint if identity is not None else None
+            ),
+            "identity_status": (
+                identity.identity_status if identity is not None else None
+            ),
+        },
+        "repositories": _canonical_sorted_items(
+            [_repository_payload(item) for item in repositories]
+        ),
+        "venues": _canonical_sorted_items(
+            [_venue_payload(item) for item in venues]
+        ),
+        "components": {
+            name: {
+                "state": breakdown.components[name].state,
+                "value": breakdown.components[name].value,
+                "effective_value": breakdown.components[name].effective_value,
+                "contribution": breakdown.components[name].contribution,
+            }
+            for name in COMPONENT_ORDER
+        },
+    }
+    return QualityProjection(
+        arxiv_id=base_id,
+        version=version,
+        analysis_profile=profile,
+        analysis_revision=revision,
+        decision=input_value.decision,
+        relevance=stored_relevance,
+        quality_score=breakdown.quality_score,
+        quality_coverage=breakdown.quality_coverage,
+        quality_rule_version=breakdown.quality_rule_version,
+        registry_snapshot_id=registry.snapshot_id,
+        evidence_cutoff_ms=cutoff,
+        components=breakdown.components,
+        quality_tags=tags,
+        input_fingerprint=_hash_canonical(fingerprint_payload),
+    )
+
+
+def quality_sort_key(projection: QualityProjection) -> tuple[float, float, float, str]:
+    if not isinstance(projection, QualityProjection):
+        raise ScoringInputError("invalid_projection", "expected QualityProjection")
+    relevance_effective = projection.components[COMPONENT_RELEVANCE].effective_value
+    return (
+        -projection.quality_score,
+        -projection.quality_coverage,
+        -relevance_effective,
+        projection.arxiv_id,
+    )
+
+
+def rank_quality_projections(
+    projections: Sequence[QualityProjection],
+) -> tuple[QualityProjection, ...]:
+    if isinstance(projections, (str, bytes, bytearray)):
+        raise ScoringInputError(
+            "invalid_projections", "projections must be a sequence"
+        )
+    items = tuple(projections)
+    if any(not isinstance(item, QualityProjection) for item in items):
+        raise ScoringInputError(
+            "invalid_projections", "entries must be QualityProjection records"
+        )
+    return tuple(sorted(items, key=quality_sort_key))
+
+
+def _validate_thresholds(thresholds: DisplayThresholds | None) -> tuple[float | None, float | None]:
+    if thresholds is None:
+        return None, None
+    if not isinstance(thresholds, DisplayThresholds):
+        raise ScoringInputError(
+            "invalid_thresholds", "thresholds must be DisplayThresholds or null"
+        )
+    min_score = thresholds.min_score
+    min_coverage = thresholds.min_coverage
+    if min_score is not None:
+        if isinstance(min_score, bool) or not isinstance(min_score, (int, float)):
+            raise ScoringInputError("invalid_thresholds", "min_score must be numeric")
+        min_score = float(min_score)
+        if not math.isfinite(min_score) or min_score < 0.0 or min_score > 100.0:
+            raise ScoringInputError(
+                "invalid_thresholds", "min_score must be within [0, 100]"
+            )
+    if min_coverage is not None:
+        if isinstance(min_coverage, bool) or not isinstance(min_coverage, (int, float)):
+            raise ScoringInputError(
+                "invalid_thresholds", "min_coverage must be numeric"
+            )
+        min_coverage = float(min_coverage)
+        if not math.isfinite(min_coverage) or min_coverage < 0.0 or min_coverage > 1.0:
+            raise ScoringInputError(
+                "invalid_thresholds", "min_coverage must be within [0, 1]"
+            )
+    return min_score, min_coverage
+
+
+def passes_display_thresholds(
+    projection: QualityProjection, thresholds: DisplayThresholds | None = None
+) -> bool:
+    if not isinstance(projection, QualityProjection):
+        raise ScoringInputError("invalid_projection", "expected QualityProjection")
+    min_score, min_coverage = _validate_thresholds(thresholds)
+    if min_score is not None and projection.quality_score < min_score:
+        return False
+    if min_coverage is not None and projection.quality_coverage < min_coverage:
+        return False
+    return True
+
+
+def filter_for_display(
+    projections: Sequence[QualityProjection],
+    thresholds: DisplayThresholds | None = None,
+) -> tuple[QualityProjection, ...]:
+    if isinstance(projections, (str, bytes, bytearray)):
+        raise ScoringInputError(
+            "invalid_projections", "projections must be a sequence"
+        )
+    items = tuple(projections)
+    if any(not isinstance(item, QualityProjection) for item in items):
+        raise ScoringInputError(
+            "invalid_projections", "entries must be QualityProjection records"
+        )
+    return tuple(
+        projection
+        for projection in items
+        if passes_display_thresholds(projection, thresholds)
+    )

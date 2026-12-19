@@ -6,6 +6,30 @@ from importlib import import_module
 from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "COMPONENT_ORDER": ("quality.scoring", "COMPONENT_ORDER"),
+    "ComponentInput": ("quality.scoring", "ComponentInput"),
+    "ComponentScore": ("quality.scoring", "ComponentScore"),
+    "DisplayThresholds": ("quality.scoring", "DisplayThresholds"),
+    "QUALITY_RULE_VERSION": ("quality.scoring", "QUALITY_RULE_VERSION"),
+    "QUALITY_WEIGHTS": ("quality.scoring", "QUALITY_WEIGHTS"),
+    "QualityBreakdown": ("quality.scoring", "QualityBreakdown"),
+    "QualityProjection": ("quality.scoring", "QualityProjection"),
+    "RepositoryEvidence": ("quality.scoring", "RepositoryEvidence"),
+    "ScoringInput": ("quality.scoring", "ScoringInput"),
+    "ScoringInputError": ("quality.scoring", "ScoringInputError"),
+    "VenueEvidence": ("quality.scoring", "VenueEvidence"),
+    "filter_for_display": ("quality.scoring", "filter_for_display"),
+    "passes_display_thresholds": (
+        "quality.scoring",
+        "passes_display_thresholds",
+    ),
+    "project_quality": ("quality.scoring", "project_quality"),
+    "quality_sort_key": ("quality.scoring", "quality_sort_key"),
+    "rank_quality_projections": (
+        "quality.scoring",
+        "rank_quality_projections",
+    ),
+    "score_components": ("quality.scoring", "score_components"),
     "AnalysisAuthorization": ("quality.identity", "AnalysisAuthorization"),
     "AnalysisCandidate": ("quality.identity", "AnalysisCandidate"),
     "AuthorizationError": ("quality.identity", "AuthorizationError"),

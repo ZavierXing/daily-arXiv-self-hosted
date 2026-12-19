@@ -1,0 +1,891 @@
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+
+import pytest
+import test_quality_identity as base
+
+from quality.identity import resolve_identity
+from quality.identity_models import MatchedAuthor
+from quality.registry import create_registry_bundle
+from quality.scoring import (
+    COMPONENT_AUTHOR,
+    COMPONENT_CODE,
+    COMPONENT_ENGINEERING_INNOVATION,
+    COMPONENT_EXPERIMENT_CREDIBILITY,
+    COMPONENT_ORDER,
+    COMPONENT_ORGANIZATION,
+    COMPONENT_RELEVANCE,
+    COMPONENT_UNKNOWN,
+    COMPONENT_VENUE,
+    QUALITY_RULE_VERSION,
+    QUALITY_WEIGHTS,
+    ComponentInput,
+    DisplayThresholds,
+    RepositoryEvidence,
+    ScoringInput,
+    ScoringInputError,
+    VenueEvidence,
+    filter_for_display,
+    passes_display_thresholds,
+    project_quality,
+    rank_quality_projections,
+    score_components,
+)
+
+ARXIV_ID = base.ARXIV_ID
+TITLE = base.TITLE
+
+
+def _registry():
+    return base._fixture_registry()
+
+
+def _metadata(**overrides):
+    return base._metadata(**overrides)
+
+
+def _work(**overrides):
+    return base._work(**overrides)
+
+
+def _resolution(**work_overrides):
+    registry = _registry()
+    return registry, resolve_identity(
+        _metadata(), registry, [_work(**work_overrides)]
+    )
+
+
+def _mixed_input(registry, resolution, **overrides) -> ScoringInput:
+    values = {
+        "arxiv_id": ARXIV_ID,
+        "version": 1,
+        "analysis_profile": "current",
+        "analysis_revision": 7,
+        "relevance": 9,
+        "decision": "INCLUDE",
+        "identity": resolution,
+        "repositories": (
+            RepositoryEvidence(
+                project_id="flash-attention",
+                state="accessible",
+                verified=True,
+                observed_at=900,
+            ),
+        ),
+        "venues": (
+            VenueEvidence(
+                venue_id="NeurIPS",
+                year=2025,
+                basis="comments",
+                controlled=True,
+                verified=True,
+                observed_at=900,
+            ),
+        ),
+        "evidence_cutoff_ms": 1000,
+    }
+    values.update(overrides)
+    return ScoringInput(**values)
+
+
+def _two_project_registry():
+    return create_registry_bundle(
+        authors=[
+            {
+                "openalex_id": "A1",
+                "name": "Alice Researcher",
+                "aliases": [],
+                "tier": "A",
+                "provenance": ["reviewed_seed"],
+                "confidence": 0.9,
+                "updated_at": "2026-12-19",
+            }
+        ],
+        organizations=[],
+        labs=[],
+        projects=[
+            {
+                "project_id": "p1",
+                "name": "Project One",
+                "aliases": [],
+                "repo": "example/p1",
+                "core_contributors": [],
+                "provenance": ["reviewed_seed"],
+                "confidence": 0.9,
+                "updated_at": "2026-12-19",
+            },
+            {
+                "project_id": "p2",
+                "name": "Project Two",
+                "aliases": [],
+                "repo": "example/p2",
+                "core_contributors": [],
+                "provenance": ["reviewed_seed"],
+                "confidence": 0.9,
+                "updated_at": "2026-12-19",
+            },
+        ],
+        sources=["reviewed_seed"],
+        generated_at="2026-12-19",
+    )
+
+
+def _unknown_input(**overrides) -> ScoringInput:
+    values = {
+        "arxiv_id": ARXIV_ID,
+        "version": 1,
+        "analysis_profile": "current",
+        "analysis_revision": 1,
+        "relevance": None,
+        "decision": None,
+        "identity": None,
+        "repositories": (),
+        "venues": (),
+        "evidence_cutoff_ms": None,
+    }
+    values.update(overrides)
+    return ScoringInput(**values)
+
+
+def test_frozen_weight_table_and_component_goldens() -> None:
+    assert QUALITY_RULE_VERSION == "v1"
+    assert dict(QUALITY_WEIGHTS) == {
+        "relevance": 25,
+        "engineering_innovation": 20,
+        "experiment_credibility": 15,
+        "author_track_record": 15,
+        "organization_lab": 10,
+        "code_reproducibility": 10,
+        "venue": 5,
+    }
+    assert sum(QUALITY_WEIGHTS.values()) == 100
+
+    all_known = score_components(
+        [
+            ComponentInput(
+                name=name,
+                state="known",
+                value=1.0,
+                source="test",
+            )
+            for name in COMPONENT_ORDER
+        ]
+    )
+    assert all_known.quality_score == 100.0
+    assert all_known.quality_coverage == 1.0
+    assert {item.contribution for item in all_known.components.values()} == {
+        25.0,
+        20.0,
+        15.0,
+        15.0,
+        10.0,
+        10.0,
+        5.0,
+    }
+
+    all_unknown = score_components({})
+    assert all_unknown.quality_score == 0.0
+    assert all_unknown.quality_coverage == 0.0
+    assert all(item.state == COMPONENT_UNKNOWN for item in all_unknown.components.values())
+
+    relevance_only = score_components(
+        {
+            COMPONENT_RELEVANCE: ComponentInput(
+                name=COMPONENT_RELEVANCE,
+                state="known",
+                value=1.0,
+                source="llm",
+            )
+        }
+    )
+    assert relevance_only.quality_score == 25.0
+    assert relevance_only.quality_coverage == 0.25
+
+
+def test_projection_golden_mixed_case_and_unknown_projection() -> None:
+    registry, resolution = _resolution()
+    projection = project_quality(_mixed_input(registry, resolution), registry)
+    assert projection.quality_score == 60.5
+    assert projection.quality_coverage == 0.65
+    assert projection.quality_rule_version == "v1"
+    assert projection.components[COMPONENT_RELEVANCE].value == 0.9
+    assert projection.components[COMPONENT_RELEVANCE].source == "llm"
+    assert projection.components[COMPONENT_AUTHOR].value == 1.0
+    assert projection.components[COMPONENT_ORGANIZATION].value == 0.8
+    assert projection.components[COMPONENT_CODE].value == 1.0
+    assert projection.components[COMPONENT_VENUE].value == 1.0
+    stage_b_innovation = projection.components[COMPONENT_ENGINEERING_INNOVATION]
+    stage_b_experiment = projection.components[COMPONENT_EXPERIMENT_CREDIBILITY]
+    for component, weight in ((stage_b_innovation, 20), (stage_b_experiment, 15)):
+        assert component.state == COMPONENT_UNKNOWN
+        assert component.value is None
+        assert component.effective_value == 0.0
+        assert component.contribution == 0.0
+        assert component.known is False
+        assert component.weight == weight
+        assert component.reason == "stage_b_llm_disabled"
+    assert projection.quality_tags == (
+        "abstract_only",
+        "trusted_author",
+        "verified_author",
+        "verified_organization",
+        "verified_repo",
+        "verified_venue",
+    )
+    assert projection.decision == "INCLUDE"
+    assert projection.relevance == 9
+    payload = projection.to_dict()
+    assert payload["quality_score"] == 60.5
+    assert payload["quality_coverage"] == 0.65
+    assert list(payload["quality_components"]) == list(COMPONENT_ORDER)
+    json.dumps(payload, allow_nan=False)
+
+    empty = project_quality(_unknown_input(), registry)
+    assert empty.quality_score == 0.0
+    assert empty.quality_coverage == 0.0
+    assert empty.quality_tags == ("abstract_only",)
+    assert empty.quality_rule_version == "v1"
+
+
+def test_relevance_normalization_malformed_and_clamp() -> None:
+    registry = _registry()
+    clamped_high = project_quality(
+        _unknown_input(relevance=12), registry
+    )
+    assert clamped_high.components[COMPONENT_RELEVANCE].state == "known"
+    assert clamped_high.components[COMPONENT_RELEVANCE].value == 1.0
+    assert clamped_high.quality_score == 25.0
+    assert clamped_high.relevance == 12
+
+    clamped_low = project_quality(_unknown_input(relevance=-3), registry)
+    assert clamped_low.components[COMPONENT_RELEVANCE].value == 0.0
+    assert clamped_low.components[COMPONENT_RELEVANCE].known is True
+    assert clamped_low.quality_coverage == 0.25
+
+    for invalid in (None, float("nan"), float("inf"), True, "9"):
+        projection = project_quality(_unknown_input(relevance=invalid), registry)
+        component = projection.components[COMPONENT_RELEVANCE]
+        assert component.state == COMPONENT_UNKNOWN
+        assert component.effective_value == 0.0
+        assert projection.quality_score == 0.0
+        assert projection.quality_coverage == 0.0
+        json.dumps(projection.to_dict(), allow_nan=False)
+
+
+def test_inferred_credit_and_multiple_repository_max() -> None:
+    registry = _registry()
+    declared_projection = project_quality(
+        _unknown_input(
+            repositories=(
+                RepositoryEvidence(
+                    project_id="flash-attention",
+                    state="declared",
+                    verified=False,
+                    observed_at=900,
+                ),
+            )
+        ),
+        registry,
+    )
+    code = declared_projection.components[COMPONENT_CODE]
+    assert code.state == "inferred"
+    assert code.value == 0.5
+    assert code.effective_value == 0.25
+    assert code.contribution == 2.5
+    assert code.known is False
+    assert declared_projection.quality_score == 2.5
+    assert declared_projection.quality_coverage == 0.0
+    assert declared_projection.quality_tags == (
+        "abstract_only",
+        "declared_repo",
+        "inferred_evidence",
+    )
+
+    capped = score_components(
+        {
+            COMPONENT_CODE: ComponentInput(
+                name=COMPONENT_CODE,
+                state="inferred",
+                value=0.9,
+                source="repository_evidence",
+            )
+        }
+    )
+    assert capped.components[COMPONENT_CODE].effective_value == 0.25
+    assert capped.quality_score == 2.5
+
+    multi_registry = _two_project_registry()
+    multi = project_quality(
+        _unknown_input(
+            repositories=(
+                RepositoryEvidence("p1", "accessible", True, 900),
+                RepositoryEvidence("p2", "archived", True, 900),
+            )
+        ),
+        multi_registry,
+    )
+    assert multi.components[COMPONENT_CODE].value == 1.0
+    assert multi.components[COMPONENT_CODE].matched == ("p1", "p2")
+    assert multi.quality_coverage == 0.1
+
+    archived = project_quality(
+        _unknown_input(
+            repositories=(
+                RepositoryEvidence("p1", "archived", True, 900),
+                RepositoryEvidence("p2", "declared", False, 900),
+            )
+        ),
+        multi_registry,
+    )
+    assert archived.components[COMPONENT_CODE].state == "inferred"
+    assert archived.components[COMPONENT_CODE].value == 0.5
+    assert archived.quality_score == 2.5
+    assert archived.quality_coverage == 0.0
+
+    inaccessible = project_quality(
+        _unknown_input(
+            repositories=(RepositoryEvidence("p1", "inaccessible", True, 900),)
+        ),
+        multi_registry,
+    )
+    assert inaccessible.components[COMPONENT_CODE].state == "known"
+    assert inaccessible.components[COMPONENT_CODE].value == 0.0
+    assert inaccessible.quality_coverage == 0.1
+
+    explicit_verified_wins = project_quality(
+        _unknown_input(
+            repositories=(
+                RepositoryEvidence("p1", "archived", True, 900),
+                RepositoryEvidence("p1", "declared", False, 900),
+            )
+        ),
+        multi_registry,
+    )
+    assert explicit_verified_wins.components[COMPONENT_CODE].state == "known"
+    assert explicit_verified_wins.components[COMPONENT_CODE].value == 0.25
+
+
+def test_identity_declared_project_infers_code_without_evidence_collapse() -> None:
+    registry = _registry()
+    metadata = _metadata(
+        authors=("Unknown Author",),
+        summary="Code: https://github.com/Dao-AILab/flash-attention",
+    )
+    work = _work(
+        authors=(
+            base._work_author(
+                name="Unknown Author",
+                author_id="A9999",
+                institutions=(),
+                raw_affiliations=(),
+            ),
+        )
+    )
+    resolution = resolve_identity(metadata, registry, [work])
+    projection = project_quality(_mixed_input(registry, resolution, decision="INCLUDE"), registry)
+    # The explicit accessible repository still dominates the declared hint.
+    assert projection.components[COMPONENT_CODE].state == "known"
+    assert projection.components[COMPONENT_CODE].value == 1.0
+
+    declared_only = project_quality(
+        _mixed_input(
+            registry,
+            resolution,
+            relevance=None,
+            repositories=(),
+            venues=(),
+        ),
+        registry,
+    )
+    assert declared_only.components[COMPONENT_CODE].state == "inferred"
+    assert declared_only.components[COMPONENT_CODE].value == 0.5
+    assert declared_only.components[COMPONENT_CODE].contribution == 2.5
+    assert declared_only.quality_coverage == 0.0
+
+
+def test_overlapping_lab_org_and_duplicate_author_contributions_score_once() -> None:
+    registry = _registry()
+    metadata = _metadata()
+    work = _work(
+        authors=(
+            base._work_author(
+                institutions=(),
+                raw_affiliations=("FlashAttention Lab", "Princeton University"),
+            ),
+        )
+    )
+    resolution = resolve_identity(metadata, registry, [work])
+    assert resolution.matched_labs
+    assert resolution.matched_organizations
+    projection = project_quality(
+        _mixed_input(registry, resolution, repositories=(), venues=()), registry
+    )
+    organization = projection.components[COMPONENT_ORGANIZATION]
+    assert organization.value == 1.0
+    assert organization.contribution == 10.0
+    assert organization.weight == 10
+    assert set(organization.matched) == {"flash-attention-lab", "I1003"}
+    assert projection.quality_coverage == 0.5
+
+    duplicate_author = resolution.matched_authors[0]
+    duplicate_resolution = replace(
+        resolution,
+        matched_authors=(
+            duplicate_author,
+            replace(duplicate_author, position=1),
+            replace(duplicate_author, author_id=duplicate_author.author_id, position=2),
+        ),
+        matched_projects=resolution.matched_projects + resolution.matched_projects,
+    )
+    duplicate_projection = project_quality(
+        _mixed_input(
+            registry,
+            duplicate_resolution,
+            repositories=(),
+            venues=(),
+        ),
+        registry,
+    )
+    author = duplicate_projection.components[COMPONENT_AUTHOR]
+    assert author.value == 1.0
+    assert author.contribution == 15.0
+    assert author.matched == ("A1001",)
+    assert duplicate_projection.quality_score == projection.quality_score
+
+
+def test_tier_b_author_and_org_only_values() -> None:
+    registry = _registry()
+    metadata = _metadata(authors=("Wei-Ming Chen",))
+    work = _work(
+        authors=(
+            base._work_author(
+                name="Wei-Ming Chen",
+                author_id="A1002",
+                institutions=(),
+                raw_affiliations=(),
+            ),
+        )
+    )
+    resolution = resolve_identity(metadata, registry, [work])
+    projection = project_quality(
+        _mixed_input(
+            registry, resolution, relevance=None, repositories=(), venues=()
+        ),
+        registry,
+    )
+    author = projection.components[COMPONENT_AUTHOR]
+    assert author.state == "known"
+    assert author.value == 0.4
+    assert author.contribution == 6.0
+    assert projection.quality_score == 6.0
+    assert projection.quality_coverage == 0.15
+    assert projection.quality_tags == ("abstract_only", "verified_author")
+
+
+def test_stale_evidence_and_cutoff_boundaries() -> None:
+    registry = _registry()
+    stale = project_quality(
+        _unknown_input(
+            repositories=(
+                RepositoryEvidence("flash-attention", "accessible", True, 900),
+            ),
+            venues=(
+                VenueEvidence("NeurIPS", 2025, "comments", True, True, 900),
+            ),
+            evidence_cutoff_ms=800,
+        ),
+        registry,
+    )
+    assert stale.components[COMPONENT_CODE].state == COMPONENT_UNKNOWN
+    assert stale.components[COMPONENT_VENUE].state == COMPONENT_UNKNOWN
+    assert stale.quality_score == 0.0
+    assert stale.quality_coverage == 0.0
+
+    missing_time = project_quality(
+        _unknown_input(
+            repositories=(
+                RepositoryEvidence("flash-attention", "accessible", True, None),
+            ),
+            venues=(VenueEvidence("NeurIPS", 2025, "comments", True, True, None),),
+            evidence_cutoff_ms=800,
+        ),
+        registry,
+    )
+    assert missing_time.components[COMPONENT_CODE].state == COMPONENT_UNKNOWN
+    assert missing_time.components[COMPONENT_VENUE].state == COMPONENT_UNKNOWN
+
+    inclusive = project_quality(
+        _unknown_input(
+            repositories=(
+                RepositoryEvidence("flash-attention", "accessible", True, 800),
+            ),
+            venues=(VenueEvidence("NeurIPS", 2025, "comments", True, True, 800),),
+            evidence_cutoff_ms=800,
+        ),
+        registry,
+    )
+    assert inclusive.components[COMPONENT_CODE].value == 1.0
+    assert inclusive.components[COMPONENT_VENUE].value == 1.0
+    assert inclusive.quality_coverage == 0.15
+
+
+def test_venue_doi_only_and_controlled_checks() -> None:
+    registry = _registry()
+    for evidence in (
+        VenueEvidence("NeurIPS", 2025, "doi_only", True, True, 900),
+        VenueEvidence("NeurIPS", 2025, "doi", True, True, 900),
+        VenueEvidence("NeurIPS", 2025, "comments", False, True, 900),
+        VenueEvidence("NeurIPS", 2025, "comments", True, False, 900),
+    ):
+        projection = project_quality(
+            _unknown_input(venues=(evidence,), evidence_cutoff_ms=1000), registry
+        )
+        assert projection.components[COMPONENT_VENUE].state == COMPONENT_UNKNOWN
+        assert projection.quality_coverage == 0.0
+
+    accepted = project_quality(
+        _unknown_input(
+            venues=(
+                VenueEvidence("ICML", 2025, "journal_ref", True, True, 900),
+            ),
+            evidence_cutoff_ms=1000,
+        ),
+        registry,
+    )
+    assert accepted.components[COMPONENT_VENUE].value == 1.0
+    assert accepted.components[COMPONENT_VENUE].matched == ("ICML",)
+    assert accepted.quality_score == 5.0
+    assert accepted.quality_coverage == 0.05
+
+
+def test_rounding_half_up_and_threshold_display_only() -> None:
+    rounded = score_components(
+        {
+            COMPONENT_RELEVANCE: ComponentInput(
+                name=COMPONENT_RELEVANCE,
+                state="known",
+                value=0.999,
+                source="llm",
+            )
+        }
+    )
+    assert rounded.quality_score == 24.98
+
+    registry, resolution = _resolution()
+    projection = project_quality(_mixed_input(registry, resolution), registry)
+    snapshot = (
+        projection.quality_score,
+        projection.quality_coverage,
+        projection.quality_tags,
+        projection.input_fingerprint,
+    )
+    assert passes_display_thresholds(projection) is True
+    assert passes_display_thresholds(
+        projection, DisplayThresholds(min_score=60.5, min_coverage=0.65)
+    ) is True
+    assert passes_display_thresholds(
+        projection, DisplayThresholds(min_score=60.51)
+    ) is False
+    assert passes_display_thresholds(
+        projection, DisplayThresholds(min_coverage=0.6501)
+    ) is False
+    assert filter_for_display(
+        [projection], DisplayThresholds(min_score=61)
+    ) == ()
+    assert filter_for_display([projection]) == (projection,)
+    assert (
+        projection.quality_score,
+        projection.quality_coverage,
+        projection.quality_tags,
+        projection.input_fingerprint,
+    ) == snapshot
+
+    zero = project_quality(_unknown_input(), registry)
+    assert passes_display_thresholds(zero) is True
+    assert filter_for_display(
+        [zero], DisplayThresholds(min_score=60, min_coverage=0.55)
+    ) == ()
+    assert zero.quality_score == 0.0
+    assert zero.quality_coverage == 0.0
+
+
+def test_sort_key_and_tied_deterministic_ordering() -> None:
+    registry, resolution = _resolution()
+    base_projection = project_quality(_mixed_input(registry, resolution), registry)
+
+    def with_key(score: float, coverage: float, relevance: float, arxiv_id: str):
+        relevance_score = replace(
+            base_projection.components[COMPONENT_RELEVANCE],
+            effective_value=relevance,
+        )
+        components = dict(base_projection.components)
+        components[COMPONENT_RELEVANCE] = relevance_score
+        return replace(
+            base_projection,
+            arxiv_id=arxiv_id,
+            quality_score=score,
+            quality_coverage=coverage,
+            components=components,
+        )
+
+    p_second = with_key(80.0, 0.7, 0.9, "2605.00002")
+    p_first = with_key(80.0, 0.7, 0.9, "2605.00001")
+    p_low_relevance = with_key(80.0, 0.7, 0.8, "2605.00000")
+    p_low_coverage = with_key(80.0, 0.6, 1.0, "2605.00000")
+    p_low_score = with_key(70.0, 1.0, 1.0, "2605.00000")
+    ranked = rank_quality_projections(
+        [
+            p_second,
+            p_low_score,
+            p_first,
+            p_low_relevance,
+            p_low_coverage,
+        ]
+    )
+    assert [item.arxiv_id for item in ranked] == [
+        "2605.00001",
+        "2605.00002",
+        "2605.00000",
+        "2605.00000",
+        "2605.00000",
+    ]
+    assert ranked[2] is p_low_relevance
+    assert ranked[3] is p_low_coverage
+    assert ranked[4] is p_low_score
+
+
+def test_fingerprint_changes_on_rules_registry_cutoff_winner_and_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry, resolution = _resolution()
+    input_value = _mixed_input(registry, resolution)
+    projection = project_quality(input_value, registry)
+    assert projection.input_fingerprint.startswith("sha256:")
+    assert projection.input_fingerprint == project_quality(
+        input_value, registry
+    ).input_fingerprint
+
+    assert projection.input_fingerprint != project_quality(
+        _mixed_input(registry, resolution, evidence_cutoff_ms=999), registry
+    ).input_fingerprint
+    assert projection.input_fingerprint != project_quality(
+        _mixed_input(registry, resolution, analysis_profile="other"), registry
+    ).input_fingerprint
+    assert projection.input_fingerprint != project_quality(
+        _mixed_input(registry, resolution, analysis_revision=8), registry
+    ).input_fingerprint
+    assert projection.input_fingerprint != project_quality(
+        _mixed_input(
+            registry,
+            resolution,
+            repositories=(
+                RepositoryEvidence("flash-attention", "archived", True, 900),
+            ),
+        ),
+        registry,
+    ).input_fingerprint
+    assert projection.input_fingerprint != project_quality(
+        _mixed_input(
+            registry,
+            resolution,
+            venues=(
+                VenueEvidence("ICML", 2025, "comments", True, True, 900),
+            ),
+        ),
+        registry,
+    ).input_fingerprint
+
+    changed_resolution = resolve_identity(
+        _metadata(), registry, [_work(observation_id=999)]
+    )
+    assert changed_resolution.resolution_fingerprint != resolution.resolution_fingerprint
+    assert projection.input_fingerprint != project_quality(
+        _mixed_input(registry, changed_resolution), registry
+    ).input_fingerprint
+
+    other_registry = create_registry_bundle(
+        authors=registry.to_documents()["authors"]["authors"],
+        organizations=registry.to_documents()["organizations"]["organizations"],
+        labs=registry.to_documents()["labs"]["labs"],
+        projects=registry.to_documents()["projects"]["projects"],
+        sources=["other_source"],
+        generated_at="2026-12-19",
+        ambiguous_aliases={
+            "authors": registry.to_documents()["authors"]["ambiguous_aliases"],
+        },
+    )
+    no_identity = _unknown_input(
+        repositories=(
+            RepositoryEvidence("flash-attention", "accessible", True, 900),
+        )
+    )
+    base_scoring = project_quality(no_identity, registry)
+    alt_scoring = project_quality(no_identity, other_registry)
+    assert base_scoring.input_fingerprint != alt_scoring.input_fingerprint
+    assert base_scoring.input_fingerprint != project_quality(
+        _unknown_input(
+            version=2,
+            repositories=(
+                RepositoryEvidence("flash-attention", "accessible", True, 900),
+            ),
+        ),
+        registry,
+    ).input_fingerprint
+
+    monkeypatch.setattr("quality.scoring.QUALITY_RULE_VERSION", "v2")
+    changed_rule = project_quality(input_value, registry)
+    assert changed_rule.quality_rule_version == "v2"
+    assert changed_rule.input_fingerprint != projection.input_fingerprint
+
+
+def test_negative_malformed_inputs_rejected_or_mapped_unknown() -> None:
+    registry, resolution = _resolution()
+    input_value = _mixed_input(registry, resolution)
+
+    with pytest.raises(ScoringInputError) as exc_info:
+        score_components(
+            [
+                ComponentInput(COMPONENT_RELEVANCE, "known", 1.0),
+                ComponentInput(COMPONENT_RELEVANCE, "known", 1.0),
+            ]
+        )
+    assert exc_info.value.code == "duplicate_component"
+
+    with pytest.raises(ScoringInputError) as exc_info:
+        score_components({"not_a_component": ComponentInput("not_a_component", "unknown")})
+    assert exc_info.value.code == "unknown_component"
+
+    for bad_value in (float("nan"), float("inf"), -0.1, 1.1, True, "0.5"):
+        with pytest.raises(ScoringInputError) as exc_info:
+            score_components(
+                {
+                    COMPONENT_RELEVANCE: ComponentInput(
+                        COMPONENT_RELEVANCE, "known", bad_value
+                    )
+                }
+            )
+        assert exc_info.value.code in {
+            "invalid_component_value",
+            "invalid_component_input",
+        }
+
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(
+            _mixed_input(registry, resolution, stage_b_values={"engineering_innovation": 1.0}),
+            registry,
+        )
+    assert exc_info.value.code == "stage_b_disabled"
+
+    for profile in ("", "   ", None):
+        with pytest.raises(ScoringInputError) as exc_info:
+            project_quality(
+                _mixed_input(registry, resolution, analysis_profile=profile), registry
+            )
+        assert exc_info.value.code == "missing_analysis_profile"
+    for revision in (None, "", "   ", True):
+        with pytest.raises(ScoringInputError) as exc_info:
+            project_quality(
+                _mixed_input(registry, resolution, analysis_revision=revision), registry
+            )
+        assert exc_info.value.code in {
+            "missing_analysis_revision",
+            "invalid_analysis_revision",
+        }
+
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(
+            _mixed_input(registry, resolution, version=2), registry
+        )
+    assert exc_info.value.code == "identity_version_mismatch"
+
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(
+            _mixed_input(
+                registry,
+                replace(resolution, registry_snapshot_id="sha256:" + "0" * 64),
+            ),
+            registry,
+        )
+    assert exc_info.value.code == "identity_registry_mismatch"
+
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(
+            _mixed_input(
+                registry,
+                resolution,
+                repositories=("not-evidence",),
+            ),
+            registry,
+        )
+    assert exc_info.value.code == "invalid_repositories"
+
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(
+            _mixed_input(
+                registry,
+                resolution,
+                repositories=(
+                    RepositoryEvidence("missing-project", "accessible", True, 900),
+                ),
+            ),
+            registry,
+        )
+    assert exc_info.value.code == "unknown_repository_project"
+
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(
+            _mixed_input(
+                registry,
+                resolution,
+                repositories=(
+                    RepositoryEvidence("flash-attention", "weird", True, 900),
+                ),
+            ),
+            registry,
+        )
+    assert exc_info.value.code == "invalid_repository_state"
+
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(
+            _mixed_input(
+                registry,
+                resolution,
+                venues=(
+                    VenueEvidence("NeurIPS", "2025", "comments", True, True, 900),
+                ),
+            ),
+            registry,
+        )
+    assert exc_info.value.code == "invalid_venue_year"
+
+    with pytest.raises(ScoringInputError) as exc_info:
+        passes_display_thresholds(
+            project_quality(input_value, registry),
+            DisplayThresholds(min_score=float("nan")),
+        )
+    assert exc_info.value.code == "invalid_thresholds"
+
+
+def test_decision_and_relevance_passthrough_unchanged() -> None:
+    registry, resolution = _resolution()
+    included = project_quality(
+        _mixed_input(registry, resolution, decision="INCLUDE", relevance=9), registry
+    )
+    excluded = project_quality(
+        _mixed_input(registry, resolution, decision="EXCLUDE", relevance=9), registry
+    )
+    assert included.decision == "INCLUDE"
+    assert excluded.decision == "EXCLUDE"
+    assert included.relevance == excluded.relevance == 9
+    assert included.quality_score == excluded.quality_score == 60.5
+    assert included.quality_coverage == excluded.quality_coverage == 0.65
+    assert included.input_fingerprint != excluded.input_fingerprint
+
+
+def test_quality_package_lazy_exports_scoring() -> None:
+    import quality
+
+    assert quality.project_quality is project_quality
+    assert quality.QualityProjection.__module__ == "quality.scoring"

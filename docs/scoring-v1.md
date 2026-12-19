@@ -89,6 +89,11 @@ component names, and stage-B guesses are rejected.
 | Relevance-only `1.0` | `25.00` | `0.2500` |
 | Relevance `.9`, author `1.0`, org `.8`, code `1.0`, venue `1.0`, Stage B unknown | `60.50` | `0.6500` |
 
+The all-known golden validates the complete formula through the core
+component scorer with hypothetical known Stage B inputs. Production projection
+always leaves Stage B `unknown` while disabled and rejects supplied Stage B
+values, so projected coverage remains capped at `0.65`.
+
 ## 7. Tags
 
 Tags are computed deterministically and sorted alphabetically:
