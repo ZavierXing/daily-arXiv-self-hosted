@@ -46,7 +46,7 @@ def test_preflight_validates_collector_configuration_and_credentials() -> None:
     assert "EnvironmentFile=" in service
     assert "scripts/check-env.sh" in service
     assert "quality-collector-wrapper.sh --once" in service
-    assert "OnCalendar=*:0/30" in timer.read_text(encoding="utf-8")
+    assert "OnCalendar=*-*-* 22:00:00 UTC" in timer.read_text(encoding="utf-8")
     check_env = (REPO_ROOT / "scripts" / "check-env.sh").read_text(encoding="utf-8")
     assert "quality.collector import CollectorConfig" in check_env
     wrapper = REPO_ROOT / "scripts" / "quality-collector-wrapper.sh"

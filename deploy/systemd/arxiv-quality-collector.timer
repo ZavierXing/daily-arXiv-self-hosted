@@ -2,7 +2,7 @@
 Description=Daily arXiv Independent Quality Evidence Collector Timer
 
 [Timer]
-OnCalendar=*:0/30
+OnCalendar=*-*-* 22:00:00 UTC
 Persistent=true
 Unit=arxiv-quality-collector.service
 

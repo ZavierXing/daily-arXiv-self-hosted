@@ -14,6 +14,7 @@
 ```
 systemd --user (daily-arxiv.slice)
   ├─ arxiv-producer.timer (00:00 北京时间 / 16:00 UTC)  → scripts/producer-wrapper.sh → SQLite staging & jobs
+  ├─ arxiv-quality-collector.timer (06:00 北京时间 / 22:00 UTC) → quality.collector --once
   ├─ arxiv-consumer.timer          → scripts/consumer-wrapper.sh → Codex CLI 分析与入库
   ├─ arxiv-publisher.timer (*/5m)  → scripts/publisher-wrapper.sh --drain-dirty → data/*.jsonl
   └─ arxiv-retention.timer (03:40) → scripts/retention-wrapper.sh → 60天清理与重建
