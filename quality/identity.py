@@ -34,6 +34,7 @@ from quality.identity_models import (
     PROVIDER_OPENALEX,
     PROVIDER_SEMANTIC_SCHOLAR,
     PUBLICATION_DECISIONS,
+    QUALIFYING_ENDORSEMENTS,
     RECALL_AUTHOR_ALIAS,
     RECALL_AUTHOR_AMBIGUOUS,
     RECALL_DECLARED_REPOSITORY_URL,
@@ -1296,10 +1297,108 @@ def resolve_identity(
     )
 
 
+def _sequence_values(value: Any) -> tuple[Any, ...]:
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(
+        value, (tuple, list)
+    ):
+        return ()
+    return tuple(value)
+
+
+def _sequence_contains_id(value: Any, item: Any) -> bool:
+    if not isinstance(item, str) or not item:
+        return False
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(
+        value, (tuple, list, set, frozenset)
+    ):
+        return False
+    return item in value
+
+
+def _endorsement_problem_reasons(
+    resolution: IdentityResolution,
+) -> tuple[str, ...]:
+    endorsements = resolution.endorsements
+    if isinstance(endorsements, (str, bytes, bytearray)) or not isinstance(
+        endorsements, (tuple, list)
+    ):
+        return ("invalid_endorsement",)
+    if not endorsements:
+        return ()
+    matched_authors = _sequence_values(resolution.matched_authors)
+    matched_organizations = _sequence_values(resolution.matched_organizations)
+    matched_labs = _sequence_values(resolution.matched_labs)
+    matched_projects = _sequence_values(resolution.matched_projects)
+    relied_authors = resolution.relied_on_author_ids
+    relied_orgs = resolution.relied_on_organization_ids
+    relied_labs = resolution.relied_on_lab_ids
+    relied_projects = resolution.relied_on_project_ids
+    problems: set[str] = set()
+    for token in endorsements:
+        if not isinstance(token, str) or token not in QUALIFYING_ENDORSEMENTS:
+            problems.add("invalid_endorsement")
+            continue
+        supported = False
+        if token == ENDORSEMENT_TIER_A_AUTHOR:
+            supported = any(
+                isinstance(author, MatchedAuthor)
+                and author.tier == "A"
+                and author.qualifying is True
+                and _sequence_contains_id(relied_authors, author.author_id)
+                for author in matched_authors
+            )
+        elif token == ENDORSEMENT_ORGANIZATION:
+            supported = any(
+                isinstance(org, MatchedOrganization)
+                and isinstance(org.organization_type, str)
+                and bool(org.organization_type.strip())
+                and org.organization_type != "university"
+                and _sequence_contains_id(relied_orgs, org.openalex_id)
+                for org in matched_organizations
+            )
+        elif token == ENDORSEMENT_UNIVERSITY:
+            supported = any(
+                isinstance(org, MatchedOrganization)
+                and org.organization_type == "university"
+                and _sequence_contains_id(relied_orgs, org.openalex_id)
+                for org in matched_organizations
+            )
+        elif token == ENDORSEMENT_LAB:
+            supported = any(
+                isinstance(lab, MatchedLab)
+                and _sequence_contains_id(relied_labs, lab.lab_id)
+                and _sequence_contains_id(relied_orgs, lab.organization_id)
+                for lab in matched_labs
+            )
+        elif token == ENDORSEMENT_PROJECT_CONTRIBUTOR:
+            for project in matched_projects:
+                if (
+                    not isinstance(project, MatchedProject)
+                    or project.verified is not True
+                    or project.basis != "core_contributor"
+                    or not _sequence_contains_id(relied_projects, project.project_id)
+                    or not _sequence_contains_id(relied_authors, project.author_id)
+                ):
+                    continue
+                if any(
+                    isinstance(author, MatchedAuthor)
+                    and author.author_id == project.author_id
+                    and author.qualifying is True
+                    and project.project_id in _sequence_values(author.project_ids)
+                    for author in matched_authors
+                ):
+                    supported = True
+                    break
+        if not supported:
+            problems.add("unqualified_endorsement")
+    return tuple(sorted(problems))
+
+
 def _pre_analysis_eligibility_outcome(
     resolution: IdentityResolution, *, identity_provenance: str
 ) -> tuple[bool, tuple[str, ...]]:
     reasons: set[str] = set()
+    endorsement_problems = _endorsement_problem_reasons(resolution)
     if identity_provenance != IDENTITY_PROVENANCE_VERIFIED_EXACT:
         reasons.add("metadata_not_verified_exact")
     if resolution.identity_status == IDENTITY_STATUS_CONFLICT:
@@ -1315,6 +1414,8 @@ def _pre_analysis_eligibility_outcome(
     elif not resolution.endorsements:
         reasons.add("no_qualifying_endorsement")
         reasons.update(resolution.reasons)
+    elif endorsement_problems:
+        reasons.update(endorsement_problems)
     if resolution.conflicts:
         reasons.update(resolution.conflicts)
     eligible = (
@@ -1322,8 +1423,22 @@ def _pre_analysis_eligibility_outcome(
         and identity_provenance == IDENTITY_PROVENANCE_VERIFIED_EXACT
         and resolution.identity_status == IDENTITY_STATUS_VERIFIED
         and bool(resolution.endorsements)
+        and not endorsement_problems
     )
     return eligible, tuple(sorted(reasons))
+
+
+def pre_analysis_endorsement_problems(
+    eligibility: PreAnalysisEligibility,
+) -> tuple[str, ...]:
+    """Return invalid or unsupported endorsement claims for a resolution."""
+    if not isinstance(eligibility, PreAnalysisEligibility) or not isinstance(
+        eligibility.identity, IdentityResolution
+    ):
+        raise IdentityContractError(
+            "invalid_eligibility", "eligibility must be a PreAnalysisEligibility"
+        )
+    return _endorsement_problem_reasons(eligibility.identity)
 
 
 def pre_analysis_eligibility_invariants(

@@ -11,7 +11,10 @@ from typing import Any, Iterator, Mapping, Sequence
 from storage.db import write_tx
 from storage.schema import dumps_json_strict, parse_json_strict
 
-from quality.identity import pre_analysis_eligibility_invariants
+from quality.identity import (
+    pre_analysis_eligibility_invariants,
+    pre_analysis_endorsement_problems,
+)
 from quality.identity_models import (
     AUTHORIZATION_STATE_ACTIVE,
     IDENTITY_PROVENANCE_VERIFIED_EXACT,
@@ -234,6 +237,12 @@ def record_identity_resolution(
             "invalid_resolution", "eligibility reasons must be a tuple of strings"
         )
     try:
+        endorsement_problems = pre_analysis_endorsement_problems(eligibility)
+        if endorsement_problems:
+            raise IdentityStorageError(
+                "invalid_endorsement",
+                "resolution contains invalid or unqualified endorsement claims",
+            )
         expected_eligible, expected_reasons = pre_analysis_eligibility_invariants(
             eligibility
         )
@@ -288,7 +297,9 @@ def record_identity_resolution(
     reasons = list(eligibility.reasons)
     conflicts = [str(item) for item in resolution.conflicts]
     try:
-        resolution_json = dumps_json_strict(asdict(resolution))
+        resolution_payload = asdict(resolution)
+        resolution_payload["identity_provenance"] = identity_provenance
+        resolution_json = dumps_json_strict(resolution_payload)
         eligibility_reasons_json = dumps_json_strict(reasons)
         conflicts_json = dumps_json_strict(conflicts)
     except (TypeError, ValueError) as exc:

@@ -1621,6 +1621,9 @@ def initialize_database(
                                 raise MigrationError(
                                     f"PRAGMA foreign_key_check failed with {len(fk_errors)} violation(s)"
                                 )
+                            quick = c.execute("PRAGMA quick_check").fetchall()
+                            if [r[0] for r in quick] != ["ok"]:
+                                raise MigrationError(f"PRAGMA quick_check failed: {quick}")
                             c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
                             c.execute("COMMIT")
                         except BaseException:

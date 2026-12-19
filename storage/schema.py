@@ -472,17 +472,58 @@ CREATE TABLE quality_identity_resolutions (
     CHECK (json_type(conflicts_json) IS 'array'),
     CHECK (json_type(resolution_json) IS 'object'),
     CHECK (
+        json_type(resolution_json, '$.arxiv_id') IS 'text'
+        AND json_extract(resolution_json, '$.arxiv_id') IS arxiv_id
+    ),
+    CHECK (
+        json_type(resolution_json, '$.version') IS 'integer'
+        AND json_extract(resolution_json, '$.version') IS version
+    ),
+    CHECK (
+        json_type(resolution_json, '$.resolution_fingerprint') IS 'text'
+        AND json_extract(resolution_json, '$.resolution_fingerprint') IS resolution_fingerprint
+    ),
+    CHECK (
+        json_type(resolution_json, '$.registry_snapshot_id') IS 'text'
+        AND json_extract(resolution_json, '$.registry_snapshot_id') IS registry_snapshot_id
+    ),
+    CHECK (
+        json_type(resolution_json, '$.identity_status') IS 'text'
+        AND json_extract(resolution_json, '$.identity_status') IS identity_status
+    ),
+    CHECK (
+        json_type(resolution_json, '$.identity_provenance') IS 'text'
+        AND json_extract(resolution_json, '$.identity_provenance') IS identity_provenance
+    ),
+    CHECK (
+        json_type(resolution_json, '$.evidence_cutoff_ms') IS NOT NULL
+        AND (
+            (
+                json_type(resolution_json, '$.evidence_cutoff_ms') IS 'null'
+                AND evidence_cutoff_ms IS NULL
+            )
+            OR (
+                json_type(resolution_json, '$.evidence_cutoff_ms') IS 'integer'
+                AND evidence_cutoff_ms IS NOT NULL
+                AND json_extract(resolution_json, '$.evidence_cutoff_ms') IS evidence_cutoff_ms
+            )
+        )
+    ),
+    CHECK (
+        json_type(resolution_json, '$.conflicts') IS 'array'
+        AND json_type(conflicts_json) IS 'array'
+        AND json_extract(resolution_json, '$.conflicts') IS json(conflicts_json)
+    ),
+    CHECK (
         pre_analysis_eligible = 0
         OR (
             identity_status = 'identity_verified'
             AND identity_provenance = 'verified_exact'
             AND json_array_length(eligibility_reasons_json) = 0
             AND json_array_length(conflicts_json) = 0
-            AND json_extract(resolution_json, '$.identity_status') IS 'identity_verified'
-            AND json_extract(resolution_json, '$.identity_provenance') IS 'verified_exact'
-            AND json_type(json_extract(resolution_json, '$.endorsements')) IS 'array'
+            AND json_type(resolution_json, '$.endorsements') IS 'array'
             AND json_array_length(json_extract(resolution_json, '$.endorsements')) > 0
-            AND json_type(json_extract(resolution_json, '$.conflicts')) IS 'array'
+            AND json_type(resolution_json, '$.conflicts') IS 'array'
             AND json_array_length(json_extract(resolution_json, '$.conflicts')) = 0
         )
     ),
@@ -492,11 +533,9 @@ CREATE TABLE quality_identity_resolutions (
         OR identity_provenance != 'verified_exact'
         OR json_array_length(eligibility_reasons_json) > 0
         OR json_array_length(conflicts_json) > 0
-        OR json_type(json_extract(resolution_json, '$.endorsements')) IS NOT 'array'
+        OR json_type(resolution_json, '$.endorsements') IS NOT 'array'
         OR json_array_length(json_extract(resolution_json, '$.endorsements')) = 0
-        OR json_extract(resolution_json, '$.identity_status') IS NOT 'identity_verified'
-        OR json_extract(resolution_json, '$.identity_provenance') IS NOT 'verified_exact'
-        OR json_type(json_extract(resolution_json, '$.conflicts')) IS NOT 'array'
+        OR json_type(resolution_json, '$.conflicts') IS NOT 'array'
         OR json_array_length(json_extract(resolution_json, '$.conflicts')) > 0
     ),
     UNIQUE (arxiv_id, version, identity_rule_version, eligibility_rule_version, registry_snapshot_id, evidence_fingerprint),
@@ -514,6 +553,124 @@ CREATE TABLE quality_identity_resolutions (
             "CREATE INDEX idx_q_identity_res_eligible ON quality_identity_resolutions(arxiv_id, version, pre_analysis_eligible, identity_status)",
         ),
         triggers_sql=(
+            """
+CREATE TRIGGER trg_q_identity_res_invariants
+BEFORE INSERT ON quality_identity_resolutions
+BEGIN
+    SELECT CASE
+        WHEN json_valid(NEW.resolution_json) != 1
+          OR json_type(NEW.resolution_json) != 'object'
+          OR json_valid(NEW.eligibility_reasons_json) != 1
+          OR json_type(NEW.eligibility_reasons_json) != 'array'
+          OR json_valid(NEW.conflicts_json) != 1
+          OR json_type(NEW.conflicts_json) != 'array'
+          OR json_type(NEW.resolution_json, '$.endorsements') IS NOT 'array'
+          OR json_type(NEW.resolution_json, '$.conflicts') IS NOT 'array'
+          OR json_type(NEW.resolution_json, '$.matched_authors') IS NOT 'array'
+          OR json_type(NEW.resolution_json, '$.matched_organizations') IS NOT 'array'
+          OR json_type(NEW.resolution_json, '$.matched_labs') IS NOT 'array'
+          OR json_type(NEW.resolution_json, '$.matched_projects') IS NOT 'array'
+          OR json_type(NEW.resolution_json, '$.relied_on_author_ids') IS NOT 'array'
+          OR json_type(NEW.resolution_json, '$.relied_on_organization_ids') IS NOT 'array'
+          OR json_type(NEW.resolution_json, '$.relied_on_lab_ids') IS NOT 'array'
+          OR json_type(NEW.resolution_json, '$.relied_on_project_ids') IS NOT 'array'
+        THEN RAISE(ABORT, 'quality_identity_resolutions invariant violation')
+    END;
+    SELECT RAISE(ABORT, 'quality_identity_resolutions invalid endorsement')
+    WHERE EXISTS (
+        SELECT 1 FROM json_each(NEW.resolution_json, '$.endorsements') AS e
+        WHERE e.type IS NOT 'text'
+           OR e.value NOT IN (
+               'verified_tier_a_author',
+               'verified_organization',
+               'verified_university',
+               'verified_lab',
+               'verified_project_core_contributor'
+           )
+    );
+    SELECT RAISE(ABORT, 'quality_identity_resolutions unqualified endorsement')
+    WHERE EXISTS (
+        SELECT 1 FROM json_each(NEW.resolution_json, '$.endorsements') AS e
+        WHERE (
+            e.value = 'verified_tier_a_author'
+            AND NOT EXISTS (
+                SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_authors') AS a
+                WHERE json_extract(a.value, '$.tier') IS 'A'
+                  AND json_extract(a.value, '$.qualifying') IS 1
+                  AND json_extract(a.value, '$.author_id') IS NOT NULL
+                  AND json_extract(a.value, '$.author_id') IN (
+                      SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_author_ids')
+                      WHERE type = 'text'
+                  )
+            )
+        ) OR (
+            e.value = 'verified_organization'
+            AND NOT EXISTS (
+                SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_organizations') AS o
+                WHERE json_extract(o.value, '$.openalex_id') IS NOT NULL
+                  AND json_type(o.value, '$.organization_type') IS 'text'
+                  AND length(trim(json_extract(o.value, '$.organization_type'))) > 0
+                  AND json_extract(o.value, '$.organization_type') IS NOT 'university'
+                  AND json_extract(o.value, '$.openalex_id') IN (
+                      SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_organization_ids')
+                      WHERE type = 'text'
+                  )
+            )
+        ) OR (
+            e.value = 'verified_university'
+            AND NOT EXISTS (
+                SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_organizations') AS o
+                WHERE json_extract(o.value, '$.openalex_id') IS NOT NULL
+                  AND json_extract(o.value, '$.organization_type') IS 'university'
+                  AND json_extract(o.value, '$.openalex_id') IN (
+                      SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_organization_ids')
+                      WHERE type = 'text'
+                  )
+            )
+        ) OR (
+            e.value = 'verified_lab'
+            AND NOT EXISTS (
+                SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_labs') AS l
+                WHERE json_extract(l.value, '$.lab_id') IS NOT NULL
+                  AND json_extract(l.value, '$.lab_id') IN (
+                      SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_lab_ids')
+                      WHERE type = 'text'
+                  )
+                  AND json_extract(l.value, '$.organization_id') IN (
+                      SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_organization_ids')
+                      WHERE type = 'text'
+                  )
+            )
+        ) OR (
+            e.value = 'verified_project_core_contributor'
+            AND NOT EXISTS (
+                SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_projects') AS p
+                WHERE json_extract(p.value, '$.verified') IS 1
+                  AND json_extract(p.value, '$.basis') IS 'core_contributor'
+                  AND json_extract(p.value, '$.project_id') IS NOT NULL
+                  AND json_extract(p.value, '$.project_id') IN (
+                      SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_project_ids')
+                      WHERE type = 'text'
+                  )
+                  AND json_extract(p.value, '$.author_id') IS NOT NULL
+                  AND json_extract(p.value, '$.author_id') IN (
+                      SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_author_ids')
+                      WHERE type = 'text'
+                  )
+                  AND EXISTS (
+                      SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_authors') AS a
+                      WHERE json_extract(a.value, '$.author_id') IS json_extract(p.value, '$.author_id')
+                        AND json_extract(a.value, '$.qualifying') IS 1
+                        AND EXISTS (
+                            SELECT 1 FROM json_each(a.value, '$.project_ids') AS pid
+                            WHERE pid.value IS json_extract(p.value, '$.project_id')
+                        )
+                  )
+            )
+        )
+    );
+END
+""".strip(),
             "CREATE TRIGGER trg_q_identity_res_immutable BEFORE UPDATE ON quality_identity_resolutions BEGIN SELECT RAISE(ABORT, 'quality_identity_resolutions rows are immutable'); END",
         ),
     ),

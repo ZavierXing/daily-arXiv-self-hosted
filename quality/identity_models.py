@@ -46,6 +46,15 @@ ENDORSEMENT_ORGANIZATION = "verified_organization"
 ENDORSEMENT_UNIVERSITY = "verified_university"
 ENDORSEMENT_LAB = "verified_lab"
 ENDORSEMENT_PROJECT_CONTRIBUTOR = "verified_project_core_contributor"
+QUALIFYING_ENDORSEMENTS = frozenset(
+    {
+        ENDORSEMENT_TIER_A_AUTHOR,
+        ENDORSEMENT_ORGANIZATION,
+        ENDORSEMENT_UNIVERSITY,
+        ENDORSEMENT_LAB,
+        ENDORSEMENT_PROJECT_CONTRIBUTOR,
+    }
+)
 
 RECALL_AUTHOR_ALIAS = "author_alias_resolved"
 RECALL_AUTHOR_AMBIGUOUS = "author_alias_ambiguous"

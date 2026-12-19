@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import runpy
@@ -22,6 +23,7 @@ from quality.identity import (
 from quality.identity_models import (
     IDENTITY_RESOLUTION_RULE_VERSION,
     PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+    WorkInstitution,
 )
 from quality.identity_storage import (
     IdentityStorageError,
@@ -1010,6 +1012,7 @@ def _direct_insert_resolution(
     *,
     eligible_flag: int,
     evidence_fingerprint: str,
+    payload_override: dict | None = None,
 ):
     resolution = eligibility.identity
     provenance = (
@@ -1017,6 +1020,11 @@ def _direct_insert_resolution(
         if resolution.identity_provenance in ("legacy_unverified", "verified_exact")
         else "legacy_unverified"
     )
+    if payload_override is not None:
+        payload = copy.deepcopy(payload_override)
+    else:
+        payload = asdict(resolution)
+        payload["identity_provenance"] = provenance
     return c.execute(
         """INSERT INTO quality_identity_resolutions (
                arxiv_id, version, identity_rule_version,
@@ -1041,7 +1049,7 @@ def _direct_insert_resolution(
             int(eligible_flag),
             dumps_json_strict(list(eligibility.reasons)),
             dumps_json_strict(list(resolution.conflicts)),
-            dumps_json_strict(asdict(resolution)),
+            dumps_json_strict(payload),
             1000,
             resolution.evidence_cutoff_ms,
         ),
@@ -1539,3 +1547,450 @@ def test_v6_fast_path_rejects_dangling_members_and_accepts_clean_rerun(
         assert raw.execute("PRAGMA foreign_key_check").fetchall() != []
     finally:
         raw.close()
+
+
+def _all_endorsement_eligibility():
+    registry = identity_base._fixture_registry()
+    metadata = identity_base._metadata()
+    work = identity_base._work(
+        authors=(
+            identity_base._work_author(
+                institutions=(
+                    WorkInstitution("I1001", "NVIDIA"),
+                    WorkInstitution("I1003", "Princeton University"),
+                    WorkInstitution(None, "dao lab"),
+                ),
+                raw_affiliations=(),
+            ),
+        )
+    )
+    return pre_analysis_eligible(
+        metadata, registry, [work], evidence_cutoff_ms=1000
+    )
+
+
+def test_persisted_endorsement_validation_all_kinds_and_forgeries(
+    tmp_path: Path,
+) -> None:
+    c, _, _ = _fresh_v6(tmp_path, "endorsement_validation")
+    try:
+        _seed_paper_version(c, ARXIV_ID, VERSION)
+        all_eligibility = _all_endorsement_eligibility()
+        assert all_eligibility.eligible is True
+        expected_endorsements = {
+            "verified_tier_a_author",
+            "verified_organization",
+            "verified_university",
+            "verified_lab",
+            "verified_project_core_contributor",
+        }
+        assert set(all_eligibility.identity.endorsements) == expected_endorsements
+
+        # Every genuine endorsement kind is accepted individually and stored.
+        for index, endorsement in enumerate(sorted(expected_endorsements)):
+            subset = replace(
+                all_eligibility,
+                identity=replace(
+                    all_eligibility.identity, endorsements=(endorsement,)
+                ),
+            )
+            stored_id = record_identity_resolution(
+                c,
+                subset,
+                observed_at=1000,
+                evidence_fingerprint=_fingerprint_for(f"valid-{endorsement}"),
+            )
+            assert stored_id > 0
+
+        # Full genuine endorsement set succeeds, including direct SQL and authorization replay.
+        full_id = record_identity_resolution(
+            c,
+            all_eligibility,
+            observed_at=1000,
+            evidence_fingerprint=_fingerprint_for("valid-all"),
+        )
+        assert full_id > 0
+        direct = _direct_insert_resolution(
+            c,
+            all_eligibility,
+            eligible_flag=1,
+            evidence_fingerprint=_fingerprint_for("direct-valid-all"),
+        )
+        assert direct.rowcount == 1
+        authorization = _authorization_from_eligibility(
+            all_eligibility, batch_id="batch-all", report_id="report-all"
+        )
+        assert persist_authorization_batch(
+            c,
+            batch_id=authorization.batch_id,
+            report_id=authorization.report_id,
+            registry_snapshot_id=authorization.registry_snapshot_id,
+            identity_rule_version=authorization.identity_rule_version,
+            eligibility_rule_version=authorization.eligibility_rule_version,
+            authorizations=[authorization],
+            now_ms=1000,
+        ) == {"members_inserted": 1, "members_total": 1}
+        assert persist_authorization_batch(
+            c,
+            batch_id=authorization.batch_id,
+            report_id=authorization.report_id,
+            registry_snapshot_id=authorization.registry_snapshot_id,
+            identity_rule_version=authorization.identity_rule_version,
+            eligibility_rule_version=authorization.eligibility_rule_version,
+            authorizations=[authorization],
+            now_ms=1001,
+        ) == {"members_inserted": 0, "members_total": 1}
+
+        # Tier B-only evidence can never be relabeled as a qualifying endorsement.
+        tier_b_registry = create_registry_bundle(
+            authors=[
+                {
+                    "openalex_id": "A9001",
+                    "name": "Bob Builder",
+                    "aliases": [],
+                    "tier": "B",
+                    "provenance": ["reviewed_seed"],
+                    "confidence": 0.8,
+                    "updated_at": "2026-12-19",
+                }
+            ],
+            organizations=[],
+            labs=[],
+            projects=[],
+            sources=["reviewed_seed"],
+            generated_at="2026-12-19",
+        )
+        tier_b_eligibility = pre_analysis_eligible(
+            identity_base._metadata(authors=("Bob Builder",)),
+            tier_b_registry,
+            [
+                identity_base._work(
+                    authors=(
+                        identity_base._work_author(
+                            name="Bob Builder",
+                            author_id="A9001",
+                            institutions=(),
+                            raw_affiliations=(),
+                        ),
+                    )
+                )
+            ],
+            evidence_cutoff_ms=1000,
+        )
+        assert tier_b_eligibility.eligible is False
+        forged_cases = (
+            ("invented", ("invented",)),
+            ("tier_b_token", ("verified_tier_b_author",)),
+            ("none_element", (None,)),
+            ("json_string_element", ("[null]",)),
+            ("scalar_json_string", "[null]"),
+            ("tier_a_on_tier_b", ("verified_tier_a_author",)),
+        )
+        for label, endorsements in forged_cases:
+            forged = replace(
+                tier_b_eligibility,
+                eligible=True,
+                reasons=(),
+                identity=replace(
+                    tier_b_eligibility.identity, endorsements=endorsements
+                ),
+            )
+            with pytest.raises(IdentityStorageError) as exc_info:
+                record_identity_resolution(
+                    c,
+                    forged,
+                    observed_at=1000,
+                    evidence_fingerprint=_fingerprint_for(f"forged-{label}"),
+                )
+            assert exc_info.value.code == "invalid_endorsement"
+            with pytest.raises(IdentityStorageError) as exc_info:
+                record_identity_resolution(
+                    c,
+                    replace(tier_b_eligibility, identity=forged.identity),
+                    observed_at=1000,
+                    evidence_fingerprint=_fingerprint_for(f"ineligible-{label}"),
+                )
+            assert exc_info.value.code == "invalid_endorsement"
+            with pytest.raises(sqlite3.IntegrityError):
+                _direct_insert_resolution(
+                    c,
+                    forged,
+                    eligible_flag=1,
+                    evidence_fingerprint=_fingerprint_for(f"direct-{label}"),
+                )
+
+        # Unsupported claims against intact entities are rejected by writer and trigger.
+        unsupported_claims = {
+            "org_without_org": replace(
+                all_eligibility.identity,
+                endorsements=("verified_organization",),
+                matched_organizations=(),
+                relied_on_organization_ids=(),
+            ),
+            "lab_without_lab": replace(
+                all_eligibility.identity,
+                endorsements=("verified_lab",),
+                matched_labs=(),
+                relied_on_lab_ids=(),
+            ),
+            "project_without_project": replace(
+                all_eligibility.identity,
+                endorsements=("verified_project_core_contributor",),
+                matched_projects=(),
+                relied_on_project_ids=(),
+            ),
+        }
+        for label, identity in unsupported_claims.items():
+            forged = replace(all_eligibility, eligible=True, reasons=(), identity=identity)
+            with pytest.raises(IdentityStorageError):
+                record_identity_resolution(
+                    c,
+                    forged,
+                    observed_at=1000,
+                    evidence_fingerprint=_fingerprint_for(f"unsupported-{label}"),
+                )
+            with pytest.raises(sqlite3.IntegrityError):
+                _direct_insert_resolution(
+                    c,
+                    forged,
+                    eligible_flag=1,
+                    evidence_fingerprint=_fingerprint_for(f"direct-unsupported-{label}"),
+                )
+    finally:
+        c.close()
+
+
+def test_resolution_payload_column_bindings_and_replay(tmp_path: Path) -> None:
+    c, _, _ = _fresh_v6(tmp_path, "payload_bindings")
+    try:
+        _seed_paper_version(c, ARXIV_ID, VERSION)
+        eligibility, authorization = _eligible_fixture()
+        base_payload = asdict(eligibility.identity)
+        forged_payloads = {}
+
+        p = copy.deepcopy(base_payload)
+        p["resolution_fingerprint"] = _fingerprint_for("different")
+        forged_payloads["fingerprint_mismatch"] = p
+        p = copy.deepcopy(base_payload)
+        p.pop("resolution_fingerprint")
+        forged_payloads["fingerprint_missing"] = p
+        p = copy.deepcopy(base_payload)
+        p["arxiv_id"] = "2605.99999"
+        forged_payloads["arxiv_mismatch"] = p
+        p = copy.deepcopy(base_payload)
+        p.pop("arxiv_id")
+        forged_payloads["arxiv_missing"] = p
+        p = copy.deepcopy(base_payload)
+        p["version"] = 2
+        forged_payloads["version_mismatch"] = p
+        p = copy.deepcopy(base_payload)
+        p["version"] = "1"
+        forged_payloads["version_type"] = p
+        p = copy.deepcopy(base_payload)
+        p.pop("version")
+        forged_payloads["version_missing"] = p
+        p = copy.deepcopy(base_payload)
+        p["registry_snapshot_id"] = _fingerprint_for("other-registry")
+        forged_payloads["registry_mismatch"] = p
+        p = copy.deepcopy(base_payload)
+        p["evidence_cutoff_ms"] = 999
+        forged_payloads["cutoff_mismatch"] = p
+        p = copy.deepcopy(base_payload)
+        p["evidence_cutoff_ms"] = "1000"
+        forged_payloads["cutoff_type"] = p
+        p = copy.deepcopy(base_payload)
+        p.pop("evidence_cutoff_ms")
+        forged_payloads["cutoff_missing"] = p
+        p = copy.deepcopy(base_payload)
+        p["identity_status"] = "identity_unverified"
+        forged_payloads["status_mismatch"] = p
+        p = copy.deepcopy(base_payload)
+        p["identity_provenance"] = "legacy_unverified"
+        forged_payloads["provenance_mismatch"] = p
+        p = copy.deepcopy(base_payload)
+        p.pop("identity_provenance")
+        forged_payloads["provenance_missing"] = p
+        p = copy.deepcopy(base_payload)
+        p["conflicts"] = ["title_mismatch"]
+        forged_payloads["conflicts_mismatch"] = p
+        p = copy.deepcopy(base_payload)
+        p.pop("conflicts")
+        forged_payloads["conflicts_missing"] = p
+
+        for label, payload in forged_payloads.items():
+            evidence_fp = _fingerprint_for(f"binding-{label}")
+            with pytest.raises(sqlite3.IntegrityError):
+                _direct_insert_resolution(
+                    c,
+                    eligibility,
+                    eligible_flag=1,
+                    evidence_fingerprint=evidence_fp,
+                    payload_override=payload,
+                )
+            assert c.execute(
+                "SELECT COUNT(*) FROM quality_identity_resolutions "
+                "WHERE evidence_fingerprint=?",
+                (evidence_fp,),
+            ).fetchone()[0] == 0
+
+        # Genuine parent insertion must pass, with a distinct independent evidence key.
+        genuine_fp = _fingerprint_for("genuine-binding")
+        assert genuine_fp != eligibility.identity.resolution_fingerprint
+        _direct_insert_resolution(
+            c,
+            eligibility,
+            eligible_flag=1,
+            evidence_fingerprint=genuine_fp,
+        )
+        assert c.execute(
+            "SELECT evidence_fingerprint, resolution_fingerprint "
+            "FROM quality_identity_resolutions WHERE evidence_fingerprint=?",
+            (genuine_fp,),
+        ).fetchone()[:] == (
+            genuine_fp,
+            eligibility.identity.resolution_fingerprint,
+        )
+        assert persist_authorization_batch(
+            c,
+            batch_id=authorization.batch_id,
+            report_id=authorization.report_id,
+            registry_snapshot_id=authorization.registry_snapshot_id,
+            identity_rule_version=authorization.identity_rule_version,
+            eligibility_rule_version=authorization.eligibility_rule_version,
+            authorizations=[authorization],
+            now_ms=1000,
+        ) == {"members_inserted": 1, "members_total": 1}
+        assert persist_authorization_batch(
+            c,
+            batch_id=authorization.batch_id,
+            report_id=authorization.report_id,
+            registry_snapshot_id=authorization.registry_snapshot_id,
+            identity_rule_version=authorization.identity_rule_version,
+            eligibility_rule_version=authorization.eligibility_rule_version,
+            authorizations=[authorization],
+            now_ms=1001,
+        ) == {"members_inserted": 0, "members_total": 1}
+        assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert c.execute("PRAGMA quick_check").fetchall()[0][0] == "ok"
+    finally:
+        c.close()
+
+
+def test_v6_fast_path_rejects_check_corruption_and_clean_copy_is_idempotent(
+    tmp_path: Path,
+) -> None:
+    db_path, store = _create_v5_fixture_db(tmp_path, "check_corruption")
+    initialize_database(db_path=db_path, store_dir=store)
+    eligibility, authorization = _eligible_fixture()
+    corrupt_identity = replace(eligibility.identity, endorsements=())
+    corrupt_eligibility = replace(
+        eligibility, eligible=True, reasons=(), identity=corrupt_identity
+    )
+
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.row_factory = sqlite3.Row
+        raw.execute("PRAGMA ignore_check_constraints=ON")
+        _direct_insert_resolution(
+            raw,
+            corrupt_eligibility,
+            eligible_flag=1,
+            evidence_fingerprint=eligibility.identity.resolution_fingerprint,
+        )
+        raw.execute("PRAGMA ignore_check_constraints=OFF")
+        raw.commit()
+    finally:
+        raw.close()
+
+    c = conn(db_path=db_path, store_dir=store)
+    try:
+        persist_authorization_batch(
+            c,
+            batch_id=authorization.batch_id,
+            report_id=authorization.report_id,
+            registry_snapshot_id=authorization.registry_snapshot_id,
+            identity_rule_version=authorization.identity_rule_version,
+            eligibility_rule_version=authorization.eligibility_rule_version,
+            authorizations=[authorization],
+            now_ms=1000,
+        )
+        with write_tx(c):
+            c.execute(
+                "UPDATE consumer_state SET last_run_id='keep', updated_at=1234 WHERE id=1"
+            )
+    finally:
+        c.close()
+
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.row_factory = sqlite3.Row
+        assert raw.execute("PRAGMA foreign_key_check").fetchall() == []
+        quick = raw.execute("PRAGMA quick_check").fetchall()
+        assert [r[0] for r in quick] != ["ok"]
+        assert any("CHECK constraint failed" in str(r[0]) for r in quick)
+        before = {
+            "marker": raw.execute(
+                "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+            ).fetchone()[0],
+            "parent": dict(
+                raw.execute(
+                    "SELECT * FROM quality_identity_resolutions WHERE resolution_id=1"
+                ).fetchone()
+            ),
+            "member": dict(
+                raw.execute(
+                    "SELECT * FROM quality_authorization_members WHERE batch_id='batch-1'"
+                ).fetchone()
+            ),
+            "consumer": dict(
+                raw.execute("SELECT * FROM consumer_state WHERE id=1").fetchone()
+            ),
+        }
+    finally:
+        raw.close()
+
+    with pytest.raises(MigrationError, match="PRAGMA quick_check failed"):
+        initialize_database(db_path=db_path, store_dir=store)
+
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.row_factory = sqlite3.Row
+        assert raw.execute(
+            "SELECT value FROM schema_meta WHERE key='target_schema_version'"
+        ).fetchone()[0] == before["marker"] == "6"
+        assert dict(
+            raw.execute(
+                "SELECT * FROM quality_identity_resolutions WHERE resolution_id=1"
+            ).fetchone()
+        ) == before["parent"]
+        assert dict(
+            raw.execute(
+                "SELECT * FROM quality_authorization_members WHERE batch_id='batch-1'"
+            ).fetchone()
+        ) == before["member"]
+        assert dict(
+            raw.execute("SELECT * FROM consumer_state WHERE id=1").fetchone()
+        ) == before["consumer"]
+        assert raw.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        raw.close()
+
+    clean_db, clean_store, _, _, _ = _populated_v6_db(tmp_path, "clean_check")
+    c = conn(db_path=clean_db, store_dir=clean_store)
+    try:
+        assert c.execute("PRAGMA quick_check").fetchall()[0][0] == "ok"
+        assert c.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        c.close()
+    first = initialize_database(db_path=clean_db, store_dir=clean_store)
+    second = initialize_database(db_path=clean_db, store_dir=clean_store)
+    assert all(action == "UNCHANGED" for action in first.actions.values())
+    assert all(action == "UNCHANGED" for action in second.actions.values())
+    c = conn(db_path=clean_db, store_dir=clean_store)
+    try:
+        assert c.execute("PRAGMA quick_check").fetchall()[0][0] == "ok"
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_authorization_members WHERE batch_id='batch-1'"
+        ).fetchone()[0] == 1
+    finally:
+        c.close()
