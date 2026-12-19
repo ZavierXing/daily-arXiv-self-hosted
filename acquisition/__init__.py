@@ -12,6 +12,25 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ArxivAttemptRejected": ("acquisition.arxiv", "ArxivAttemptRejected"),
     "ArxivAttemptSession": ("acquisition.arxiv", "ArxivAttemptSession"),
     "ArxivAttemptTimeout": ("acquisition.arxiv", "ArxivAttemptTimeout"),
+    "OpenAlexCeilingCallbacks": (
+        "acquisition.openalex",
+        "OpenAlexCeilingCallbacks",
+    ),
+    "OpenAlexCeilingExceeded": (
+        "acquisition.openalex",
+        "OpenAlexCeilingExceeded",
+    ),
+    "OpenAlexConfig": ("acquisition.openalex", "OpenAlexConfig"),
+    "OpenAlexWorkAdapter": ("acquisition.openalex", "OpenAlexWorkAdapter"),
+    "default_openalex_https_transport": (
+        "acquisition.openalex",
+        "default_openalex_https_transport",
+    ),
+    "fetch_openalex_work": ("acquisition.openalex", "fetch_openalex_work"),
+    "openalex_work_request": (
+        "acquisition.openalex",
+        "openalex_work_request",
+    ),
     "GitHubAdapter": ("acquisition.github", "GitHubAdapter"),
     "GitHubConfig": ("acquisition.github", "GitHubConfig"),
     "GitHubFetchResult": ("acquisition.github", "GitHubFetchResult"),
