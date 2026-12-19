@@ -11,7 +11,7 @@ from quality.identity import (
     curated_publishable,
     resolve_identity,
 )
-from quality.identity_models import MatchedAuthor
+from quality.identity_models import MatchedAuthor, WorkInstitution
 from quality.registry import create_registry_bundle
 from quality.scoring import (
     COMPONENT_AUTHOR,
@@ -25,6 +25,7 @@ from quality.scoring import (
     COMPONENT_VENUE,
     QUALITY_RULE_VERSION,
     QUALITY_WEIGHTS,
+    VENUE_TABLE_VERSION,
     ComponentInput,
     DisplayThresholds,
     RepositoryEvidence,
@@ -32,6 +33,7 @@ from quality.scoring import (
     ScoringInputError,
     VenueEvidence,
     filter_for_display,
+    load_venue_table,
     passes_display_thresholds,
     project_quality,
     rank_quality_projections,
@@ -54,10 +56,13 @@ def _work(**overrides):
     return base._work(**overrides)
 
 
-def _resolution(**work_overrides):
+def _resolution(evidence_cutoff_ms: int | None = 1000, **work_overrides):
     registry = _registry()
     return registry, resolve_identity(
-        _metadata(), registry, [_work(**work_overrides)]
+        _metadata(),
+        registry,
+        [_work(**work_overrides)],
+        evidence_cutoff_ms=evidence_cutoff_ms,
     )
 
 
@@ -401,7 +406,7 @@ def test_identity_declared_project_infers_code_without_evidence_collapse() -> No
             ),
         )
     )
-    resolution = resolve_identity(metadata, registry, [work])
+    resolution = resolve_identity(metadata, registry, [work], evidence_cutoff_ms=1000)
     projection = project_quality(_mixed_input(registry, resolution, decision="INCLUDE"), registry)
     # The explicit accessible repository still dominates the declared hint.
     assert projection.components[COMPONENT_CODE].state == "known"
@@ -434,7 +439,7 @@ def test_overlapping_lab_org_and_duplicate_author_contributions_score_once() -> 
             ),
         )
     )
-    resolution = resolve_identity(metadata, registry, [work])
+    resolution = resolve_identity(metadata, registry, [work], evidence_cutoff_ms=1000)
     assert resolution.matched_labs
     assert resolution.matched_organizations
     projection = project_quality(
@@ -487,7 +492,7 @@ def test_tier_b_author_and_org_only_values() -> None:
             ),
         )
     )
-    resolution = resolve_identity(metadata, registry, [work])
+    resolution = resolve_identity(metadata, registry, [work], evidence_cutoff_ms=1000)
     projection = project_quality(
         _mixed_input(
             registry, resolution, relevance=None, repositories=(), venues=()
@@ -648,6 +653,7 @@ def test_sort_key_and_tied_deterministic_ordering() -> None:
             quality_score=score,
             quality_coverage=coverage,
             components=components,
+            relevance=relevance * 10,
         )
 
     p_second = with_key(80.0, 0.7, 0.9, "2605.00002")
@@ -687,8 +693,11 @@ def test_fingerprint_changes_on_rules_registry_cutoff_winner_and_evidence(
         input_value, registry
     ).input_fingerprint
 
+    res_999 = resolve_identity(
+        _metadata(), registry, [_work()], evidence_cutoff_ms=999
+    )
     assert projection.input_fingerprint != project_quality(
-        _mixed_input(registry, resolution, evidence_cutoff_ms=999), registry
+        _mixed_input(registry, res_999, evidence_cutoff_ms=999), registry
     ).input_fingerprint
     assert projection.input_fingerprint != project_quality(
         _mixed_input(registry, resolution, analysis_profile="other"), registry
@@ -718,7 +727,10 @@ def test_fingerprint_changes_on_rules_registry_cutoff_winner_and_evidence(
     ).input_fingerprint
 
     changed_resolution = resolve_identity(
-        _metadata(), registry, [_work(observation_id=999)]
+        _metadata(),
+        registry,
+        [_work(observation_id=999)],
+        evidence_cutoff_ms=1000,
     )
     assert changed_resolution.resolution_fingerprint != resolution.resolution_fingerprint
     assert projection.input_fingerprint != project_quality(
@@ -1065,6 +1077,309 @@ def test_negative_scoring_api_inputs_and_display_isolation() -> None:
     assert curated_publishable(
         winner, _metadata(), registry, [_work()]
     ) is True
+
+
+def test_conflicting_identity_does_not_earn_scoring_credit() -> None:
+    registry = _registry()
+    conflict_work = _work(
+        authors=(
+            base._work_author(
+                raw_affiliations=("Dao Lab",),
+            ),
+        )
+    )
+    conflict_resolution = resolve_identity(
+        _metadata(), registry, [conflict_work], evidence_cutoff_ms=1000
+    )
+    assert conflict_resolution.identity_status == "identity_conflict"
+    conflict_projection = project_quality(
+        _unknown_input(identity=conflict_resolution, evidence_cutoff_ms=1000),
+        registry,
+    )
+    assert conflict_projection.quality_score == 0.0
+    assert conflict_projection.quality_coverage == 0.0
+    assert conflict_projection.quality_tags == ("abstract_only",)
+    assert conflict_projection.components[COMPONENT_AUTHOR].state == "unknown"
+    assert conflict_projection.components[COMPONENT_AUTHOR].reason == "identity_conflict"
+    assert conflict_projection.components[COMPONENT_AUTHOR].matched == ()
+    assert conflict_projection.components[COMPONENT_ORGANIZATION].state == "unknown"
+    assert conflict_projection.components[COMPONENT_ORGANIZATION].reason == "identity_conflict"
+    assert conflict_projection.components[COMPONENT_CODE].state == "unknown"
+
+    agreeing_work = _work(
+        authors=(
+            base._work_author(
+                institutions=(WorkInstitution("I1002", "Stanford University"),),
+                raw_affiliations=("Stanford University", "Dao Lab"),
+            ),
+        )
+    )
+    agreeing_resolution = resolve_identity(
+        _metadata(), registry, [agreeing_work], evidence_cutoff_ms=1000
+    )
+    assert agreeing_resolution.identity_status == "identity_verified"
+    agreeing_projection = project_quality(
+        _unknown_input(identity=agreeing_resolution, evidence_cutoff_ms=1000),
+        registry,
+    )
+    assert agreeing_projection.quality_score == 25.0
+    assert agreeing_projection.quality_coverage == 0.25
+    assert set(agreeing_projection.quality_tags) == {
+        "abstract_only",
+        "trusted_author",
+        "verified_author",
+        "verified_lab",
+        "verified_organization",
+    }
+    assert agreeing_projection.components[COMPONENT_AUTHOR].matched == ("A1001",)
+    assert agreeing_projection.components[COMPONENT_ORGANIZATION].matched == (
+        "I1002",
+        "flash-attention-lab",
+    )
+
+
+def test_identity_cutoff_must_match_projection_boundary() -> None:
+    registry = _registry()
+    unpinned = resolve_identity(_metadata(), registry, [_work()])
+    assert unpinned.evidence_cutoff_ms is None
+    for cutoff in (999, 1000):
+        with pytest.raises(ScoringInputError) as exc_info:
+            project_quality(
+                _unknown_input(identity=unpinned, evidence_cutoff_ms=cutoff),
+                registry,
+            )
+        assert exc_info.value.code == "identity_cutoff_mismatch"
+
+    later = resolve_identity(
+        _metadata(), registry, [_work()], evidence_cutoff_ms=1001
+    )
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(
+            _unknown_input(identity=later, evidence_cutoff_ms=1000), registry
+        )
+    assert exc_info.value.code == "identity_cutoff_mismatch"
+
+    fresh_999 = resolve_identity(
+        _metadata(), registry, [_work()], evidence_cutoff_ms=999
+    )
+    p_999 = project_quality(
+        _unknown_input(identity=fresh_999, evidence_cutoff_ms=999), registry
+    )
+    assert p_999.quality_score == 0.0
+    assert p_999.quality_coverage == 0.0
+    assert p_999.components[COMPONENT_AUTHOR].state == "unknown"
+
+    fresh_1000 = resolve_identity(
+        _metadata(), registry, [_work()], evidence_cutoff_ms=1000
+    )
+    p_1000 = project_quality(
+        _unknown_input(identity=fresh_1000, evidence_cutoff_ms=1000), registry
+    )
+    assert p_1000.quality_score == 23.0
+    assert p_1000.quality_coverage == 0.25
+    assert p_1000.components[COMPONENT_AUTHOR].value == 1.0
+    assert p_1000.components[COMPONENT_ORGANIZATION].value == 0.8
+
+    declared_metadata = _metadata(
+        authors=("Unknown Author",),
+        summary="Code: https://github.com/Dao-AILab/flash-attention",
+    )
+    declared_work = _work(
+        authors=(
+            base._work_author(
+                name="Unknown Author",
+                author_id="A9999",
+                institutions=(),
+                raw_affiliations=(),
+            ),
+        )
+    )
+    declared_999 = resolve_identity(
+        declared_metadata, registry, [declared_work], evidence_cutoff_ms=999
+    )
+    declared_projection_999 = project_quality(
+        _unknown_input(
+            identity=declared_999, evidence_cutoff_ms=999, repositories=(), venues=()
+        ),
+        registry,
+    )
+    assert declared_projection_999.quality_score == 0.0
+    assert declared_projection_999.components[COMPONENT_CODE].state == "unknown"
+
+    declared_1000 = resolve_identity(
+        declared_metadata, registry, [declared_work], evidence_cutoff_ms=1000
+    )
+    assert declared_1000.identity_status == "identity_verified"
+    declared_projection_1000 = project_quality(
+        _unknown_input(
+            identity=declared_1000, evidence_cutoff_ms=1000, repositories=(), venues=()
+        ),
+        registry,
+    )
+    assert declared_projection_1000.components[COMPONENT_CODE].state == "inferred"
+    assert declared_projection_1000.components[COMPONENT_CODE].value == 0.5
+    assert declared_projection_1000.quality_score == 2.5
+    assert declared_projection_1000.quality_coverage == 0.0
+
+
+def test_decimal_relevance_half_up_boundary_through_projection() -> None:
+    registry = _registry()
+    cases = (
+        (0.0219, 0.05, False),
+        (0.022, 0.06, True),
+        (0.0221, 0.06, True),
+    )
+    for relevance, expected_score, threshold_pass in cases:
+        projection = project_quality(
+            _unknown_input(relevance=relevance), registry
+        )
+        assert projection.quality_score == expected_score
+        assert projection.relevance == relevance
+        assert projection.components[COMPONENT_RELEVANCE].effective_value == pytest.approx(
+            relevance / 10
+        )
+        assert passes_display_thresholds(
+            projection, DisplayThresholds(min_score=0.06)
+        ) is threshold_pass
+
+
+def test_original_relevance_tie_break_and_missing_last() -> None:
+    registry = _registry()
+    p_10 = project_quality(
+        _unknown_input(arxiv_id="2605.00001", relevance=10), registry
+    )
+    p_11 = project_quality(
+        _unknown_input(arxiv_id="2605.00002", relevance=11), registry
+    )
+    assert p_10.quality_score == p_11.quality_score == 25.0
+    assert p_10.quality_coverage == p_11.quality_coverage == 0.25
+    for order in ([p_10, p_11], [p_11, p_10]):
+        ranked = rank_quality_projections(order)
+        assert [item.arxiv_id for item in ranked] == [
+            "2605.00002",
+            "2605.00001",
+        ]
+    p_missing = replace(p_10, arxiv_id="2605.00000", relevance=None)
+    for order in ([p_missing, p_10], [p_10, p_missing]):
+        ranked = rank_quality_projections(order)
+        assert ranked[0] is p_10
+        assert ranked[1] is p_missing
+
+
+def test_controlled_venue_table_membership_and_and_digest() -> None:
+    registry = _registry()
+    table = load_venue_table()
+    assert table.table_version == VENUE_TABLE_VERSION == "v1"
+    assert table.digest.startswith("sha256:")
+    assert "NeurIPS" in table.venues
+    assert 2025 in table.venues["NeurIPS"]
+
+    unknown = project_quality(
+        _unknown_input(
+            venues=(
+                VenueEvidence("invented", 2025, "comments", True, True, 900),
+            )
+        ),
+        registry,
+    )
+    wrong_year = project_quality(
+        _unknown_input(
+            venues=(
+                VenueEvidence("NeurIPS", 2024, "comments", True, True, 900),
+            )
+        ),
+        registry,
+    )
+    doi_only = project_quality(
+        _unknown_input(
+            venues=(
+                VenueEvidence("NeurIPS", 2025, "doi_only", True, True, 900),
+            )
+        ),
+        registry,
+    )
+    accepted = project_quality(
+        _unknown_input(
+            venues=(
+                VenueEvidence("NeurIPS", 2025, "comments", True, True, 900),
+            )
+        ),
+        registry,
+    )
+    for projection in (unknown, wrong_year, doi_only):
+        assert projection.components[COMPONENT_VENUE].state == "unknown"
+        assert projection.quality_score == 0.0
+        assert projection.quality_coverage == 0.0
+    assert accepted.components[COMPONENT_VENUE].state == "known"
+    assert accepted.components[COMPONENT_VENUE].value == 1.0
+    assert accepted.components[COMPONENT_VENUE].matched == ("NeurIPS",)
+    assert accepted.quality_score == 5.0
+    assert accepted.quality_coverage == 0.05
+
+
+def test_fingerprint_includes_component_explanations() -> None:
+    registry = _registry()
+    missing = project_quality(_unknown_input(relevance=None), registry)
+    invalid = project_quality(_unknown_input(relevance="x"), registry)
+    assert missing.quality_score == invalid.quality_score == 0.0
+    assert missing.components[COMPONENT_RELEVANCE].reason == "missing_relevance"
+    assert invalid.components[COMPONENT_RELEVANCE].reason == "invalid_relevance"
+    assert missing.input_fingerprint != invalid.input_fingerprint
+    json.dumps(missing.to_dict(), allow_nan=False)
+    json.dumps(invalid.to_dict(), allow_nan=False)
+
+
+def test_repository_evidence_requires_explicit_verification_flag() -> None:
+    registry = _registry()
+    omitted = RepositoryEvidence("flash-attention", "accessible", observed_at=1)
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(
+            _unknown_input(repositories=(omitted,), evidence_cutoff_ms=1000),
+            registry,
+        )
+    assert exc_info.value.code == "invalid_repository_verified"
+
+    false_accessible = RepositoryEvidence(
+        "flash-attention", "accessible", False, 1
+    )
+    with pytest.raises(ScoringInputError) as exc_info:
+        project_quality(
+            _unknown_input(
+                repositories=(false_accessible,), evidence_cutoff_ms=1000
+            ),
+            registry,
+        )
+    assert exc_info.value.code == "invalid_repository_state"
+
+    false_declared = project_quality(
+        _unknown_input(
+            repositories=(
+                RepositoryEvidence("flash-attention", "declared", False, 1),
+            ),
+            evidence_cutoff_ms=1000,
+        ),
+        registry,
+    )
+    assert false_declared.components[COMPONENT_CODE].state == "inferred"
+    assert false_declared.components[COMPONENT_CODE].value == 0.5
+    assert false_declared.components[COMPONENT_CODE].contribution == 2.5
+    assert false_declared.quality_score == 2.5
+    assert false_declared.quality_coverage == 0.0
+
+    true_accessible = project_quality(
+        _unknown_input(
+            repositories=(
+                RepositoryEvidence("flash-attention", "accessible", True, 1),
+            ),
+            evidence_cutoff_ms=1000,
+        ),
+        registry,
+    )
+    assert true_accessible.components[COMPONENT_CODE].state == "known"
+    assert true_accessible.components[COMPONENT_CODE].value == 1.0
+    assert true_accessible.components[COMPONENT_CODE].contribution == 10.0
+    assert true_accessible.quality_score == 10.0
+    assert true_accessible.quality_coverage == 0.1
 
 
 def test_quality_package_lazy_exports_scoring() -> None:

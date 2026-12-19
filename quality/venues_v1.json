@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "table_version": "v1",
+  "venues": [
+    {"venue_id": "OSDI", "years": [2025]},
+    {"venue_id": "SOSP", "years": [2025]},
+    {"venue_id": "EuroSys", "years": [2025]},
+    {"venue_id": "ASPLOS", "years": [2025]},
+    {"venue_id": "ISCA", "years": [2025]},
+    {"venue_id": "MICRO", "years": [2025]},
+    {"venue_id": "HPCA", "years": [2025]},
+    {"venue_id": "MLSys", "years": [2025]},
+    {"venue_id": "NSDI", "years": [2025]},
+    {"venue_id": "ATC", "years": [2025]},
+    {"venue_id": "SC", "years": [2025]},
+    {"venue_id": "PPoPP", "years": [2025]},
+    {"venue_id": "CGO", "years": [2025]},
+    {"venue_id": "PLDI", "years": [2025]},
+    {"venue_id": "NeurIPS", "years": [2025]},
+    {"venue_id": "ICML", "years": [2025]},
+    {"venue_id": "ICLR", "years": [2025]},
+    {"venue_id": "ACL", "years": [2025]},
+    {"venue_id": "EMNLP", "years": [2025]}
+  ]
+}

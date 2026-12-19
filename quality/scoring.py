@@ -12,11 +12,16 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from functools import lru_cache
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from quality.identity_models import (
+    IDENTITY_PROVENANCE_VERIFIED_EXACT,
+    IDENTITY_STATUS_CONFLICT,
+    IDENTITY_STATUS_VERIFIED,
     IdentityContractError,
     IdentityResolution,
     canonical_arxiv_identity,
@@ -80,6 +85,8 @@ VENUE_ACCEPTANCE_BASES = frozenset(
     }
 )
 VENUE_REJECTED_BASES = frozenset({"doi", "doi_only"})
+VENUE_TABLE_VERSION = "v1"
+_VENUE_TABLE_PATH = Path(__file__).with_name("venues_v1.json")
 
 STAGE_B_DISABLED_REASON = "stage_b_llm_disabled"
 
@@ -96,7 +103,7 @@ class ScoringInputError(ValueError):
 class RepositoryEvidence:
     project_id: str
     state: str
-    verified: bool = True
+    verified: bool | None = None
     observed_at: int | None = None
 
 
@@ -108,6 +115,13 @@ class VenueEvidence:
     controlled: bool = False
     verified: bool = False
     observed_at: int | None = None
+
+
+@dataclass(frozen=True)
+class VenueTable:
+    table_version: str
+    venues: Mapping[str, tuple[int, ...]]
+    digest: str
 
 
 @dataclass(frozen=True)
@@ -133,6 +147,7 @@ class ComponentInput:
     source: str = ""
     matched: Sequence[str] = ()
     reason: str | None = None
+    decimal_value: str | None = None
 
 
 @dataclass(frozen=True)
@@ -230,6 +245,61 @@ def _as_decimal(value: float | int) -> Decimal:
     return Decimal(str(value))
 
 
+@lru_cache(maxsize=1)
+def load_venue_table(path: str | None = None) -> VenueTable:
+    table_path = Path(path) if path is not None else _VENUE_TABLE_PATH
+    try:
+        raw = json.loads(table_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise ScoringInputError(
+            "invalid_venue_table", f"cannot load venue table: {exc}"
+        ) from exc
+    if not isinstance(raw, Mapping):
+        raise ScoringInputError("invalid_venue_table", "venue table must be an object")
+    if raw.get("schema_version") != 1:
+        raise ScoringInputError("invalid_venue_table", "unsupported venue table schema")
+    if raw.get("table_version") != VENUE_TABLE_VERSION:
+        raise ScoringInputError(
+            "invalid_venue_table", "unsupported venue table version"
+        )
+    entries = raw.get("venues")
+    if not isinstance(entries, list) or not entries:
+        raise ScoringInputError("invalid_venue_table", "venues must be non-empty")
+    venues: dict[str, tuple[int, ...]] = {}
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            raise ScoringInputError("invalid_venue_table", "venue entry must be object")
+        venue_id = entry.get("venue_id")
+        years = entry.get("years")
+        if not isinstance(venue_id, str) or not venue_id.strip():
+            raise ScoringInputError("invalid_venue_table", "invalid venue_id")
+        if venue_id in venues:
+            raise ScoringInputError("invalid_venue_table", "duplicate venue_id")
+        if (
+            isinstance(years, (str, bytes, bytearray))
+            or not isinstance(years, list)
+            or not years
+            or any(
+                isinstance(year, bool)
+                or not isinstance(year, int)
+                or year < 1900
+                or year > 2100
+                for year in years
+            )
+        ):
+            raise ScoringInputError("invalid_venue_table", "invalid venue years")
+        venues[venue_id] = tuple(sorted(set(years)))
+    canonical = {
+        "table_version": raw["table_version"],
+        "venues": {key: list(venues[key]) for key in sorted(venues)},
+    }
+    return VenueTable(
+        table_version=VENUE_TABLE_VERSION,
+        venues=MappingProxyType(dict(sorted(venues.items()))),
+        digest=_hash_canonical(canonical),
+    )
+
+
 def _validate_numeric_unit(value: Any, path: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ScoringInputError("invalid_component_value", f"{path} must be numeric")
@@ -275,6 +345,26 @@ def _validate_component_input(item: Any, expected_name: str | None = None) -> Co
         raise ScoringInputError("invalid_component_source", "source must be a string")
     if item.reason is not None and not isinstance(item.reason, str):
         raise ScoringInputError("invalid_component_reason", "reason must be a string or null")
+    if item.decimal_value is not None:
+        if not isinstance(item.decimal_value, str):
+            raise ScoringInputError(
+                "invalid_component_value", "decimal_value must be a string or null"
+            )
+        try:
+            decimal_value = Decimal(item.decimal_value)
+        except InvalidOperation as exc:
+            raise ScoringInputError(
+                "invalid_component_value", "decimal_value must be decimal text"
+            ) from exc
+        if (
+            not decimal_value.is_finite()
+            or decimal_value < Decimal("0")
+            or decimal_value > Decimal("1")
+        ):
+            raise ScoringInputError(
+                "invalid_component_value",
+                "decimal_value must be finite and within [0, 1]",
+            )
     if item.state in {COMPONENT_KNOWN, COMPONENT_INFERRED}:
         _validate_numeric_unit(item.value, f"{item.name}.value")
     return item
@@ -325,14 +415,22 @@ def score_components(
                 matched=(),
                 reason="missing_component",
             )
+        if item.state in {COMPONENT_KNOWN, COMPONENT_INFERRED}:
+            base_decimal = (
+                Decimal(item.decimal_value)
+                if item.decimal_value is not None
+                else _as_decimal(float(item.value))
+            )
+        else:
+            base_decimal = None
         if item.state == COMPONENT_KNOWN:
-            base_value = float(item.value)
-            effective = _as_decimal(base_value)
+            base_value = float(base_decimal)
+            effective = base_decimal
             known = True
             known_weight += weight
         elif item.state == COMPONENT_INFERRED:
-            base_value = float(item.value)
-            effective = min(_as_decimal(base_value), Decimal("0.5")) * Decimal("0.5")
+            base_value = float(base_decimal)
+            effective = min(base_decimal, Decimal("0.5")) * Decimal("0.5")
             known = False
         else:
             base_value = None
@@ -460,29 +558,45 @@ def _sanitize_relevance(
             None,
             None,
         )
-    clamped = max(0.0, min(10.0, number))
+    raw_decimal = Decimal(str(relevance))
+    clamped = max(Decimal("0"), min(Decimal("10"), raw_decimal))
+    normalized = clamped / Decimal("10")
     stored = relevance
     fingerprint_value: int | float = relevance
     return (
         ComponentInput(
             name=COMPONENT_RELEVANCE,
             state=COMPONENT_KNOWN,
-            value=clamped / 10.0,
+            value=float(normalized),
             source=source,
             reason=None,
+            decimal_value=str(normalized),
         ),
         stored,
         fingerprint_value,
     )
 
 
-def _author_component(identity: IdentityResolution | None) -> ComponentInput:
+def _identity_evidence_reason(identity: IdentityResolution | None) -> str | None:
     if identity is None:
+        return "no_identity_resolution"
+    if identity.conflicts or identity.identity_status == IDENTITY_STATUS_CONFLICT:
+        return "identity_conflict"
+    if identity.identity_status != IDENTITY_STATUS_VERIFIED:
+        return "identity_unverified"
+    if identity.identity_provenance != IDENTITY_PROVENANCE_VERIFIED_EXACT:
+        return "identity_provenance_not_verified_exact"
+    return None
+
+
+def _author_component(identity: IdentityResolution | None) -> ComponentInput:
+    reason = _identity_evidence_reason(identity)
+    if reason is not None:
         return ComponentInput(
             name=COMPONENT_AUTHOR,
             state=COMPONENT_UNKNOWN,
             source="registry_identity",
-            reason="no_identity_resolution",
+            reason=reason,
         )
     values: dict[str, float] = {}
     for match in identity.matched_authors:
@@ -515,12 +629,13 @@ def _author_component(identity: IdentityResolution | None) -> ComponentInput:
 
 
 def _organization_component(identity: IdentityResolution | None) -> ComponentInput:
-    if identity is None:
+    reason = _identity_evidence_reason(identity)
+    if reason is not None:
         return ComponentInput(
             name=COMPONENT_ORGANIZATION,
             state=COMPONENT_UNKNOWN,
             source="registry_identity",
-            reason="no_identity_resolution",
+            reason=reason,
         )
     lab_ids = sorted({match.lab_id for match in identity.matched_labs})
     org_ids = sorted({match.openalex_id for match in identity.matched_organizations})
@@ -669,7 +784,7 @@ def _code_component(
             candidates.append((0.25, COMPONENT_KNOWN, item.project_id))
         else:
             candidates.append((0.0, COMPONENT_KNOWN, item.project_id))
-    if input_value.identity is not None:
+    if input_value.identity is not None and _identity_evidence_reason(input_value.identity) is None:
         seen_declared = set()
         for match in input_value.identity.matched_projects:
             if match.verified or match.basis != "declared_repository_url":
@@ -704,7 +819,9 @@ def _code_component(
 
 
 def _venue_component(
-    venues: tuple[VenueEvidence, ...], cutoff: int | None
+    venues: tuple[VenueEvidence, ...],
+    cutoff: int | None,
+    table: VenueTable,
 ) -> ComponentInput:
     accepted = sorted(
         {
@@ -714,6 +831,8 @@ def _venue_component(
             and item.controlled
             and item.verified
             and item.basis in VENUE_ACCEPTANCE_BASES
+            and item.venue_id in table.venues
+            and item.year in table.venues[item.venue_id]
         }
     )
     if not accepted:
@@ -839,12 +958,18 @@ def project_quality(
                 "identity_registry_mismatch",
                 "identity resolution must match the scoring registry snapshot",
             )
+        if identity.evidence_cutoff_ms != cutoff:
+            raise ScoringInputError(
+                "identity_cutoff_mismatch",
+                "identity resolution must be pinned to the projection cutoff",
+            )
     if input_value.repositories is None or input_value.venues is None:
         raise ScoringInputError(
             "invalid_evidence", "repositories and venues must be sequences"
         )
     repositories = _validate_repository_evidence(input_value, registry)
     venues = _validate_venue_evidence(input_value)
+    venue_table = load_venue_table()
 
     relevance_input, stored_relevance, fingerprint_relevance = _sanitize_relevance(
         input_value.relevance
@@ -866,7 +991,7 @@ def project_quality(
         COMPONENT_AUTHOR: _author_component(identity),
         COMPONENT_ORGANIZATION: _organization_component(identity),
         COMPONENT_CODE: _code_component(input_value, registry, repositories, cutoff),
-        COMPONENT_VENUE: _venue_component(venues, cutoff),
+        COMPONENT_VENUE: _venue_component(venues, cutoff, venue_table),
     }
     breakdown = score_components(component_inputs)
     tags = _quality_tags(breakdown.components)
@@ -874,6 +999,8 @@ def project_quality(
         "quality_rule_version": QUALITY_RULE_VERSION,
         "registry_snapshot_id": registry.snapshot_id,
         "registry_schema_version": registry.schema_version,
+        "venue_table_version": venue_table.table_version,
+        "venue_table_digest": venue_table.digest,
         "evidence_cutoff_ms": cutoff,
         "winner": {
             "arxiv_id": base_id,
@@ -900,12 +1027,7 @@ def project_quality(
             [_venue_payload(item) for item in venues]
         ),
         "components": {
-            name: {
-                "state": breakdown.components[name].state,
-                "value": breakdown.components[name].value,
-                "effective_value": breakdown.components[name].effective_value,
-                "contribution": breakdown.components[name].contribution,
-            }
+            name: breakdown.components[name].to_dict()
             for name in COMPONENT_ORDER
         },
     }
@@ -927,14 +1049,35 @@ def project_quality(
     )
 
 
-def quality_sort_key(projection: QualityProjection) -> tuple[float, float, float, str]:
+def quality_sort_key(
+    projection: QualityProjection,
+) -> tuple[float, float, int, Decimal, str]:
     if not isinstance(projection, QualityProjection):
         raise ScoringInputError("invalid_projection", "expected QualityProjection")
-    relevance_effective = projection.components[COMPONENT_RELEVANCE].effective_value
+    relevance_value: Decimal | None = None
+    relevance_input = projection.relevance
+    if not isinstance(relevance_input, bool) and isinstance(
+        relevance_input, (int, float)
+    ):
+        try:
+            number = float(relevance_input)
+        except (OverflowError, ValueError):
+            number = float("nan")
+        if math.isfinite(number):
+            relevance_value = Decimal(str(relevance_input))
+    if relevance_value is None:
+        return (
+            -projection.quality_score,
+            -projection.quality_coverage,
+            1,
+            Decimal("0"),
+            projection.arxiv_id,
+        )
     return (
         -projection.quality_score,
         -projection.quality_coverage,
-        -relevance_effective,
+        0,
+        -relevance_value,
         projection.arxiv_id,
     )
 

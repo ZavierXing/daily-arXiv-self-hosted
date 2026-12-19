@@ -40,8 +40,8 @@ Normalized component values:
 | `experiment_credibility` | Always `unknown` while Stage B is disabled. |
 | `author_track_record` | Max over deduplicated verified authors/contributors: Tier A verified author or project core contributor = `1.0`; Tier B verified author = `0.4`; otherwise `unknown`. No additive stacking. |
 | `organization_lab` | Any verified lab = `1.0`; otherwise any verified organization/university = `0.8`; scored once at max; otherwise `unknown`. |
-| `code_reproducibility` | Verified accessible non-archived registry repository = `1.0` (`known`); verified accessible archived = `0.25` (`known`); verified inaccessible = `0.0` (`known`); declared-but-unobserved URL matched to a registry project = base `0.5` (`inferred`, effective `0.25`). Multiple repositories use max base value (known wins ties). A declared-only inference is ignored for a project that has any verified repository observation. |
-| `venue` | Controlled registry venue/year acceptance with `verified=true` and basis in `comments`, `journal_ref`, or `doi_acceptance` = `1.0` (`known`), otherwise `unknown`. `doi` / `doi_only` never counts. |
+| `code_reproducibility` | Verified accessible non-archived registry repository = `1.0` (`known`); verified accessible archived = `0.25` (`known`); verified inaccessible = `0.0` (`known`); declared-but-unobserved URL matched to a registry project = base `0.5` (`inferred`, effective `0.25`). Repository evidence must supply an explicit boolean `verified` flag. Multiple repositories use max base value (known wins ties). A declared-only inference is ignored for a project that has any verified repository observation. |
+| `venue` | Controlled registry venue/year acceptance from the checked-in bounded `quality/venues_v1.json` table with exact venue id and year membership, `controlled=true`, `verified=true`, and basis in `comments`, `journal_ref`, or `doi_acceptance` = `1.0` (`known`), otherwise `unknown`. `doi` / `doi_only` never counts. |
 
 Stage B inputs are rejected while Stage B is disabled; projected Stage B
 components remain `unknown` and are excluded from coverage but stay in the
@@ -51,8 +51,9 @@ weight table.
 
 - `quality_score = round_half_up(sum(weight_i * effective_i), 2)`
 - `quality_coverage = sum(weight_i for known components) / 100`
-- Rounding uses decimal half-up (`0.005` -> `0.01`) and never emits NaN or
-  Infinity.
+- Rounding uses decimal half-up (`0.005` -> `0.01`) from the input decimal text
+  through normalization, weighting, and final quantization, and never emits
+  NaN or Infinity.
 - Unknown components contribute zero and are never renormalized upward.
 
 ## 4. Evidence cutoff
@@ -68,17 +69,24 @@ Changing the cutoff changes the projection input fingerprint.
 The input fingerprint is a canonical SHA-256 digest over:
 
 - quality rule version and registry snapshot id;
+- bounded venue table version and digest;
 - evidence cutoff;
 - winner `(arxiv_id, version, analysis_profile, analysis_revision)`;
 - semantic decision and sanitized relevance input;
 - identity resolution fingerprint/status when supplied;
 - canonical explicit repository and venue evidence (including those excluded
-  by cutoff);
-- all component states, values, effective values, and contributions.
+  by cutoff, deduplicated and order-invariant);
+- all component explanations (`ComponentScore.to_dict()`: state, value,
+  effective value, contribution, weight, known, source, matched, reason).
 
-Missing/blank profile or revision, invalid arxiv/version, mismatched identity
-paper/version, malformed component inputs, duplicate component names, unknown
-component names, and stage-B guesses are rejected.
+Identity-derived author/contributor/affiliation components consume matches
+only when the resolution is `identity_verified`, `verified_exact`, and
+conflict-free, and its `evidence_cutoff_ms` exactly equals the projection
+cutoff including nullability; otherwise components are `unknown` with an
+explicit reason and no trusted matches/tags. Missing/blank profile or revision,
+invalid arxiv/version, mismatched identity paper/version/registry/cutoff,
+malformed component inputs, duplicate component names, unknown component
+names, and stage-B guesses are rejected.
 
 ## 6. Golden values
 
@@ -110,10 +118,10 @@ Tags are computed deterministically and sorted alphabetically:
 
 ## 8. Ordering and display thresholds
 
-Default sort order (descending score, descending coverage, descending
-relevance, ascending arXiv id):
+Default sort order (descending score, descending coverage, descending original
+finite semantic relevance with missing relevance last, ascending arXiv id):
 
-`(quality_score DESC, quality_coverage DESC, relevance_effective DESC, arxiv_id ASC)`
+`(quality_score DESC, quality_coverage DESC, relevance_input DESC NULLS LAST, arxiv_id ASC)`
 
 Optional display thresholds (`min_score`, `min_coverage`) are inclusive and
 default to disabled (`None`). They filter display only; they never alter
