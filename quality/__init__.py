@@ -6,6 +6,83 @@ from importlib import import_module
 from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "AnalysisAuthorization": ("quality.identity", "AnalysisAuthorization"),
+    "AnalysisCandidate": ("quality.identity", "AnalysisCandidate"),
+    "AuthorizationError": ("quality.identity", "AuthorizationError"),
+    "CuratedPublicationResult": (
+        "quality.identity",
+        "CuratedPublicationResult",
+    ),
+    "IDENTITY_RESOLUTION_RULE_VERSION": (
+        "quality.identity",
+        "IDENTITY_RESOLUTION_RULE_VERSION",
+    ),
+    "IDENTITY_STATUS_CONFLICT": (
+        "quality.identity",
+        "IDENTITY_STATUS_CONFLICT",
+    ),
+    "IDENTITY_STATUS_UNVERIFIED": (
+        "quality.identity",
+        "IDENTITY_STATUS_UNVERIFIED",
+    ),
+    "IDENTITY_STATUS_VERIFIED": (
+        "quality.identity",
+        "IDENTITY_STATUS_VERIFIED",
+    ),
+    "IdentityContractError": ("quality.identity", "IdentityContractError"),
+    "IdentityResolution": ("quality.identity", "IdentityResolution"),
+    "MatchedAuthor": ("quality.identity", "MatchedAuthor"),
+    "MatchedLab": ("quality.identity", "MatchedLab"),
+    "MatchedOrganization": ("quality.identity", "MatchedOrganization"),
+    "MatchedProject": ("quality.identity", "MatchedProject"),
+    "PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION": (
+        "quality.identity",
+        "PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION",
+    ),
+    "PaperMetadata": ("quality.identity", "PaperMetadata"),
+    "PreAnalysisEligibility": (
+        "quality.identity",
+        "PreAnalysisEligibility",
+    ),
+    "RecallDecision": ("quality.identity", "RecallDecision"),
+    "WorkAuthor": ("quality.identity", "WorkAuthor"),
+    "WorkInstitution": ("quality.identity", "WorkInstitution"),
+    "WorkObservation": ("quality.identity", "WorkObservation"),
+    "analysis_authorized": ("quality.identity", "analysis_authorized"),
+    "build_analysis_authorization": (
+        "quality.identity",
+        "build_analysis_authorization",
+    ),
+    "canonical_arxiv_doi": ("quality.identity", "canonical_arxiv_doi"),
+    "canonical_arxiv_identity": (
+        "quality.identity",
+        "canonical_arxiv_identity",
+    ),
+    "curated_publishable": ("quality.identity", "curated_publishable"),
+    "evaluate_curated_publication": (
+        "quality.identity",
+        "evaluate_curated_publication",
+    ),
+    "metadata_observation_fingerprint": (
+        "quality.identity",
+        "metadata_observation_fingerprint",
+    ),
+    "normalize_doi": ("quality.identity", "normalize_doi"),
+    "normalize_identity_text": (
+        "quality.identity",
+        "normalize_identity_text",
+    ),
+    "pre_analysis_eligible": ("quality.identity", "pre_analysis_eligible"),
+    "recall_candidate": ("quality.identity", "recall_candidate"),
+    "resolve_identity": ("quality.identity", "resolve_identity"),
+    "select_publication_winner": (
+        "quality.identity",
+        "select_publication_winner",
+    ),
+    "work_observation_payload_hash": (
+        "quality.identity",
+        "work_observation_payload_hash",
+    ),
     "AliasResolution": ("quality.registry", "AliasResolution"),
     "AmbiguousAliasDeclaration": (
         "quality.registry",
