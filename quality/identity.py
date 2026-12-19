@@ -73,6 +73,7 @@ from quality.identity_models import (
     normalize_identity_text,
     work_observation_payload_hash,
 )
+from quality.models import ARXIV_SOURCE
 from quality.registry import (
     ALIAS_STATUS_AMBIGUOUS,
     ALIAS_STATUS_RESOLVED,
@@ -411,6 +412,7 @@ def _match_affiliations(
                             basis="work_authorship_institution_alias",
                         )
                     )
+                    institution_org_ids.add(lab.organization_id)
                     resolved_lab = True
             elif lab_resolution.status == ALIAS_STATUS_AMBIGUOUS:
                 notes.add("ambiguous_lab_alias")
@@ -470,6 +472,7 @@ def _match_affiliations(
                         basis="work_authorship_raw_affiliation",
                     )
                 )
+                raw_org_ids.add(lab.organization_id)
                 resolved_lab = True
         elif lab_resolution.status == ALIAS_STATUS_AMBIGUOUS:
             notes.add("ambiguous_lab_alias")
@@ -925,6 +928,11 @@ def resolve_identity(
             reasons=reasons,
         )
 
+    if view.source != ARXIV_SOURCE:
+        return empty(
+            IDENTITY_STATUS_UNVERIFIED,
+            reasons=("metadata_source_not_arxiv",),
+        )
     if view.identity_provenance != IDENTITY_PROVENANCE_VERIFIED_EXACT:
         return empty(
             IDENTITY_STATUS_UNVERIFIED,
@@ -1503,12 +1511,15 @@ def analysis_authorized(
         or trusted_authorization.version != view.version
     ):
         return False
-    eligibility = pre_analysis_eligible(
-        metadata,
-        registry,
-        work_observations,
-        evidence_cutoff_ms=evidence_cutoff_ms,
-    )
+    try:
+        eligibility = pre_analysis_eligible(
+            metadata,
+            registry,
+            work_observations,
+            evidence_cutoff_ms=evidence_cutoff_ms,
+        )
+    except IdentityContractError:
+        return False
     if not eligibility.eligible:
         return False
     return (

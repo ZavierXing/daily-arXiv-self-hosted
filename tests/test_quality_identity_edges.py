@@ -10,9 +10,12 @@ from quality.identity import (
     IDENTITY_STATUS_UNVERIFIED,
     IDENTITY_STATUS_VERIFIED,
     PROVIDER_OPENALEX,
+    PROVIDER_SEMANTIC_SCHOLAR,
     AnalysisCandidate,
     AuthorizationError,
+    IdentityContractError,
     PaperMetadata,
+    WorkInstitution,
     WorkObservation,
     analysis_authorized,
     build_analysis_authorization,
@@ -204,8 +207,6 @@ def test_work_evidence_version_binding_and_required_provenance() -> None:
         metadata_v1,
         observation_id=None,
         fetch_token=None,
-        source="",
-        source_version="",
     )
     missing_identity_eligibility = pre_analysis_eligible(
         missing_metadata_identity, registry, [work_v1]
@@ -413,3 +414,173 @@ def test_analysis_authorization_requires_trusted_exact_membership() -> None:
         replace(nonexpiring, batch_id=""),
         now_ms=5000,
     ) is False
+
+
+def test_metadata_source_must_be_exact_arxiv_and_lab_parents_compare() -> None:
+    registry = _fixture_registry()
+    metadata = _metadata()
+    work = _work()
+    winner = AnalysisCandidate(ARXIV_ID, 1, "current", "INCLUDE", 9, 1)
+
+    wrong_source = replace(metadata, source="github")
+    wrong_source_resolution = resolve_identity(wrong_source, registry, [work])
+    assert wrong_source_resolution.identity_status == IDENTITY_STATUS_UNVERIFIED
+    assert "metadata_source_not_arxiv" in wrong_source_resolution.reasons
+    assert pre_analysis_eligible(wrong_source, registry, [work]).eligible is False
+    with pytest.raises(AuthorizationError):
+        build_analysis_authorization(
+            wrong_source,
+            registry,
+            [work],
+            batch_id="batch-1",
+            report_id="report-1",
+            analysis_profile="current",
+        )
+    assert curated_publishable(winner, wrong_source, registry, [work]) is False
+    valid_auth = build_analysis_authorization(
+        metadata,
+        registry,
+        [work],
+        batch_id="batch-1",
+        report_id="report-1",
+        analysis_profile="current",
+    )
+    assert analysis_authorized(
+        wrong_source,
+        registry,
+        [work],
+        valid_auth,
+        trusted_authorization=valid_auth,
+        analysis_profile="current",
+    ) is False
+    assert pre_analysis_eligible(metadata, registry, [work]).eligible is True
+
+    mixed_primary = _work(
+        authors=(
+            _work_author(
+                institutions=(WorkInstitution("I1003", "Princeton University"),),
+                raw_affiliations=("Dao Lab",),
+            ),
+        )
+    )
+    primary_mixed = resolve_identity(metadata, registry, [mixed_primary])
+    assert primary_mixed.identity_status == IDENTITY_STATUS_CONFLICT
+    assert "affiliation_conflict" in primary_mixed.conflicts
+    assert pre_analysis_eligible(metadata, registry, [mixed_primary]).eligible is False
+    with pytest.raises(AuthorizationError):
+        build_analysis_authorization(
+            metadata,
+            registry,
+            [mixed_primary],
+            batch_id="batch-1",
+            report_id="report-1",
+            analysis_profile="current",
+        )
+    assert curated_publishable(winner, metadata, registry, [mixed_primary]) is False
+
+    supplemental_mixed = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        authors=(
+            _work_author(
+                institutions=(WorkInstitution("I1003", "Princeton University"),),
+                raw_affiliations=("Dao Lab",),
+            ),
+        ),
+    )
+    supplemental_result = resolve_identity(
+        metadata, registry, [work, supplemental_mixed]
+    )
+    assert supplemental_result.identity_status == IDENTITY_STATUS_CONFLICT
+    assert "supplemental_affiliation_conflict" in supplemental_result.conflicts
+    assert pre_analysis_eligible(
+        metadata, registry, [work, supplemental_mixed]
+    ).eligible is False
+    with pytest.raises(AuthorizationError):
+        build_analysis_authorization(
+            metadata,
+            registry,
+            [work, supplemental_mixed],
+            batch_id="batch-1",
+            report_id="report-1",
+            analysis_profile="current",
+        )
+    assert curated_publishable(
+        winner, metadata, registry, [work, supplemental_mixed]
+    ) is False
+
+    agreeing_work = _work(
+        authors=(
+            _work_author(
+                institutions=(WorkInstitution("I1002", "Stanford University"),),
+                raw_affiliations=("Stanford University", "Dao Lab"),
+            ),
+        )
+    )
+    agreeing = resolve_identity(metadata, registry, [agreeing_work])
+    assert agreeing.identity_status == IDENTITY_STATUS_VERIFIED
+    assert agreeing.conflicts == ()
+    assert pre_analysis_eligible(metadata, registry, [agreeing_work]).eligible is True
+    agreeing_supplemental = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        authors=(
+            _work_author(
+                institutions=(WorkInstitution("I1002", "Stanford University"),),
+                raw_affiliations=("Stanford University", "Dao Lab"),
+            ),
+        ),
+    )
+    agreeing_both = resolve_identity(
+        metadata, registry, [agreeing_work, agreeing_supplemental]
+    )
+    assert agreeing_both.identity_status == IDENTITY_STATUS_VERIFIED
+    assert agreeing_both.conflicts == ()
+    assert pre_analysis_eligible(
+        metadata, registry, [agreeing_work, agreeing_supplemental]
+    ).eligible is True
+
+
+def test_authorization_rederivation_returns_false_for_malformed_work_types() -> None:
+    registry = _fixture_registry()
+    metadata = _metadata()
+    work = _work()
+    authorization = build_analysis_authorization(
+        metadata,
+        registry,
+        [work],
+        batch_id="batch-1",
+        report_id="report-1",
+        analysis_profile="current",
+    )
+    trusted = replace(authorization)
+    for bad_work in (
+        replace(work, version="1"),
+        replace(work, version=True),
+        replace(work, arxiv_id=123),
+    ):
+        assert analysis_authorized(
+            metadata,
+            registry,
+            [bad_work],
+            authorization,
+            trusted_authorization=trusted,
+            analysis_profile="current",
+        ) is False
+        with pytest.raises(IdentityContractError):
+            build_analysis_authorization(
+                metadata,
+                registry,
+                [bad_work],
+                batch_id="batch-1",
+                report_id="report-1",
+                analysis_profile="current",
+            )
+    assert analysis_authorized(
+        metadata,
+        registry,
+        [work],
+        authorization,
+        trusted_authorization=trusted,
+        analysis_profile="current",
+    ) is True
