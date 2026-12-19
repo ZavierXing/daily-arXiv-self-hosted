@@ -1184,8 +1184,11 @@ def _input_protected_identities(
     for path in paths:
         try:
             info = os.stat(path)
-        except OSError:
-            continue
+        except OSError as exc:
+            raise ScreeningInputError(
+                "input_protection_failed",
+                f"cannot identify required input {path}: {exc}",
+            ) from exc
         protected.add((info.st_dev, info.st_ino))
     return protected
 
@@ -1290,6 +1293,8 @@ def _write_outputs_safely(
     staged: list[tuple[str, str]] = []
     backups: dict[str, str] = {}
     pending_stages: set[str] = set()
+    backup_files: set[str] = set()
+    retained_backups: set[str] = set()
     committed: list[str] = []
     try:
         for name in names:
@@ -1339,7 +1344,7 @@ def _write_outputs_safely(
                 )
             except OSError as exc:
                 raise ScreeningInputError("output_failed", str(exc)) from exc
-            pending_stages.add(backup_name)
+            backup_files.add(backup_name)
             backups[name] = backup_name
         try:
             for stage_name, name in staged:
@@ -1351,29 +1356,52 @@ def _write_outputs_safely(
                         dst_dir_fd=dir_fd,
                     )
                 except OSError as exc:
-                    raise ScreeningInputError("output_failed", str(exc)) from exc
+                    raise ScreeningInputError(
+                        "output_failed", f"cannot replace {name}: {exc}"
+                    ) from exc
                 pending_stages.discard(stage_name)
                 committed.append(name)
-        except BaseException:
+        except BaseException as commit_error:
+            rollback_failures: list[tuple[str, str | None]] = []
             for name in reversed(committed):
-                try:
-                    if name in backups:
+                if name in backups:
+                    backup_name = backups[name]
+                    try:
                         os.replace(
-                            backups[name],
+                            backup_name,
                             name,
                             src_dir_fd=dir_fd,
                             dst_dir_fd=dir_fd,
                         )
-                        pending_stages.discard(backups[name])
+                    except OSError:
+                        retained_backups.add(backup_name)
+                        rollback_failures.append((name, backup_name))
                     else:
+                        backup_files.discard(backup_name)
+                else:
+                    try:
                         os.unlink(name, dir_fd=dir_fd)
-                except OSError:
-                    pass
+                    except OSError:
+                        rollback_failures.append((name, None))
+            if rollback_failures:
+                details = ", ".join(
+                    (
+                        f"{name} (recovery file {backup_name})"
+                        if backup_name is not None
+                        else f"{name} (newly created path could not be removed)"
+                    )
+                    for name, backup_name in rollback_failures
+                )
+                raise ScreeningInputError(
+                    "incomplete_rollback",
+                    "output rollback incomplete after commit failure "
+                    f"({commit_error}); affected paths: {details}",
+                ) from commit_error
             raise
-        for backup_name in backups.values():
+        for backup_name in list(backup_files):
             try:
                 os.unlink(backup_name, dir_fd=dir_fd)
-                pending_stages.discard(backup_name)
+                backup_files.discard(backup_name)
             except OSError:
                 pass
     except BaseException:
@@ -1382,9 +1410,16 @@ def _write_outputs_safely(
                 os.unlink(stage_name, dir_fd=dir_fd)
             except OSError:
                 pass
+        for backup_name in list(backup_files - retained_backups):
+            try:
+                os.unlink(backup_name, dir_fd=dir_fd)
+                backup_files.discard(backup_name)
+            except OSError:
+                pass
         raise
     finally:
         os.close(dir_fd)
+
 
 def screen_fixture(
     fixture_path: str | Path,
@@ -1416,6 +1451,7 @@ def screen_fixture(
         raise ScreeningInputError("invalid_registry", str(exc)) from exc
     venue_table = load_venue_table()
     fixture = load_screening_fixture(fixture_path, registry)
+    protected_inputs = _input_protected_identities(fixture_path, registry_path)
 
     run_key = _hash_canonical(
         {
@@ -1797,7 +1833,6 @@ def screen_fixture(
         + "\n"
         for record in curated_records
     )
-    protected_inputs = _input_protected_identities(fixture_path, registry_path)
     _write_outputs_safely(
         output_dir,
         {

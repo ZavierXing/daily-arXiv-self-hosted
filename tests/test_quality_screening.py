@@ -1200,6 +1200,162 @@ def test_replace_failure_restores_prior_output(
     for name, content in prior.items():
         assert (output_dir / name).read_bytes() == content
     assert not any(".stage." in path.name for path in output_dir.iterdir())
+    assert not any(".backup." in path.name for path in output_dir.iterdir())
+
+
+def test_input_protection_stat_failure_prevents_registry_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import quality.screening as screening_module
+
+    registry_dir = tmp_path / "registry"
+    shutil.copytree(REGISTRY_PATH, registry_dir)
+    before = _directory_snapshot(registry_dir)
+    manifest_path = registry_dir / "manifest.json"
+    original_stat = os.stat
+    original_load_fixture = screening_module.load_screening_fixture
+    armed = {"value": False}
+
+    def wrapped_load_fixture(*args, **kwargs):
+        loaded = original_load_fixture(*args, **kwargs)
+        armed["value"] = True
+        return loaded
+
+    def failing_stat(path, *args, **kwargs):
+        if (
+            armed["value"]
+            and isinstance(path, (str, os.PathLike))
+            and Path(path) == manifest_path
+        ):
+            raise OSError("simulated manifest stat failure")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        screening_module, "load_screening_fixture", wrapped_load_fixture
+    )
+    monkeypatch.setattr(screening_module.os, "stat", failing_stat)
+    with pytest.raises(ScreeningInputError) as exc_info:
+        screen_fixture(
+            FIXTURE_PATH,
+            registry_dir,
+            start_date=START_DATE,
+            end_date=END_DATE,
+            profile=PROFILE,
+            cutoff_ms=CUTOFF_MS,
+            output_dir=registry_dir,
+        )
+    armed["value"] = False
+    error = exc_info.value
+    assert error.code == "input_protection_failed"
+    assert isinstance(error.__cause__, OSError)
+    assert "simulated manifest stat failure" in str(error.__cause__)
+    assert _directory_snapshot(registry_dir) == before
+    assert load_registry_bundle(registry_dir).snapshot_id
+
+
+def test_input_protection_fixture_stat_failure_creates_no_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import quality.screening as screening_module
+
+    fixture_copy = tmp_path / "fixture.json"
+    shutil.copy2(FIXTURE_PATH, fixture_copy)
+    fixture_before = fixture_copy.read_bytes()
+    registry_before = _directory_snapshot(REGISTRY_PATH)
+    output_dir = tmp_path / "stat-failure-out"
+    original_stat = os.stat
+    original_load_fixture = screening_module.load_screening_fixture
+    armed = {"value": False}
+
+    def wrapped_load_fixture(*args, **kwargs):
+        loaded = original_load_fixture(*args, **kwargs)
+        armed["value"] = True
+        return loaded
+
+    def failing_stat(path, *args, **kwargs):
+        if (
+            armed["value"]
+            and isinstance(path, (str, os.PathLike))
+            and Path(path) == fixture_copy
+        ):
+            raise OSError("simulated fixture stat failure")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        screening_module, "load_screening_fixture", wrapped_load_fixture
+    )
+    monkeypatch.setattr(screening_module.os, "stat", failing_stat)
+    with pytest.raises(ScreeningInputError) as exc_info:
+        screen_fixture(
+            fixture_copy,
+            REGISTRY_PATH,
+            start_date=START_DATE,
+            end_date=END_DATE,
+            profile=PROFILE,
+            cutoff_ms=CUTOFF_MS,
+            output_dir=output_dir,
+        )
+    armed["value"] = False
+    error = exc_info.value
+    assert error.code == "input_protection_failed"
+    assert isinstance(error.__cause__, OSError)
+    assert "simulated fixture stat failure" in str(error.__cause__)
+    assert fixture_copy.read_bytes() == fixture_before
+    assert not output_dir.exists()
+    assert _directory_snapshot(REGISTRY_PATH) == registry_before
+    assert load_registry_bundle(REGISTRY_PATH).snapshot_id
+
+
+def test_incomplete_rollback_retains_recovery_backup_and_reports_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output_dir = tmp_path / "incomplete-rollback-out"
+    output_dir.mkdir()
+    prior = {
+        "report.json": b"prior-report-bytes",
+        "manifest.json": b"prior-manifest-bytes",
+        "curated.jsonl": b"prior-curated-bytes",
+    }
+    for name, content in prior.items():
+        (output_dir / name).write_bytes(content)
+    original_replace = os.replace
+
+    def failing_replace(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if str(dst) == "manifest.json" or ".backup." in str(src):
+            raise OSError("simulated commit or restore failure")
+        return original_replace(
+            src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd
+        )
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    with pytest.raises(ScreeningInputError) as exc_info:
+        screen_fixture(
+            FIXTURE_PATH,
+            REGISTRY_PATH,
+            start_date=START_DATE,
+            end_date=END_DATE,
+            profile=PROFILE,
+            cutoff_ms=CUTOFF_MS,
+            output_dir=output_dir,
+        )
+    error = exc_info.value
+    assert error.code == "incomplete_rollback"
+    assert "report.json" in str(error)
+    assert "manifest.json" in str(error)
+    backup_paths = [
+        path for path in output_dir.iterdir() if ".backup." in path.name
+    ]
+    assert len(backup_paths) == 1
+    backup = backup_paths[0]
+    assert backup.name in str(error)
+    assert backup.read_bytes() == prior["report.json"]
+    assert (output_dir / "report.json").read_bytes() != prior["report.json"]
+    assert (output_dir / "manifest.json").read_bytes() == prior["manifest.json"]
+    assert (output_dir / "curated.jsonl").read_bytes() == prior["curated.jsonl"]
+    assert not any(".stage." in path.name for path in output_dir.iterdir())
+    assert isinstance(error.__cause__, ScreeningInputError)
+    assert error.__cause__.code == "output_failed"
+    assert isinstance(error.__cause__.__cause__, OSError)
 
 
 def test_quality_package_lazy_exports_screening() -> None:
