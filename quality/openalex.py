@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Mapping
-from urllib.parse import quote, urlparse, urlsplit
+from urllib.parse import parse_qsl, quote, urlparse, urlsplit
 
 from quality.identity_models import (
     PROVIDER_OPENALEX,
@@ -26,6 +26,7 @@ from quality.identity_models import (
     canonical_arxiv_doi,
     canonical_arxiv_identity,
     normalize_doi,
+    normalize_identity_text,
 )
 from quality.models import (
     MAX_PROVIDER_JSON_ABS_NUMBER,
@@ -158,13 +159,6 @@ def _canonical_request_identity(
             )
         base, parsed_version, _has_version = parsed
         return canonical_arxiv_identity(base, parsed_version)
-    if isinstance(version, str):
-        parsed = parse_provider_arxiv_id(version)
-        if parsed is None or not parsed[2]:
-            raise IdentityContractError(
-                "invalid_arxiv_identity", "version must be a positive integer"
-            )
-        version = parsed[1]
     return canonical_arxiv_identity(arxiv_id, version)
 
 
@@ -514,12 +508,43 @@ def _parse_authorships(
         )
     if not authors:
         partial_reasons.add("work_authors_missing")
+    if authors_count is not None and authors_count < len(authors):
+        raise OpenAlexParseError(
+            "invalid_authorships",
+            "authors_count is smaller than the returned authorships length",
+        )
     truncated = explicit_truncated or (
         authors_count is not None and authors_count > len(authors)
     )
     if truncated:
         partial_reasons.add("work_authors_truncated")
     return tuple(authors), truncated, tuple(sorted(partial_reasons))
+
+
+def _normalize_supplied_doi(value: Any, field: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise OpenAlexParseError("invalid_doi", f"{field} must be a string or null")
+    if not value.strip():
+        return None
+    normalized = normalize_doi(value)
+    if not normalized:
+        raise OpenAlexParseError("invalid_doi", f"{field} is not a valid DOI")
+    return normalized
+
+
+def _normalize_pinned_metadata_doi(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("metadata_doi must be a string or None")
+    if not value.strip():
+        return None
+    normalized = normalize_doi(value)
+    if not normalized:
+        raise ValueError("metadata_doi is not a valid DOI")
+    return normalized
 
 
 def parse_openalex_work_record(raw: Any) -> OpenAlexWorkRecord:
@@ -542,22 +567,12 @@ def parse_openalex_work_record(raw: Any) -> OpenAlexWorkRecord:
         raise OpenAlexParseError("missing_work_id", "work id is required")
 
     raw_dois: list[str] = []
-    top_doi: str | None = None
-    raw_top_doi = raw.get("doi")
-    if raw_top_doi is not None:
-        if not isinstance(raw_top_doi, str):
-            raise OpenAlexParseError("invalid_doi", "doi must be a string or null")
-        normalized = normalize_doi(raw_top_doi)
-        if normalized:
-            top_doi = normalized
-            raw_dois.append(normalized)
-    ids_doi_raw = linked_ids_map.get("doi")
-    ids_doi: str | None = None
-    if ids_doi_raw is not None:
-        normalized = normalize_doi(ids_doi_raw)
-        if normalized:
-            ids_doi = normalized
-            raw_dois.append(normalized)
+    top_doi = _normalize_supplied_doi(raw.get("doi"), "doi")
+    if top_doi is not None:
+        raw_dois.append(top_doi)
+    ids_doi = _normalize_supplied_doi(linked_ids_map.get("doi"), "ids.doi")
+    if ids_doi is not None:
+        raw_dois.append(ids_doi)
     linked_dois = tuple(sorted(set(raw_dois)))
     doi = top_doi or ids_doi
 
@@ -570,9 +585,19 @@ def parse_openalex_work_record(raw: Any) -> OpenAlexWorkRecord:
         )
     if title_field is not None and not isinstance(title_field, str):
         raise OpenAlexParseError("invalid_title", "title must be a string or null")
-    if isinstance(display_name, str) and display_name.strip():
+    display_populated = isinstance(display_name, str) and bool(display_name.strip())
+    title_populated = isinstance(title_field, str) and bool(title_field.strip())
+    if display_populated and title_populated:
+        if normalize_identity_text(display_name) != normalize_identity_text(
+            title_field
+        ):
+            raise OpenAlexParseError(
+                "conflicting_title", "display_name and title disagree"
+            )
         title = display_name
-    elif isinstance(title_field, str) and title_field.strip():
+    elif display_populated:
+        title = display_name
+    elif title_populated:
         title = title_field
     else:
         title = display_name if isinstance(display_name, str) else ""
@@ -772,10 +797,12 @@ def parse_openalex_works_payload(
     fetch_token: int | None = None,
     revision: int | None = None,
     identity_provenance: str = "verified_exact",
+    metadata_doi: Any = None,
 ) -> OpenAlexWorkOutcome:
     """Normalize a decoded OpenAlex Works list payload into Work observations."""
     base, requested_version = _canonical_request_identity(arxiv_id, version)
     requested_doi = canonical_arxiv_doi(base)
+    pinned_doi = _normalize_pinned_metadata_doi(metadata_doi)
     if not isinstance(source_version, str) or not source_version.strip():
         raise ValueError("source_version must be a non-empty string")
     if not isinstance(identity_provenance, str):
@@ -792,6 +819,7 @@ def parse_openalex_works_payload(
             requested_version=requested_version,
             requested_doi=requested_doi,
         )
+    meta_count: int | None = None
     if "meta" in payload and payload.get("meta") is not None:
         meta = payload.get("meta")
         if not isinstance(meta, Mapping):
@@ -812,6 +840,7 @@ def parse_openalex_works_payload(
                     requested_version=requested_version,
                     requested_doi=requested_doi,
                 )
+            meta_count = count
     results = payload.get("results")
     if not isinstance(results, list):
         return OpenAlexWorkOutcome(
@@ -821,6 +850,28 @@ def parse_openalex_works_payload(
             requested_version=requested_version,
             requested_doi=requested_doi,
         )
+    if meta_count is not None:
+        if meta_count > len(results):
+            return OpenAlexWorkOutcome(
+                status=OPENALEX_STATUS_PARTIAL,
+                reason="incomplete_results",
+                requested_arxiv_id=base,
+                requested_version=requested_version,
+                requested_doi=requested_doi,
+                http_status=200,
+                records=(),
+                observations=(),
+            )
+        if meta_count < len(results):
+            return OpenAlexWorkOutcome(
+                status=OPENALEX_STATUS_MALFORMED,
+                reason="inconsistent_result_count",
+                requested_arxiv_id=base,
+                requested_version=requested_version,
+                requested_doi=requested_doi,
+                records=(),
+                observations=(),
+            )
     if len(results) > OPENALEX_WORK_RESULTS_PER_PAGE:
         return OpenAlexWorkOutcome(
             status=OPENALEX_STATUS_MALFORMED,
@@ -828,6 +879,8 @@ def parse_openalex_works_payload(
             requested_arxiv_id=base,
             requested_version=requested_version,
             requested_doi=requested_doi,
+            records=(),
+            observations=(),
         )
     records: list[OpenAlexWorkRecord] = []
     for raw in results:
@@ -840,6 +893,8 @@ def parse_openalex_works_payload(
                 requested_arxiv_id=base,
                 requested_version=requested_version,
                 requested_doi=requested_doi,
+                records=(),
+                observations=(),
             )
     if not records:
         return OpenAlexWorkOutcome(
@@ -850,8 +905,9 @@ def parse_openalex_works_payload(
             requested_doi=requested_doi,
             http_status=200,
         )
-    observations = tuple(
-        WorkObservation(
+
+    def observation_for(record: OpenAlexWorkRecord) -> WorkObservation:
+        return WorkObservation(
             provider=PROVIDER_OPENALEX,
             work_id=record.work_id,
             arxiv_id=base,
@@ -868,26 +924,68 @@ def parse_openalex_works_payload(
             source_version=source_version,
             identity_provenance=identity_provenance,
         )
-        for record in records
-    )
-    matched = [
-        record for record in records if requested_doi in record.linked_dois
-    ]
-    mismatched = [
-        record
-        for record in records
-        if record.linked_dois and requested_doi not in record.linked_dois
-    ]
-    if not matched:
-        if mismatched:
-            status = OPENALEX_STATUS_MISMATCHED
-            reason = "requested_doi_not_linked"
+
+    def valid_journal_alias(record: OpenAlexWorkRecord) -> bool:
+        if (
+            pinned_doi is None
+            or pinned_doi.startswith("10.48550/arxiv.")
+            or pinned_doi not in record.linked_dois
+        ):
+            return False
+        return not any(
+            doi.startswith("10.48550/arxiv.") for doi in record.linked_dois
+        )
+
+    matched: list[OpenAlexWorkRecord] = []
+    aliased: list[OpenAlexWorkRecord] = []
+    mismatched: list[OpenAlexWorkRecord] = []
+    no_doi: list[OpenAlexWorkRecord] = []
+    for record in records:
+        if requested_doi in record.linked_dois:
+            matched.append(record)
+        elif valid_journal_alias(record):
+            aliased.append(record)
+        elif record.linked_dois:
+            mismatched.append(record)
         else:
-            status = OPENALEX_STATUS_PARTIAL
-            reasons = sorted(
-                {item for record in records for item in record.partial_reasons}
-            )
-            reason = reasons[0] if reasons else "incomplete_work_fields"
+            no_doi.append(record)
+
+    def has_competing_arxiv_doi(record: OpenAlexWorkRecord) -> bool:
+        return any(
+            doi.startswith("10.48550/arxiv.") for doi in record.linked_dois
+        )
+
+    unvalidated_mismatch = [
+        record
+        for record in mismatched
+        if pinned_doi is None and not has_competing_arxiv_doi(record)
+    ]
+    if unvalidated_mismatch:
+        return OpenAlexWorkOutcome(
+            status=OPENALEX_STATUS_MISMATCHED,
+            reason="requested_doi_not_linked",
+            requested_arxiv_id=base,
+            requested_version=requested_version,
+            requested_doi=requested_doi,
+            http_status=200,
+            records=tuple(records),
+            observations=(),
+        )
+    observations = tuple(observation_for(record) for record in records)
+    if len(records) > 1:
+        if not matched and not aliased:
+            if mismatched:
+                status = OPENALEX_STATUS_MISMATCHED
+                reason = "requested_doi_not_linked"
+            else:
+                status = OPENALEX_STATUS_PARTIAL
+                reasons = sorted(
+                    {item for record in records for item in record.partial_reasons}
+                )
+                reason = reasons[0] if reasons else "incomplete_work_fields"
+        else:
+            status = OPENALEX_STATUS_MULTIPLE
+            reason = "multiple_works"
         return OpenAlexWorkOutcome(
             status=status,
             reason=reason,
@@ -898,30 +996,31 @@ def parse_openalex_works_payload(
             records=tuple(records),
             observations=observations,
         )
-    if len(records) > 1:
-        return OpenAlexWorkOutcome(
-            status=OPENALEX_STATUS_MULTIPLE,
-            reason="multiple_works",
-            requested_arxiv_id=base,
-            requested_version=requested_version,
-            requested_doi=requested_doi,
-            http_status=200,
-            records=tuple(records),
-            observations=observations,
-        )
-    if matched[0].partial_reasons:
-        return OpenAlexWorkOutcome(
-            status=OPENALEX_STATUS_PARTIAL,
-            reason=matched[0].partial_reasons[0],
-            requested_arxiv_id=base,
-            requested_version=requested_version,
-            requested_doi=requested_doi,
-            http_status=200,
-            records=tuple(records),
-            observations=observations,
-        )
+    record = records[0]
+    if record in matched:
+        if record.partial_reasons:
+            status = OPENALEX_STATUS_PARTIAL
+            reason = record.partial_reasons[0]
+        else:
+            status = OPENALEX_STATUS_FOUND
+            reason = None
+    elif record in aliased:
+        if record.partial_reasons:
+            status = OPENALEX_STATUS_PARTIAL
+            reason = record.partial_reasons[0]
+        else:
+            status = OPENALEX_STATUS_FOUND
+            reason = "linked_journal_doi_alias"
+    elif record in mismatched:
+        status = OPENALEX_STATUS_MISMATCHED
+        reason = "requested_doi_not_linked"
+    else:
+        status = OPENALEX_STATUS_PARTIAL
+        reasons = record.partial_reasons
+        reason = reasons[0] if reasons else "incomplete_work_fields"
     return OpenAlexWorkOutcome(
-        status=OPENALEX_STATUS_FOUND,
+        status=status,
+        reason=reason,
         requested_arxiv_id=base,
         requested_version=requested_version,
         requested_doi=requested_doi,
@@ -931,10 +1030,43 @@ def parse_openalex_works_payload(
     )
 
 
+def _parse_openalex_lookup_path(path: Any) -> tuple[str, str] | None:
+    if (
+        not isinstance(path, str)
+        or not path
+        or _CONTROL_RE.search(path)
+        or any(ch.isspace() for ch in path)
+    ):
+        return None
+    parsed = urlsplit(path)
+    if parsed.scheme or parsed.netloc or parsed.fragment:
+        return None
+    if parsed.path != "/works" or "\\" in parsed.path:
+        return None
+    try:
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    except ValueError:
+        return None
+    if len(pairs) != 2:
+        return None
+    keys = [key for key, _value in pairs]
+    if len(set(keys)) != 2 or set(keys) != {"filter", "per-page"}:
+        return None
+    values = dict(pairs)
+    filter_value = values["filter"]
+    page_value = values["per-page"]
+    if not filter_value or not page_value:
+        return None
+    return filter_value, page_value
+
+
 def validate_openalex_redirect(
     location: Any, requested_path: str | None = None
 ) -> str | None:
-    """Return a bounded same-origin OpenAlex Works path for a safe redirect."""
+    """Return a same-origin equivalent Works lookup path for a safe redirect."""
+    expected = _parse_openalex_lookup_path(requested_path)
+    if expected is None:
+        return None
     if not isinstance(location, str):
         return None
     raw = location.strip()
@@ -972,20 +1104,13 @@ def validate_openalex_redirect(
         if parsed.fragment:
             return None
     path = parsed.path
-    if path != "/works" and not path.startswith("/works/"):
-        return None
-    if (
-        not path.startswith("/works")
-        or "//" in path
-        or "\\" in path
-        or any(segment in (".", "..") for segment in path.split("/"))
-    ):
+    if path != "/works" or "\\" in path or "//" in path:
         return None
     query = parsed.query
     if _CONTROL_RE.search(query) or any(ch.isspace() for ch in query):
         return None
     redirect_path = path + (f"?{query}" if query else "")
-    if requested_path is not None and not isinstance(requested_path, str):
+    if _parse_openalex_lookup_path(redirect_path) != expected:
         return None
     return redirect_path
 
@@ -1036,11 +1161,13 @@ def classify_openalex_response(
     fetch_token: int | None = None,
     revision: int | None = None,
     identity_provenance: str = "verified_exact",
+    metadata_doi: Any = None,
 ) -> OpenAlexWorkOutcome:
     """Classify one recorded OpenAlex response without performing any I/O."""
     base, requested_version = _canonical_request_identity(arxiv_id, version)
     requested_doi = canonical_arxiv_doi(base)
     requested_path = openalex_work_lookup_path(base, requested_version)
+    _normalize_pinned_metadata_doi(metadata_doi)
     if (
         isinstance(max_response_bytes, bool)
         or not isinstance(max_response_bytes, int)
@@ -1119,6 +1246,7 @@ def classify_openalex_response(
             fetch_token=fetch_token,
             revision=revision,
             identity_provenance=identity_provenance,
+            metadata_doi=metadata_doi,
         )
         return OpenAlexWorkOutcome(
             status=parsed.status,

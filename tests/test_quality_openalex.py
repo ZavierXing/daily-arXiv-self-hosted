@@ -53,6 +53,7 @@ from quality.openalex import (
     OPENALEX_STATUS_REDIRECT_REJECTED,
     OPENALEX_STATUS_SERVER_ERROR,
     OPENALEX_STATUS_TIMEOUT,
+    OPENALEX_WORK_RESULTS_PER_PAGE,
     OpenAlexParseError,
     canonical_openalex_request_identity,
     classify_openalex_response,
@@ -171,6 +172,7 @@ def _provider_response(
 def _classify(payload: Any = None, **kwargs):
     now_ms = kwargs.pop("now_ms", NOW)
     max_bytes = kwargs.pop("max_response_bytes", 262144)
+    metadata_doi = kwargs.pop("metadata_doi", None)
     response = kwargs.pop("response", None)
     if response is None:
         response = _provider_response(payload, **kwargs)
@@ -183,7 +185,42 @@ def _classify(payload: Any = None, **kwargs):
         observation_id=201,
         fetch_token=2,
         revision=1,
+        metadata_doi=metadata_doi,
     )
+
+
+def _assert_not_authorized(
+    registry,
+    observations,
+    *,
+    metadata: PaperMetadata | None = None,
+):
+    metadata = metadata if metadata is not None else _metadata()
+    resolution = resolve_identity(
+        metadata, registry, observations, evidence_cutoff_ms=NOW
+    )
+    assert pre_analysis_eligible(
+        metadata, registry, observations, evidence_cutoff_ms=NOW
+    ).eligible is False
+    with pytest.raises(AuthorizationError):
+        build_analysis_authorization(
+            metadata,
+            registry,
+            observations,
+            batch_id="batch-1",
+            report_id="report-1",
+            analysis_profile="current",
+            evidence_cutoff_ms=NOW,
+        )
+    return resolution
+
+
+def _assert_eligible(metadata: PaperMetadata, registry, observations):
+    eligibility = pre_analysis_eligible(
+        metadata, registry, observations, evidence_cutoff_ms=NOW
+    )
+    assert eligibility.eligible is True
+    return eligibility
 
 
 def test_openalex_record_parser_preserves_ordered_fields_and_timestamps() -> None:
@@ -251,6 +288,25 @@ def test_openalex_record_parser_preserves_ordered_fields_and_timestamps() -> Non
     assert "work_title_missing" in partial_record.partial_reasons
     assert "work_doi_missing" in partial_record.partial_reasons
 
+    equivalent_title = parse_openalex_work_record(
+        _work_payload(title="efficient kernels")
+    )
+    assert equivalent_title.title == TITLE
+    absent_display = parse_openalex_work_record(_work_payload(display_name=None))
+    assert absent_display.title == TITLE
+    absent_title = parse_openalex_work_record(_work_payload(title=None))
+    assert absent_title.title == TITLE
+    journal_pair = parse_openalex_work_record(
+        _work_payload(
+            doi="https://doi.org/10.1000/journal.1",
+            ids={
+                "openalex": f"https://openalex.org/{WORK_ID}",
+                "doi": f"https://doi.org/{DOI}",
+            },
+        )
+    )
+    assert journal_pair.linked_dois == tuple(sorted((DOI, "10.1000/journal.1")))
+
 
 @pytest.mark.parametrize(
     ("mutator", "code"),
@@ -263,6 +319,19 @@ def test_openalex_record_parser_preserves_ordered_fields_and_timestamps() -> Non
         (lambda w: {**w, "display_name": 123}, "invalid_title"),
         (lambda w: {**w, "updated_date": "not-a-time"}, "invalid_timestamp"),
         (lambda w: {**w, "doi": 123}, "invalid_doi"),
+        (lambda w: {**w, "doi": "bad"}, "invalid_doi"),
+        (
+            lambda w: {
+                **w,
+                "ids": {
+                    "openalex": f"https://openalex.org/{WORK_ID}",
+                    "doi": "bad",
+                },
+            },
+            "invalid_doi",
+        ),
+        (lambda w: {**w, "authors_count": 0}, "invalid_authorships"),
+        (lambda w: {**w, "title": "Different Work"}, "conflicting_title"),
     ],
 )
 def test_openalex_record_parser_rejects_malformed_shapes(mutator, code) -> None:
@@ -286,6 +355,10 @@ def test_openalex_request_uses_canonical_doi_base_and_retains_version() -> None:
         openalex_work_lookup_path(f"{ARXIV_ID}v2", 3)
     with pytest.raises(IdentityContractError):
         openalex_work_lookup_path(ARXIV_ID)
+    with pytest.raises(IdentityContractError):
+        openalex_work_lookup_path(ARXIV_ID, "2501.01234v2")
+    with pytest.raises(IdentityContractError):
+        openalex_work_lookup_path(ARXIV_ID, "2")
     with pytest.raises(IdentityContractError):
         openalex_work_lookup_path("not-an-arxiv-id", 1)
 
@@ -432,25 +505,17 @@ def test_openalex_missing_partial_mismatched_and_multiple_outcomes() -> None:
     )
     assert mismatched.status == OPENALEX_STATUS_MISMATCHED
     assert mismatched.reason == "requested_doi_not_linked"
-    assert len(mismatched.observations) == 1
-    assert mismatched.observations[0].linked_dois == (wrong_doi,)
-    mismatch_resolution = resolve_identity(
-        _metadata(), registry, mismatched.observations, evidence_cutoff_ms=NOW
+    assert len(mismatched.records) == 1
+    assert mismatched.observations == ()
+    mismatch_resolution = _assert_not_authorized(
+        registry, mismatched.observations
     )
-    assert mismatch_resolution.identity_status == IDENTITY_STATUS_CONFLICT
-    assert "doi_mismatch" in mismatch_resolution.conflicts
-    assert pre_analysis_eligible(
-        _metadata(), registry, mismatched.observations, evidence_cutoff_ms=NOW
-    ).eligible is False
-    with pytest.raises(AuthorizationError):
-        build_analysis_authorization(
-            _metadata(),
-            registry,
-            mismatched.observations,
-            batch_id="batch-1",
-            report_id="report-1",
-            analysis_profile="current",
-        )
+    assert mismatch_resolution.identity_status == IDENTITY_STATUS_UNVERIFIED
+    _assert_not_authorized(
+        registry,
+        mismatched.observations,
+        metadata=_metadata(doi=wrong_doi),
+    )
 
     conflicting_second = _work_payload(
         id="https://openalex.org/W999",
@@ -504,6 +569,262 @@ def test_openalex_missing_partial_mismatched_and_multiple_outcomes() -> None:
     )
     assert consistent_resolution.identity_status == IDENTITY_STATUS_VERIFIED
     assert "multiple_consistent_works" in consistent_resolution.reasons
+
+
+def test_openalex_count_title_doi_reconciliation_and_controls() -> None:
+    registry = _registry()
+    incomplete = _classify(_envelope(_work_payload(), meta={"count": 2}))
+    assert incomplete.status == OPENALEX_STATUS_PARTIAL
+    assert incomplete.reason == "incomplete_results"
+    assert incomplete.records == ()
+    assert incomplete.observations == ()
+    _assert_not_authorized(registry, incomplete.observations)
+
+    smaller = _classify(_envelope(_work_payload(), meta={"count": 0}))
+    assert smaller.status == OPENALEX_STATUS_MALFORMED
+    assert smaller.reason == "inconsistent_result_count"
+    assert smaller.observations == ()
+    _assert_not_authorized(registry, smaller.observations)
+
+    empty_partial = _classify(_envelope(meta={"count": 1}))
+    assert empty_partial.status == OPENALEX_STATUS_PARTIAL
+    assert empty_partial.reason == "incomplete_results"
+    assert empty_partial.observations == ()
+    _assert_not_authorized(registry, empty_partial.observations)
+
+    over_cap = _classify(
+        _envelope(
+            _work_payload(),
+            meta={"count": OPENALEX_WORK_RESULTS_PER_PAGE + 1},
+        )
+    )
+    assert over_cap.status == OPENALEX_STATUS_PARTIAL
+    assert over_cap.reason == "incomplete_results"
+    assert over_cap.observations == ()
+    _assert_not_authorized(registry, over_cap.observations)
+
+    zero_miss = _classify(_envelope(meta={"count": 0}))
+    assert zero_miss.status == OPENALEX_STATUS_NOT_FOUND
+    assert zero_miss.observations == ()
+    _assert_not_authorized(registry, zero_miss.observations)
+
+    absent_count = _classify(_envelope(_work_payload()))
+    assert absent_count.status == OPENALEX_STATUS_FOUND
+    _assert_eligible(_metadata(), registry, absent_count.observations)
+
+    exact_count = _classify(_envelope(_work_payload(), meta={"count": 1}))
+    assert exact_count.status == OPENALEX_STATUS_FOUND
+    _assert_eligible(_metadata(), registry, exact_count.observations)
+
+    bad_authors = _classify(_envelope(_work_payload(authors_count=0)))
+    assert bad_authors.status == OPENALEX_STATUS_MALFORMED
+    assert bad_authors.reason == "invalid_authorships"
+    assert bad_authors.observations == ()
+    _assert_not_authorized(registry, bad_authors.observations)
+
+    exact_authors = _classify(_envelope(_work_payload(authors_count=1)))
+    assert exact_authors.status == OPENALEX_STATUS_FOUND
+    _assert_eligible(_metadata(), registry, exact_authors.observations)
+
+    bad_title = _classify(_envelope(_work_payload(title="Different Work")))
+    assert bad_title.status == OPENALEX_STATUS_MALFORMED
+    assert bad_title.reason == "conflicting_title"
+    assert bad_title.observations == ()
+    _assert_not_authorized(registry, bad_title.observations)
+
+    equivalent_title = _classify(
+        _envelope(_work_payload(title="efficient kernels"))
+    )
+    assert equivalent_title.status == OPENALEX_STATUS_FOUND
+    _assert_eligible(_metadata(), registry, equivalent_title.observations)
+
+    for payload in (
+        _work_payload(display_name=None),
+        _work_payload(title=None),
+    ):
+        absent_field = _classify(_envelope(payload))
+        assert absent_field.status == OPENALEX_STATUS_FOUND
+        _assert_eligible(_metadata(), registry, absent_field.observations)
+
+    bad_top_doi = _classify(_envelope(_work_payload(doi="bad")))
+    assert bad_top_doi.status == OPENALEX_STATUS_MALFORMED
+    assert bad_top_doi.reason == "invalid_doi"
+    assert bad_top_doi.observations == ()
+    _assert_not_authorized(registry, bad_top_doi.observations)
+
+    bad_ids_doi = _classify(
+        _envelope(
+            _work_payload(
+                ids={
+                    "openalex": f"https://openalex.org/{WORK_ID}",
+                    "doi": "bad",
+                }
+            )
+        )
+    )
+    assert bad_ids_doi.status == OPENALEX_STATUS_MALFORMED
+    assert bad_ids_doi.reason == "invalid_doi"
+    assert bad_ids_doi.observations == ()
+    _assert_not_authorized(registry, bad_ids_doi.observations)
+
+    journal_doi = "10.1000/journal.1"
+    linked_pair = _classify(
+        _envelope(
+            _work_payload(
+                doi=f"https://doi.org/{journal_doi}",
+                ids={
+                    "openalex": f"https://openalex.org/{WORK_ID}",
+                    "doi": DOI_URL,
+                },
+            )
+        )
+    )
+    assert linked_pair.status == OPENALEX_STATUS_FOUND
+    _assert_eligible(_metadata(), registry, linked_pair.observations)
+
+    conflicting_second = _work_payload(
+        id="https://openalex.org/W999",
+        ids={"openalex": "https://openalex.org/W999", "doi": DOI_URL},
+        display_name="Different Work",
+        title="Different Work",
+        authorships=[
+            {
+                "author": {
+                    "id": "https://openalex.org/A9999",
+                    "display_name": "Different Author",
+                },
+                "institutions": [],
+                "raw_affiliation_strings": [],
+            }
+        ],
+    )
+    complete_multiple = _classify(
+        _envelope(_work_payload(), conflicting_second, meta={"count": 2})
+    )
+    assert complete_multiple.status == OPENALEX_STATUS_MULTIPLE
+    assert len(complete_multiple.observations) == 2
+    complete_resolution = _assert_not_authorized(
+        registry, complete_multiple.observations
+    )
+    assert complete_resolution.identity_status == IDENTITY_STATUS_CONFLICT
+
+
+def test_openalex_journal_alias_pinned_metadata_and_mismatch_conflicts() -> None:
+    registry = _registry()
+    journal_doi = "10.1000/journal.123"
+    journal_work = _work_payload(
+        doi=f"https://doi.org/{journal_doi}",
+        ids={
+            "openalex": f"https://openalex.org/{WORK_ID}",
+            "doi": f"https://doi.org/{journal_doi}",
+        },
+    )
+    unpinned = _classify(_envelope(journal_work))
+    assert unpinned.status == OPENALEX_STATUS_MISMATCHED
+    assert unpinned.reason == "requested_doi_not_linked"
+    assert len(unpinned.records) == 1
+    assert unpinned.observations == ()
+    alias_metadata = _metadata(doi=journal_doi)
+    unpinned_resolution = _assert_not_authorized(
+        registry, unpinned.observations, metadata=alias_metadata
+    )
+    assert unpinned_resolution.identity_status == IDENTITY_STATUS_UNVERIFIED
+
+    pinned = _classify(_envelope(journal_work), metadata_doi=journal_doi)
+    assert pinned.status == OPENALEX_STATUS_FOUND
+    assert pinned.reason == "linked_journal_doi_alias"
+    assert len(pinned.observations) == 1
+    assert pinned.observations[0].linked_dois == (journal_doi,)
+    alias_resolution = resolve_identity(
+        alias_metadata, registry, pinned.observations, evidence_cutoff_ms=NOW
+    )
+    assert alias_resolution.identity_status == IDENTITY_STATUS_VERIFIED
+    assert (
+        alias_resolution.method == "openalex_work_journal_doi_alias_authorships"
+    )
+    _assert_eligible(alias_metadata, registry, pinned.observations)
+    authorization = build_analysis_authorization(
+        alias_metadata,
+        registry,
+        pinned.observations,
+        batch_id="batch-1",
+        report_id="report-1",
+        analysis_profile="current",
+        evidence_cutoff_ms=NOW,
+    )
+    assert authorization.version == VERSION
+
+    competing_work = _work_payload(
+        doi=f"https://doi.org/{journal_doi}",
+        ids={
+            "openalex": f"https://openalex.org/{WORK_ID}",
+            "doi": "https://doi.org/10.48550/arxiv.2605.99999",
+        },
+    )
+    competing = _classify(
+        _envelope(competing_work), metadata_doi=journal_doi
+    )
+    assert competing.status == OPENALEX_STATUS_MISMATCHED
+    assert len(competing.observations) == 1
+    competing_resolution = resolve_identity(
+        alias_metadata, registry, competing.observations, evidence_cutoff_ms=NOW
+    )
+    assert competing_resolution.identity_status == IDENTITY_STATUS_CONFLICT
+    assert "arxiv_doi_conflict" in competing_resolution.conflicts
+    _assert_not_authorized(
+        registry, competing.observations, metadata=alias_metadata
+    )
+
+    wrong_doi = "10.1000/other"
+    wrong_work = _work_payload(
+        doi=f"https://doi.org/{wrong_doi}",
+        ids={
+            "openalex": f"https://openalex.org/{WORK_ID}",
+            "doi": f"https://doi.org/{wrong_doi}",
+        },
+    )
+    different_metadata = _metadata(doi="10.1000/different")
+    pinned_wrong = _classify(
+        _envelope(wrong_work), metadata_doi="10.1000/different"
+    )
+    assert pinned_wrong.status == OPENALEX_STATUS_MISMATCHED
+    assert len(pinned_wrong.observations) == 1
+    wrong_resolution = resolve_identity(
+        different_metadata,
+        registry,
+        pinned_wrong.observations,
+        evidence_cutoff_ms=NOW,
+    )
+    assert wrong_resolution.identity_status == IDENTITY_STATUS_CONFLICT
+    assert "doi_mismatch" in wrong_resolution.conflicts
+    _assert_not_authorized(
+        registry, pinned_wrong.observations, metadata=different_metadata
+    )
+
+    body = json.dumps(_envelope(journal_work)).encode("utf-8")
+    adapter_alias = fetch_openalex_work(
+        ARXIV_ID,
+        VERSION,
+        transport=lambda request, timeout_ms: HttpResponse(
+            status=200, body=body
+        ),
+        clock=lambda: NOW,
+        monotonic=lambda: 0.0,
+        metadata_doi=journal_doi,
+    )
+    assert adapter_alias.status == OPENALEX_STATUS_FOUND
+    assert adapter_alias.reason == "linked_journal_doi_alias"
+    adapter_unpinned = fetch_openalex_work(
+        ARXIV_ID,
+        VERSION,
+        transport=lambda request, timeout_ms: HttpResponse(
+            status=200, body=body
+        ),
+        clock=lambda: NOW,
+        monotonic=lambda: 0.0,
+    )
+    assert adapter_unpinned.status == OPENALEX_STATUS_MISMATCHED
+    assert adapter_unpinned.observations == ()
 
 
 def test_openalex_classifier_error_matrix_and_retry_bounds() -> None:
@@ -634,10 +955,20 @@ def test_openalex_classifier_error_matrix_and_retry_bounds() -> None:
 
 
 def test_openalex_redirect_validation_and_classification() -> None:
-    safe_path = f"/works?filter=doi:{DOI}&per-page=10&page=2"
-    safe = f"https://{OPENALEX_API_HOST}{safe_path}"
-    assert validate_openalex_redirect(safe, "/works") == safe_path
-    assert validate_openalex_redirect(safe_path, "/works") == safe_path
+    expected_path = f"/works?filter=doi:{DOI}&per-page=10"
+    equivalent_path = (
+        f"/works?per-page=10&filter=doi%3A10.48550%2Farxiv.{ARXIV_ID}"
+    )
+    assert (
+        validate_openalex_redirect(
+            f"https://{OPENALEX_API_HOST}{equivalent_path}", expected_path
+        )
+        == equivalent_path
+    )
+    assert validate_openalex_redirect(equivalent_path, expected_path) == equivalent_path
+    assert validate_openalex_redirect(expected_path, expected_path) == expected_path
+    assert validate_openalex_redirect(expected_path, None) is None
+    assert validate_openalex_redirect(expected_path, "/works") is None
     bad_locations = [
         "https://evil.example/works?filter=x",
         f"http://{OPENALEX_API_HOST}/works?filter=x",
@@ -651,9 +982,32 @@ def test_openalex_redirect_validation_and_classification() -> None:
         "/works/../other",
         "",
         None,
+        f"https://{OPENALEX_API_HOST}/works?per-page=10",
+        f"https://{OPENALEX_API_HOST}/works?filter=doi:10.1000/other&per-page=10",
+        (
+            f"https://{OPENALEX_API_HOST}/works?filter=doi:{DOI}"
+            f"&filter=doi:{DOI}&per-page=10"
+        ),
+        (
+            f"https://{OPENALEX_API_HOST}/works?filter=doi:{DOI}"
+            "&per-page=10&per-page=10"
+        ),
+        f"https://{OPENALEX_API_HOST}/works?filter=doi:{DOI}&per-page=25",
+        (
+            f"https://{OPENALEX_API_HOST}/works?filter=doi:{DOI}"
+            "&per-page=10&page=2"
+        ),
+        (
+            f"https://{OPENALEX_API_HOST}/works/W123?filter=doi:{DOI}"
+            "&per-page=10"
+        ),
+        (
+            f"https://{OPENALEX_API_HOST}/works?filter=doi:{DOI}"
+            "&per-page=10&sort=cited_by_count:desc"
+        ),
     ]
     for location in bad_locations:
-        assert validate_openalex_redirect(location, "/works") is None
+        assert validate_openalex_redirect(location, expected_path) is None
         outcome = _classify(
             response=_provider_response(
                 status=302,
@@ -667,11 +1021,15 @@ def test_openalex_redirect_validation_and_classification() -> None:
         assert outcome.observations == ()
     classified = _classify(
         response=_provider_response(
-            status=301, headers={"Location": safe}, body=b""
+            status=301,
+            headers={
+                "Location": f"https://{OPENALEX_API_HOST}{equivalent_path}"
+            },
+            body=b"",
         )
     )
     assert classified.status == OPENALEX_STATUS_REDIRECT
-    assert classified.redirect_path == safe_path
+    assert classified.redirect_path == equivalent_path
 
 
 def test_openalex_adapter_injects_transport_clock_and_bounds() -> None:
@@ -731,6 +1089,21 @@ def test_openalex_adapter_injects_transport_clock_and_bounds() -> None:
     assert invalid.status == OPENALEX_STATUS_INVALID_IDENTIFIER
     assert invalid.sent is False
     assert len(captured) == 1
+
+    admission_calls: list[float] = []
+
+    def counting_admission(deadline: float) -> int:
+        admission_calls.append(deadline)
+        return 1
+
+    for bad_version in ("2501.01234v2", "2", True, 0):
+        invalid_version = adapter.fetch(
+            ARXIV_ID, bad_version, admission=counting_admission
+        )
+        assert invalid_version.status == OPENALEX_STATUS_INVALID_IDENTIFIER
+        assert invalid_version.sent is False
+        assert admission_calls == []
+        assert len(captured) == 1
 
     text_adapter = OpenAlexWorkAdapter(
         transport=lambda request, timeout_ms: HttpResponse(
@@ -827,7 +1200,9 @@ def test_openalex_adapter_errors_redirects_and_no_retry_storm() -> None:
     assert oversized_outcome.observations == ()
     assert oversized_calls == [64]
 
-    safe_path = f"/works?filter=doi:{DOI}&per-page=10&page=2"
+    safe_path = (
+        f"/works?filter=doi%3A10.48550%2Farxiv.{ARXIV_ID}&per-page=10"
+    )
     redirect_requests: list[str] = []
     responses = [
         HttpResponse(
@@ -878,6 +1253,34 @@ def test_openalex_adapter_errors_redirects_and_no_retry_storm() -> None:
     assert unsafe.sent_count == 1
     assert len(unsafe_calls) == 1
 
+    pagination_calls = []
+
+    def pagination_transport(request, timeout_ms):
+        pagination_calls.append(request.path)
+        return HttpResponse(
+            status=302,
+            headers={
+                "Location": (
+                    f"https://{OPENALEX_API_HOST}/works?filter=doi:{DOI}"
+                    "&per-page=10&page=2"
+                )
+            },
+            body=b"",
+        )
+
+    pagination = fetch_openalex_work(
+        ARXIV_ID,
+        VERSION,
+        transport=pagination_transport,
+        clock=lambda: NOW,
+        monotonic=lambda: 0.0,
+    )
+    assert pagination.status == OPENALEX_STATUS_REDIRECT_REJECTED
+    assert pagination.reason == "unsafe_redirect"
+    assert pagination.sent_count == 1
+    assert pagination.observations == ()
+    assert len(pagination_calls) == 1
+
     original_path = f"/works?filter=doi:{DOI}&per-page=10"
     loop_calls = []
 
@@ -900,16 +1303,19 @@ def test_openalex_adapter_errors_redirects_and_no_retry_storm() -> None:
     assert looped.reason == "redirect_loop"
     assert len(loop_calls) == 1
 
+    second_equivalent_path = (
+        f"/works?per-page=10&filter=doi%3A10.48550%2Farxiv.{ARXIV_ID}"
+    )
     hop_responses = [
         HttpResponse(
             status=302,
-            headers={"Location": f"https://{OPENALEX_API_HOST}/{safe_path.lstrip('/')}"},
+            headers={"Location": f"https://{OPENALEX_API_HOST}{safe_path}"},
             body=b"",
         ),
         HttpResponse(
             status=302,
             headers={
-                "Location": f"https://{OPENALEX_API_HOST}/works?filter=doi:{DOI}&per-page=10&page=3"
+                "Location": f"https://{OPENALEX_API_HOST}{second_equivalent_path}"
             },
             body=b"",
         ),
@@ -1020,6 +1426,165 @@ def test_openalex_adapter_ceiling_callbacks_and_time_ceiling() -> None:
     assert deadline_hit.retryable is True
     assert deadline_hit.sent_count == 1
     assert deadline_hit.observations == ()
+
+    late_state = {"now": 0.0}
+    late_timeouts: list[int] = []
+
+    def late_success_transport(request, timeout_ms):
+        late_timeouts.append(timeout_ms)
+        late_state["now"] += 0.2
+        return HttpResponse(status=200, body=success_body)
+
+    late_success = fetch_openalex_work(
+        ARXIV_ID,
+        VERSION,
+        transport=late_success_transport,
+        config=OpenAlexConfig(timeout_ms=100, total_timeout_ms=1000),
+        clock=lambda: NOW,
+        monotonic=lambda: late_state["now"],
+        fetch_token=88,
+    )
+    assert late_success.status == OPENALEX_STATUS_TIMEOUT
+    assert late_success.reason == "request_timeout"
+    assert late_success.retryable is True
+    assert late_success.sent is True
+    assert late_success.sent_count == 1
+    assert late_success.fetch_token == 88
+    assert late_success.observations == ()
+    assert late_timeouts == [100]
+
+    timely_state = {"now": 0.0}
+
+    def timely_transport(request, timeout_ms):
+        timely_state["now"] += 0.05
+        return HttpResponse(status=200, body=success_body)
+
+    timely = fetch_openalex_work(
+        ARXIV_ID,
+        VERSION,
+        transport=timely_transport,
+        config=OpenAlexConfig(timeout_ms=100, total_timeout_ms=1000),
+        clock=lambda: NOW,
+        monotonic=lambda: timely_state["now"],
+        fetch_token=88,
+    )
+    assert timely.status == OPENALEX_STATUS_FOUND
+    assert timely.retryable is False
+    assert timely.sent_count == 1
+    assert timely.fetch_token == 88
+    assert len(timely.observations) == 1
+
+    late_redirect_state = {"now": 0.0}
+    late_redirect_calls: list[str] = []
+    redirect_target = (
+        f"/works?filter=doi%3A10.48550%2Farxiv.{ARXIV_ID}&per-page=10"
+    )
+
+    def late_redirect_transport(request, timeout_ms):
+        late_redirect_calls.append(request.path)
+        late_redirect_state["now"] += 0.2
+        return HttpResponse(
+            status=302,
+            headers={
+                "Location": f"https://{OPENALEX_API_HOST}{redirect_target}"
+            },
+            body=b"",
+        )
+
+    late_redirect = fetch_openalex_work(
+        ARXIV_ID,
+        VERSION,
+        transport=late_redirect_transport,
+        config=OpenAlexConfig(timeout_ms=100, total_timeout_ms=1000),
+        clock=lambda: NOW,
+        monotonic=lambda: late_redirect_state["now"],
+        fetch_token=89,
+    )
+    assert late_redirect.status == OPENALEX_STATUS_TIMEOUT
+    assert late_redirect.retryable is True
+    assert late_redirect.sent is True
+    assert late_redirect.sent_count == 1
+    assert late_redirect.fetch_token == 89
+    assert late_redirect.redirects_followed == 0
+    assert late_redirect.observations == ()
+    assert len(late_redirect_calls) == 1
+
+    first_calls = {"admission": 0, "transport": 0}
+
+    def first_admission(deadline: float) -> int:
+        first_calls["admission"] += 1
+        return 11
+
+    def first_transport(request, timeout_ms):
+        first_calls["transport"] += 1
+        return HttpResponse(status=200, body=success_body)
+
+    def raise_budget_ceiling():
+        raise OpenAlexCeilingExceeded("budget")
+
+    byte_refused_first = fetch_openalex_work(
+        ARXIV_ID,
+        VERSION,
+        transport=first_transport,
+        admission=first_admission,
+        clock=lambda: NOW,
+        monotonic=lambda: 0.0,
+        ceiling_callbacks=OpenAlexCeilingCallbacks(
+            response_byte_ceiling=raise_budget_ceiling
+        ),
+    )
+    assert byte_refused_first.status == OPENALEX_STATUS_CEILING_EXCEEDED
+    assert byte_refused_first.reason == "budget"
+    assert byte_refused_first.retryable is True
+    assert byte_refused_first.sent is False
+    assert byte_refused_first.sent_count == 0
+    assert byte_refused_first.fetch_token is None
+    assert byte_refused_first.observations == ()
+    assert first_calls == {"admission": 0, "transport": 0}
+
+    redirect_calls = {"admission": 0, "transport": 0, "byte": 0}
+
+    def redirect_admission(deadline: float) -> int:
+        redirect_calls["admission"] += 1
+        return 55
+
+    def redirect_then_refuse_transport(request, timeout_ms):
+        redirect_calls["transport"] += 1
+        return HttpResponse(
+            status=302,
+            headers={
+                "Location": f"https://{OPENALEX_API_HOST}{redirect_target}"
+            },
+            body=b"",
+        )
+
+    def byte_refuse_after_redirect():
+        redirect_calls["byte"] += 1
+        if redirect_calls["byte"] == 1:
+            return 4096
+        raise OpenAlexCeilingExceeded("budget", retryable=False)
+
+    byte_refused_redirect = fetch_openalex_work(
+        ARXIV_ID,
+        VERSION,
+        transport=redirect_then_refuse_transport,
+        admission=redirect_admission,
+        config=OpenAlexConfig(max_redirects=2),
+        clock=lambda: NOW,
+        monotonic=lambda: 0.0,
+        ceiling_callbacks=OpenAlexCeilingCallbacks(
+            response_byte_ceiling=byte_refuse_after_redirect
+        ),
+    )
+    assert byte_refused_redirect.status == OPENALEX_STATUS_CEILING_EXCEEDED
+    assert byte_refused_redirect.reason == "budget"
+    assert byte_refused_redirect.retryable is False
+    assert byte_refused_redirect.sent is True
+    assert byte_refused_redirect.sent_count == 1
+    assert byte_refused_redirect.redirects_followed == 1
+    assert byte_refused_redirect.fetch_token == 55
+    assert byte_refused_redirect.observations == ()
+    assert redirect_calls == {"admission": 1, "transport": 1, "byte": 2}
 
     admitted_calls = []
 

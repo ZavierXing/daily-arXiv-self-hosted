@@ -259,6 +259,7 @@ class OpenAlexWorkAdapter:
         fetch_token: int | None = None,
         revision: int | None = None,
         identity_provenance: str = "verified_exact",
+        metadata_doi: Any = None,
         deadline_mono: float | None = None,
         admission: Callable[[float], int] | None = None,
         refund: Callable[[int], Any] | None = None,
@@ -348,6 +349,7 @@ class OpenAlexWorkAdapter:
                     fetch_token=last_token,
                     received_at_ms=last_received_at,
                 )
+            hop_limit = effective_limit
             if callbacks is not None:
                 try:
                     if callbacks.before_request is not None:
@@ -407,6 +409,30 @@ class OpenAlexWorkAdapter:
                                     fetch_token=last_token,
                                     received_at_ms=last_received_at,
                                 )
+                    if callbacks.response_byte_ceiling is not None:
+                        callback_limit = callbacks.response_byte_ceiling()
+                        if callback_limit is not None:
+                            if (
+                                isinstance(callback_limit, bool)
+                                or not isinstance(callback_limit, int)
+                            ):
+                                raise ValueError(
+                                    "response_byte_ceiling must return an integer or None"
+                                )
+                            if callback_limit <= 0:
+                                return self._base_outcome(
+                                    OPENALEX_STATUS_CEILING_EXCEEDED,
+                                    base=base,
+                                    requested_version=requested_version,
+                                    requested_doi=requested_doi,
+                                    reason="response_ceiling",
+                                    retryable=True,
+                                    sent_count=sent_count,
+                                    redirects_followed=redirects_followed,
+                                    fetch_token=last_token,
+                                    received_at_ms=last_received_at,
+                                )
+                            hop_limit = min(effective_limit, callback_limit)
                 except OpenAlexCeilingExceeded as exc:
                     return self._base_outcome(
                         OPENALEX_STATUS_CEILING_EXCEEDED,
@@ -420,31 +446,6 @@ class OpenAlexWorkAdapter:
                         fetch_token=last_token,
                         received_at_ms=last_received_at,
                     )
-            hop_limit = effective_limit
-            if callbacks is not None and callbacks.response_byte_ceiling is not None:
-                callback_limit = callbacks.response_byte_ceiling()
-                if callback_limit is not None:
-                    if (
-                        isinstance(callback_limit, bool)
-                        or not isinstance(callback_limit, int)
-                    ):
-                        raise ValueError(
-                            "response_byte_ceiling must return an integer or None"
-                        )
-                    if callback_limit <= 0:
-                        return self._base_outcome(
-                            OPENALEX_STATUS_CEILING_EXCEEDED,
-                            base=base,
-                            requested_version=requested_version,
-                            requested_doi=requested_doi,
-                            reason="response_ceiling",
-                            retryable=True,
-                            sent_count=sent_count,
-                            redirects_followed=redirects_followed,
-                            fetch_token=last_token,
-                            received_at_ms=last_received_at,
-                        )
-                    hop_limit = min(effective_limit, callback_limit)
             token = fetch_token
             if admission is not None:
                 try:
@@ -488,7 +489,9 @@ class OpenAlexWorkAdapter:
                         fetch_token=last_token,
                         received_at_ms=last_received_at,
                     )
-            remaining_ms = int((deadline - self.monotonic()) * 1000)
+            send_started_mono = self.monotonic()
+            remaining_seconds_for_send = deadline - send_started_mono
+            remaining_ms = int(remaining_seconds_for_send * 1000)
             if remaining_ms <= 0:
                 if admission is not None and refund is not None and token is not None:
                     try:
@@ -507,7 +510,15 @@ class OpenAlexWorkAdapter:
                     fetch_token=last_token,
                     received_at_ms=last_received_at,
                 )
+            request_deadline = (
+                send_started_mono + self.config.timeout_ms / 1000.0
+            )
+            send_deadline = min(deadline, request_deadline)
             send_timeout_ms = max(1, min(self.config.timeout_ms, remaining_ms))
+            request_limited = request_deadline < deadline
+            timeout_reason = (
+                "request_timeout" if request_limited else "deadline_exceeded"
+            )
             request = HttpRequest(
                 method="GET",
                 scheme="https",
@@ -529,13 +540,13 @@ class OpenAlexWorkAdapter:
             last_token = token
             receipt = self._sample_clock(clock)
             last_received_at = receipt
-            if self.monotonic() > deadline:
+            if self.monotonic() > send_deadline:
                 return self._base_outcome(
                     OPENALEX_STATUS_TIMEOUT,
                     base=base,
                     requested_version=requested_version,
                     requested_doi=requested_doi,
-                    reason="deadline_exceeded",
+                    reason=timeout_reason,
                     retryable=True,
                     sent_count=sent_count,
                     redirects_followed=redirects_followed,
@@ -584,6 +595,7 @@ class OpenAlexWorkAdapter:
                 fetch_token=last_token,
                 revision=revision,
                 identity_provenance=identity_provenance,
+                metadata_doi=metadata_doi,
             )
             if outcome.status == OPENALEX_STATUS_REDIRECT:
                 redirect_path = outcome.redirect_path
@@ -675,6 +687,7 @@ def fetch_openalex_work(
     fetch_token: int | None = None,
     revision: int | None = None,
     identity_provenance: str = "verified_exact",
+    metadata_doi: Any = None,
     deadline_mono: float | None = None,
     admission: Callable[[float], int] | None = None,
     refund: Callable[[int], Any] | None = None,
@@ -693,6 +706,7 @@ def fetch_openalex_work(
         fetch_token=fetch_token,
         revision=revision,
         identity_provenance=identity_provenance,
+        metadata_doi=metadata_doi,
         deadline_mono=deadline_mono,
         admission=admission,
         refund=refund,
