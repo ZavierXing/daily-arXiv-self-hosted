@@ -30,10 +30,8 @@ from quality.storage import (
     _validate_base_arxiv_id,
     _validate_version,
     get_arxiv_metadata_attempt,
-    get_citation_attempt,
     get_repository_attempt,
     list_arxiv_metadata_observations,
-    list_citation_observations,
     list_repository_associations,
     list_repository_declarations,
     list_repository_observations,
@@ -80,11 +78,9 @@ def _project_paper_evidence_in_snapshot(
         latest_attempt=arxiv_attempt,
     )
 
-    citations = list_citation_observations(conn, base, provider)
-    citation_attempt = get_citation_attempt(conn, base, provider)
     citation_evidence = evaluate_citation(
-        citations,
-        latest_attempt=citation_attempt,
+        (),
+        latest_attempt=None,
         now_ms=now_ms,
         policy=policy,
         provider=provider,

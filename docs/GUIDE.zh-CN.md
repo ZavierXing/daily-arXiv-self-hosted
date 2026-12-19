@@ -110,6 +110,16 @@ fast 档的版本。统计页的「深度精读」卡片会直接告诉你今天
 输出格式不用 JSON，用 `@@SCORE@@`、`@@TLDR@@` 这类分隔标记。长段中文里
 混着引号、反斜杠、LaTeX 时，JSON 解析会碎，标记不会。
 
+### 可信作者/机构加权
+
+`ai/trusted_entities.json` 是从 OpenAlex Works API 自动检索生成的可信作者/机构快照，不需要人工维护名单：
+
+```bash
+python scripts/build_trusted_entities.py
+```
+
+脚本按 `research_focus` 相关的领域短语（GPU kernel、LLM serving、KV cache、分布式训练、RLHF 等）检索高引用论文，聚合作者和机构并按去重论文数/引用量筛选，默认取前 60 位作者和前 30 个机构。发布时通过规范化全名和别名匹配 arXiv 作者，`relevance >= 7` 的论文最多加 1 分且封顶 10 分；原始模型分保存在 `base_relevance_score`，并记录 `trusted_relevance_boost`、`trusted_author_matches` 和 `trusted_institution_matches`。页面卡片会显示“知名作者/机构背书”标签，并在证据筛选栏提供“知名作者/机构”筛选；详情弹层会列出命中的作者、关联机构/公司以及加权前后分数。当前 arXiv 元数据没有作者机构字段，因此机构独立匹配需要后续接入机构元数据；匹配到可信作者时，其 OpenAlex 机构会作为来源信息展示。可用 `TRUSTED_ENTITIES_PATH` 覆盖快照路径。
+
 ## 一键审稿
 
 <div align="center">

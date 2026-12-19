@@ -258,9 +258,8 @@ def _normalize_explicit_targets(
 
 
 def _job_kinds(*, paper_scoped: bool, version_scoped: bool) -> tuple[str, ...]:
+    del paper_scoped
     jobs: list[str] = []
-    if paper_scoped:
-        jobs.append(TARGET_JOB_CITATION)
     if version_scoped:
         jobs.append(TARGET_JOB_VERSION)
     return tuple(jobs)
@@ -593,7 +592,12 @@ def _validate_record_semantics(record: TargetRecord, *, mode: str) -> None:
         paper_scoped=record.paper_scoped,
         version_scoped=record.version_scoped,
     )
-    if record.job_kinds != expected_jobs:
+    legacy_jobs = (
+        ((TARGET_JOB_CITATION, TARGET_JOB_VERSION) if record.version_scoped else (TARGET_JOB_CITATION,))
+        if record.paper_scoped
+        else ()
+    )
+    if record.job_kinds != expected_jobs and record.job_kinds != legacy_jobs:
         raise TargetSetError("target job_kinds contradict scope")
     if not record.version_exists and outcome in ("displayed", "stored_not_displayed"):
         raise TargetSetError("target version existence contradicts outcome")
@@ -674,7 +678,15 @@ def _record_from_dict(
         paper_scoped=booleans["paper_scoped"],
         version_scoped=booleans["version_scoped"],
     )
-    if job_kinds != expected_jobs or len(set(job_kinds)) != len(job_kinds):
+    legacy_jobs = (
+        ((TARGET_JOB_CITATION, TARGET_JOB_VERSION) if booleans["version_scoped"] else (TARGET_JOB_CITATION,))
+        if booleans["paper_scoped"]
+        else ()
+    )
+    if (
+        job_kinds not in (expected_jobs, legacy_jobs)
+        or len(set(job_kinds)) != len(job_kinds)
+    ):
         raise TargetSetError("corrupt persisted target job_kinds")
     record = TargetRecord(
         position=position,

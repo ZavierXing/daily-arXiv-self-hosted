@@ -25,10 +25,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ProviderResponse": ("quality.outcomes", "ProviderResponse"),
     "SourceOutcome": ("quality.outcomes", "SourceOutcome"),
     "CanonicalRepository": ("quality.outcomes", "CanonicalRepository"),
-    "classify_semantic_scholar_response": (
-        "quality.outcomes",
-        "classify_semantic_scholar_response",
-    ),
     "classify_github_repository_response": (
         "quality.outcomes",
         "classify_github_repository_response",
@@ -40,7 +36,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "parse_provider_arxiv_id": ("quality.outcomes", "parse_provider_arxiv_id"),
     "strict_normalize_arxiv_id": ("quality.outcomes", "strict_normalize_arxiv_id"),
-    "semantic_scholar_lookup_path": ("quality.outcomes", "semantic_scholar_lookup_path"),
     "comments_contain_publication_statement": (
         "quality.eligibility",
         "comments_contain_publication_statement",

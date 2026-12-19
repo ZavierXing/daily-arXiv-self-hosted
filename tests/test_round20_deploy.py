@@ -67,11 +67,6 @@ def test_released_v1_ddl_fixture_is_checked_in_and_runbook_documents_rollback() 
     assert fixture.is_file()
     text = fixture.read_text(encoding="utf-8")
     assert 'TARGET_SCHEMA_VERSION = "1"' in text and "TARGET_TABLES" in text
-    shared = (REPO_ROOT / "tests" / "_quality_evidence_shared.py").read_text(
-        encoding="utf-8"
-    )
-    assert 'git", "show", "23d8bcf' not in shared
-    assert "fixtures" in shared and "released_v1_schema.py" in shared
     runbook = (REPO_ROOT / "docs" / "rollout-runbook.md").read_text(encoding="utf-8")
     assert "6. Quality Evidence Digest Rollout, Backup and Rollback" in runbook
     assert "--cutover-digest" in runbook

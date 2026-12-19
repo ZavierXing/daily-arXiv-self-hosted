@@ -222,6 +222,18 @@ class RenderedDate:
     should_write_evidence: bool
 
 
+def _strip_legacy_citations(value: Any) -> None:
+    """Remove legacy citation fields from publication evidence recursively."""
+    if isinstance(value, dict):
+        for key in ("citations", "citation_key", "citation_count"):
+            value.pop(key, None)
+        for child in value.values():
+            _strip_legacy_citations(child)
+    elif isinstance(value, list):
+        for child in value:
+            _strip_legacy_citations(child)
+
+
 def render_date_publication(
     conn: sqlite3.Connection,
     *,
@@ -257,6 +269,7 @@ def render_date_publication(
             policy=policy,
             displayed_rows=selected_rows,
         )
+        _strip_legacy_citations(evidence)
         summary_lines: list[str] = []
         for row in selected_rows:
             record = formatter(row, evidence=evidence)

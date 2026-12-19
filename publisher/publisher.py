@@ -85,6 +85,10 @@ from publisher.delivery import (
     update_unreferenced_objects,
     verify_manifest_objects,
 )
+from publisher.trusted_entities import (
+    TrustedEntitiesError,
+    apply_relevance_boost,
+)
 from publisher.provenance import (
     SUMMARY_PROVENANCE_KEY,
     ProvenanceError,
@@ -312,6 +316,13 @@ def format_jsonl_record(
     else:
         raise PublisherError(f"Invalid relevance type for {row['arxiv_id']}: {type(raw_rel).__name__}")
 
+    try:
+        relevance_score, trusted_fields = apply_relevance_boost(
+            relevance_score, authors
+        )
+    except TrustedEntitiesError as exc:
+        raise PublisherError(str(exc)) from exc
+
     relevance_reason = str(payload.get("relevance_reason") or "")
     deep = bool(payload.get("deep", False))
     raw_trend = payload.get("trend_tags")
@@ -355,6 +366,7 @@ def format_jsonl_record(
         "deep": deep,
         "trend_tags": trend_tags,
     }
+    record.update(trusted_fields)
     if supplied_evidence is not None:
         if not isinstance(supplied_evidence, Mapping):
             raise PublisherError(
@@ -366,21 +378,15 @@ def format_jsonl_record(
             or "version_evidence" in supplied_evidence
         ):
             base = str(row["arxiv_id"])
-            citations = supplied_evidence.get("citations", {})
             versions = supplied_evidence.get(
                 "versions", supplied_evidence.get("version_evidence", {})
             )
-            if not isinstance(citations, Mapping) or not isinstance(versions, Mapping):
+            if not isinstance(versions, Mapping):
                 raise PublisherError(
                     f"Invalid evidence maps for {row['arxiv_id']}"
                 )
             version_key = f"{base}@{displayed_version}"
-            sliced: dict[str, Any] = {
-                "citations": {},
-                "versions": {},
-            }
-            if base in citations:
-                sliced["citations"][base] = citations[base]
+            sliced: dict[str, Any] = {"versions": {}}
             if version_key in versions:
                 sliced["versions"][version_key] = versions[version_key]
             record["evidence"] = sliced

@@ -30,7 +30,7 @@
     renderedRange: null,
     renderedRevision: null,
     renderedWant: null,
-    evidenceFilters: { citations: false, repository: false, publication: false, any: false },
+    evidenceFilters: { repository: false, publication: false, trusted: false, any: false },
     evidenceTimer: null
   };
 
@@ -103,11 +103,6 @@
     if (!global.Evidence) return '';
     var ev = Evidence.evaluate(p, now);
     var out = '';
-    if (ev.citation.eligible) {
-      out += '<span class="evidence-badge evidence-badge-citations" data-evidence-badge="citations" ' +
-        'data-count="' + ev.citation.count + '" title="' + esc(t('evidence.attribution.semantic_scholar') + ' · ' + t('evidence.scope.paper')) + '">' +
-        esc(t('evidence.badge.citations', { count: ev.citation.count })) + '</span>';
-    }
     if (ev.repository.eligible) {
       var archived = ev.repository.eligibleEntries.some(function (e) { return e.archived; });
       out += '<span class="evidence-badge evidence-badge-repository" data-evidence-badge="repository" ' +
@@ -120,18 +115,6 @@
         esc(t('evidence.badge.publication')) + '</span>';
     }
     return out;
-  }
-
-  function citationHistoryHtml(history) {
-    if (!history || !history.length) return '';
-    var items = history.slice(0, 32).map(function (h) {
-      var label = h.count === null
-        ? t('evidence.historyEntryCitationAbsent', { time: formatMs(h.observedAt), source: h.source || '—' })
-        : t('evidence.historyEntryCitation', { time: formatMs(h.observedAt), count: h.count, source: h.source || '—' });
-      var extra = typeof h.freshnessDeadline === 'number' ? ' · ' + t('evidence.freshUntil', { time: formatMs(h.freshnessDeadline) }) : '';
-      return '<li>' + esc(label + extra) + '</li>';
-    }).join('');
-    return '<div class="evidence-history"><h5>' + esc(t('evidence.history')) + '</h5><ul>' + items + '</ul></div>';
   }
 
   function publicationHistoryHtml(history) {
@@ -203,26 +186,6 @@
         esc(t('evidence.fileUnavailable', { reason: reasonLabel(d.evidenceReason) })) + '</p>';
     }
 
-    var c = ev.citation;
-    var cit = '<div class="evidence-block" data-evidence="citations"><h5>' + esc(t('evidence.citations')) + '</h5>' +
-      '<p class="evidence-attribution">' + esc(t('evidence.attribution.semantic_scholar')) + ' · ' + esc(t('evidence.scope.paper')) + '</p>';
-    if (c.eligible) {
-      cit += '<p class="evidence-current" data-state="current">' + esc(t('evidence.verifiedCount', { count: c.count })) + '</p>';
-    } else {
-      var citReason = reasonLabel(c.reason || 'unavailable');
-      var citState = c.current
-        ? t('evidence.notCurrent', { reason: citReason })
-        : (t('evidence.unavailableState') + ' · ' + citReason);
-      cit += '<p class="evidence-unavailable" data-state="' + (c.current ? 'stale' : 'unavailable') + '" data-reason="' + esc(c.reason || 'unavailable') + '">' +
-        esc(citState) + '</p>';
-      if (c.count !== null) {
-        cit += '<p class="evidence-history-count">' + esc(t('evidence.lastObservedCount', { count: c.count })) + '</p>';
-      } else {
-        cit += '<p class="evidence-absent-count">' + esc(t('evidence.absentCount')) + '</p>';
-      }
-    }
-    cit += evidenceTimeHtml(c.observedAt, c.freshnessDeadline) + citationHistoryHtml(c.history) + '</div>';
-
     var ver = '';
     if (d.versionReason || ev.versionReason) {
       var vr = d.versionReason || ev.versionReason;
@@ -282,7 +245,7 @@
       ver = pubHtml + repoHtml;
     }
     return '<div id="evidenceDetail" class="evidence-section"><h4>' + esc(t('evidence.title')) + '</h4>' +
-      meta + cit + ver + '</div>';
+      meta + ver + '</div>';
   }
 
   function refreshOpenDetailEvidence() {
@@ -320,6 +283,51 @@
     }, delay);
   }
 
+  function trustedMatches(p) {
+    return {
+      authors: Array.isArray(p.trusted_author_matches)
+        ? p.trusted_author_matches.filter(function (x) { return typeof x === 'string' && x; })
+        : [],
+      institutions: Array.isArray(p.trusted_institution_matches)
+        ? p.trusted_institution_matches.filter(function (x) { return typeof x === 'string' && x; })
+        : []
+    };
+  }
+
+  function trustedBacked(p) {
+    var m = trustedMatches(p);
+    return m.authors.length > 0 || m.institutions.length > 0;
+  }
+
+  function trustedBadgeHtml(p) {
+    if (!trustedBacked(p)) return '';
+    var m = trustedMatches(p);
+    var names = m.authors.concat(m.institutions).join(', ');
+    return '<span class="category-tag trusted-tag" data-trusted-tag="true" title="' +
+      esc(names) + '">' + esc(t('trusted.badge')) + '</span>';
+  }
+
+  function trustedDetailHtml(p) {
+    if (!trustedBacked(p)) return '';
+    var m = trustedMatches(p);
+    var parts = [];
+    if (m.authors.length) {
+      parts.push('<p data-trusted-authors="true"><strong>' + esc(t('trusted.authors')) +
+        ':</strong> ' + esc(m.authors.join(', ')) + '</p>');
+    }
+    if (m.institutions.length) {
+      parts.push('<p data-trusted-institutions="true"><strong>' + esc(t('trusted.institutions')) +
+        ':</strong> ' + esc(m.institutions.join(', ')) + '</p>');
+    }
+    if (typeof p.base_relevance_score === 'number' && typeof p.relevance_score === 'number' &&
+        p.relevance_score !== p.base_relevance_score) {
+      parts.push('<p class="hint" data-trusted-boost="true">' +
+        esc(t('trusted.boost', { base: p.base_relevance_score, final: p.relevance_score })) + '</p>');
+    }
+    return '<div class="paper-section trusted-section" style="margin-top:16px" data-trusted-section="true">' +
+      '<h4>' + esc(t('trusted.detailTitle')) + '</h4>' + parts.join('') + '</div>';
+  }
+
   function anyEvidenceFilterActive() {
     return Object.keys(state.evidenceFilters).some(function (k) { return state.evidenceFilters[k]; });
   }
@@ -330,10 +338,10 @@
     var ev = Evidence.evaluate(p, now);
     return Object.keys(state.evidenceFilters).every(function (key) {
       if (!state.evidenceFilters[key]) return true;
-      if (key === 'citations') return ev.citation.eligible;
       if (key === 'repository') return ev.repository.eligible;
       if (key === 'publication') return ev.publication.eligible;
-      if (key === 'any') return ev.anyEligible;
+      if (key === 'trusted') return trustedBacked(p);
+      if (key === 'any') return ev.publication.eligible || ev.repository.eligible;
       return true;
     });
   }
@@ -363,6 +371,9 @@
           result: (p.AI && p.AI.result) || '',
           conclusion: (p.AI && p.AI.conclusion) || '',
           relevance_score: typeof p.relevance_score === 'number' ? p.relevance_score : undefined,
+          base_relevance_score: typeof p.base_relevance_score === 'number' ? p.base_relevance_score : undefined,
+          trusted_author_matches: Array.isArray(p.trusted_author_matches) ? p.trusted_author_matches : [],
+          trusted_institution_matches: Array.isArray(p.trusted_institution_matches) ? p.trusted_institution_matches : [],
           relevance_reason: p.relevance_reason || '',
           topic: p.topic || '',
           content_tags: Array.isArray(p.content_tags) ? p.content_tags : [],
@@ -424,7 +435,7 @@
     evLabel.className = 'subbar-label evidence-filter-label';
     evLabel.textContent = t('evidence.filtersLabel');
     box.appendChild(evLabel);
-    ['citations', 'repository', 'publication', 'any'].forEach(function (key) {
+    ['repository', 'publication', 'trusted', 'any'].forEach(function (key) {
       var on = !!state.evidenceFilters[key];
       var b = chip(t('evidence.filter.' + key), on, function () {
         state.evidenceFilters[key] = !state.evidenceFilters[key];
@@ -602,7 +613,7 @@
       '<div class="paper-card-header">' +
         '<h3 class="paper-card-title">' + highlight(p.title, kwTerms) + '</h3>' +
         '<p class="paper-card-authors" title="' + esc(p.authors) + '">' + highlight(p.authors, auTerms) + '</p>' +
-        '<div class="paper-card-categories">' + badge +
+        '<div class="paper-card-categories">' + badge + trustedBadgeHtml(p) +
           (p.content_tags || []).map(function (tag) {
             return '<span class="category-tag">' + esc(I18n.contentTag(tag)) + '</span>';
           }).join('') +
@@ -686,6 +697,7 @@
       '<div class="paper-sections" style="margin-top:16px">' + sections + '</div>' +
       (p.details ? '<div class="paper-section" style="margin-top:16px"><h4>' + esc(t('detail.abstract')) + '</h4>' +
                    '<p class="original-abstract">' + highlight(p.details, kw) + '</p></div>' : '') +
+      trustedDetailHtml(p) +
       '<div class="paper-section evidence-wrap" style="margin-top:16px">' + evidenceDetailHtml(p, detailNow) + '</div>';
 
     var paperSafe = safeHref(p.url);

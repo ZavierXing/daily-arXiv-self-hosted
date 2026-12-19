@@ -17,25 +17,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "GitHubFetchResult": ("acquisition.github", "GitHubFetchResult"),
     "HttpRequest": ("acquisition.transport", "HttpRequest"),
     "HttpResponse": ("acquisition.transport", "HttpResponse"),
-    "SemanticScholarAdapter": (
-        "acquisition.semantic_scholar",
-        "SemanticScholarAdapter",
-    ),
-    "SemanticScholarConfig": (
-        "acquisition.semantic_scholar",
-        "SemanticScholarConfig",
-    ),
-    "SemanticScholarFetchResult": (
-        "acquisition.semantic_scholar",
-        "SemanticScholarFetchResult",
-    ),
     "default_github_https_transport": (
         "acquisition.github",
         "default_github_https_transport",
-    ),
-    "default_https_transport": (
-        "acquisition.semantic_scholar",
-        "default_https_transport",
     ),
     "fetch_exact_arxiv_version": (
         "acquisition.arxiv",
@@ -56,10 +40,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "validate_arxiv_query_url": (
         "acquisition.arxiv",
         "validate_arxiv_query_url",
-    ),
-    "fetch_semantic_scholar_citation": (
-        "acquisition.semantic_scholar",
-        "fetch_semantic_scholar_citation",
     ),
 }
 

@@ -1,0 +1,2357 @@
+{
+  "authors": [
+    {
+      "aliases": [
+        "Song Han"
+      ],
+      "cited_by_count": 6435,
+      "examples": [
+        {
+          "cited_by_count": 1448,
+          "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 756,
+          "title": "AWQ: Activation-aware Weight Quantization for On-Device LLM Compression and Acceleration",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 74,
+          "title": "Efficient and Robust LiDAR-Based End-to-End Navigation",
+          "year": 2021
+        }
+      ],
+      "institutions": [
+        "Massachusetts Institute of Technology",
+        "Nvidia (United States)"
+      ],
+      "name": "Song Han",
+      "openalex_id": "A5070926896",
+      "score": 4791,
+      "works": 11
+    },
+    {
+      "aliases": [
+        "Ion Gabriel Stoica",
+        "Ion Stoica"
+      ],
+      "cited_by_count": 18795,
+      "examples": [
+        {
+          "cited_by_count": 331,
+          "title": "S-LoRA: Serving Thousands of Concurrent LoRA Adapters",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 446,
+          "title": "Break the Sequential Dependency of LLM Inference Using Lookahead Decoding",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 208,
+          "title": "Fast Video Generation with Sliding Tile Attention",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "University of California, Berkeley"
+      ],
+      "name": "Ion Gabriel Stoica",
+      "openalex_id": "A5041920173",
+      "score": 4631,
+      "works": 14
+    },
+    {
+      "aliases": [
+        "Christopher Ré"
+      ],
+      "cited_by_count": 11967,
+      "examples": [
+        {
+          "cited_by_count": 495,
+          "title": "KernelBench: Can LLMs Write Efficient GPU Kernels?",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 66,
+          "title": "FlashFFTConv: Efficient Convolutions for Long Sequences with Tensor Cores",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 6863,
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "year": 2022
+        }
+      ],
+      "institutions": [
+        "Stanford University"
+      ],
+      "name": "Christopher Ré",
+      "openalex_id": "A5103852640",
+      "score": 3859,
+      "works": 11
+    },
+    {
+      "aliases": [
+        "Beidi Chen"
+      ],
+      "cited_by_count": 5838,
+      "examples": [
+        {
+          "cited_by_count": 1086,
+          "title": "FlexGen: High-Throughput Generative Inference of Large Language Models with a Single GPU",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 518,
+          "title": "Deja Vu: Contextual Sparsity for Efficient LLMs at Inference Time",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 339,
+          "title": "LLM Inference Unveiled: Survey and Roofline Model Insights",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Carnegie Mellon University",
+        "Meta (United States)"
+      ],
+      "name": "Beidi Chen",
+      "openalex_id": "A5031842648",
+      "score": 3728,
+      "works": 9
+    },
+    {
+      "aliases": [
+        "Tri Dao"
+      ],
+      "cited_by_count": 14194,
+      "examples": [
+        {
+          "cited_by_count": 6863,
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "year": 2022
+        },
+        {
+          "cited_by_count": 3994,
+          "title": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 1048,
+          "title": "FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Princeton University",
+        "Stanford University"
+      ],
+      "name": "Tri Dao",
+      "openalex_id": "A5091734792",
+      "score": 3377,
+      "works": 8
+    },
+    {
+      "aliases": [
+        "Joseph E. Gonzalez",
+        "Joseph Gonzalez"
+      ],
+      "cited_by_count": 17674,
+      "examples": [
+        {
+          "cited_by_count": 331,
+          "title": "S-LoRA: Serving Thousands of Concurrent LoRA Adapters",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 33,
+          "title": "Optimizing Prediction Serving on Low-Latency Serverless Dataflow",
+          "year": 2020
+        },
+        {
+          "cited_by_count": 1086,
+          "title": "FlexGen: High-Throughput Generative Inference of Large Language Models with a Single GPU",
+          "year": 2023
+        }
+      ],
+      "institutions": [
+        "University of California, Berkeley"
+      ],
+      "name": "Joseph E. Gonzalez",
+      "openalex_id": "A5072427753",
+      "score": 3360,
+      "works": 11
+    },
+    {
+      "aliases": [
+        "Guangxuan Xiao"
+      ],
+      "cited_by_count": 3990,
+      "examples": [
+        {
+          "cited_by_count": 1448,
+          "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 756,
+          "title": "AWQ: Activation-aware Weight Quantization for On-Device LLM Compression and Acceleration",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 768,
+          "title": "Quest: Query-Aware Sparsity for Efficient Long-Context LLM Inference",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Massachusetts Institute of Technology"
+      ],
+      "name": "Guangxuan Xiao",
+      "openalex_id": "A5009724487",
+      "score": 2818,
+      "works": 6
+    },
+    {
+      "aliases": [
+        "Ying Sheng"
+      ],
+      "cited_by_count": 18851,
+      "examples": [
+        {
+          "cited_by_count": 331,
+          "title": "S-LoRA: Serving Thousands of Concurrent LoRA Adapters",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 1086,
+          "title": "FlexGen: High-Throughput Generative Inference of Large Language Models with a Single GPU",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 12392,
+          "title": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+          "year": 2023
+        }
+      ],
+      "institutions": [
+        "Stanford University",
+        "University of California, Berkeley"
+      ],
+      "name": "Ying Sheng",
+      "openalex_id": "A5083402013",
+      "score": 2806,
+      "works": 6
+    },
+    {
+      "aliases": [
+        "Zhihao Jia"
+      ],
+      "cited_by_count": 2601,
+      "examples": [
+        {
+          "cited_by_count": 294,
+          "title": "Software-hardware co-design for fast and scalable training of deep learning recommendation models",
+          "year": 2022
+        },
+        {
+          "cited_by_count": 71,
+          "title": "MPK: A Compiler and Runtime for Mega-Kernelizing Tensor Programs",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 29,
+          "title": "Optimal Kernel Orchestration for Tensor Programs with Korch",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Carnegie Mellon University",
+        "Stanford University"
+      ],
+      "name": "Zhihao Jia",
+      "openalex_id": "A5062437461",
+      "score": 2715,
+      "works": 11
+    },
+    {
+      "aliases": [
+        "Lianmin Zheng"
+      ],
+      "cited_by_count": 7071,
+      "examples": [
+        {
+          "cited_by_count": 331,
+          "title": "S-LoRA: Serving Thousands of Concurrent LoRA Adapters",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 1086,
+          "title": "FlexGen: High-Throughput Generative Inference of Large Language Models with a Single GPU",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 2676,
+          "title": "SGLang: Efficient Execution of Structured Language Model Programs",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "University of California, Berkeley"
+      ],
+      "name": "Lianmin Zheng",
+      "openalex_id": "A5061339425",
+      "score": 2708,
+      "works": 6
+    },
+    {
+      "aliases": [
+        "Haotian Tang"
+      ],
+      "cited_by_count": 3282,
+      "examples": [
+        {
+          "cited_by_count": 1448,
+          "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 756,
+          "title": "AWQ: Activation-aware Weight Quantization for On-Device LLM Compression and Acceleration",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 428,
+          "title": "DuoAttention: Efficient Long-Context LLM Inference with Retrieval and Streaming Heads",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "Massachusetts Institute of Technology",
+        "Nvidia (United States)"
+      ],
+      "name": "Haotian Tang",
+      "openalex_id": "A5101819029",
+      "score": 2328,
+      "works": 5
+    },
+    {
+      "aliases": [
+        "Chuang Gan"
+      ],
+      "cited_by_count": 4029,
+      "examples": [
+        {
+          "cited_by_count": 1448,
+          "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 243,
+          "title": "QServe: W4A8KV4 Quantization and System Co-design for Efficient LLM Serving",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 1180,
+          "title": "MCUNet: Tiny Deep Learning on IoT Devices",
+          "year": 2020
+        }
+      ],
+      "institutions": [
+        "University of Massachusetts Amherst",
+        "IBM (United States)",
+        "MIT-IBM Computing Research Lab",
+        "University of Wisconsin–Madison"
+      ],
+      "name": "Chuang Gan",
+      "openalex_id": "A5040877128",
+      "score": 2065,
+      "works": 5
+    },
+    {
+      "aliases": [
+        "Ji Lin"
+      ],
+      "cited_by_count": 3719,
+      "examples": [
+        {
+          "cited_by_count": 1448,
+          "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 756,
+          "title": "AWQ: Activation-aware Weight Quantization for On-Device LLM Compression and Acceleration",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 1180,
+          "title": "MCUNet: Tiny Deep Learning on IoT Devices",
+          "year": 2020
+        }
+      ],
+      "institutions": [
+        "Massachusetts Institute of Technology"
+      ],
+      "name": "Ji Lin",
+      "openalex_id": "A5065001783",
+      "score": 2035,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Kurt Keutzer"
+      ],
+      "cited_by_count": 2851,
+      "examples": [
+        {
+          "cited_by_count": 1010,
+          "title": "KVQuant: Towards 10 Million Context Length LLM Inference with KV Cache Quantization",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 331,
+          "title": "S-LoRA: Serving Thousands of Concurrent LoRA Adapters",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 85,
+          "title": "Squeezed Attention: Accelerating Long Context Length LLM Inference",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "University of California, Berkeley",
+        "FuriosaAI (South Korea)",
+        "University of Wisconsin–Madison",
+        "University of Massachusetts Amherst"
+      ],
+      "name": "Kurt Keutzer",
+      "openalex_id": "A5047285420",
+      "score": 2005,
+      "works": 5
+    },
+    {
+      "aliases": [
+        "Yinmin Zhong"
+      ],
+      "cited_by_count": 2663,
+      "examples": [
+        {
+          "cited_by_count": 157,
+          "title": "FLUX: Fast Software-based Communication Overlap On GPUs Through Kernel Fusion",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 380,
+          "title": "Fast Distributed Inference Serving for Large Language Models",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 1450,
+          "title": "DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Peking University"
+      ],
+      "name": "Yinmin Zhong",
+      "openalex_id": "A5000644890",
+      "score": 1963,
+      "works": 5
+    },
+    {
+      "aliases": [
+        "Yaodong Yang"
+      ],
+      "cited_by_count": 3439,
+      "examples": [
+        {
+          "cited_by_count": 1331,
+          "title": "BeaverTails: Towards Improved Safety Alignment of LLM via a Human-Preference Dataset",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 1048,
+          "title": "Safe RLHF: Safe Reinforcement Learning from Human Feedback",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 849,
+          "title": "AI Alignment: A Contemporary Survey",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "Peking University"
+      ],
+      "name": "Yaodong Yang",
+      "openalex_id": "A5090073634",
+      "score": 1911,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Yuandong Tian"
+      ],
+      "cited_by_count": 3816,
+      "examples": [
+        {
+          "cited_by_count": 2191,
+          "title": "H2O: Heavy-Hitter Oracle for Efficient Generative Inference of Large Language Models",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 742,
+          "title": "SpinQuant: LLM quantization with learned rotations",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 159,
+          "title": "TriForce: Lossless Acceleration of Long Sequence Generation with Hierarchical Speculative Decoding",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Meta (United States)"
+      ],
+      "name": "Yuandong Tian",
+      "openalex_id": "A5106668475",
+      "score": 1859,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Baris Kasikci"
+      ],
+      "cited_by_count": 1971,
+      "examples": [
+        {
+          "cited_by_count": 582,
+          "title": "FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 768,
+          "title": "Quest: Query-Aware Sparsity for Efficient Long-Context LLM Inference",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 445,
+          "title": "Atom: Low-bit Quantization for Efficient and Accurate LLM Serving",
+          "year": 2023
+        }
+      ],
+      "institutions": [
+        "University of Washington"
+      ],
+      "name": "Baris Kasikci",
+      "openalex_id": "A5050964144",
+      "score": 1821,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Damai Dai"
+      ],
+      "cited_by_count": 4867,
+      "examples": [
+        {
+          "cited_by_count": 2201,
+          "title": "DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 2060,
+          "title": "DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence",
+          "year": 2026
+        },
+        {
+          "cited_by_count": 447,
+          "title": "DeepSeek-V4.1-Flash: Pushing the Limits of KV Cache Compression",
+          "year": 2026
+        }
+      ],
+      "institutions": [
+        "DeepSeek (China)"
+      ],
+      "name": "Damai Dai",
+      "openalex_id": "A5020456783",
+      "score": 1806,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Chengqi Deng"
+      ],
+      "cited_by_count": 4014,
+      "examples": [
+        {
+          "cited_by_count": 2060,
+          "title": "DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence",
+          "year": 2026
+        },
+        {
+          "cited_by_count": 447,
+          "title": "DeepSeek-V4.1-Flash: Pushing the Limits of KV Cache Compression",
+          "year": 2026
+        },
+        {
+          "cited_by_count": 159,
+          "title": "DSpark: Confidence-Scheduled Speculative Decoding with Semi-Autoregressive Generation",
+          "year": 2026
+        }
+      ],
+      "institutions": [
+        "DeepSeek (China)"
+      ],
+      "name": "Chengqi Deng",
+      "openalex_id": "A5084839131",
+      "score": 1806,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Tianle Cai"
+      ],
+      "cited_by_count": 3348,
+      "examples": [
+        {
+          "cited_by_count": 1294,
+          "title": "Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 1468,
+          "title": "SnapKV: LLM Knows What You are Looking for Before Generation",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 332,
+          "title": "REST: Retrieval-Based Speculative Decoding",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Princeton University"
+      ],
+      "name": "Tianle Cai",
+      "openalex_id": "A5083555133",
+      "score": 1786,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Luís Ceze"
+      ],
+      "cited_by_count": 1558,
+      "examples": [
+        {
+          "cited_by_count": 121,
+          "title": "Palu: Compressing KV-Cache with Low-Rank Projection",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 240,
+          "title": "Punica: Multi-Tenant LoRA Serving",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 582,
+          "title": "FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "University of Washington",
+        "Nvidia (United States)"
+      ],
+      "name": "Luís Ceze",
+      "openalex_id": "A5081914923",
+      "score": 1726,
+      "works": 5
+    },
+    {
+      "aliases": [
+        "Amanda Askell"
+      ],
+      "cited_by_count": 40018,
+      "examples": [
+        {
+          "cited_by_count": 6194,
+          "title": "Training a Helpful and Harmless Assistant with Reinforcement Learning from Human Feedback",
+          "year": 2022
+        },
+        {
+          "cited_by_count": 1757,
+          "title": "Red Teaming Language Models to Reduce Harms: Methods, Scaling Behaviors, and Lessons Learned",
+          "year": 2022
+        },
+        {
+          "cited_by_count": 32067,
+          "title": "Training Language Models to Follow Instructions with Human Feedback",
+          "year": 2022
+        }
+      ],
+      "institutions": [
+        "OpenAI (United States)",
+        "Anthropic (United States)"
+      ],
+      "name": "Amanda Askell",
+      "openalex_id": "A5030305998",
+      "score": 1650,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Stefano Ermon"
+      ],
+      "cited_by_count": 21457,
+      "examples": [
+        {
+          "cited_by_count": 6863,
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "year": 2022
+        },
+        {
+          "cited_by_count": 13332,
+          "title": "Direct Preference Optimization: Your Language Model is Secretly a Reward Model",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 1262,
+          "title": "Diffusion Model Alignment Using Direct Preference Optimization",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Stanford University",
+        "Biohub"
+      ],
+      "name": "Stefano Ermon",
+      "openalex_id": "A5091179481",
+      "score": 1650,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Rafael Rafailov"
+      ],
+      "cited_by_count": 16008,
+      "examples": [
+        {
+          "cited_by_count": 13332,
+          "title": "Direct Preference Optimization: Your Language Model is Secretly a Reward Model",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 1414,
+          "title": "Just Ask for Calibration: Strategies for Eliciting Calibrated Confidence Scores from Language Models Fine-Tuned with Human Feedback",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 1262,
+          "title": "Diffusion Model Alignment Using Direct Preference Optimization",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Stanford University",
+        "Harvard University"
+      ],
+      "name": "Rafael Rafailov",
+      "openalex_id": "A5028522433",
+      "score": 1650,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Clark Barrett",
+        "Clark W. Barrett"
+      ],
+      "cited_by_count": 5953,
+      "examples": [
+        {
+          "cited_by_count": 1086,
+          "title": "FlexGen: High-Throughput Generative Inference of Large Language Models with a Single GPU",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 2676,
+          "title": "SGLang: Efficient Execution of Structured Language Model Programs",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 2191,
+          "title": "H2O: Heavy-Hitter Oracle for Efficient Generative Inference of Large Language Models",
+          "year": 2023
+        }
+      ],
+      "institutions": [
+        "Stanford University"
+      ],
+      "name": "Clark W. Barrett",
+      "openalex_id": "A5026961968",
+      "score": 1650,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Xuehai Pan"
+      ],
+      "cited_by_count": 3228,
+      "examples": [
+        {
+          "cited_by_count": 1331,
+          "title": "BeaverTails: Towards Improved Safety Alignment of LLM via a Human-Preference Dataset",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 1048,
+          "title": "Safe RLHF: Safe Reinforcement Learning from Human Feedback",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 849,
+          "title": "AI Alignment: A Contemporary Survey",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "Peking University"
+      ],
+      "name": "Xuehai Pan",
+      "openalex_id": "A5001682354",
+      "score": 1650,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Jiaming Tang"
+      ],
+      "cited_by_count": 2972,
+      "examples": [
+        {
+          "cited_by_count": 1448,
+          "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 756,
+          "title": "AWQ: Activation-aware Weight Quantization for On-Device LLM Compression and Acceleration",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 768,
+          "title": "Quest: Query-Aware Sparsity for Efficient Long-Context LLM Inference",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Massachusetts Institute of Technology",
+        "Shanghai Jiao Tong University"
+      ],
+      "name": "Jiaming Tang",
+      "openalex_id": "A5103244882",
+      "score": 1650,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Xupeng Miao"
+      ],
+      "cited_by_count": 1715,
+      "examples": [
+        {
+          "cited_by_count": 71,
+          "title": "MPK: A Compiler and Runtime for Mega-Kernelizing Tensor Programs",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 29,
+          "title": "Optimal Kernel Orchestration for Tensor Programs with Korch",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 936,
+          "title": "SpecInfer: Accelerating Large Language Model Serving with Tree-based Speculative Inference and Verification",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Carnegie Mellon University",
+        "Tsinghua University",
+        "Stanford University",
+        "Purdue University West Lafayette",
+        "Peking University"
+      ],
+      "name": "Xupeng Miao",
+      "openalex_id": "A5015552951",
+      "score": 1629,
+      "works": 7
+    },
+    {
+      "aliases": [
+        "Haibin Lin"
+      ],
+      "cited_by_count": 3863,
+      "examples": [
+        {
+          "cited_by_count": 157,
+          "title": "FLUX: Fast Software-based Communication Overlap On GPUs Through Kernel Fusion",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 69,
+          "title": "TileLink: Generating Efficient Compute-Communication Overlapping Kernels using Tile-Centric Primitives",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 93,
+          "title": "MegaScale-Infer: Efficient Mixture-of-Experts Model Serving with Disaggregated Expert Parallelism",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "ByteDance (China)"
+      ],
+      "name": "Haibin Lin",
+      "openalex_id": "A5084047386",
+      "score": 1625,
+      "works": 6
+    },
+    {
+      "aliases": [
+        "Matei Zaharia"
+      ],
+      "cited_by_count": 2849,
+      "examples": [
+        {
+          "cited_by_count": 372,
+          "title": "Sparse GPU Kernels for Deep Learning",
+          "year": 2020
+        },
+        {
+          "cited_by_count": 257,
+          "title": "MegaBlocks: Efficient Sparse Training with Mixture-of-Experts",
+          "year": 2022
+        },
+        {
+          "cited_by_count": 288,
+          "title": "Memory-Efficient Pipeline-Parallel DNN Training",
+          "year": 2021
+        }
+      ],
+      "institutions": [
+        "Stanford University",
+        "Databricks (United States)"
+      ],
+      "name": "Matei Zaharia",
+      "openalex_id": "A5005554337",
+      "score": 1617,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "DeepSeek-AI"
+      ],
+      "cited_by_count": 4708,
+      "examples": [
+        {
+          "cited_by_count": 2201,
+          "title": "DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 2060,
+          "title": "DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence",
+          "year": 2026
+        },
+        {
+          "cited_by_count": 447,
+          "title": "DeepSeek-V4.1-Flash: Pushing the Limits of KV Cache Compression",
+          "year": 2026
+        }
+      ],
+      "institutions": [],
+      "name": "DeepSeek-AI",
+      "openalex_id": "A5093670579",
+      "score": 1597,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Erhang Li"
+      ],
+      "cited_by_count": 4708,
+      "examples": [
+        {
+          "cited_by_count": 2201,
+          "title": "DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 2060,
+          "title": "DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence",
+          "year": 2026
+        },
+        {
+          "cited_by_count": 447,
+          "title": "DeepSeek-V4.1-Flash: Pushing the Limits of KV Cache Compression",
+          "year": 2026
+        }
+      ],
+      "institutions": [],
+      "name": "Erhang Li",
+      "openalex_id": "A5113091614",
+      "score": 1597,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Fangyun Lin"
+      ],
+      "cited_by_count": 4708,
+      "examples": [
+        {
+          "cited_by_count": 2201,
+          "title": "DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 2060,
+          "title": "DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence",
+          "year": 2026
+        },
+        {
+          "cited_by_count": 447,
+          "title": "DeepSeek-V4.1-Flash: Pushing the Limits of KV Cache Compression",
+          "year": 2026
+        }
+      ],
+      "institutions": [],
+      "name": "Fangyun Lin",
+      "openalex_id": "A5109672590",
+      "score": 1597,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Hao Guangbo"
+      ],
+      "cited_by_count": 4708,
+      "examples": [
+        {
+          "cited_by_count": 2201,
+          "title": "DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 2060,
+          "title": "DeepSeek-V4: Towards Highly Efficient Million-Token Context Intelligence",
+          "year": 2026
+        },
+        {
+          "cited_by_count": 447,
+          "title": "DeepSeek-V4.1-Flash: Pushing the Limits of KV Cache Compression",
+          "year": 2026
+        }
+      ],
+      "institutions": [],
+      "name": "Hao Guangbo",
+      "openalex_id": "A5103653555",
+      "score": 1597,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Fei Huang"
+      ],
+      "cited_by_count": 8811,
+      "examples": [
+        {
+          "cited_by_count": 431,
+          "title": "Qwen2.5-1M Technical Report",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 7642,
+          "title": "Qwen Technical Report",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 738,
+          "title": "RRHF: Rank Responses to Align Language Models with Human Feedback",
+          "year": 2023
+        }
+      ],
+      "institutions": [
+        "Alibaba Group (China)",
+        "Alibaba DAMO Academy (China)"
+      ],
+      "name": "Fei Huang",
+      "openalex_id": "A5101488344",
+      "score": 1581,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Arvind Krishnamurthy"
+      ],
+      "cited_by_count": 1443,
+      "examples": [
+        {
+          "cited_by_count": 240,
+          "title": "Punica: Multi-Tenant LoRA Serving",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 582,
+          "title": "FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 445,
+          "title": "Atom: Low-bit Quantization for Efficient and Accurate LLM Serving",
+          "year": 2023
+        }
+      ],
+      "institutions": [
+        "University of Washington"
+      ],
+      "name": "Arvind Krishnamurthy",
+      "openalex_id": "A5122916059",
+      "score": 1561,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Zhuohan Li"
+      ],
+      "cited_by_count": 2148,
+      "examples": [
+        {
+          "cited_by_count": 1086,
+          "title": "FlexGen: High-Throughput Generative Inference of Large Language Models with a Single GPU",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 175,
+          "title": "Fairness in Serving Large Language Models",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 710,
+          "title": "Alpa: Automating Inter- and Intra-Operator Parallelism for Distributed Deep Learning",
+          "year": 2022
+        }
+      ],
+      "institutions": [
+        "University of California, Berkeley"
+      ],
+      "name": "Zhuohan Li",
+      "openalex_id": "A5009362721",
+      "score": 1552,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Ramachandran Ramjee"
+      ],
+      "cited_by_count": 1941,
+      "examples": [
+        {
+          "cited_by_count": 138,
+          "title": "POD-A ttention: Unlocking Full Prefill-Decode Overlap for Faster LLM Inference",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 208,
+          "title": "vAttention: Dynamic Memory Management for Serving LLMs without PagedAttention",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 1145,
+          "title": "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Microsoft Research (India)"
+      ],
+      "name": "Ramachandran Ramjee",
+      "openalex_id": "A5015355530",
+      "score": 1546,
+      "works": 5
+    },
+    {
+      "aliases": [
+        "Ruihang Lai"
+      ],
+      "cited_by_count": 1301,
+      "examples": [
+        {
+          "cited_by_count": 71,
+          "title": "MPK: A Compiler and Runtime for Mega-Kernelizing Tensor Programs",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 582,
+          "title": "FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 306,
+          "title": "XGrammar: Flexible and Efficient Structured Generation Engine for Large Language Models",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Carnegie Mellon University"
+      ],
+      "name": "Ruihang Lai",
+      "openalex_id": "A5025482495",
+      "score": 1519,
+      "works": 6
+    },
+    {
+      "aliases": [
+        "Wei-Ming Chen"
+      ],
+      "cited_by_count": 2963,
+      "examples": [
+        {
+          "cited_by_count": 1448,
+          "title": "AWQ: Activation-aware Weight Quantization for LLM Compression and Acceleration",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 1180,
+          "title": "MCUNet: Tiny Deep Learning on IoT Devices",
+          "year": 2020
+        },
+        {
+          "cited_by_count": 335,
+          "title": "Tiny Machine Learning: Progress and Futures [Feature]",
+          "year": 2023
+        }
+      ],
+      "institutions": [
+        "Massachusetts Institute of Technology",
+        "National Taiwan University"
+      ],
+      "name": "Wei-Ming Chen",
+      "openalex_id": "A5100624436",
+      "score": 1485,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Zhijian Liu"
+      ],
+      "cited_by_count": 1321,
+      "examples": [
+        {
+          "cited_by_count": 74,
+          "title": "Efficient and Robust LiDAR-Based End-to-End Navigation",
+          "year": 2021
+        },
+        {
+          "cited_by_count": 542,
+          "title": "Fast-dLLM: Training-free Acceleration of Diffusion LLM by Enabling KV Cache and Parallel Decoding",
+          "year": 2026
+        },
+        {
+          "cited_by_count": 298,
+          "title": "DFlash: Block Diffusion for Flash Speculative Decoding",
+          "year": 2026
+        }
+      ],
+      "institutions": [
+        "Nvidia (United States)",
+        "Massachusetts Institute of Technology",
+        "University of California San Diego"
+      ],
+      "name": "Zhijian Liu",
+      "openalex_id": "A5100750264",
+      "score": 1479,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Tianqi Chen"
+      ],
+      "cited_by_count": 1303,
+      "examples": [
+        {
+          "cited_by_count": 582,
+          "title": "FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 445,
+          "title": "Atom: Low-bit Quantization for Efficient and Accurate LLM Serving",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 170,
+          "title": "SparseTIR: Composable Abstractions for Sparse Compilation in Deep Learning",
+          "year": 2023
+        }
+      ],
+      "institutions": [
+        "Carnegie Mellon University",
+        "Nvidia (United States)"
+      ],
+      "name": "Tianqi Chen",
+      "openalex_id": "A5101471083",
+      "score": 1471,
+      "works": 5
+    },
+    {
+      "aliases": [
+        "Ashish Panwar"
+      ],
+      "cited_by_count": 1911,
+      "examples": [
+        {
+          "cited_by_count": 138,
+          "title": "POD-A ttention: Unlocking Full Prefill-Decode Overlap for Faster LLM Inference",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 208,
+          "title": "vAttention: Dynamic Memory Management for Serving LLMs without PagedAttention",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 1145,
+          "title": "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Microsoft Research (India)"
+      ],
+      "name": "Ashish Panwar",
+      "openalex_id": "A5060296906",
+      "score": 1466,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Jayashree Mohan"
+      ],
+      "cited_by_count": 1911,
+      "examples": [
+        {
+          "cited_by_count": 138,
+          "title": "POD-A ttention: Unlocking Full Prefill-Decode Overlap for Faster LLM Inference",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 208,
+          "title": "vAttention: Dynamic Memory Management for Serving LLMs without PagedAttention",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 1145,
+          "title": "Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Microsoft Research (India)"
+      ],
+      "name": "Jayashree Mohan",
+      "openalex_id": "A5005136390",
+      "score": 1466,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Junchen Jiang"
+      ],
+      "cited_by_count": 1313,
+      "examples": [
+        {
+          "cited_by_count": 517,
+          "title": "CacheBlend: Fast Large Language Model Serving for RAG with Cached Knowledge Fusion",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 511,
+          "title": "CacheGen: KV Cache Compression and Streaming for Fast Large Language Model Serving",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 285,
+          "title": "LMCache: An Efficient KV Cache Layer for Enterprise-Scale LLM Inference",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "University of Chicago"
+      ],
+      "name": "Junchen Jiang",
+      "openalex_id": "A5103258769",
+      "score": 1435,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Kuntai Du"
+      ],
+      "cited_by_count": 1313,
+      "examples": [
+        {
+          "cited_by_count": 517,
+          "title": "CacheBlend: Fast Large Language Model Serving for RAG with Cached Knowledge Fusion",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 511,
+          "title": "CacheGen: KV Cache Compression and Streaming for Fast Large Language Model Serving",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 285,
+          "title": "LMCache: An Efficient KV Cache Layer for Enterprise-Scale LLM Inference",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "University of Chicago"
+      ],
+      "name": "Kuntai Du",
+      "openalex_id": "A5036272233",
+      "score": 1435,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Yihua Cheng"
+      ],
+      "cited_by_count": 1313,
+      "examples": [
+        {
+          "cited_by_count": 517,
+          "title": "CacheBlend: Fast Large Language Model Serving for RAG with Cached Knowledge Fusion",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 511,
+          "title": "CacheGen: KV Cache Compression and Streaming for Fast Large Language Model Serving",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 285,
+          "title": "LMCache: An Efficient KV Cache Layer for Enterprise-Scale LLM Inference",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "University of Chicago"
+      ],
+      "name": "Yihua Cheng",
+      "openalex_id": "A5004850046",
+      "score": 1435,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Ligeng Zhu"
+      ],
+      "cited_by_count": 1284,
+      "examples": [
+        {
+          "cited_by_count": 542,
+          "title": "Fast-dLLM: Training-free Acceleration of Diffusion LLM by Enabling KV Cache and Parallel Decoding",
+          "year": 2026
+        },
+        {
+          "cited_by_count": 335,
+          "title": "Tiny Machine Learning: Progress and Futures [Feature]",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 407,
+          "title": "LongVILA: Scaling Long-Context Visual Language Models for Long Videos",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "Nvidia (United States)",
+        "Massachusetts Institute of Technology"
+      ],
+      "name": "Ligeng Zhu",
+      "openalex_id": "A5102302662",
+      "score": 1392,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Dan Alistarh"
+      ],
+      "cited_by_count": 1598,
+      "examples": [
+        {
+          "cited_by_count": 177,
+          "title": "MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on Large Language Models",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 110,
+          "title": "QUIK: Towards End-to-end 4-Bit Inference on Generative Large Language Models",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 78,
+          "title": "RoSA: Accurate Parameter-Efficient Fine-Tuning via Robust Adaptation",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "Institute of Science and Technology Austria",
+        "Red Hat (United States)"
+      ],
+      "name": "Dan Alistarh",
+      "openalex_id": "A5083822059",
+      "score": 1383,
+      "works": 7
+    },
+    {
+      "aliases": [
+        "Jiaming Ji"
+      ],
+      "cited_by_count": 2108,
+      "examples": [
+        {
+          "cited_by_count": 1048,
+          "title": "Safe RLHF: Safe Reinforcement Learning from Human Feedback",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 849,
+          "title": "AI Alignment: A Contemporary Survey",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 211,
+          "title": "A Comprehensive Survey in LLM(-Agent) Full Stack Safety: Data, Training and Deployment",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "Peking University"
+      ],
+      "name": "Jiaming Ji",
+      "openalex_id": "A5010983432",
+      "score": 1361,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Lequn Chen"
+      ],
+      "cited_by_count": 1267,
+      "examples": [
+        {
+          "cited_by_count": 240,
+          "title": "Punica: Multi-Tenant LoRA Serving",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 582,
+          "title": "FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 445,
+          "title": "Atom: Low-bit Quantization for Efficient and Accurate LLM Serving",
+          "year": 2023
+        }
+      ],
+      "institutions": [
+        "University of Washington",
+        "Perplexity AI (United States)"
+      ],
+      "name": "Lequn Chen",
+      "openalex_id": "A5021778628",
+      "score": 1335,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Merouane Abdelkader Debbah",
+        "Merouane Debbah"
+      ],
+      "cited_by_count": 2048,
+      "examples": [
+        {
+          "cited_by_count": 1375,
+          "title": "The Falcon Series of Open Language Models",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 241,
+          "title": "6G White Paper on Edge Intelligence",
+          "year": 2020
+        },
+        {
+          "cited_by_count": 432,
+          "title": "Generative AI in cybersecurity: A comprehensive review of LLM applications and vulnerabilities",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "Technology Innovation Institute",
+        "Huawei Technologies (China)",
+        "Huawei Technologies (France)",
+        "Khalifa University of Science and Technology"
+      ],
+      "name": "Merouane Abdelkader Debbah",
+      "openalex_id": "A5056145687",
+      "score": 1323,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Torsten Hoefler"
+      ],
+      "cited_by_count": 1619,
+      "examples": [
+        {
+          "cited_by_count": 177,
+          "title": "MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on Large Language Models",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 110,
+          "title": "QUIK: Towards End-to-end 4-Bit Inference on Generative Large Language Models",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 1065,
+          "title": "QuaRot: Outlier-Free 4-Bit Inference in Rotated LLMs",
+          "year": 2024
+        }
+      ],
+      "institutions": [
+        "ETH Zurich"
+      ],
+      "name": "Torsten Hoefler",
+      "openalex_id": "A5026990786",
+      "score": 1304,
+      "works": 5
+    },
+    {
+      "aliases": [
+        "Danyang Zhuo"
+      ],
+      "cited_by_count": 1302,
+      "examples": [
+        {
+          "cited_by_count": 240,
+          "title": "Punica: Multi-Tenant LoRA Serving",
+          "year": 2023
+        },
+        {
+          "cited_by_count": 175,
+          "title": "Fairness in Serving Large Language Models",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 710,
+          "title": "Alpa: Automating Inter- and Intra-Operator Parallelism for Distributed Deep Learning",
+          "year": 2022
+        }
+      ],
+      "institutions": [
+        "Duke University"
+      ],
+      "name": "Danyang Zhuo",
+      "openalex_id": "A5007943946",
+      "score": 1292,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Daniel Fu",
+        "Daniel Y. Fu"
+      ],
+      "cited_by_count": 8040,
+      "examples": [
+        {
+          "cited_by_count": 66,
+          "title": "FlashFFTConv: Efficient Convolutions for Long Sequences with Tensor Cores",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 6863,
+          "title": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+          "year": 2022
+        },
+        {
+          "cited_by_count": 25,
+          "title": "HMAR: Efficient Hierarchical Masked Auto-Regressive Image Generation",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "Stanford University",
+        "University of California San Diego"
+      ],
+      "name": "Daniel Y. Fu",
+      "openalex_id": "A5032865467",
+      "score": 1291,
+      "works": 4
+    },
+    {
+      "aliases": [
+        "Hannaneh Hajishirzi"
+      ],
+      "cited_by_count": 1774,
+      "examples": [
+        {
+          "cited_by_count": 132,
+          "title": "MatFormer: Nested Transformer for Elastic Inference",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 1068,
+          "title": "RewardBench: Evaluating Reward Models for Language Modeling",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 574,
+          "title": "Fine-Grained Human Feedback Gives Better Rewards for Language Model Training",
+          "year": 2023
+        }
+      ],
+      "institutions": [
+        "University of Washington",
+        "Allen Institute for Artificial Intelligence"
+      ],
+      "name": "Hannaneh Hajishirzi",
+      "openalex_id": "A5082305994",
+      "score": 1282,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Raghuraman Krishnamoorthi"
+      ],
+      "cited_by_count": 1592,
+      "examples": [
+        {
+          "cited_by_count": 742,
+          "title": "SpinQuant: LLM quantization with learned rotations",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 718,
+          "title": "LLM-QAT: Data-Free Quantization Aware Training for Large Language Models",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 132,
+          "title": "ParetoQ: Improving Scaling Laws in Extremely Low-bit LLM Quantization",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "Meta (United States)"
+      ],
+      "name": "Raghuraman Krishnamoorthi",
+      "openalex_id": "A5039488725",
+      "score": 1282,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Zechun Liu"
+      ],
+      "cited_by_count": 1592,
+      "examples": [
+        {
+          "cited_by_count": 742,
+          "title": "SpinQuant: LLM quantization with learned rotations",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 718,
+          "title": "LLM-QAT: Data-Free Quantization Aware Training for Large Language Models",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 132,
+          "title": "ParetoQ: Improving Scaling Laws in Extremely Low-bit LLM Quantization",
+          "year": 2025
+        }
+      ],
+      "institutions": [],
+      "name": "Zechun Liu",
+      "openalex_id": "A5085241696",
+      "score": 1282,
+      "works": 3
+    },
+    {
+      "aliases": [
+        "Qizheng Zhang"
+      ],
+      "cited_by_count": 1157,
+      "examples": [
+        {
+          "cited_by_count": 517,
+          "title": "CacheBlend: Fast Large Language Model Serving for RAG with Cached Knowledge Fusion",
+          "year": 2025
+        },
+        {
+          "cited_by_count": 511,
+          "title": "CacheGen: KV Cache Compression and Streaming for Fast Large Language Model Serving",
+          "year": 2024
+        },
+        {
+          "cited_by_count": 129,
+          "title": "Continuum: Efficient and Robust Multi-Turn LLM Agent Scheduling with KV Cache Time-to-Live",
+          "year": 2025
+        }
+      ],
+      "institutions": [
+        "Stanford University"
+      ],
+      "name": "Qizheng Zhang",
+      "openalex_id": "A5103250112",
+      "score": 1279,
+      "works": 3
+    }
+  ],
+  "boost": {
+    "max_boost": 1,
+    "min_relevance": 7,
+    "per_match": 1,
+    "score_cap": 10
+  },
+  "generated_at": "2026-12-18T16:12:17+00:00",
+  "generator": "scripts/build_trusted_entities.py",
+  "institutions": [
+    {
+      "aliases": [
+        "Fudan University"
+      ],
+      "cited_by_count": 94827,
+      "country_code": "CN",
+      "name": "Fudan University",
+      "openalex_id": "I24943067",
+      "score": 62941,
+      "works": 123
+    },
+    {
+      "aliases": [
+        "Chinese University of Hong Kong"
+      ],
+      "cited_by_count": 84056,
+      "country_code": "HK",
+      "name": "Chinese University of Hong Kong",
+      "openalex_id": "I177725633",
+      "score": 56467,
+      "works": 116
+    },
+    {
+      "aliases": [
+        "Stanford University"
+      ],
+      "cited_by_count": 195592,
+      "country_code": "US",
+      "name": "Stanford University",
+      "openalex_id": "I97018004",
+      "score": 43733,
+      "works": 105
+    },
+    {
+      "aliases": [
+        "Peking University"
+      ],
+      "cited_by_count": 52239,
+      "country_code": "CN",
+      "name": "Peking University",
+      "openalex_id": "I20231570",
+      "score": 43544,
+      "works": 143
+    },
+    {
+      "aliases": [
+        "Google DeepMind (United Kingdom)",
+        "Google DeepMind"
+      ],
+      "cited_by_count": 57999,
+      "country_code": "GB",
+      "name": "Google DeepMind (United Kingdom)",
+      "openalex_id": "I4210090411",
+      "score": 39717,
+      "works": 77
+    },
+    {
+      "aliases": [
+        "Meta (United States)",
+        "Meta"
+      ],
+      "cited_by_count": 37968,
+      "country_code": "US",
+      "name": "Meta (United States)",
+      "openalex_id": "I4210114444",
+      "score": 34943,
+      "works": 109
+    },
+    {
+      "aliases": [
+        "Nvidia (United States)",
+        "Nvidia"
+      ],
+      "cited_by_count": 54605,
+      "country_code": "US",
+      "name": "Nvidia (United States)",
+      "openalex_id": "I4210127875",
+      "score": 33861,
+      "works": 123
+    },
+    {
+      "aliases": [
+        "Tsinghua University"
+      ],
+      "cited_by_count": 31522,
+      "country_code": "CN",
+      "name": "Tsinghua University",
+      "openalex_id": "I99065089",
+      "score": 33762,
+      "works": 134
+    },
+    {
+      "aliases": [
+        "Alibaba Group (China)",
+        "Alibaba Group"
+      ],
+      "cited_by_count": 25670,
+      "country_code": "CN",
+      "name": "Alibaba Group (China)",
+      "openalex_id": "I45928872",
+      "score": 30420,
+      "works": 95
+    },
+    {
+      "aliases": [
+        "University of Washington"
+      ],
+      "cited_by_count": 68653,
+      "country_code": "US",
+      "name": "University of Washington",
+      "openalex_id": "I201448701",
+      "score": 30329,
+      "works": 84
+    },
+    {
+      "aliases": [
+        "Massachusetts Institute of Technology"
+      ],
+      "cited_by_count": 36620,
+      "country_code": "US",
+      "name": "Massachusetts Institute of Technology",
+      "openalex_id": "I63966007",
+      "score": 30139,
+      "works": 85
+    },
+    {
+      "aliases": [
+        "Carnegie Mellon University"
+      ],
+      "cited_by_count": 33601,
+      "country_code": "US",
+      "name": "Carnegie Mellon University",
+      "openalex_id": "I74973139",
+      "score": 29175,
+      "works": 111
+    },
+    {
+      "aliases": [
+        "ByteDance (China)",
+        "ByteDance"
+      ],
+      "cited_by_count": 41605,
+      "country_code": "CN",
+      "name": "ByteDance (China)",
+      "openalex_id": "I4405256866",
+      "score": 29158,
+      "works": 99
+    },
+    {
+      "aliases": [
+        "University of California, Berkeley"
+      ],
+      "cited_by_count": 112119,
+      "country_code": "US",
+      "name": "University of California, Berkeley",
+      "openalex_id": "I95457486",
+      "score": 28980,
+      "works": 97
+    },
+    {
+      "aliases": [
+        "Microsoft (United States)",
+        "Microsoft"
+      ],
+      "cited_by_count": 44614,
+      "country_code": "US",
+      "name": "Microsoft (United States)",
+      "openalex_id": "I1290206253",
+      "score": 27725,
+      "works": 78
+    },
+    {
+      "aliases": [
+        "Google (United States)",
+        "Google"
+      ],
+      "cited_by_count": 48981,
+      "country_code": "US",
+      "name": "Google (United States)",
+      "openalex_id": "I1291425158",
+      "score": 26239,
+      "works": 90
+    },
+    {
+      "aliases": [
+        "OpenAI (United States)",
+        "OpenAI"
+      ],
+      "cited_by_count": 655194,
+      "country_code": "US",
+      "name": "OpenAI (United States)",
+      "openalex_id": "I4210161460",
+      "score": 19250,
+      "works": 35
+    },
+    {
+      "aliases": [
+        "Shanghai Jiao Tong University"
+      ],
+      "cited_by_count": 18796,
+      "country_code": "CN",
+      "name": "Shanghai Jiao Tong University",
+      "openalex_id": "I183067930",
+      "score": 17939,
+      "works": 79
+    },
+    {
+      "aliases": [
+        "Moonshot AI (China)",
+        "Moonshot AI"
+      ],
+      "cited_by_count": 23668,
+      "country_code": "CN",
+      "name": "Moonshot AI (China)",
+      "openalex_id": "I4405260227",
+      "score": 16068,
+      "works": 30
+    },
+    {
+      "aliases": [
+        "DeepSeek (China)",
+        "DeepSeek"
+      ],
+      "cited_by_count": 25149,
+      "country_code": "CN",
+      "name": "DeepSeek (China)",
+      "openalex_id": "I4405257960",
+      "score": 14729,
+      "works": 46
+    },
+    {
+      "aliases": [
+        "Georgia Institute of Technology"
+      ],
+      "cited_by_count": 15564,
+      "country_code": "US",
+      "name": "Georgia Institute of Technology",
+      "openalex_id": "I130701444",
+      "score": 13228,
+      "works": 61
+    },
+    {
+      "aliases": [
+        "University of Hong Kong"
+      ],
+      "cited_by_count": 19423,
+      "country_code": "HK",
+      "name": "University of Hong Kong",
+      "openalex_id": "I889458895",
+      "score": 12931,
+      "works": 30
+    },
+    {
+      "aliases": [
+        "University of Illinois Urbana-Champaign"
+      ],
+      "cited_by_count": 15720,
+      "country_code": "US",
+      "name": "University of Illinois Urbana-Champaign",
+      "openalex_id": "I157725225",
+      "score": 12315,
+      "works": 54
+    },
+    {
+      "aliases": [
+        "Zhejiang University"
+      ],
+      "cited_by_count": 8739,
+      "country_code": "CN",
+      "name": "Zhejiang University",
+      "openalex_id": "I76130692",
+      "score": 11071,
+      "works": 47
+    },
+    {
+      "aliases": [
+        "Nanyang Technological University"
+      ],
+      "cited_by_count": 8361,
+      "country_code": "SG",
+      "name": "Nanyang Technological University",
+      "openalex_id": "I172675005",
+      "score": 10861,
+      "works": 50
+    },
+    {
+      "aliases": [
+        "Princeton University"
+      ],
+      "cited_by_count": 18033,
+      "country_code": "US",
+      "name": "Princeton University",
+      "openalex_id": "I20089843",
+      "score": 10827,
+      "works": 42
+    },
+    {
+      "aliases": [
+        "University of Chicago"
+      ],
+      "cited_by_count": 9528,
+      "country_code": "US",
+      "name": "University of Chicago",
+      "openalex_id": "I40347166",
+      "score": 10560,
+      "works": 25
+    },
+    {
+      "aliases": [
+        "Hong Kong University of Science and Technology"
+      ],
+      "cited_by_count": 12084,
+      "country_code": "HK",
+      "name": "Hong Kong University of Science and Technology",
+      "openalex_id": "I200769079",
+      "score": 10516,
+      "works": 49
+    },
+    {
+      "aliases": [
+        "Technology Innovation Institute"
+      ],
+      "cited_by_count": 21215,
+      "country_code": "AE",
+      "name": "Technology Innovation Institute",
+      "openalex_id": "I4210087059",
+      "score": 9915,
+      "works": 19
+    },
+    {
+      "aliases": [
+        "ETH Zurich"
+      ],
+      "cited_by_count": 10792,
+      "country_code": "CH",
+      "name": "ETH Zurich",
+      "openalex_id": "I35440088",
+      "score": 9739,
+      "works": 37
+    }
+  ],
+  "queries": [
+    "\"GPU kernel\"",
+    "\"CUDA kernel\"",
+    "\"kernel fusion\"",
+    "\"operator fusion\"",
+    "\"kernel optimization\"",
+    "\"FlashAttention\"",
+    "\"attention kernel\"",
+    "\"LLM inference\"",
+    "\"LLM serving\"",
+    "\"KV cache\"",
+    "\"speculative decoding\"",
+    "\"LLM quantization\"",
+    "\"inference engine\"",
+    "\"distributed training\"",
+    "\"pipeline parallelism\"",
+    "\"tensor parallelism\"",
+    "\"RLHF\"",
+    "\"reinforcement learning from human feedback\"",
+    "\"LLM training\"",
+    "\"kernel generation\"",
+    "\"CUDA optimization\"",
+    "\"deep learning compiler\"",
+    "\"tensor compiler\"",
+    "\"inference optimization\"",
+    "\"agent optimization\"",
+    "\"kernel benchmark\""
+  ],
+  "query_stats": [
+    {
+      "fetched": 30,
+      "query": "\"GPU kernel\"",
+      "total_count": 1103
+    },
+    {
+      "fetched": 30,
+      "query": "\"CUDA kernel\"",
+      "total_count": 681
+    },
+    {
+      "fetched": 30,
+      "query": "\"kernel fusion\"",
+      "total_count": 524
+    },
+    {
+      "fetched": 30,
+      "query": "\"operator fusion\"",
+      "total_count": 365
+    },
+    {
+      "fetched": 30,
+      "query": "\"kernel optimization\"",
+      "total_count": 528
+    },
+    {
+      "fetched": 30,
+      "query": "\"FlashAttention\"",
+      "total_count": 603
+    },
+    {
+      "fetched": 30,
+      "query": "\"attention kernel\"",
+      "total_count": 362
+    },
+    {
+      "fetched": 30,
+      "query": "\"LLM inference\"",
+      "total_count": 4689
+    },
+    {
+      "fetched": 30,
+      "query": "\"LLM serving\"",
+      "total_count": 1365
+    },
+    {
+      "fetched": 30,
+      "query": "\"KV cache\"",
+      "total_count": 4382
+    },
+    {
+      "fetched": 30,
+      "query": "\"speculative decoding\"",
+      "total_count": 1506
+    },
+    {
+      "fetched": 30,
+      "query": "\"LLM quantization\"",
+      "total_count": 223
+    },
+    {
+      "fetched": 30,
+      "query": "\"inference engine\"",
+      "total_count": 3267
+    },
+    {
+      "fetched": 30,
+      "query": "\"distributed training\"",
+      "total_count": 3799
+    },
+    {
+      "fetched": 30,
+      "query": "\"pipeline parallelism\"",
+      "total_count": 668
+    },
+    {
+      "fetched": 30,
+      "query": "\"tensor parallelism\"",
+      "total_count": 287
+    },
+    {
+      "fetched": 30,
+      "query": "\"RLHF\"",
+      "total_count": 3666
+    },
+    {
+      "fetched": 30,
+      "query": "\"reinforcement learning from human feedback\"",
+      "total_count": 2038
+    },
+    {
+      "fetched": 30,
+      "query": "\"LLM training\"",
+      "total_count": 2738
+    },
+    {
+      "fetched": 30,
+      "query": "\"kernel generation\"",
+      "total_count": 283
+    },
+    {
+      "fetched": 30,
+      "query": "\"CUDA optimization\"",
+      "total_count": 72
+    },
+    {
+      "fetched": 30,
+      "query": "\"deep learning compiler\"",
+      "total_count": 183
+    },
+    {
+      "fetched": 30,
+      "query": "\"tensor compiler\"",
+      "total_count": 95
+    },
+    {
+      "fetched": 30,
+      "query": "\"inference optimization\"",
+      "total_count": 647
+    },
+    {
+      "fetched": 30,
+      "query": "\"agent optimization\"",
+      "total_count": 1411
+    },
+    {
+      "fetched": 30,
+      "query": "\"kernel benchmark\"",
+      "total_count": 96
+    }
+  ],
+  "schema_version": 1,
+  "selection": {
+    "from_publication_date": "2020-01-01",
+    "max_authors": 60,
+    "max_institutions": 30,
+    "min_works": 2,
+    "per_query": 30,
+    "score_formula": "sum(min(cited_by_count, 500) + 50) across unique retrieved works",
+    "source_work_count": 685,
+    "to_publication_date": "2026-12-18"
+  },
+  "source": "OpenAlex Works API",
+  "source_url": "https://api.openalex.org/works"
+}

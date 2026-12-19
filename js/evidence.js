@@ -206,88 +206,6 @@
     };
   }
 
-  function sanitizeCitation(raw, expectedBase) {
-    if (!isObj(raw) || !expectedBase) return null;
-    var rawState = nonEmptyString(raw.state, 32) || 'unavailable';
-    var currentFlag = raw.current === true;
-    var stateConsistent = (currentFlag && rawState === 'current') ||
-      (!currentFlag && rawState !== 'current');
-    var hasReturned = Object.prototype.hasOwnProperty.call(raw, 'returned_arxiv_id');
-    var returnedOk = !hasReturned ||
-      normalizeReturnedBase(raw.returned_arxiv_id) === expectedBase;
-    var envelopeOk = raw.scope === 'paper' &&
-      raw.source === 'semantic_scholar' &&
-      VALID_STATES[rawState] === true &&
-      stateConsistent &&
-      returnedOk;
-    var history = [];
-    if (Array.isArray(raw.history)) {
-      raw.history.slice(0, 128).forEach(function (h) {
-        if (!isObj(h)) return;
-        if (h.scope !== 'paper' || h.source !== 'semantic_scholar') return;
-        var returnedBase = normalizeReturnedBase(h.returned_arxiv_id);
-        if (returnedBase === null || returnedBase !== expectedBase) return;
-        var observed = isMs(h.observed_at) ? h.observed_at : null;
-        var deadline = isMs(h.freshness_deadline) ? h.freshness_deadline : null;
-        if (observed === null || deadline === null || deadline <= observed) return;
-        if (!isNonNegInt(h.count)) return;
-        history.push({
-          count: h.count,
-          observedAt: observed,
-          freshnessDeadline: deadline,
-          source: 'semantic_scholar',
-          sourceVersion: boundedString(h.source_version, 128),
-          returnedArxivId: h.returned_arxiv_id
-        });
-      });
-    }
-    var count = isNonNegInt(raw.count) ? raw.count : null;
-    var observedAt = isMs(raw.observed_at) ? raw.observed_at : null;
-    var deadline = isMs(raw.freshness_deadline) ? raw.freshness_deadline : null;
-    var claimedCurrent = currentFlag && rawState === 'current';
-    var returnedBacked = (hasReturned && returnedOk) || history.some(function (h) {
-      return h.count === count && h.observedAt === observedAt;
-    });
-    var unbackedCount = count !== null && !returnedBacked;
-    if (unbackedCount) count = null;
-    if (!returnedBacked && history.length === 0) {
-      observedAt = null;
-      deadline = null;
-    }
-    var validCurrent = envelopeOk && claimedCurrent && count !== null &&
-      observedAt !== null && deadline !== null && deadline > observedAt &&
-      returnedBacked;
-    var reason = nonEmptyString(raw.unavailable_reason, 128) || nonEmptyString(raw.reason, 128);
-    var state = envelopeOk ? rawState : 'unavailable';
-    if (!envelopeOk) {
-      reason = 'invalid_evidence_field';
-      count = null;
-      observedAt = null;
-      deadline = null;
-    } else if (!validCurrent) {
-      if (claimedCurrent && unbackedCount) reason = reason || 'missing_returned_id';
-      else if (claimedCurrent && count === null) reason = reason || 'matched_without_count';
-      else if (claimedCurrent && observedAt === null) reason = 'observation_missing';
-      else if (claimedCurrent && (deadline === null || deadline <= observedAt)) reason = 'freshness_unknown';
-      else if (claimedCurrent && !returnedBacked) reason = reason || 'missing_returned_id';
-      else if (claimedCurrent) reason = reason || 'unavailable';
-      else if (state === 'current' && raw.current !== false) reason = reason || 'invalid_evidence_field';
-      else if (!reason) reason = 'unavailable';
-    }
-    if (claimedCurrent && !validCurrent) state = 'unavailable';
-    return {
-      state: state,
-      current: validCurrent,
-      count: count,
-      observedAt: observedAt,
-      freshnessDeadline: deadline,
-      reason: validCurrent ? null : reason,
-      latestAttempt: sanitizeAttempt(raw.latest_attempt),
-      history: history,
-      present: true
-    };
-  }
-
   function sanitizePublicationHistory(rawList, expectedVersion) {
     var history = [];
     if (!Array.isArray(rawList)) return history;
@@ -636,7 +554,6 @@
       versionAvailable: raw.version_available === true,
       versionUnavailableReason: nonEmptyString(raw.version_unavailable_reason, 128),
       versionKey: nonEmptyString(raw.version_key, MAX_ID_LENGTH + 16),
-      citations: raw.citations,
       versionEvidence: raw.version_evidence
     };
   }
@@ -671,15 +588,6 @@
       if (d) return d;
     }
     return sawMismatch ? { mismatch: true } : null;
-  }
-
-  function firstCitation(candidates, base) {
-    for (var i = 0; i < candidates.length; i++) {
-      if (!isObj(candidates[i])) continue;
-      var sanitized = sanitizeCitation(candidates[i], base);
-      if (sanitized) return sanitized;
-    }
-    return null;
   }
 
   function prepare(paper, raw, resolved) {
@@ -733,33 +641,6 @@
       }
     }
 
-    var citation = null;
-    if (identity.base) {
-      if (sidecar) {
-        var citCandidates = [];
-        if (descriptor && isObj(descriptor.citations)) citCandidates.push(descriptor.citations);
-        if (isObj(sidecar.citations)) citCandidates.push(sidecar.citations[identity.base]);
-        if (isObj(sidecar.members) && isObj(sidecar.members[identity.base])) {
-          citCandidates.push(sidecar.members[identity.base].citations);
-        }
-        citation = firstCitation(citCandidates, identity.base);
-      }
-      if (!citation) {
-        citation = {
-          present: false, state: 'unavailable', current: false, count: null,
-          observedAt: null, freshnessDeadline: null,
-          reason: !sidecar ? (evidenceReason || 'evidence_not_published') : 'never_checked',
-          latestAttempt: null, history: []
-        };
-      }
-    } else {
-      citation = {
-        present: false, state: 'unavailable', current: false, count: null,
-        observedAt: null, freshnessDeadline: null, reason: 'invalid_identity',
-        latestAttempt: null, history: []
-      };
-    }
-
     return {
       rawId: rawId,
       base: identity.base,
@@ -768,7 +649,6 @@
       language: language,
       versionReason: versionReason,
       versionEntry: versionEntry,
-      citation: citation,
       descriptorSource: descriptor ? descriptor.source : null,
       evidenceReason: evidenceReason,
       fileMeta: {
@@ -781,32 +661,6 @@
         snapshotRevision: resolved && resolved.snapshotRevision != null ? resolved.snapshotRevision : null,
         fileSource: descriptor ? descriptor.source : null
       }
-    };
-  }
-
-  function currentCitation(cit, now) {
-    var eligible = !!(cit && cit.present && cit.current && cit.count !== null &&
-      typeof cit.freshnessDeadline === 'number' && now < cit.freshnessDeadline);
-    var reason = null;
-    if (!eligible) {
-      if (!cit || !cit.present) reason = (cit && cit.reason) || 'evidence_not_published';
-      else if (cit.current && cit.count === null) reason = cit.reason || 'matched_without_count';
-      else if (cit.current && typeof cit.freshnessDeadline === 'number' && now >= cit.freshnessDeadline) reason = 'freshness_expired';
-      else if (cit.current && typeof cit.freshnessDeadline !== 'number') reason = 'freshness_unknown';
-      else reason = cit.reason || 'unavailable';
-    }
-    return {
-      eligible: eligible,
-      current: !!(cit && cit.current),
-      count: cit ? cit.count : null,
-      state: cit ? cit.state : 'unavailable',
-      reason: reason,
-      observedAt: cit ? cit.observedAt : null,
-      freshnessDeadline: cit ? cit.freshnessDeadline : null,
-      latestAttempt: cit ? cit.latestAttempt : null,
-      history: cit ? cit.history : [],
-      nextDeadline: eligible ? cit.freshnessDeadline : null,
-      present: !!(cit && cit.present)
     };
   }
 
@@ -946,9 +800,6 @@
     var data = paper && paper.evidenceData;
     if (!data) {
       return {
-        citation: currentCitation({
-          present: false, current: false, reason: 'evidence_not_published', history: []
-        }, now),
         publication: evalPublication(null, now),
         repository: evalRepositories(null, now),
         versionReason: 'evidence_not_published',
@@ -956,7 +807,6 @@
         anyEligible: false
       };
     }
-    var citation = currentCitation(data.citation, now);
     var publication;
     var repository;
     if (data.versionReason) {
@@ -973,16 +823,15 @@
       publication = evalPublication(data.versionEntry && data.versionEntry.publication, now);
       repository = evalRepositories(data.versionEntry, now);
     }
-    var deadlines = [citation.nextDeadline, publication.nextDeadline, repository.nextDeadline]
+    var deadlines = [publication.nextDeadline, repository.nextDeadline]
       .filter(function (d) { return typeof d === 'number' && d > now; });
     var nextDeadline = deadlines.length ? Math.min.apply(Math, deadlines) : null;
     return {
-      citation: citation,
       publication: publication,
       repository: repository,
       versionReason: data.versionReason,
       nextDeadline: nextDeadline,
-      anyEligible: citation.eligible || publication.eligible || repository.eligible
+      anyEligible: publication.eligible || repository.eligible
     };
   }
 
@@ -1015,7 +864,6 @@
     parseVersionNumber: parseVersionNumber,
     decodeIdentity: decodeIdentity,
     reasonKeys: reasonKeys,
-    _sanitizeCitation: sanitizeCitation,
     _sanitizeVersionEntry: sanitizeVersionEntry
   };
 })(window);

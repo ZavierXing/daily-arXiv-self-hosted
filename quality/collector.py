@@ -14,16 +14,9 @@ from typing import Any, Callable, Mapping, Sequence
 from acquisition.admission import SendRefused
 from acquisition.arxiv import ArxivAttemptConfig
 from acquisition.github import GitHubConfig, fetch_github_repository
-from acquisition.semantic_scholar import (
-    SemanticScholarConfig,
-    fetch_semantic_scholar_citation,
-)
 from producer import arxiv_backfill
 from publisher.selection import SelectionContext, resolve_selection_context
 from quality.models import (
-    CITATION_ACCEPTED,
-    CITATION_ATTEMPT_OUTCOMES,
-    CITATION_NOT_INDEXED,
     GITHUB_SOURCE,
     KNOWN_PROVIDERS,
     MAX_PROVIDER_RESPONSE_BYTES,
@@ -34,7 +27,6 @@ from quality.models import (
     REPOSITORY_ARCHIVED,
     REPOSITORY_ATTEMPT_OUTCOMES,
     REPOSITORY_INACCESSIBLE,
-    SEMANTIC_SCHOLAR_SOURCE,
     SQLITE_MAX_INT,
 )
 from quality.publication_state import (
@@ -44,7 +36,6 @@ from quality.publication_state import (
 from quality.storage import get_provider_state, provider_wait_until
 from quality.targets import (
     MAX_TARGET_SET_SIZE,
-    TARGET_JOB_CITATION,
     TARGET_JOB_VERSION,
     TargetSetError,
     create_target_set,
@@ -57,7 +48,6 @@ from quality.worker import (
     MAX_PROVIDER_BUDGET,
     MAX_WORK_ITEMS,
     SOURCE_ARXIV,
-    SOURCE_CITATION,
     SOURCE_REPOSITORY,
     WORK_OUTCOME_ACCEPTED,
     WORK_OUTCOME_BUDGET_STOPPED,
@@ -176,7 +166,6 @@ class CollectorConfig:
     retry_delay_ms: int = DEFAULT_RETRY_DELAY_MS
     budget_retry_ms: int = DEFAULT_BUDGET_RETRY_MS
     max_claims: int = 500
-    citation_budget: int = 100
     arxiv_budget: int = 100
     repository_budget: int = 100
     run_ttl_ms: int = DEFAULT_RUN_TTL_MS
@@ -184,9 +173,6 @@ class CollectorConfig:
     cleanup_max_cache: int = DEFAULT_CLEANUP_MAX_CACHE
     expiry_sweep_limit: int = DEFAULT_EXPIRY_SWEEP_LIMIT
     max_expiry_batches: int = DEFAULT_MAX_EXPIRY_BATCHES
-    semantic_config: SemanticScholarConfig = field(
-        default_factory=SemanticScholarConfig
-    )
     github_config: GitHubConfig = field(default_factory=GitHubConfig)
     arxiv_config: ArxivAttemptConfig = field(default_factory=ArxivAttemptConfig)
     _secrets: tuple[str, ...] = field(default=(), repr=False, compare=False)
@@ -194,7 +180,6 @@ class CollectorConfig:
     def __post_init__(self) -> None:
         secrets = list(self._secrets)
         for value in (
-            self.semantic_config.api_key,
             self.github_config.token,
         ):
             if isinstance(value, str) and value and value not in secrets:
@@ -204,7 +189,6 @@ class CollectorConfig:
     @property
     def budgets(self) -> dict[str, int]:
         return {
-            SEMANTIC_SCHOLAR_SOURCE: int(self.citation_budget),
             "arxiv": int(self.arxiv_budget),
             GITHUB_SOURCE: int(self.repository_budget),
         }
@@ -217,7 +201,7 @@ class CollectorConfig:
         enabled: bool | None = None,
     ) -> "CollectorConfig":
         env = os.environ if environ is None else environ
-        for secret_name in ("SEMANTIC_SCHOLAR_API_KEY", "GITHUB_TOKEN"):
+        for secret_name in ("GITHUB_TOKEN",):
             _validated_secret(env, secret_name)
         raw_run_id = env.get("QUALITY_COLLECTOR_RUN_ID")
         run_text = str(raw_run_id).strip() if raw_run_id is not None else ""
@@ -225,13 +209,11 @@ class CollectorConfig:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", run_id):
             raise CollectorError("invalid QUALITY_COLLECTOR_RUN_ID")
         try:
-            semantic_config = SemanticScholarConfig.from_env(env)
             github_config = GitHubConfig.from_env(env)
             arxiv_config = ArxivAttemptConfig.from_env(environ=env)
         except ValueError as exc:
             raise CollectorError(str(exc)) from exc
         for name, value in (
-            ("SEMANTIC_SCHOLAR_MAX_RESPONSE_BYTES", semantic_config.max_response_bytes),
             ("GITHUB_MAX_RESPONSE_BYTES", github_config.max_response_bytes),
         ):
             if value <= 0 or value > MAX_PROVIDER_RESPONSE_BYTES:
@@ -240,7 +222,7 @@ class CollectorConfig:
                 )
         secret_values = tuple(
             str(env.get(name, "")).strip()
-            for name in ("SEMANTIC_SCHOLAR_API_KEY", "GITHUB_TOKEN")
+            for name in ("GITHUB_TOKEN",)
             if str(env.get(name, "")).strip()
         )
         config_enabled = _parse_bool(
@@ -276,13 +258,6 @@ class CollectorConfig:
                 500,
                 minimum=1,
                 maximum=MAX_WORK_ITEMS,
-            ),
-            citation_budget=_parse_int(
-                env,
-                "QUALITY_COLLECTOR_CITATION_BUDGET",
-                100,
-                minimum=0,
-                maximum=MAX_PROVIDER_BUDGET,
             ),
             arxiv_budget=_parse_int(
                 env,
@@ -333,7 +308,6 @@ class CollectorConfig:
                 minimum=1,
                 maximum=10000,
             ),
-            semantic_config=semantic_config,
             github_config=github_config,
             arxiv_config=arxiv_config,
             _secrets=secret_values,
@@ -436,15 +410,6 @@ def cleanup_collector_state(
             deleted_runs.append(run_id)
             deleted_run_rows += count
     expired_cache_rows = 0
-    if max_cache_rows > 0:
-        rows = conn.execute(
-            """SELECT 1 FROM quality_citation_attempts
-               WHERE last_outcome=? AND no_record_until IS NOT NULL
-                 AND no_record_until <= ?
-               ORDER BY no_record_until ASC, rowid ASC LIMIT ?""",
-            (CITATION_NOT_INDEXED, int(now_ms), int(max_cache_rows)),
-        ).fetchall()
-        expired_cache_rows = len(rows)
     return {
         "runs_deleted": deleted_runs,
         "run_rows_deleted": deleted_run_rows,
@@ -614,107 +579,6 @@ def _settlement_result(
         fetch_token=token,
         received_at_ms=received_at_ms,
         completed_bindings=completed_bindings,
-    )
-
-
-def _citation_result(
-    ctx: Any,
-    token: int | None,
-    result: Any,
-    config: CollectorConfig,
-    gate: _CollectorSendGate | None = None,
-) -> WorkerFetchResult:
-    source = getattr(result, "source_outcome", None)
-    if source is None:
-        status = str(getattr(result, "status", "no_outcome"))
-        return _unavailable_outcome(
-            ctx, status, result, config, budget_retry=True
-        )
-    settlement_token = _result_settlement_token(result, gate) or token
-    if settlement_token is None:
-        return WorkerFetchResult(
-            outcome=WORK_OUTCOME_RETRYABLE,
-            error_class="missing_fetch_token",
-            retry_after_ms=int(config.retry_delay_ms),
-        )
-    token = int(settlement_token)
-    received = getattr(result, "received_at_ms", None)
-    if isinstance(received, bool) or not isinstance(received, int):
-        received = _ctx_now_ms(ctx)
-    outcome_name = str(source.outcome)
-    base = ctx.item.arxiv_id
-    error_class = _safe_error_class(source.reason or outcome_name)
-    source_version = config.semantic_config.source_version
-    if outcome_name == CITATION_ACCEPTED:
-        settlement = WorkerSettlement(
-            fetch_token=token,
-            received_at_ms=received,
-            outcome="accepted_count",
-            citation_count=int(source.value) if source.value is not None else 0,
-            returned_arxiv_id=source.returned_arxiv_id or base,
-            source_version=source_version,
-        )
-        return _settlement_result(
-            ctx=ctx, token=token, received_at_ms=received,
-            settlement=settlement, outcome=WORK_OUTCOME_ACCEPTED,
-        )
-    if outcome_name == CITATION_NOT_INDEXED:
-        settlement = WorkerSettlement(
-            fetch_token=token,
-            received_at_ms=received,
-            outcome=CITATION_NOT_INDEXED,
-            error_class=error_class,
-        )
-        return _settlement_result(
-            ctx=ctx, token=token, received_at_ms=received,
-            settlement=settlement, outcome=WORK_OUTCOME_NO_RECORD,
-        )
-    if outcome_name in PROVIDER_FAILURE_OUTCOMES:
-        retry_after_positive = _positive_int_ms(source.retry_after_ms)
-        if outcome_name == PROVIDER_RATE_LIMITED:
-            retry_after = _positive_wait_ms(
-                retry_after_positive, ctx.policy.rate_limit_pause_ms
-            )
-        elif outcome_name == PROVIDER_AUTH_FAILURE:
-            retry_after = _positive_wait_ms(
-                retry_after_positive, ctx.policy.auth_pause_ms
-            )
-        else:
-            retry_after = retry_after_positive
-        settlement = WorkerSettlement(
-            fetch_token=token,
-            received_at_ms=received,
-            outcome=outcome_name,
-            error_class=error_class,
-            retry_after_ms=retry_after,
-        )
-        if outcome_name in (PROVIDER_AUTH_FAILURE, PROVIDER_RATE_LIMITED):
-            return _settlement_result(
-                ctx=ctx, token=token, received_at_ms=received,
-                settlement=settlement, outcome=WORK_OUTCOME_PROVIDER_PAUSED,
-                provider_outcome=outcome_name, error_class=error_class,
-                retry_after_ms=retry_after,
-            )
-        return _settlement_result(
-            ctx=ctx, token=token, received_at_ms=received,
-            settlement=settlement, outcome=WORK_OUTCOME_RETRYABLE,
-            error_class=error_class,
-            retry_after_ms=retry_after if retry_after is not None else int(config.retry_delay_ms),
-        )
-    if outcome_name in CITATION_ATTEMPT_OUTCOMES:
-        settlement = WorkerSettlement(
-            fetch_token=token,
-            received_at_ms=received,
-            outcome=outcome_name,
-            error_class=error_class,
-        )
-        return _settlement_result(
-            ctx=ctx, token=token, received_at_ms=received,
-            settlement=settlement, outcome=WORK_OUTCOME_RETRYABLE,
-            error_class=error_class, retry_after_ms=int(config.retry_delay_ms),
-        )
-    return _unavailable_outcome(
-        ctx, "unexpected_provider_outcome", result, config, budget_retry=True
     )
 
 
@@ -1013,32 +877,7 @@ def build_collector_handlers(
     """Compose metadata-only acquisition adapters with worker settlement."""
     del now_ms_fn
     transports = transports or {}
-    semantic_transport = transports.get(SEMANTIC_SCHOLAR_SOURCE)
     github_transport = transports.get(GITHUB_SOURCE)
-
-    def citation_handler(ctx: Any) -> WorkerFetchResult:
-        gate = _CollectorSendGate(ctx, SEMANTIC_SCHOLAR_SOURCE)
-        try:
-            result = fetch_semantic_scholar_citation(
-                None,
-                ctx.item.arxiv_id,
-                now_ms=_ctx_now_ms(ctx),
-                transport=semantic_transport,
-                config=config.semantic_config,
-                policy=ctx.policy,
-                clock=ctx.current_time_ms,
-                commit=False,
-                deadline_mono=ctx.dispatch_deadline_mono,
-                admission=gate.admit,
-                refund=gate.refund,
-            )
-        except Exception:
-            return WorkerFetchResult(
-                outcome=WORK_OUTCOME_RETRYABLE,
-                error_class="adapter_error",
-                retry_after_ms=int(config.retry_delay_ms),
-            )
-        return _citation_result(ctx, None, result, config, gate)
 
     def arxiv_handler(ctx: Any) -> WorkerFetchResult:
         if ctx.item.target_version is None or int(ctx.item.target_version) <= 0:
@@ -1124,7 +963,6 @@ def build_collector_handlers(
         )
 
     return {
-        SOURCE_CITATION: citation_handler,
         SOURCE_ARXIV: arxiv_handler,
         SOURCE_REPOSITORY: repository_handler,
     }
@@ -1585,7 +1423,6 @@ def disabled_report(config: CollectorConfig) -> dict[str, Any]:
         "run_id": config.run_id,
         "skipped": "disabled",
         "credentials": {
-            "semantic_scholar_configured": bool(config.semantic_config.api_key),
             "github_configured": bool(config.github_config.token),
         },
     }
@@ -1597,7 +1434,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     from storage.db import conn as open_conn
 
     env_secrets: list[str] = []
-    for name in ("SEMANTIC_SCHOLAR_API_KEY", "GITHUB_TOKEN"):
+    for name in ("GITHUB_TOKEN",):
         raw = os.environ.get(name)
         if isinstance(raw, str):
             for value in (raw, raw.strip()):

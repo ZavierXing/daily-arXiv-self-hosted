@@ -43,16 +43,14 @@ def provider_snapshot(
     waits: list[dict[str, Any]] = []
     pauses: list[dict[str, Any]] = []
     configured_map = {
-        SEMANTIC_SCHOLAR_SOURCE: bool(config.semantic_config.api_key),
         GITHUB_SOURCE: bool(config.github_config.token),
         "arxiv": True,
     }
     for provider in sorted(KNOWN_PROVIDERS):
+        if provider == SEMANTIC_SCHOLAR_SOURCE:
+            continue
         state = get_provider_state(conn, provider)
-        requires_credential = provider in (
-            SEMANTIC_SCHOLAR_SOURCE,
-            GITHUB_SOURCE,
-        )
+        requires_credential = provider in (GITHUB_SOURCE,)
         configured = bool(configured_map.get(provider, True))
         credential = (
             "not_required"
@@ -502,9 +500,6 @@ def build_report(
         ],
         "errors": [redact_text(error, config._secrets) for error in errors],
         "credentials": {
-            "semantic_scholar_configured": bool(
-                config.semantic_config.api_key
-            ),
             "github_configured": bool(config.github_config.token),
         },
     }
