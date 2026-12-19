@@ -67,7 +67,7 @@ logger = logging.getLogger(__name__)
 class RetentionSchemaError(RuntimeError):
     """Raised when the live store schema is unsafe for destructive retention."""
 
-DEFAULT_RETENTION_DAYS = 60
+DEFAULT_RETENTION_DAYS = 365
 _LLM_RESPONSES_DIR = "llm_responses"
 _RETENTION_RESUME_UNIT = "arxiv-retention-resume"
 _RETENTION_RESUME_ENV = "ARXIV_RETENTION_RESUME"

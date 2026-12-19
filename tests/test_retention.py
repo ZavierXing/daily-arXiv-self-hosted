@@ -2455,7 +2455,7 @@ def test_lock_busy_records_skipped_and_schedules_600s_resume_timer(
         "--set",
         f"ASSETS_DIR={assets_dir}",
         "--set",
-        "RETENTION_DAYS=60",
+        "RETENTION_DAYS=365",
         "--set",
         "STAGING_TTL_HOURS=24",
         str(REPO_ROOT / "scripts" / "retention-wrapper.sh"),
