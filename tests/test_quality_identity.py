@@ -1297,6 +1297,101 @@ def test_mixed_coauthors_collectives_and_supplemental_conflicts() -> None:
         unrelated_meta, registry, [unrelated_primary, unrelated_supplemental]
     ).eligible is True
 
+    reverse_primary = _work(
+        authors=(
+            _work_author(
+                institutions=(),
+                raw_affiliations=("Stanford University",),
+            ),
+        )
+    )
+    reverse_child_lab = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        authors=(
+            _work_author(
+                institutions=(),
+                raw_affiliations=("Dao Lab",),
+            ),
+        ),
+    )
+    reverse_match = resolve_identity(
+        _metadata(), registry, [reverse_primary, reverse_child_lab]
+    )
+    assert reverse_match.identity_status == IDENTITY_STATUS_VERIFIED
+    assert reverse_match.supplemental_status == SUPPLEMENTAL_CONSISTENT
+    assert reverse_match.conflicts == ()
+
+    multi_lab_meta = _metadata(authors=("Tri Dao", "External Author"))
+    multi_lab_primary = _work(
+        authors=(
+            _work_author(),
+            _work_author(
+                name="External Author",
+                author_id="A9999",
+                institutions=(),
+                raw_affiliations=("NVIDIA",),
+            ),
+        )
+    )
+    multi_lab_supplemental = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        authors=(
+            _work_author(
+                institutions=(),
+                raw_affiliations=("Dao Lab",),
+            ),
+            _work_author(
+                name="External Author",
+                author_id=None,
+                institutions=(),
+                raw_affiliations=("NVIDIA",),
+            ),
+        ),
+    )
+    multi_lab_mask = resolve_identity(
+        multi_lab_meta, registry, [multi_lab_primary, multi_lab_supplemental]
+    )
+    assert multi_lab_mask.identity_status == IDENTITY_STATUS_CONFLICT
+    assert "supplemental_affiliation_conflict" in multi_lab_mask.conflicts
+
+    internal_aff_supplemental = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        authors=(
+            _work_author(
+                institutions=(WorkInstitution("I1003", "Princeton University"),),
+                raw_affiliations=("Stanford University",),
+            ),
+        ),
+    )
+    internal_aff_conflict = resolve_identity(
+        _metadata(), registry, [_work(), internal_aff_supplemental]
+    )
+    assert internal_aff_conflict.identity_status == IDENTITY_STATUS_CONFLICT
+    assert "supplemental_affiliation_conflict" in internal_aff_conflict.conflicts
+
+    undated_supplemental = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        observed_at=None,
+    )
+    undated_supp = resolve_identity(
+        _metadata(),
+        registry,
+        [_work(), undated_supplemental],
+        evidence_cutoff_ms=1000,
+    )
+    assert undated_supp.identity_status == IDENTITY_STATUS_VERIFIED
+    assert undated_supp.supplemental_status == SUPPLEMENTAL_NOT_PROVIDED
+    assert pre_analysis_eligible(
+        _metadata(),
+        registry,
+        [_work(), undated_supplemental],
+        evidence_cutoff_ms=1000,
+    ).eligible is True
+
     untraceable_supplemental = _work(
         provider=PROVIDER_SEMANTIC_SCHOLAR,
         work_id="S2",

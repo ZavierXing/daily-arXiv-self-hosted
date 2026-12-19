@@ -62,7 +62,7 @@ _GITHUB_URL_RE = re.compile(
 _DOI_PREFIXES = (
     "https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/", "doi:"
 )
-_DOI_RE = re.compile(r"\A10\.[0-9]{4,9}/[A-Za-z0-9._;()/:+\-]+\Z")
+_DOI_RE = re.compile(r"\A10\.(?!0{4,9}/)[0-9]{4,9}/[A-Za-z0-9._;()/:+\-]+\Z")
 
 
 class IdentityContractError(ValueError):
@@ -314,6 +314,9 @@ def normalize_doi(value: Any) -> str:
     normalized = text.lower()
     if len(normalized) > 512 or not _DOI_RE.match(normalized):
         return ""
+    suffix = normalized.split("/", 1)[1]
+    if set(suffix) <= {"0", ".", "-", "_"}:
+        return ""
     return normalized
 
 
@@ -503,9 +506,15 @@ def _work_observation_payload(observation: WorkObservation) -> dict[str, Any]:
             "invalid_observation", "observation version must be an integer or null"
         )
     if observation.arxiv_id is not None and observation.version is not None:
-        envelope_arxiv_id, envelope_version = canonical_arxiv_identity(
-            observation.arxiv_id, observation.version
-        )
+        try:
+            envelope_arxiv_id, envelope_version = canonical_arxiv_identity(
+                observation.arxiv_id, observation.version
+            )
+        except IdentityContractError:
+            envelope_arxiv_id, envelope_version = (
+                observation.arxiv_id,
+                observation.version,
+            )
     else:
         envelope_arxiv_id = observation.arxiv_id
         envelope_version = observation.version

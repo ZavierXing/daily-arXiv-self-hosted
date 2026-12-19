@@ -105,8 +105,18 @@ def _observation_included(
     return observation.observed_at <= evidence_cutoff_ms
 
 
+def _observation_id_traceable(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _work_observation_traceable(observation: WorkObservation) -> bool:
-    if observation.observation_id is None or observation.fetch_token is None:
+    if not _observation_id_traceable(observation.observation_id):
+        return False
+    if observation.fetch_token is None:
         return False
     if not isinstance(observation.source_version, str) or not observation.source_version.strip():
         return False
@@ -921,7 +931,7 @@ def resolve_identity(
             reasons=("metadata_not_verified_exact",),
         )
     if (
-        view.observation_id is None
+        not _observation_id_traceable(view.observation_id)
         or view.fetch_token is None
         or not view.source.strip()
         or not view.source_version.strip()

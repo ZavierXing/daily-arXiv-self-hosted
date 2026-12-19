@@ -101,6 +101,7 @@ def test_doi_validation_conflicting_arxiv_aliases_and_placeholders() -> None:
     placeholder_metadata = _metadata(doi="n/a")
     placeholder_work = _work(doi="n/a", linked_dois=("n/a",))
     assert normalize_doi("n/a") == ""
+    assert normalize_doi("10.0000/0000") == ""
     assert normalize_doi("10.1000/a") == "10.1000/a"
     placeholder = resolve_identity(
         placeholder_metadata, registry, [placeholder_work]
@@ -211,6 +212,15 @@ def test_work_evidence_version_binding_and_required_provenance() -> None:
     )
     assert missing_identity_eligibility.eligible is False
     assert "metadata_observation_identity_missing" in missing_identity_eligibility.reasons
+    for bad_observation_id in ("", "   "):
+        bad_metadata_id = replace(metadata_v1, observation_id=bad_observation_id)
+        assert pre_analysis_eligible(
+            bad_metadata_id, registry, [work_v1]
+        ).eligible is False
+        bad_work_id = replace(work_v1, observation_id=bad_observation_id)
+        assert pre_analysis_eligible(
+            metadata_v1, registry, [bad_work_id]
+        ).eligible is False
 
     omitted_work = WorkObservation(
         provider=PROVIDER_OPENALEX,
@@ -242,6 +252,43 @@ def test_work_evidence_version_binding_and_required_provenance() -> None:
     )
     assert missing_scope_eligibility.eligible is False
     assert "work_envelope_missing" in missing_scope_eligibility.reasons
+    for one_sided in (
+        replace(work_v1, arxiv_id=ARXIV_ID, version=None),
+        replace(work_v1, arxiv_id=None, version=1),
+    ):
+        one_sided_eligibility = pre_analysis_eligible(
+            metadata_v1, registry, [one_sided]
+        )
+        assert one_sided_eligibility.eligible is False
+        assert "work_envelope_missing" in one_sided_eligibility.reasons
+    for invalid_envelope in (
+        replace(work_v1, arxiv_id="not-an-id", version=1),
+        replace(work_v1, arxiv_id=f"{ARXIV_ID}v2v3", version=3),
+    ):
+        invalid_envelope_result = resolve_identity(
+            metadata_v1, registry, [invalid_envelope]
+        )
+        assert invalid_envelope_result.identity_status == IDENTITY_STATUS_UNVERIFIED
+        assert "work_envelope_invalid" in invalid_envelope_result.reasons
+        assert pre_analysis_eligible(
+            metadata_v1, registry, [invalid_envelope]
+        ).eligible is False
+    valid_auth = build_analysis_authorization(
+        metadata_v1,
+        registry,
+        [work_v1],
+        batch_id="batch-1",
+        report_id="report-1",
+        analysis_profile="current",
+    )
+    assert analysis_authorized(
+        metadata_v1,
+        registry,
+        [replace(work_v1, arxiv_id="not-an-id", version=1)],
+        valid_auth,
+        trusted_authorization=valid_auth,
+        analysis_profile="current",
+    ) is False
 
     undated_work = replace(work_v1, observed_at=None)
     undated_eligibility = pre_analysis_eligible(
@@ -328,6 +375,34 @@ def test_analysis_authorization_requires_trusted_exact_membership() -> None:
             profile=check_profile,
             now_ms=5000,
         ) is False, f"trusted-{field}"
+
+    cutoff_auth = build_analysis_authorization(
+        metadata,
+        registry,
+        [work],
+        batch_id="batch-1",
+        report_id="report-1",
+        analysis_profile="current",
+        evidence_cutoff_ms=1000,
+    )
+    assert analysis_authorized(
+        metadata,
+        registry,
+        [work],
+        cutoff_auth,
+        trusted_authorization=cutoff_auth,
+        analysis_profile="current",
+        evidence_cutoff_ms=1000,
+    ) is True
+    assert analysis_authorized(
+        metadata,
+        registry,
+        [work],
+        cutoff_auth,
+        trusted_authorization=cutoff_auth,
+        analysis_profile="current",
+        evidence_cutoff_ms=1001,
+    ) is False
 
     revoked = replace(nonexpiring, state="revoked")
     assert authorized(revoked, revoked, now_ms=5000) is False
