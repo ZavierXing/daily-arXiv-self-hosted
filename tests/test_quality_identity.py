@@ -403,6 +403,68 @@ def test_identity_negative_truth_table() -> None:
     )
     assert missing_author.identity_status == IDENTITY_STATUS_UNVERIFIED
 
+    work_doi_missing = resolve_identity(
+        metadata, registry, [_work(linked_dois=(), doi=None)]
+    )
+    assert work_doi_missing.identity_status == IDENTITY_STATUS_UNVERIFIED
+    assert "work_doi_missing" in work_doi_missing.reasons
+
+    work_id_missing = resolve_identity(
+        metadata, registry, [_work(work_id="")]
+    )
+    assert work_id_missing.identity_status == IDENTITY_STATUS_UNVERIFIED
+    assert "work_id_missing" in work_id_missing.reasons
+
+    blank_work_author = resolve_identity(
+        metadata,
+        registry,
+        [_work(authors=(_work_author(name="   "),))],
+    )
+    assert blank_work_author.identity_status == IDENTITY_STATUS_UNVERIFIED
+    assert "work_author_name_missing" in blank_work_author.reasons
+
+    missing_metadata_authors = resolve_identity(
+        _metadata(authors=()), registry, [_work()]
+    )
+    assert missing_metadata_authors.identity_status == IDENTITY_STATUS_UNVERIFIED
+    assert "metadata_authors_missing" in missing_metadata_authors.reasons
+
+    missing_work_authors = resolve_identity(
+        metadata, registry, [_work(authors=())]
+    )
+    assert missing_work_authors.identity_status == IDENTITY_STATUS_UNVERIFIED
+    assert "work_authors_missing" in missing_work_authors.reasons
+
+    exact_plus_incomplete = resolve_identity(
+        metadata,
+        registry,
+        [_work(work_id="W1"), _work(work_id="W2", authors=())],
+    )
+    assert exact_plus_incomplete.identity_status == IDENTITY_STATUS_UNVERIFIED
+    assert "multiple_incomplete_works" in exact_plus_incomplete.reasons
+
+    mismatched_alongside_linked = resolve_identity(
+        metadata,
+        registry,
+        [
+            _work(work_id="W1"),
+            _work(work_id="W2", linked_dois=("10.1000/wrong",)),
+        ],
+    )
+    assert mismatched_alongside_linked.identity_status == IDENTITY_STATUS_CONFLICT
+    assert "doi_mismatch" in mismatched_alongside_linked.conflicts
+
+    missing_doi_alongside_linked = resolve_identity(
+        metadata,
+        registry,
+        [
+            _work(work_id="W1"),
+            _work(work_id="W2", linked_dois=(), doi=None),
+        ],
+    )
+    assert missing_doi_alongside_linked.identity_status == IDENTITY_STATUS_CONFLICT
+    assert "unlinked_work_conflict" in missing_doi_alongside_linked.conflicts
+
     legacy_work = resolve_identity(
         metadata,
         registry,
@@ -458,6 +520,8 @@ def test_canonical_arxiv_identity_and_version_rules() -> None:
     assert canonical_arxiv_identity("2605.12345v2", 2) == ("2605.12345", 2)
     for arxiv_id, version in (
         ("2605.12345v2", 1),
+        ("2605.12345v2v3", 3),
+        ("2605.12345v2v3", 2),
         ("2605.12345", 0),
         ("2605.12345", True),
         ("not-an-id", 1),
@@ -619,6 +683,7 @@ def test_ambiguous_author_resolution_uses_only_aligned_position_id() -> None:
             ),
         )
     )
+    assert registry.get_author("A2001") is not None
     wrong_position = resolve_identity(
         wrong_position_meta, registry, [wrong_position_work]
     )
@@ -631,6 +696,33 @@ def test_ambiguous_author_resolution_uses_only_aligned_position_id() -> None:
         wrong_position_meta, registry, [wrong_position_work]
     )
     assert wrong_position_eligibility.eligible is False
+
+    fixture_registry = _fixture_registry()
+    assert fixture_registry.get_author("A1002") is not None
+    fixture_wrong_position = resolve_identity(
+        _metadata(authors=("Wei-Ming Chen", "Jane Doe")),
+        fixture_registry,
+        [
+            _work(
+                authors=(
+                    _work_author(
+                        name="Wei-Ming Chen",
+                        author_id="A9999",
+                        institutions=(),
+                        raw_affiliations=(),
+                    ),
+                    _work_author(
+                        name="Jane Doe",
+                        author_id="A1002",
+                        institutions=(),
+                        raw_affiliations=(),
+                    ),
+                )
+            )
+        ],
+    )
+    assert fixture_wrong_position.matched_authors == ()
+    assert fixture_wrong_position.endorsements == ()
 
 
 def test_organization_university_lab_and_profile_affiliation_rules() -> None:
@@ -737,6 +829,52 @@ def test_organization_university_lab_and_profile_affiliation_rules() -> None:
     )
     assert id_name_conflict.identity_status == IDENTITY_STATUS_CONFLICT
     assert "affiliation_id_name_conflict" in id_name_conflict.conflicts
+
+    id_unknown_name_work = _work(
+        authors=(
+            _work_author(
+                institutions=(WorkInstitution("I1003", "Made Up University"),),
+                raw_affiliations=(),
+            ),
+        )
+    )
+    id_unknown_name = resolve_identity(
+        _metadata(), registry, [id_unknown_name_work]
+    )
+    assert id_unknown_name.identity_status == IDENTITY_STATUS_CONFLICT
+    assert "affiliation_id_name_conflict" in id_unknown_name.conflicts
+
+    unknown_affiliation_work = _work(
+        authors=(
+            _work_author(
+                name="External Author",
+                author_id="A9999",
+                institutions=(),
+                raw_affiliations=("Mystery Institute",),
+            ),
+        )
+    )
+    unknown_affiliation = resolve_identity(
+        metadata, registry, [unknown_affiliation_work]
+    )
+    assert unknown_affiliation.identity_status == IDENTITY_STATUS_VERIFIED
+    assert unknown_affiliation.endorsements == ()
+    assert "affiliation:mystery institute" in unknown_affiliation.unresolved_entities
+    assert pre_analysis_eligible(metadata, registry, [unknown_affiliation_work]).eligible is False
+
+    unknown_org_id_work = _work(
+        authors=(
+            _work_author(
+                name="External Author",
+                author_id="A9999",
+                institutions=(WorkInstitution("I9999", "Mystery Org"),),
+                raw_affiliations=(),
+            ),
+        )
+    )
+    unknown_org_id = resolve_identity(metadata, registry, [unknown_org_id_work])
+    assert "organization:I9999" in unknown_org_id.unresolved_entities
+    assert "organization_not_in_registry" in unknown_org_id.reasons
 
 
 def test_project_contributor_and_url_only_papers() -> None:
@@ -912,6 +1050,112 @@ def test_mixed_coauthors_collectives_and_supplemental_conflicts() -> None:
     assert affiliation_conflict.identity_status == IDENTITY_STATUS_CONFLICT
     assert "supplemental_affiliation_conflict" in affiliation_conflict.conflicts
 
+    org_only_metadata = _metadata(authors=("External Author",))
+    org_only_primary = _work(
+        authors=(
+            _work_author(
+                name="External Author",
+                author_id="A9999",
+                institutions=(),
+                raw_affiliations=("Stanford University",),
+            ),
+        )
+    )
+    org_only_supplemental = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        authors=(
+            _work_author(
+                name="Different Author",
+                author_id=None,
+                institutions=(),
+                raw_affiliations=("Stanford University",),
+            ),
+        ),
+    )
+    org_only_conflict = resolve_identity(
+        org_only_metadata, registry, [org_only_primary, org_only_supplemental]
+    )
+    assert org_only_conflict.identity_status == IDENTITY_STATUS_CONFLICT
+    assert "supplemental_author_conflict" in org_only_conflict.conflicts
+    assert pre_analysis_eligible(
+        org_only_metadata, registry, [org_only_primary, org_only_supplemental]
+    ).eligible is False
+
+    two_org_metadata = _metadata(authors=("Tri Dao", "External Author"))
+    two_org_primary = _work(
+        authors=(
+            _work_author(),
+            _work_author(
+                name="External Author",
+                author_id="A9999",
+                institutions=(),
+                raw_affiliations=("NVIDIA",),
+            ),
+        )
+    )
+    union_mask_supplemental = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        authors=(
+            _work_author(
+                institutions=(),
+                raw_affiliations=("NVIDIA",),
+            ),
+            _work_author(
+                name="External Author",
+                author_id=None,
+                institutions=(),
+                raw_affiliations=("NVIDIA",),
+            ),
+        ),
+    )
+    union_mask = resolve_identity(
+        two_org_metadata, registry, [two_org_primary, union_mask_supplemental]
+    )
+    assert union_mask.identity_status == IDENTITY_STATUS_CONFLICT
+    assert "supplemental_affiliation_conflict" in union_mask.conflicts
+
+    truncated_supplemental = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        authors=(
+            _work_author(
+                name="Wrong Relied Author",
+                author_id=None,
+                institutions=(),
+                raw_affiliations=(),
+            ),
+        ),
+        authors_truncated=True,
+    )
+    truncated_conflict = resolve_identity(
+        _metadata(), registry, [_work(), truncated_supplemental]
+    )
+    assert truncated_conflict.identity_status == IDENTITY_STATUS_CONFLICT
+    assert "supplemental_author_conflict" in truncated_conflict.conflicts
+
+    unresolved_supplemental = _work(
+        provider=PROVIDER_SEMANTIC_SCHOLAR,
+        work_id="S2",
+        authors=(
+            _work_author(
+                institutions=(),
+                raw_affiliations=("Unknown Lab",),
+            ),
+        ),
+    )
+    unresolved_supp = resolve_identity(
+        _metadata(), registry, [_work(), unresolved_supplemental]
+    )
+    assert unresolved_supp.supplemental_status == SUPPLEMENTAL_INCOMPLETE
+    assert unresolved_supp.conflicts == ()
+    assert "supplemental_affiliation_unresolved" in unresolved_supp.reasons
+    assert "supplemental:affiliation:unknown lab" in unresolved_supp.unresolved_entities
+    assert pre_analysis_eligible(
+        _metadata(), registry, [_work(), unresolved_supplemental]
+    ).eligible is True
+
     coauthor_supplemental = _work(
         provider=PROVIDER_SEMANTIC_SCHOLAR,
         work_id="S2",
@@ -962,6 +1206,15 @@ def test_fingerprints_change_on_pinned_evidence_metadata_and_rules(
     assert base_metadata != metadata_observation_fingerprint(
         replace(metadata, doi="10.1000/journal.123")
     )
+    assert base_metadata != metadata_observation_fingerprint(
+        replace(metadata, observation_id=999)
+    )
+    assert base_metadata != metadata_observation_fingerprint(
+        replace(metadata, content_hash="b" * 64)
+    )
+    assert base_metadata != metadata_observation_fingerprint(
+        replace(metadata, identity_provenance="legacy_unverified")
+    )
 
     base_resolution = resolve_identity(metadata, registry, [work])
     assert base_resolution.resolution_fingerprint == resolve_identity(
@@ -979,6 +1232,16 @@ def test_fingerprints_change_on_pinned_evidence_metadata_and_rules(
         metadata,
         registry,
         [replace(work, fetch_token=999)],
+    ).resolution_fingerprint
+    assert base_resolution.resolution_fingerprint != resolve_identity(
+        metadata,
+        registry,
+        [replace(work, observed_at=900)],
+    ).resolution_fingerprint
+    assert base_resolution.resolution_fingerprint != resolve_identity(
+        metadata,
+        registry,
+        [replace(work, identity_provenance="legacy_unverified")],
     ).resolution_fingerprint
 
     documents = registry.to_documents()
@@ -1248,6 +1511,20 @@ def test_publication_winner_rule_and_curated_publishable() -> None:
     assert curated_publishable(
         replace(winner, version=2), metadata, registry, [work]
     ) is False
+    assert curated_publishable(
+        replace(winner, analysis_profile="bogus"),
+        metadata,
+        registry,
+        [work],
+    ) is False
+    assert curated_publishable(
+        replace(winner, analysis_profile="legacy"),
+        metadata,
+        registry,
+        [work],
+        current_profile="current",
+        legacy_profiles=("legacy",),
+    ) is True
 
     legacy_result = evaluate_curated_publication(
         [AnalysisCandidate(ARXIV_ID, 1, "legacy", "INCLUDE", 8, 10)],
