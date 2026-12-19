@@ -327,7 +327,9 @@ def _validate_numeric_unit(value: Any, path: str) -> float:
     return number
 
 
-def _validate_component_input(item: Any, expected_name: str | None = None) -> ComponentInput:
+def _validate_component_input(
+    item: Any, expected_name: str | None = None
+) -> tuple[ComponentInput, Decimal | None]:
     if not isinstance(item, ComponentInput):
         raise ScoringInputError(
             "invalid_component_input", "component must be a ComponentInput"
@@ -355,6 +357,7 @@ def _validate_component_input(item: Any, expected_name: str | None = None) -> Co
         raise ScoringInputError("invalid_component_source", "source must be a string")
     if item.reason is not None and not isinstance(item.reason, str):
         raise ScoringInputError("invalid_component_reason", "reason must be a string or null")
+    validated_decimal: Decimal | None = None
     if item.decimal_value is not None:
         if not isinstance(item.decimal_value, str):
             raise ScoringInputError(
@@ -375,9 +378,17 @@ def _validate_component_input(item: Any, expected_name: str | None = None) -> Co
                 "invalid_component_value",
                 "decimal_value must be finite and within [0, 1]",
             )
+        validated_decimal = decimal_value
     if item.state in {COMPONENT_KNOWN, COMPONENT_INFERRED}:
-        _validate_numeric_unit(item.value, f"{item.name}.value")
-    return item
+        numeric_value = _validate_numeric_unit(item.value, f"{item.name}.value")
+        if validated_decimal is not None and float(validated_decimal) != numeric_value:
+            raise ScoringInputError(
+                "invalid_component_value",
+                "decimal_value disagrees with numeric component value",
+            )
+    else:
+        validated_decimal = None
+    return item, validated_decimal
 
 
 def score_components(
@@ -386,7 +397,7 @@ def score_components(
     """Score explicit component inputs using the frozen v1 formula."""
     if sum(QUALITY_WEIGHTS.values()) != 100:
         raise ScoringInputError("invalid_weights", "weights must total 100")
-    entries: dict[str, ComponentInput] = {}
+    entries: dict[str, tuple[ComponentInput, Decimal | None]] = {}
     if isinstance(components, Mapping):
         for name, item in components.items():
             if name not in QUALITY_WEIGHTS:
@@ -398,13 +409,13 @@ def score_components(
         components, (str, bytes, bytearray)
     ):
         for item in components:
-            validated = _validate_component_input(item)
+            validated, validated_decimal = _validate_component_input(item)
             if validated.name in entries:
                 raise ScoringInputError(
                     "duplicate_component",
                     f"duplicate component {validated.name!r}",
                 )
-            entries[validated.name] = validated
+            entries[validated.name] = (validated, validated_decimal)
     else:
         raise ScoringInputError(
             "invalid_components", "components must be a mapping or sequence"
@@ -415,8 +426,8 @@ def score_components(
     known_weight = 0
     for name in COMPONENT_ORDER:
         weight = QUALITY_WEIGHTS[name]
-        item = entries.get(name)
-        if item is None:
+        entry = entries.get(name)
+        if entry is None:
             item = ComponentInput(
                 name=name,
                 state=COMPONENT_UNKNOWN,
@@ -425,10 +436,13 @@ def score_components(
                 matched=(),
                 reason="missing_component",
             )
+            validated_decimal = None
+        else:
+            item, validated_decimal = entry
         if item.state in {COMPONENT_KNOWN, COMPONENT_INFERRED}:
             base_fraction = (
-                _as_fraction(item.decimal_value)
-                if item.decimal_value is not None
+                Fraction(validated_decimal)
+                if validated_decimal is not None
                 else _as_fraction(float(item.value))
             )
         else:
@@ -1093,7 +1107,7 @@ def quality_sort_key(
         -projection.quality_score,
         -projection.quality_coverage,
         0,
-        -relevance_value,
+        relevance_value.copy_negate(),
         projection.arxiv_id,
     )
 

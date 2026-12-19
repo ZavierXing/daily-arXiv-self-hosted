@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from decimal import localcontext
 
 import pytest
 import test_quality_identity as base
@@ -1574,6 +1575,73 @@ def test_huge_finite_relevance_clamps_and_exact_half_up_boundaries() -> None:
         }
     )
     assert long_decimal.quality_score == 0.05
+
+
+def test_ordering_preserved_under_caller_decimal_precision() -> None:
+    registry = _registry()
+    for pair in ((9, 9.001), (10**400, 10**400 + 1)):
+        rows = [
+            project_quality(
+                _unknown_input(
+                    arxiv_id=f"2605.0000{index}",
+                    relevance=value,
+                ),
+                registry,
+            )
+            for index, value in enumerate(pair, 1)
+        ]
+        for precision in (28, 3):
+            with localcontext() as context:
+                context.prec = precision
+                for order in (rows, list(reversed(rows))):
+                    ranked = rank_quality_projections(order)
+                    assert [item.arxiv_id for item in ranked] == [
+                        "2605.00002",
+                        "2605.00001",
+                    ]
+
+
+def test_component_decimal_must_agree_with_numeric_value() -> None:
+    for state in ("known", "inferred"):
+        for numeric, decimal_text in ((0.0, "1"), (1.0, "0")):
+            with pytest.raises(ScoringInputError) as exc_info:
+                score_components(
+                    {
+                        COMPONENT_RELEVANCE: ComponentInput(
+                            COMPONENT_RELEVANCE,
+                            state,
+                            numeric,
+                            source="llm",
+                            decimal_value=decimal_text,
+                        )
+                    }
+                )
+            assert exc_info.value.code == "invalid_component_value"
+        matching = score_components(
+            {
+                COMPONENT_RELEVANCE: ComponentInput(
+                    COMPONENT_RELEVANCE,
+                    state,
+                    1.0,
+                    source="llm",
+                    decimal_value="1",
+                )
+            }
+        )
+        assert matching.components[COMPONENT_RELEVANCE].value == 1.0
+
+    long_precision = score_components(
+        {
+            COMPONENT_RELEVANCE: ComponentInput(
+                COMPONENT_RELEVANCE,
+                "known",
+                0.0022,
+                source="llm",
+                decimal_value="0.0021999999999999999999999999999999",
+            )
+        }
+    )
+    assert long_precision.quality_score == 0.05
 
 
 def test_quality_package_lazy_exports_scoring() -> None:
