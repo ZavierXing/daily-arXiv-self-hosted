@@ -465,11 +465,25 @@ def _parse_authorships(
             raise OpenAlexParseError(
                 "invalid_author_name", "author display_name must be a string"
             )
-        name = (
-            display_name
-            if isinstance(display_name, str) and display_name.strip()
-            else (raw_name or "")
+        display_populated = (
+            isinstance(display_name, str) and bool(display_name.strip())
         )
+        raw_name_populated = isinstance(raw_name, str) and bool(raw_name.strip())
+        if display_populated and raw_name_populated:
+            if normalize_identity_text(display_name) != normalize_identity_text(
+                raw_name
+            ):
+                raise OpenAlexParseError(
+                    "conflicting_author_name",
+                    "author display_name and raw_author_name disagree",
+                )
+            name = display_name
+        elif display_populated:
+            name = display_name
+        elif raw_name_populated:
+            name = raw_name
+        else:
+            name = display_name if isinstance(display_name, str) else (raw_name or "")
         author_id: str | None = None
         if author is not None and author.get("id") is not None:
             author_id = _normalize_openalex_id(author.get("id"), "A", "author.id")
@@ -534,7 +548,7 @@ def _normalize_supplied_doi(value: Any, field: str) -> str | None:
     return normalized
 
 
-def _normalize_pinned_metadata_doi(value: Any) -> str | None:
+def normalize_openalex_metadata_doi(value: Any) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
@@ -545,6 +559,10 @@ def _normalize_pinned_metadata_doi(value: Any) -> str | None:
     if not normalized:
         raise ValueError("metadata_doi is not a valid DOI")
     return normalized
+
+
+def _normalize_pinned_metadata_doi(value: Any) -> str | None:
+    return normalize_openalex_metadata_doi(value)
 
 
 def parse_openalex_work_record(raw: Any) -> OpenAlexWorkRecord:
@@ -573,6 +591,16 @@ def parse_openalex_work_record(raw: Any) -> OpenAlexWorkRecord:
     ids_doi = _normalize_supplied_doi(linked_ids_map.get("doi"), "ids.doi")
     if ids_doi is not None:
         raw_dois.append(ids_doi)
+    if (
+        top_doi is not None
+        and ids_doi is not None
+        and top_doi != ids_doi
+        and not top_doi.startswith("10.48550/arxiv.")
+        and not ids_doi.startswith("10.48550/arxiv.")
+    ):
+        raise OpenAlexParseError(
+            "conflicting_doi", "doi and ids.doi disagree on non-arXiv DOI"
+        )
     linked_dois = tuple(sorted(set(raw_dois)))
     doi = top_doi or ids_doi
 
@@ -1374,6 +1402,7 @@ __all__ = [
     "OpenAlexWorkRecord",
     "canonical_openalex_request_identity",
     "classify_openalex_response",
+    "normalize_openalex_metadata_doi",
     "openalex_work_lookup_path",
     "parse_openalex_retry_after_ms",
     "parse_openalex_work_record",

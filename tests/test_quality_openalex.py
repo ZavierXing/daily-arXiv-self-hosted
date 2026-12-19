@@ -341,6 +341,130 @@ def test_openalex_record_parser_rejects_malformed_shapes(mutator, code) -> None:
     assert exc_info.value.code == code
 
 
+def test_openalex_author_name_alignment_contradictions_and_controls() -> None:
+    registry = _registry()
+    contradictory = _work_payload()
+    contradictory["authorships"][0]["raw_author_name"] = "Jane Smith"
+    with pytest.raises(OpenAlexParseError) as exc_info:
+        parse_openalex_work_record(contradictory)
+    assert exc_info.value.code == "conflicting_author_name"
+    rejected = _classify(_envelope(contradictory))
+    assert rejected.status == OPENALEX_STATUS_MALFORMED
+    assert rejected.reason == "conflicting_author_name"
+    assert rejected.records == ()
+    assert rejected.observations == ()
+    _assert_not_authorized(registry, rejected.observations)
+
+    equivalent = _work_payload()
+    equivalent["authorships"][0]["raw_author_name"] = "TRI DAO"
+    equivalent_record = parse_openalex_work_record(equivalent)
+    assert equivalent_record.authors[0].name == "Tri Dao"
+    equivalent_outcome = _classify(_envelope(equivalent))
+    assert equivalent_outcome.status == OPENALEX_STATUS_FOUND
+    _assert_eligible(_metadata(), registry, equivalent_outcome.observations)
+
+    absent = _work_payload()
+    absent["authorships"][0].pop("raw_author_name", None)
+    assert parse_openalex_work_record(absent).authors[0].name == "Tri Dao"
+    absent_outcome = _classify(_envelope(absent))
+    assert absent_outcome.status == OPENALEX_STATUS_FOUND
+    _assert_eligible(_metadata(), registry, absent_outcome.observations)
+
+    absent_none = _work_payload()
+    absent_none["authorships"][0]["raw_author_name"] = None
+    assert parse_openalex_work_record(absent_none).authors[0].name == "Tri Dao"
+
+    collective = _work_payload(
+        authorships=[
+            {
+                "author": None,
+                "raw_author_name": "The BigScience Workshop",
+                "institutions": [],
+                "raw_affiliation_strings": [],
+            }
+        ],
+        authors_count=1,
+    )
+    collective_record = parse_openalex_work_record(collective)
+    assert collective_record.authors[0].name == "The BigScience Workshop"
+    assert collective_record.authors[0].collective is True
+
+    metadata_two = _metadata(authors=("Tri Dao", "Wei-Ming Chen"))
+    swapped = _work_payload(
+        authorships=[
+            {
+                "author": {
+                    "id": "https://openalex.org/A1001",
+                    "display_name": "Tri Dao",
+                },
+                "raw_author_name": "Wei-Ming Chen",
+                "institutions": [
+                    {
+                        "id": "https://openalex.org/I1003",
+                        "display_name": "Princeton University",
+                    }
+                ],
+                "raw_affiliation_strings": ["Princeton University"],
+            },
+            {
+                "author": {
+                    "id": None,
+                    "display_name": "Wei-Ming Chen",
+                },
+                "raw_author_name": "Tri Dao",
+                "institutions": [],
+                "raw_affiliation_strings": [],
+            },
+        ],
+        authors_count=2,
+    )
+    swapped_outcome = _classify(_envelope(swapped))
+    assert swapped_outcome.status == OPENALEX_STATUS_MALFORMED
+    assert swapped_outcome.reason == "conflicting_author_name"
+    assert swapped_outcome.observations == ()
+    _assert_not_authorized(
+        registry, swapped_outcome.observations, metadata=metadata_two
+    )
+
+    aligned = _work_payload(
+        authorships=[
+            {
+                "author": {
+                    "id": "https://openalex.org/A1001",
+                    "display_name": "Tri Dao",
+                },
+                "raw_author_name": "Tri Dao",
+                "institutions": [
+                    {
+                        "id": "https://openalex.org/I1003",
+                        "display_name": "Princeton University",
+                    }
+                ],
+                "raw_affiliation_strings": ["Princeton University"],
+            },
+            {
+                "author": {
+                    "id": None,
+                    "display_name": "Wei-Ming Chen",
+                },
+                "raw_author_name": "Wei-Ming Chen",
+                "institutions": [],
+                "raw_affiliation_strings": [],
+            },
+        ],
+        authors_count=2,
+    )
+    aligned_outcome = _classify(_envelope(aligned))
+    assert aligned_outcome.status == OPENALEX_STATUS_FOUND
+    aligned_resolution = resolve_identity(
+        metadata_two, registry, aligned_outcome.observations, evidence_cutoff_ms=NOW
+    )
+    assert aligned_resolution.identity_status == IDENTITY_STATUS_VERIFIED
+    assert aligned_resolution.ambiguous_authors == ("wei ming chen",)
+    assert aligned_resolution.conflicts == ()
+    _assert_eligible(metadata_two, registry, aligned_outcome.observations)
+
+
 def test_openalex_request_uses_canonical_doi_base_and_retains_version() -> None:
     expected_path = f"/works?filter=doi:{DOI}&per-page=10"
     assert openalex_work_lookup_path(ARXIV_ID, VERSION) == expected_path
@@ -825,6 +949,62 @@ def test_openalex_journal_alias_pinned_metadata_and_mismatch_conflicts() -> None
     )
     assert adapter_unpinned.status == OPENALEX_STATUS_MISMATCHED
     assert adapter_unpinned.observations == ()
+
+
+def test_openalex_distinct_journal_doi_fields_conflict_and_controls() -> None:
+    registry = _registry()
+    mine = "10.1000/mine"
+    other = "10.1000/other"
+    for top, ids_doi in ((other, mine), (mine, other)):
+        work = _work_payload(
+            doi=f"https://doi.org/{top}",
+            ids={
+                "openalex": f"https://openalex.org/{WORK_ID}",
+                "doi": f"https://doi.org/{ids_doi}",
+            },
+        )
+        with pytest.raises(OpenAlexParseError) as exc_info:
+            parse_openalex_work_record(work)
+        assert exc_info.value.code == "conflicting_doi"
+        for pin in (None, mine, other):
+            outcome = _classify(_envelope(work), metadata_doi=pin)
+            assert outcome.status == OPENALEX_STATUS_MALFORMED
+            assert outcome.reason == "conflicting_doi"
+            assert outcome.records == ()
+            assert outcome.observations == ()
+            metadata = _metadata(doi=pin) if pin is not None else _metadata()
+            _assert_not_authorized(
+                registry, outcome.observations, metadata=metadata
+            )
+
+    equivalent = _work_payload(
+        doi="https://doi.org/10.1000/MINE",
+        ids={
+            "openalex": f"https://openalex.org/{WORK_ID}",
+            "doi": mine,
+        },
+    )
+    equivalent_record = parse_openalex_work_record(equivalent)
+    assert equivalent_record.linked_dois == (mine,)
+    alias = _classify(_envelope(equivalent), metadata_doi=mine)
+    assert alias.status == OPENALEX_STATUS_FOUND
+    assert alias.reason == "linked_journal_doi_alias"
+    alias_metadata = _metadata(doi=mine)
+    _assert_eligible(alias_metadata, registry, alias.observations)
+
+    journal_pair = _classify(
+        _envelope(
+            _work_payload(
+                doi="https://doi.org/10.1000/journal.pair",
+                ids={
+                    "openalex": f"https://openalex.org/{WORK_ID}",
+                    "doi": DOI_URL,
+                },
+            )
+        )
+    )
+    assert journal_pair.status == OPENALEX_STATUS_FOUND
+    _assert_eligible(_metadata(), registry, journal_pair.observations)
 
 
 def test_openalex_classifier_error_matrix_and_retry_bounds() -> None:
@@ -1620,6 +1800,121 @@ def test_openalex_adapter_ceiling_callbacks_and_time_ceiling() -> None:
     assert refused.wait_until_ms == NOW + 5000
     assert refused.sent is False
     assert len(admitted_calls) == 1
+
+
+def test_openalex_adapter_validates_metadata_doi_before_callbacks() -> None:
+    called = {
+        "admission": 0,
+        "transport": 0,
+        "before": 0,
+        "elapsed": 0,
+        "byte": 0,
+        "clock": 0,
+        "monotonic": 0,
+    }
+
+    def forbidden_admission(deadline: float) -> int:
+        called["admission"] += 1
+        raise AssertionError("admission must not be called")
+
+    def forbidden_transport(request, timeout_ms):
+        called["transport"] += 1
+        raise AssertionError("transport must not be called")
+
+    def forbidden_before_hop(hop: int):
+        called["before"] += 1
+        raise AssertionError("before_request must not be called")
+
+    def forbidden_elapsed():
+        called["elapsed"] += 1
+        raise AssertionError("remaining_elapsed_ms must not be called")
+
+    def forbidden_bytes():
+        called["byte"] += 1
+        raise AssertionError("response_byte_ceiling must not be called")
+
+    def forbidden_clock():
+        called["clock"] += 1
+        raise AssertionError("clock must not be called")
+
+    def forbidden_monotonic():
+        called["monotonic"] += 1
+        raise AssertionError("monotonic must not be called")
+
+    callbacks = OpenAlexCeilingCallbacks(
+        before_request=forbidden_before_hop,
+        remaining_elapsed_ms=forbidden_elapsed,
+        response_byte_ceiling=forbidden_bytes,
+    )
+    for bad_pin in (123, ["10.1000/mine"], "bad", "10.0000/0000", "n/a"):
+        outcome = fetch_openalex_work(
+            ARXIV_ID,
+            VERSION,
+            transport=forbidden_transport,
+            admission=forbidden_admission,
+            monotonic=forbidden_monotonic,
+            clock=forbidden_clock,
+            ceiling_callbacks=callbacks,
+            metadata_doi=bad_pin,
+        )
+        assert outcome.status == OPENALEX_STATUS_INVALID_IDENTIFIER
+        assert outcome.reason == "invalid_metadata_doi"
+        assert outcome.sent is False
+        assert outcome.sent_count == 0
+        assert outcome.fetch_token is None
+        assert outcome.records == ()
+        assert outcome.observations == ()
+    assert called == {
+        "admission": 0,
+        "transport": 0,
+        "before": 0,
+        "elapsed": 0,
+        "byte": 0,
+        "clock": 0,
+        "monotonic": 0,
+    }
+
+    for pin in (None, "10.1000/mine", "https://doi.org/10.1000/MINE"):
+        admissions: list[float] = []
+        transports: list[str] = []
+
+        def admission(deadline: float) -> int:
+            admissions.append(deadline)
+            return 42
+
+        def transport(request, timeout_ms):
+            transports.append(request.path)
+            return HttpResponse(
+                status=429,
+                headers={"Retry-After": "120"},
+                body=b"",
+            )
+
+        outcome = fetch_openalex_work(
+            ARXIV_ID,
+            VERSION,
+            transport=transport,
+            admission=admission,
+            clock=lambda: NOW,
+            monotonic=lambda: 0.0,
+            metadata_doi=pin,
+        )
+        assert outcome.status == OPENALEX_STATUS_RATE_LIMITED
+        assert outcome.retryable is True
+        assert outcome.retry_after_ms == 120_000
+        assert outcome.wait_until_ms == NOW + 120_000
+        assert outcome.sent is True
+        assert outcome.sent_count == 1
+        assert outcome.fetch_token == 42
+        assert outcome.records == ()
+        assert outcome.observations == ()
+        assert len(admissions) == 1
+        assert transports == [f"/works?filter=doi:{DOI}&per-page=10"]
+
+    with pytest.raises(ValueError):
+        _classify(_envelope(_work_payload()), metadata_doi="bad")
+    with pytest.raises(ValueError):
+        _classify(_envelope(_work_payload()), metadata_doi=123)
 
 
 def test_openalex_default_transport_guards_and_package_exports() -> None:

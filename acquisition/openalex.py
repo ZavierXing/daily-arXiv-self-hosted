@@ -32,6 +32,7 @@ from quality.openalex import (
     OpenAlexWorkOutcome,
     canonical_openalex_request_identity,
     classify_openalex_response,
+    normalize_openalex_metadata_doi,
     openalex_work_lookup_path,
 )
 from quality.outcomes import ProviderResponse
@@ -316,6 +317,16 @@ class OpenAlexWorkAdapter:
                 reason="invalid_arxiv_identity",
             )
         requested_doi = canonical_arxiv_doi(base)
+        try:
+            normalized_metadata_doi = normalize_openalex_metadata_doi(metadata_doi)
+        except ValueError:
+            return OpenAlexWorkOutcome(
+                status=OPENALEX_STATUS_INVALID_IDENTIFIER,
+                reason="invalid_metadata_doi",
+                requested_arxiv_id=base,
+                requested_version=requested_version,
+                requested_doi=requested_doi,
+            )
         initial_path = openalex_work_lookup_path(base, requested_version)
         start_monotonic = self.monotonic()
         deadline = start_monotonic + self.config.total_timeout_ms / 1000.0
@@ -595,7 +606,7 @@ class OpenAlexWorkAdapter:
                 fetch_token=last_token,
                 revision=revision,
                 identity_provenance=identity_provenance,
-                metadata_doi=metadata_doi,
+                metadata_doi=normalized_metadata_doi,
             )
             if outcome.status == OPENALEX_STATUS_REDIRECT:
                 redirect_path = outcome.redirect_path
