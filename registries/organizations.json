@@ -1,0 +1,466 @@
+{
+  "ambiguous_aliases": [],
+  "organizations": [
+    {
+      "aliases": [
+        "microsoft",
+        "microsoft united states"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Microsoft (United States)",
+      "openalex_id": "I1290206253",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "company",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "google",
+        "google united states"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Google (United States)",
+      "openalex_id": "I1291425158",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "company",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "georgia institute of technology"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Georgia Institute of Technology",
+      "openalex_id": "I130701444",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "university of illinois urbana champaign"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "University of Illinois Urbana-Champaign",
+      "openalex_id": "I157725225",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "nanyang technological university"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Nanyang Technological University",
+      "openalex_id": "I172675005",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "chinese university of hong kong"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Chinese University of Hong Kong",
+      "openalex_id": "I177725633",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "shanghai jiao tong university"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Shanghai Jiao Tong University",
+      "openalex_id": "I183067930",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "hong kong university of science and technology"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Hong Kong University of Science and Technology",
+      "openalex_id": "I200769079",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "princeton university"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Princeton University",
+      "openalex_id": "I20089843",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "university of washington"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "University of Washington",
+      "openalex_id": "I201448701",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "peking university"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Peking University",
+      "openalex_id": "I20231570",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "fudan university"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Fudan University",
+      "openalex_id": "I24943067",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "eth zurich"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "ETH Zurich",
+      "openalex_id": "I35440088",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "university of chicago"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "University of Chicago",
+      "openalex_id": "I40347166",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "technology innovation institute"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Technology Innovation Institute",
+      "openalex_id": "I4210087059",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "research_institute",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "google deepmind",
+        "google deepmind united kingdom"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Google DeepMind (United Kingdom)",
+      "openalex_id": "I4210090411",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "company",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "meta",
+        "meta united states"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Meta (United States)",
+      "openalex_id": "I4210114444",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "company",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "nvidia",
+        "nvidia united states"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Nvidia (United States)",
+      "openalex_id": "I4210127875",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "company",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "openai",
+        "openai united states"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "OpenAI (United States)",
+      "openalex_id": "I4210161460",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "company",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "bytedance",
+        "bytedance china"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "ByteDance (China)",
+      "openalex_id": "I4405256866",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "company",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "deepseek",
+        "deepseek china"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "DeepSeek (China)",
+      "openalex_id": "I4405257960",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "company",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "moonshot ai",
+        "moonshot ai china"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Moonshot AI (China)",
+      "openalex_id": "I4405260227",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "company",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "alibaba group",
+        "alibaba group china"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Alibaba Group (China)",
+      "openalex_id": "I45928872",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "company",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "massachusetts institute of technology"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Massachusetts Institute of Technology",
+      "openalex_id": "I63966007",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "carnegie mellon university"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Carnegie Mellon University",
+      "openalex_id": "I74973139",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "zhejiang university"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Zhejiang University",
+      "openalex_id": "I76130692",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "university of hong kong"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "University of Hong Kong",
+      "openalex_id": "I889458895",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "university of california berkeley"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "University of California, Berkeley",
+      "openalex_id": "I95457486",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "stanford university"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Stanford University",
+      "openalex_id": "I97018004",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "tsinghua university"
+      ],
+      "confidence": 0.9,
+      "focus": [],
+      "name": "Tsinghua University",
+      "openalex_id": "I99065089",
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "type": "university",
+      "updated_at": "2026-12-20"
+    }
+  ],
+  "schema_version": 1
+}

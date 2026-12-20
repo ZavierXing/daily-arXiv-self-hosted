@@ -6,7 +6,7 @@ import math
 import os
 import socket
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping
 
 from acquisition.admission import SendRefused
@@ -60,6 +60,17 @@ def _validate_non_negative_int(value: Any, name: str) -> int:
     return value
 
 
+def _normalize_api_key(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("api_key must be a string or None")
+    if len(value) > 4096 or "\r" in value or "\n" in value:
+        raise ValueError("api_key is invalid")
+    text = value.strip()
+    return text or None
+
+
 @dataclass(frozen=True)
 class OpenAlexConfig:
     timeout_ms: int = DEFAULT_TIMEOUT_MS
@@ -67,6 +78,7 @@ class OpenAlexConfig:
     max_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES
     max_redirects: int = DEFAULT_MAX_REDIRECTS
     source_version: str = OPENALEX_SOURCE_VERSION
+    api_key: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         _validate_positive_int(self.timeout_ms, "timeout_ms")
@@ -75,6 +87,9 @@ class OpenAlexConfig:
         _validate_non_negative_int(self.max_redirects, "max_redirects")
         if not isinstance(self.source_version, str) or not self.source_version.strip():
             raise ValueError("source_version must be a non-empty string")
+        normalized_key = _normalize_api_key(self.api_key)
+        if normalized_key != self.api_key:
+            object.__setattr__(self, "api_key", normalized_key)
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "OpenAlexConfig":
@@ -98,6 +113,7 @@ class OpenAlexConfig:
                 "OPENALEX_MAX_RESPONSE_BYTES", MAX_PROVIDER_RESPONSE_BYTES
             ),
             max_redirects=parse_int("OPENALEX_MAX_REDIRECTS", DEFAULT_MAX_REDIRECTS),
+            api_key=env.get("OPENALEX_API_KEY"),
         )
 
 
@@ -132,20 +148,25 @@ def openalex_work_request(
     version: Any = None,
     *,
     max_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
+    api_key: str | None = None,
 ) -> HttpRequest:
     """Construct the fixed exact arXiv-DOI OpenAlex Works request."""
     _validate_positive_int(max_response_bytes, "max_response_bytes")
+    normalized_key = _normalize_api_key(api_key)
     path = openalex_work_lookup_path(arxiv_id, version)
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": OPENALEX_USER_AGENT,
+    }
+    if normalized_key:
+        headers["Authorization"] = f"Bearer {normalized_key}"
     return HttpRequest(
         method="GET",
         scheme="https",
         host=OPENALEX_API_HOST,
         port=OPENALEX_API_PORT,
         path=path,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": OPENALEX_USER_AGENT,
-        },
+        headers=headers,
         max_response_bytes=min(max_response_bytes, MAX_PROVIDER_RESPONSE_BYTES),
     )
 
@@ -385,6 +406,8 @@ class OpenAlexWorkAdapter:
             "Accept": "application/json",
             "User-Agent": OPENALEX_USER_AGENT,
         }
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
         while True:
             remaining_seconds = deadline - self.monotonic()
             if remaining_seconds <= 0:

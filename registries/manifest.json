@@ -1,0 +1,15 @@
+{
+  "counts": {
+    "authors": 60,
+    "labs": 0,
+    "organizations": 30,
+    "projects": 0
+  },
+  "generated_at": "2026-12-20",
+  "schema_version": 1,
+  "snapshot_id": "sha256:96a3bf620e631a01f2c511a4cd0d3a80f64a8c60e7895d4b9154e29d67170fde",
+  "sources": [
+    "openalex",
+    "trusted_entities_snapshot_2026-12-19"
+  ]
+}

@@ -217,6 +217,7 @@ Everything lives in `.env.local` (copy from `.env.local.example`).
 | `IDENTITY_ENRICHER_SEMANTIC_SCHOLAR_ENABLED` | `0` | opt-in Semantic Scholar supplemental identity enrichment; disabled by default (standalone worker only, never request paths) |
 | `IDENTITY_ENRICHER_ENABLED` | unset | master identity-enricher switch; when explicitly falsy it keeps the S2 supplement disabled |
 | `SEMANTIC_SCHOLAR_API_KEY` | unset | optional S2 API key read only from environment; never logged, persisted, or included in output |
+| `OPENALEX_API_KEY` | unset | optional OpenAlex API key read only from environment and sent as an `Authorization: Bearer` header; never logged, persisted, or included in output |
 | `SEMANTIC_SCHOLAR_MIN_INTERVAL_MS` | `3000` | persistent minimum spacing between Semantic Scholar requests |
 | `SEMANTIC_SCHOLAR_TIMEOUT_MS` / `SEMANTIC_SCHOLAR_TOTAL_TIMEOUT_MS` | `10000` / `30000` | per-request and whole-fetch ceilings for Semantic Scholar |
 | `SEMANTIC_SCHOLAR_MAX_RESPONSE_BYTES` | `262144` | maximum Semantic Scholar response size |
@@ -243,6 +244,11 @@ missing data, or unverified observations never downgrade OpenAlex evidence, whil
 a relied-on S2 contradiction marks the derived resolution `identity_conflict`.
 `SEMANTIC_SCHOLAR_API_KEY` is read only from the environment and is never logged,
 returned, or persisted.
+
+The primary OpenAlex Works adapter reads `OPENALEX_API_KEY` only from the
+environment and sends it as an `Authorization: Bearer` header. The key never
+appears in request URLs or redirect paths, logs, reports, observations,
+resolutions, or published output.
 
 ## Publication isolation and curated output
 

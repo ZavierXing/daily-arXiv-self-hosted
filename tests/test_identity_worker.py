@@ -269,6 +269,48 @@ def test_identity_worker_disabled_default_and_cli_returns_disabled(tmp_path: Pat
     assert result.to_dict()["status"] == "disabled"
 
 
+def test_identity_worker_openalex_api_key_config_and_header_redaction(
+    tmp_path: Path,
+) -> None:
+    secret = "openalex-worker-test-secret"
+    configured = IdentityWorkerConfig.from_env(
+        {"OPENALEX_API_KEY": f"  {secret}  "}
+    )
+    assert configured.api_key == secret
+    assert secret not in repr(configured)
+    assert IdentityWorkerConfig.from_env({"OPENALEX_API_KEY": "  "}).api_key is None
+    for bad_key in (123, "bad\nkey", "bad\rkey", "x" * 4097):
+        with pytest.raises(IdentityWorkerError):
+            IdentityWorkerConfig.from_env({"OPENALEX_API_KEY": bad_key})
+
+    c, _, _ = _new_store(tmp_path, "api_key_header")
+    try:
+        transport = _QueueTransport(_ok_response())
+        result = _run_worker(c, transport, api_key=secret)
+        assert result.ok is True
+        assert result.status == "completed"
+        request, _timeout_ms = transport.calls[0]
+        assert request.headers["Authorization"] == f"Bearer {secret}"
+        assert "api_key" not in request.path
+        assert "api_key" not in request.url
+        assert secret not in request.url
+        assert secret not in repr(request)
+        assert secret not in json.dumps(result.to_dict(), sort_keys=True)
+        assert secret not in repr(_config(api_key=secret))
+        for table, column in (
+            ("quality_identity_observations", "normalized_payload_json"),
+            ("quality_identity_resolutions", "resolution_json"),
+        ):
+            payloads = [
+                str(row[0])
+                for row in c.execute(f"SELECT {column} FROM {table}").fetchall()
+            ]
+            assert payloads
+            assert all(secret not in payload for payload in payloads)
+    finally:
+        c.close()
+
+
 def test_identity_worker_success_persists_verified_evidence_and_replays_idempotently(
     tmp_path: Path,
 ) -> None:

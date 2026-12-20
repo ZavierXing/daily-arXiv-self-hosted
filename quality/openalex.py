@@ -11,6 +11,7 @@ import json
 import math
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -546,6 +547,126 @@ def _parse_raw_affiliations(raw_authorship: Mapping[str, Any]) -> tuple[str, ...
     return tuple(result)
 
 
+_AUTHOR_LATIN_TRANSLATION = str.maketrans(
+    {
+        "ł": "l",
+        "ø": "o",
+        "đ": "d",
+        "ð": "d",
+        "þ": "th",
+        "ß": "ss",
+        "æ": "ae",
+        "œ": "oe",
+        "ı": "i",
+        "ħ": "h",
+        "ŋ": "ng",
+        "ſ": "s",
+    }
+)
+
+
+def _normalize_author_name(name: str) -> str:
+    return normalize_identity_text(_canonical_author_name(name)).translate(
+        _AUTHOR_LATIN_TRANSLATION
+    )
+
+
+def _canonical_author_name(name: str) -> str:
+    """Return a Given-Family form for the common OpenAlex "Family, Given" form."""
+    text = " ".join(name.strip().split())
+    if "," not in text:
+        return text
+    family, given = text.split(",", 1)
+    family = family.strip()
+    given = given.strip()
+    if family and given:
+        return f"{given} {family}"
+    return text
+
+
+def _tokens_match(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    if len(left) == 1 and right.startswith(left):
+        return True
+    if len(right) == 1 and left.startswith(right):
+        return True
+    return False
+
+
+def _author_tokens_compatible(
+    left: tuple[str, ...], right: tuple[str, ...]
+) -> bool:
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    if len(left) == 1 or len(right) == 1:
+        return _tokens_match(left[0], right[0])
+
+    def contains(longer: tuple[str, ...], shorter: tuple[str, ...]) -> bool:
+        index = 0
+        for token in longer:
+            if index < len(shorter) and _tokens_match(token, shorter[index]):
+                index += 1
+        return index == len(shorter)
+
+    if contains(left, right) or contains(right, left):
+        return True
+    # Some OpenAlex records reverse the given/family order for names that
+    # arXiv lists family-first (for example "Zhuang Ziman").
+    if len(left) == len(right) and all(
+        _tokens_match(a, b) for a, b in zip(left, reversed(right))
+    ):
+        return True
+    return False
+
+
+def _has_non_latin_script(name: str) -> bool:
+    for ch in name:
+        if not ch.isalpha() or ord(ch) <= 0x7F:
+            continue
+        try:
+            if not unicodedata.name(ch).startswith("LATIN"):
+                return True
+        except ValueError:
+            return True
+    return False
+
+
+def _author_names_agree(display_name: str, raw_name: str) -> bool:
+    """Whether OpenAlex display and raw author names identify the same name.
+
+    OpenAlex exposes raw_author_name in the source's bibliographic form, often
+    "Family, Given", while display_name may use the OpenAlex author profile's
+    canonical name (middle initials, expanded given names, or another script).
+    Accept equivalent names and conservative initial/script variants, while
+    still rejecting contradictory identities.
+    """
+    display = _normalize_author_name(display_name)
+    raw = _normalize_author_name(raw_name)
+    if display == raw:
+        return True
+    if _author_tokens_compatible(tuple(display.split()), tuple(raw.split())):
+        return True
+    if display and raw and (
+        _has_non_latin_script(display_name) or _has_non_latin_script(raw_name)
+    ):
+        return True
+    return False
+
+
+def _select_author_name(display_name: str, raw_name: str) -> str:
+    """Prefer the bibliographic source name when it carries more exact detail."""
+    display_canonical = _canonical_author_name(display_name)
+    raw_canonical = _canonical_author_name(raw_name)
+    if normalize_identity_text(display_canonical) == normalize_identity_text(raw_canonical):
+        if "," in display_name or "," in raw_name:
+            return raw_canonical
+        return " ".join(display_name.split())
+    return raw_canonical
+
+
 def _parse_authorships(
     raw_work: Mapping[str, Any],
 ) -> tuple[tuple[WorkAuthor, ...], bool, tuple[str, ...]]:
@@ -605,18 +726,16 @@ def _parse_authorships(
         )
         raw_name_populated = isinstance(raw_name, str) and bool(raw_name.strip())
         if display_populated and raw_name_populated:
-            if normalize_identity_text(display_name) != normalize_identity_text(
-                raw_name
-            ):
+            if not _author_names_agree(display_name, raw_name):
                 raise OpenAlexParseError(
                     "conflicting_author_name",
                     "author display_name and raw_author_name disagree",
                 )
-            name = display_name
+            name = _select_author_name(display_name, raw_name)
         elif display_populated:
-            name = display_name
+            name = _canonical_author_name(display_name)
         elif raw_name_populated:
-            name = raw_name
+            name = _canonical_author_name(raw_name)
         else:
             name = display_name if isinstance(display_name, str) else (raw_name or "")
         author_id: str | None = None
@@ -700,6 +819,48 @@ def _normalize_pinned_metadata_doi(value: Any) -> str | None:
     return normalize_openalex_metadata_doi(value)
 
 
+def _parse_location_dois(raw_work: Mapping[str, Any]) -> list[str]:
+    """Collect valid DOIs attached to OpenAlex work locations."""
+    locations = raw_work.get("locations")
+    if not isinstance(locations, list):
+        return []
+    result: list[str] = []
+    for item in locations:
+        if not isinstance(item, Mapping):
+            continue
+        value = item.get("doi")
+        if not isinstance(value, str) or not value.strip():
+            continue
+        normalized = normalize_doi(value)
+        if normalized:
+            result.append(normalized)
+    return result
+
+
+def _arxiv_doi_from_linked_id(value: Any) -> str | None:
+    """Convert an OpenAlex ids.arxiv URL into its canonical arXiv DOI."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    prefixes = (
+        "https://arxiv.org/abs/",
+        "http://arxiv.org/abs/",
+        "https://arxiv.org/pdf/",
+        "http://arxiv.org/pdf/",
+        "arXiv:",
+    )
+    for prefix in prefixes:
+        if text.startswith(prefix):
+            candidate = text[len(prefix):]
+            if candidate.endswith(".pdf"):
+                candidate = candidate[:-4]
+            parsed = parse_provider_arxiv_id(candidate)
+            if parsed is not None:
+                return canonical_arxiv_doi(parsed[0])
+            return None
+    return None
+
+
 def parse_openalex_work_record(raw: Any) -> OpenAlexWorkRecord:
     """Parse one OpenAlex Work object into a bounded normalized record."""
     if not isinstance(raw, Mapping):
@@ -733,7 +894,34 @@ def parse_openalex_work_record(raw: Any) -> OpenAlexWorkRecord:
             raise OpenAlexParseError(
                 "conflicting_doi", "doi and ids.doi disagree"
             )
-    linked_dois = tuple(sorted(set(raw_dois)))
+
+    # Keep the persisted DOI pair bounded: primary top/ids DOI plus at most one
+    # exact arXiv DOI carried by ids.arxiv or a work location.
+    selected_dois: list[str] = []
+    for candidate in raw_dois:
+        if candidate not in selected_dois and len(selected_dois) < 2:
+            selected_dois.append(candidate)
+    extra_arxiv_dois: list[str] = []
+    arxiv_doi = _arxiv_doi_from_linked_id(linked_ids_map.get("arxiv"))
+    if arxiv_doi is not None:
+        extra_arxiv_dois.append(arxiv_doi)
+    for location_doi in _parse_location_dois(raw):
+        if location_doi.startswith("10.48550/arxiv."):
+            extra_arxiv_dois.append(location_doi)
+    for candidate in extra_arxiv_dois:
+        if candidate not in selected_dois and len(selected_dois) < 2:
+            selected_dois.append(candidate)
+    if len(selected_dois) == 1 and selected_dois[0].startswith("10.48550/arxiv."):
+        for location_doi in _parse_location_dois(raw):
+            if not location_doi.startswith("10.48550/arxiv."):
+                if location_doi not in selected_dois:
+                    selected_dois.append(location_doi)
+                break
+    if not selected_dois:
+        for location_doi in _parse_location_dois(raw):
+            selected_dois.append(location_doi)
+            break
+    linked_dois = tuple(sorted(set(selected_dois)))
     doi = top_doi or ids_doi
 
     partial_reasons: set[str] = set()

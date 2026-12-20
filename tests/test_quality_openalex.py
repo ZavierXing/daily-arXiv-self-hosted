@@ -363,6 +363,20 @@ def test_openalex_author_name_alignment_contradictions_and_controls() -> None:
     assert equivalent_outcome.status == OPENALEX_STATUS_FOUND
     _assert_eligible(_metadata(), registry, equivalent_outcome.observations)
 
+    inclusive = _work_payload()
+    inclusive["authorships"][0]["raw_author_name"] = "Dao, Tri"
+    inclusive_record = parse_openalex_work_record(inclusive)
+    assert inclusive_record.authors[0].name == "Tri Dao"
+    inclusive_outcome = _classify(_envelope(inclusive))
+    assert inclusive_outcome.status == OPENALEX_STATUS_FOUND
+    _assert_eligible(_metadata(), registry, inclusive_outcome.observations)
+
+    reversed_conflict = _work_payload()
+    reversed_conflict["authorships"][0]["raw_author_name"] = "Dao, Wei-Ming Chen"
+    with pytest.raises(OpenAlexParseError) as exc_info:
+        parse_openalex_work_record(reversed_conflict)
+    assert exc_info.value.code == "conflicting_author_name"
+
     absent = _work_payload()
     absent["authorships"][0].pop("raw_author_name", None)
     assert parse_openalex_work_record(absent).authors[0].name == "Tri Dao"
@@ -465,6 +479,152 @@ def test_openalex_author_name_alignment_contradictions_and_controls() -> None:
     _assert_eligible(metadata_two, registry, aligned_outcome.observations)
 
 
+def test_openalex_journal_doi_work_can_link_requested_arxiv_doi() -> None:
+    journal_doi = "10.2139/ssrn.6674059"
+    journal_url = f"https://doi.org/{journal_doi}"
+    locations_payload = _work_payload(
+        doi=journal_url,
+        ids={
+            "openalex": f"https://openalex.org/{WORK_ID}",
+            "doi": journal_url,
+        },
+        locations=[
+            {"doi": journal_url},
+            {"doi": DOI_URL},
+        ],
+    )
+    record = parse_openalex_work_record(locations_payload)
+    assert record.linked_dois == tuple(sorted((DOI, journal_doi)))
+    outcome = _classify(_envelope(locations_payload))
+    assert outcome.status == OPENALEX_STATUS_FOUND
+    assert outcome.reason is None
+    _assert_eligible(_metadata(), _registry(), outcome.observations)
+
+    arxiv_id_payload = _work_payload(
+        doi=journal_url,
+        ids={
+            "openalex": f"https://openalex.org/{WORK_ID}",
+            "doi": journal_url,
+            "arxiv": f"https://arxiv.org/abs/{ARXIV_ID}",
+        },
+    )
+    arxiv_id_record = parse_openalex_work_record(arxiv_id_payload)
+    assert arxiv_id_record.linked_dois == tuple(sorted((DOI, journal_doi)))
+    arxiv_id_outcome = _classify(_envelope(arxiv_id_payload))
+    assert arxiv_id_outcome.status == OPENALEX_STATUS_FOUND
+    _assert_eligible(_metadata(), _registry(), arxiv_id_outcome.observations)
+
+    unrelated = _work_payload(
+        doi=journal_url,
+        ids={
+            "openalex": f"https://openalex.org/{WORK_ID}",
+            "doi": journal_url,
+            "arxiv": "https://arxiv.org/abs/2605.99999",
+        },
+        locations=[{"doi": journal_url}],
+    )
+    unrelated_outcome = _classify(_envelope(unrelated))
+    assert unrelated_outcome.status == OPENALEX_STATUS_MISMATCHED
+    assert unrelated_outcome.reason == "requested_doi_not_linked"
+    assert len(unrelated_outcome.observations) == 1
+    _assert_not_authorized(_registry(), unrelated_outcome.observations)
+
+    many_locations = _work_payload(
+        doi=journal_url,
+        ids={
+            "openalex": f"https://openalex.org/{WORK_ID}",
+            "doi": journal_url,
+        },
+        locations=[
+            {"doi": journal_url},
+            {"doi": "https://doi.org/10.1000/extra.1"},
+            {"doi": DOI_URL},
+            {"doi": "https://doi.org/10.1000/extra.2"},
+        ],
+    )
+    bounded_record = parse_openalex_work_record(many_locations)
+    assert bounded_record.linked_dois == tuple(sorted((DOI, journal_doi)))
+
+
+def test_openalex_author_profile_variants_are_reconciled_conservatively() -> None:
+    cases = (
+        (
+            {"display_name": "Sergii V. Skakun", "raw_author_name": "Skakun, Sergii"},
+            "Sergii Skakun",
+        ),
+        (
+            {"display_name": "Mahdieh Grailoo", "raw_author_name": "Grailoo, M."},
+            "M. Grailoo",
+        ),
+        (
+            {
+                "display_name": "Dariusz M. Stolicki",
+                "raw_author_name": "Stolicki, Dariusz",
+            },
+            "Dariusz Stolicki",
+        ),
+        (
+            {
+                "display_name": "Mohammad Hassan Hajiesmaili",
+                "raw_author_name": "Hajiesmaili, Mohammad",
+            },
+            "Mohammad Hajiesmaili",
+        ),
+        (
+            {
+                "display_name": "William Gantt Walden",
+                "raw_author_name": "William Walden",
+            },
+            "William Walden",
+        ),
+        (
+            {"display_name": "Tyrel M. McQueen", "raw_author_name": "Tyrel McQueen"},
+            "Tyrel McQueen",
+        ),
+        (
+            {
+                "display_name": "Francisco Alejandro DiazDelaO",
+                "raw_author_name": "DiazDelaO, Alejandro",
+            },
+            "Alejandro DiazDelaO",
+        ),
+        (
+            {"display_name": "Ziman Zhuang", "raw_author_name": "Ziman, Zhuang"},
+            "Zhuang Ziman",
+        ),
+        (
+            {"display_name": "Jakub Piotr Cłapa", "raw_author_name": "Clapa, Jakub Piotr"},
+            "Jakub Piotr Clapa",
+        ),
+        (
+            {"display_name": "김호은", "raw_author_name": "Kim, HoEun"},
+            "HoEun Kim",
+        ),
+        (
+            {"display_name": "Kim, Young-Sik", "raw_author_name": "Kim, Young-Sik"},
+            "Young-Sik Kim",
+        ),
+        (
+            {"display_name": "Павел Шувалов", "raw_author_name": "Pavel Shuvalov"},
+            "Pavel Shuvalov",
+        ),
+    )
+    for authorship_fields, expected_name in cases:
+        payload = _work_payload()
+        authorship = payload["authorships"][0]
+        authorship["author"]["display_name"] = authorship_fields["display_name"]
+        authorship["raw_author_name"] = authorship_fields["raw_author_name"]
+        record = parse_openalex_work_record(payload)
+        assert record.authors[0].name == expected_name
+
+    disjoint = _work_payload()
+    disjoint["authorships"][0]["author"]["display_name"] = "Ruoyu Pang"
+    disjoint["authorships"][0]["raw_author_name"] = "Xiao Wang"
+    with pytest.raises(OpenAlexParseError) as exc_info:
+        parse_openalex_work_record(disjoint)
+    assert exc_info.value.code == "conflicting_author_name"
+
+
 def test_openalex_request_uses_canonical_doi_base_and_retains_version() -> None:
     expected_path = f"/works?filter=doi:{DOI}&per-page=10"
     assert openalex_work_lookup_path(ARXIV_ID, VERSION) == expected_path
@@ -499,6 +659,57 @@ def test_openalex_request_uses_canonical_doi_base_and_retains_version() -> None:
     assert request.headers["Accept"] == "application/json"
     assert request.max_response_bytes == 4096
     assert request.url == f"https://api.openalex.org{expected_path}"
+
+
+def test_openalex_api_key_is_header_only_and_redacted() -> None:
+    secret = "openalex-test-secret"
+    expected_path = f"/works?filter=doi:{DOI}&per-page=10"
+
+    request = openalex_work_request(
+        ARXIV_ID, VERSION, max_response_bytes=4096, api_key=f"  {secret}  "
+    )
+    assert request.path == expected_path
+    assert request.url == f"https://{OPENALEX_API_HOST}{expected_path}"
+    assert "api_key" not in request.url
+    assert secret not in request.url
+    assert request.headers["Authorization"] == f"Bearer {secret}"
+    assert secret not in repr(request)
+
+    config = OpenAlexConfig(api_key=f"  {secret}  ")
+    assert config.api_key == secret
+    assert secret not in repr(config)
+    assert OpenAlexConfig(api_key="  ").api_key is None
+    env_config = OpenAlexConfig.from_env({"OPENALEX_API_KEY": f"  {secret}  "})
+    assert env_config.api_key == secret
+    assert secret not in repr(env_config)
+
+    captured = []
+
+    def transport(req, timeout_ms):
+        captured.append(req)
+        return HttpResponse(
+            status=200, body=json.dumps(_envelope(_work_payload())).encode("utf-8")
+        )
+
+    outcome = fetch_openalex_work(
+        ARXIV_ID,
+        VERSION,
+        transport=transport,
+        config=OpenAlexConfig(api_key=secret),
+        clock=lambda: NOW,
+        monotonic=lambda: 0.0,
+    )
+    assert outcome.status == OPENALEX_STATUS_FOUND
+    assert captured[0].path == expected_path
+    assert captured[0].headers["Authorization"] == f"Bearer {secret}"
+    assert secret not in repr(captured[0])
+    assert secret not in repr(outcome)
+
+    for bad_key in (123, "bad\nkey", "bad\rkey", "x" * 4097):
+        with pytest.raises(ValueError):
+            OpenAlexConfig(api_key=bad_key)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            openalex_work_request(ARXIV_ID, VERSION, api_key=bad_key)  # type: ignore[arg-type]
 
 
 def test_openalex_success_normalizes_and_resolves_with_version_binding() -> None:

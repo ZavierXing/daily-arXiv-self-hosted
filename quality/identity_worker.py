@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -149,6 +149,7 @@ class IdentityWorkerConfig:
     max_candidate_attempts: int = DEFAULT_MAX_CANDIDATE_ATTEMPTS
     ttl_ms: int = DEFAULT_TTL_MS
     evidence_cutoff_ms: int | None = None
+    api_key: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -186,6 +187,18 @@ class IdentityWorkerConfig:
             or not isinstance(self.evidence_cutoff_ms, int)
         ):
             raise IdentityWorkerError("evidence_cutoff_ms must be an integer or None")
+        if self.api_key is not None:
+            if not isinstance(self.api_key, str):
+                raise IdentityWorkerError("api_key must be a string or None")
+            if (
+                len(self.api_key) > 4096
+                or "\r" in self.api_key
+                or "\n" in self.api_key
+            ):
+                raise IdentityWorkerError("api_key is invalid")
+            normalized = self.api_key.strip() or None
+            if normalized != self.api_key:
+                object.__setattr__(self, "api_key", normalized)
 
     @classmethod
     def from_env(
@@ -273,6 +286,7 @@ class IdentityWorkerConfig:
             ),
             ttl_ms=parse_int("IDENTITY_ENRICHER_TTL_MS", DEFAULT_TTL_MS),
             evidence_cutoff_ms=cutoff,
+            api_key=env.get("OPENALEX_API_KEY"),
         )
 
 
@@ -1353,6 +1367,7 @@ def _candidate_adapter(
             max_response_bytes=config.max_response_bytes,
             max_redirects=config.max_redirects,
             source_version=config.source_version,
+            api_key=config.api_key,
         ),
         clock=clock,
         monotonic=monotonic,

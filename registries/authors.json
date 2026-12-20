@@ -1,0 +1,1203 @@
+{
+  "ambiguous_aliases": [],
+  "authors": [
+    {
+      "aliases": [
+        "yinmin zhong"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Yinmin Zhong",
+      "openalex_id": "A5000644890",
+      "organization_ids": [
+        "I20231570"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "xuehai pan"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Xuehai Pan",
+      "openalex_id": "A5001682354",
+      "organization_ids": [
+        "I20231570"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "yihua cheng"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Yihua Cheng",
+      "openalex_id": "A5004850046",
+      "organization_ids": [
+        "I40347166"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "jayashree mohan"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Jayashree Mohan",
+      "openalex_id": "A5005136390",
+      "organization_ids": [],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "matei zaharia"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Matei Zaharia",
+      "openalex_id": "A5005554337",
+      "organization_ids": [
+        "I97018004"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "danyang zhuo"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Danyang Zhuo",
+      "openalex_id": "A5007943946",
+      "organization_ids": [],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "zhuohan li"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Zhuohan Li",
+      "openalex_id": "A5009362721",
+      "organization_ids": [
+        "I95457486"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "guangxuan xiao"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Guangxuan Xiao",
+      "openalex_id": "A5009724487",
+      "organization_ids": [
+        "I63966007"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "jiaming ji"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Jiaming Ji",
+      "openalex_id": "A5010983432",
+      "organization_ids": [
+        "I20231570"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "ramachandran ramjee"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Ramachandran Ramjee",
+      "openalex_id": "A5015355530",
+      "organization_ids": [],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "xupeng miao"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Xupeng Miao",
+      "openalex_id": "A5015552951",
+      "organization_ids": [
+        "I20231570",
+        "I74973139",
+        "I97018004",
+        "I99065089"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "damai dai"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Damai Dai",
+      "openalex_id": "A5020456783",
+      "organization_ids": [
+        "I4405257960"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "lequn chen"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Lequn Chen",
+      "openalex_id": "A5021778628",
+      "organization_ids": [
+        "I201448701"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "ruihang lai"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Ruihang Lai",
+      "openalex_id": "A5025482495",
+      "organization_ids": [
+        "I74973139"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "clark barrett",
+        "clark w barrett"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Clark W. Barrett",
+      "openalex_id": "A5026961968",
+      "organization_ids": [
+        "I97018004"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "torsten hoefler"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Torsten Hoefler",
+      "openalex_id": "A5026990786",
+      "organization_ids": [
+        "I35440088"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "rafael rafailov"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Rafael Rafailov",
+      "openalex_id": "A5028522433",
+      "organization_ids": [
+        "I97018004"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "amanda askell"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Amanda Askell",
+      "openalex_id": "A5030305998",
+      "organization_ids": [
+        "I4210161460"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "beidi chen"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Beidi Chen",
+      "openalex_id": "A5031842648",
+      "organization_ids": [
+        "I4210114444",
+        "I74973139"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "daniel fu",
+        "daniel y fu"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Daniel Y. Fu",
+      "openalex_id": "A5032865467",
+      "organization_ids": [
+        "I97018004"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "kuntai du"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Kuntai Du",
+      "openalex_id": "A5036272233",
+      "organization_ids": [
+        "I40347166"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "raghuraman krishnamoorthi"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Raghuraman Krishnamoorthi",
+      "openalex_id": "A5039488725",
+      "organization_ids": [
+        "I4210114444"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "chuang gan"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Chuang Gan",
+      "openalex_id": "A5040877128",
+      "organization_ids": [],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "ion gabriel stoica",
+        "ion stoica"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Ion Gabriel Stoica",
+      "openalex_id": "A5041920173",
+      "organization_ids": [
+        "I95457486"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "kurt keutzer"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Kurt Keutzer",
+      "openalex_id": "A5047285420",
+      "organization_ids": [
+        "I95457486"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "baris kasikci"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Baris Kasikci",
+      "openalex_id": "A5050964144",
+      "organization_ids": [
+        "I201448701"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "merouane abdelkader debbah",
+        "merouane debbah"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Merouane Abdelkader Debbah",
+      "openalex_id": "A5056145687",
+      "organization_ids": [
+        "I4210087059"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "ashish panwar"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Ashish Panwar",
+      "openalex_id": "A5060296906",
+      "organization_ids": [],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "lianmin zheng"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Lianmin Zheng",
+      "openalex_id": "A5061339425",
+      "organization_ids": [
+        "I95457486"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "zhihao jia"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Zhihao Jia",
+      "openalex_id": "A5062437461",
+      "organization_ids": [
+        "I74973139",
+        "I97018004"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "ji lin"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Ji Lin",
+      "openalex_id": "A5065001783",
+      "organization_ids": [
+        "I63966007"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "song han"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Song Han",
+      "openalex_id": "A5070926896",
+      "organization_ids": [
+        "I4210127875",
+        "I63966007"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "joseph e gonzalez",
+        "joseph gonzalez"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Joseph E. Gonzalez",
+      "openalex_id": "A5072427753",
+      "organization_ids": [
+        "I95457486"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "luis ceze"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Luís Ceze",
+      "openalex_id": "A5081914923",
+      "organization_ids": [
+        "I201448701",
+        "I4210127875"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "hannaneh hajishirzi"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Hannaneh Hajishirzi",
+      "openalex_id": "A5082305994",
+      "organization_ids": [
+        "I201448701"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "ying sheng"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Ying Sheng",
+      "openalex_id": "A5083402013",
+      "organization_ids": [
+        "I95457486",
+        "I97018004"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "tianle cai"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Tianle Cai",
+      "openalex_id": "A5083555133",
+      "organization_ids": [
+        "I20089843"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "dan alistarh"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Dan Alistarh",
+      "openalex_id": "A5083822059",
+      "organization_ids": [],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "haibin lin"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Haibin Lin",
+      "openalex_id": "A5084047386",
+      "organization_ids": [
+        "I4405256866"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "chengqi deng"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Chengqi Deng",
+      "openalex_id": "A5084839131",
+      "organization_ids": [
+        "I4405257960"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "zechun liu"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Zechun Liu",
+      "openalex_id": "A5085241696",
+      "organization_ids": [],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "yaodong yang"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Yaodong Yang",
+      "openalex_id": "A5090073634",
+      "organization_ids": [
+        "I20231570"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "stefano ermon"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Stefano Ermon",
+      "openalex_id": "A5091179481",
+      "organization_ids": [
+        "I97018004"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "tri dao"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Tri Dao",
+      "openalex_id": "A5091734792",
+      "organization_ids": [
+        "I20089843",
+        "I97018004"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "deepseek ai"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "DeepSeek-AI",
+      "openalex_id": "A5093670579",
+      "organization_ids": [],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "wei ming chen"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Wei-Ming Chen",
+      "openalex_id": "A5100624436",
+      "organization_ids": [
+        "I63966007"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "zhijian liu"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Zhijian Liu",
+      "openalex_id": "A5100750264",
+      "organization_ids": [
+        "I4210127875",
+        "I63966007"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "tianqi chen"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Tianqi Chen",
+      "openalex_id": "A5101471083",
+      "organization_ids": [
+        "I4210127875",
+        "I74973139"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "fei huang"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Fei Huang",
+      "openalex_id": "A5101488344",
+      "organization_ids": [
+        "I45928872"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "haotian tang"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Haotian Tang",
+      "openalex_id": "A5101819029",
+      "organization_ids": [
+        "I4210127875",
+        "I63966007"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "ligeng zhu"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Ligeng Zhu",
+      "openalex_id": "A5102302662",
+      "organization_ids": [
+        "I4210127875",
+        "I63966007"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "jiaming tang"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Jiaming Tang",
+      "openalex_id": "A5103244882",
+      "organization_ids": [
+        "I183067930",
+        "I63966007"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "qizheng zhang"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Qizheng Zhang",
+      "openalex_id": "A5103250112",
+      "organization_ids": [
+        "I97018004"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "junchen jiang"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Junchen Jiang",
+      "openalex_id": "A5103258769",
+      "organization_ids": [
+        "I40347166"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "hao guangbo"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Hao Guangbo",
+      "openalex_id": "A5103653555",
+      "organization_ids": [],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "christopher re"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Christopher Ré",
+      "openalex_id": "A5103852640",
+      "organization_ids": [
+        "I97018004"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "yuandong tian"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Yuandong Tian",
+      "openalex_id": "A5106668475",
+      "organization_ids": [
+        "I4210114444"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "fangyun lin"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Fangyun Lin",
+      "openalex_id": "A5109672590",
+      "organization_ids": [],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "erhang li"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Erhang Li",
+      "openalex_id": "A5113091614",
+      "organization_ids": [],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    },
+    {
+      "aliases": [
+        "arvind krishnamurthy"
+      ],
+      "confidence": 0.9,
+      "github_login": null,
+      "lab_ids": [],
+      "name": "Arvind Krishnamurthy",
+      "openalex_id": "A5122916059",
+      "organization_ids": [
+        "I201448701"
+      ],
+      "project_ids": [],
+      "provenance": [
+        "openalex",
+        "trusted_entities_snapshot"
+      ],
+      "tier": "A",
+      "updated_at": "2026-12-20"
+    }
+  ],
+  "schema_version": 1
+}
