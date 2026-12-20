@@ -25,6 +25,7 @@
   var renderedWant = null;
   var loadSeq = 0;
   var papers = [];        // {date, primary, tags[], score, deep, title, summary, url, authors}
+  var summary = { curated: 0, legacy: 0, rejected: 0, hasCurated: false };
 
   function primaryLabel(c) { return I18n.category(c); }
 
@@ -94,13 +95,23 @@
     return taxonomy;
   }
 
-  function parse(text, date) {
+  var FALLBACK_MARKERS = {
+    curated: true, quality_rank: true, quality_score: true, quality_coverage: true,
+    quality_rule_version: true, quality_components: true, quality_tags: true,
+    registry_matches: true, identity_resolution: true, registry_snapshot_id: true,
+    evidence_cutoff_ms: true, input_fingerprint: true, identity: true
+  };
+
+  function fallbackLegacyParse(text, date) {
     var out = [];
-    text.trim().split('\n').forEach(function (line) {
-      if (!line) return;
+    String(text == null ? '' : text).split(/\r?\n/).forEach(function (line) {
+      if (!line.trim()) return;
       try {
         var p = JSON.parse(line);
-        if (!p || typeof p !== 'object') return;
+        if (!p || typeof p !== 'object' || Array.isArray(p)) return;
+        for (var k in FALLBACK_MARKERS) {
+          if (Object.prototype.hasOwnProperty.call(p, k)) return;
+        }
         var cats = Array.isArray(p.categories) ? p.categories : (p.categories ? [p.categories] : []);
         if (!cats.length && !(typeof p.id === 'string' && (p.title || p.summary || p.AI))) return;
         out.push({
@@ -112,11 +123,39 @@
           title: p.title || '',
           summary: (p.AI && p.AI.tldr) ? p.AI.tldr : (p.summary || ''),
           authors: Array.isArray(p.authors) ? p.authors.join(', ') : (p.authors || ''),
-          url: p.abs || ('https://arxiv.org/abs/' + p.id)
+          url: p.abs || ('https://arxiv.org/abs/' + p.id),
+          recordKind: 'legacy',
+          curated: false
         });
-      } catch (e) { /* 跳过坏行 */ }
+      } catch (e) { /* skip malformed line */ }
     });
     return out;
+  }
+
+  function parse(text, date, resolved) {
+    if (global.Curated && Curated.parseJsonl) {
+      return Curated.parseJsonl(text, date, resolved);
+    }
+    return fallbackLegacyParse(text, date);
+  }
+
+  function toStatPaper(paper) {
+    var kind = paper.recordKind === 'curated' || paper.curated === true ? 'curated' : 'legacy';
+    var cats = Array.isArray(paper.category) ? paper.category : [];
+    return {
+      date: paper.date,
+      primary: cats[0] || paper.primary || 'unknown',
+      tags: Array.isArray(paper.trend_tags) ? paper.trend_tags
+        : (Array.isArray(paper.trendTags) ? paper.trendTags : []),
+      score: typeof paper.relevance_score === 'number' ? paper.relevance_score : null,
+      deep: paper.deep === true,
+      title: paper.title || '',
+      summary: paper.summary || '',
+      authors: paper.authors || '',
+      url: paper.url || ('https://arxiv.org/abs/' + paper.id),
+      recordKind: kind,
+      curated: kind === 'curated'
+    };
   }
 
   /* ------------------------------------------------------------ 渲染 --- */
@@ -194,6 +233,15 @@
       .sort(function (a, b) { return b[1] - a[1]; })
       .slice(0, 24);
 
+    var mixSummary = '<div class="stats-summary" data-stats-summary="true">' +
+      '<span data-stats-curated="' + summary.curated + '">' +
+        esc(t('stats.curatedCount', { n: summary.curated })) + '</span>' +
+      '<span data-stats-legacy="' + summary.legacy + '">' +
+        esc(t('stats.legacyCount', { n: summary.legacy })) + '</span>' +
+      '<span class="subbar-warn" data-stats-rejected="' + summary.rejected + '">' +
+        esc(t('stats.rejectedCount', { n: summary.rejected })) + '</span>' +
+      '</div>';
+
     host.innerHTML =
       '<div class="stats-shell">' +
         '<div class="stat-tiles">' + tiles.map(function (tile) {
@@ -201,6 +249,7 @@
                  '<div class="stat-tile-value">' + esc(tile.value) + '</div>' +
                  '<div class="stat-tile-hint">' + esc(tile.hint) + '</div></div>';
         }).join('') + '</div>' +
+        mixSummary +
 
         card(t('stats.primaryTitle'), t('stats.primaryDesc'), 'primaryTrendChart') +
         card(t('stats.subTitle'), t('stats.subDesc'), 'subTrendChart') +
@@ -270,14 +319,19 @@
 
   /* ------------------------------------------------------------ 视图 --- */
 
-  function clearEmptyStats(host, snapshot) {
+  function clearEmptyStats(host, snapshot, emptyKey) {
     papers = [];
     renderedRange = Store.rangeKey(snapshot);
     renderedRevision = snapshot.revision;
     renderedWant = snapshot.want;
     if (host) {
       host.classList.remove('is-refetching');
-      host.innerHTML = '<div class="empty-state"><p>' + esc(t('stats.noData')) + '</p></div>';
+      var hint = summary.rejected > 0
+        ? '<p class="hint" data-rejected-count="' + summary.rejected + '">' +
+          esc(t('stats.rejectedCount', { n: summary.rejected })) + '</p>'
+        : '';
+      host.innerHTML = '<div class="empty-state" data-empty-state="curated"><p>' +
+        esc(t(emptyKey || 'stats.noData')) + '</p>' + hint + '</div>';
     }
     ['primaryTrendChart', 'subTrendChart', 'trendChart'].forEach(function (id) {
       var el = document.getElementById(id);
@@ -304,7 +358,8 @@
     var dates = Store.datesInSnapshot(snapshot);
     if (requestId !== loadSeq) return;
     if (!dates.length) {
-      clearEmptyStats(host, snapshot);
+      summary = { curated: 0, legacy: 0, rejected: 0, hasCurated: false };
+      clearEmptyStats(host, snapshot, 'stats.noData');
       return;
     }
     if (!host.innerHTML) {
@@ -323,9 +378,27 @@
     }
     if (requestId !== loadSeq) return;
     var next = [];
-    files.forEach(function (f) { next = next.concat(parse(f.text, f.date)); });
+    var nextSummary = { curated: 0, legacy: 0, rejected: 0, hasCurated: false };
+    files.forEach(function (f) {
+      var parsed = parse(f.text, f.date, f);
+      if (parsed && (parsed.recordKind === 'curated' || parsed.hasCurated)) {
+        nextSummary.hasCurated = true;
+      }
+      if (parsed) nextSummary.rejected += (parsed.rejected || parsed.dropped || 0);
+      (parsed || []).forEach(function (p) {
+        var mapped = toStatPaper(p);
+        if (mapped.curated) nextSummary.curated += 1;
+        else nextSummary.legacy += 1;
+        next.push(mapped);
+      });
+    });
+    summary = nextSummary;
     if (!next.length) {
-      clearEmptyStats(host, files.snapshot || snapshot);
+      clearEmptyStats(
+        host,
+        files.snapshot || snapshot,
+        summary.hasCurated || summary.rejected > 0 || files.length ? 'stats.emptyCurated' : 'stats.noData'
+      );
       return;
     }
     papers = next;

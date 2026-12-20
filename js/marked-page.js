@@ -26,6 +26,30 @@
 
   var STAR = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/></svg>';
 
+  function isCuratedMark(m) {
+    if (!m || typeof m !== 'object') return false;
+    if (global.Curated && Curated.isCuratedMark) return Curated.isCuratedMark(m);
+    if (m.curated !== true || m.recordKind === 'legacy') return false;
+    return typeof m.quality_rank === 'number' && isFinite(m.quality_rank) && m.quality_rank >= 1 &&
+      typeof m.quality_score === 'number' && isFinite(m.quality_score) &&
+      m.quality_score >= 0 && m.quality_score <= 100 &&
+      typeof m.quality_coverage === 'number' && isFinite(m.quality_coverage) &&
+      m.quality_coverage >= 0 && m.quality_coverage <= 1;
+  }
+
+  function curatedBadgeHtml(m) {
+    if (!isCuratedMark(m)) {
+      return '<span class="legacy-tag" data-legacy-tag="true">' + esc(t('legacy.tag')) + '</span>';
+    }
+    var scoreText = m.quality_score.toFixed(1).replace(/\.0$/, '');
+    var covText = Math.round(m.quality_coverage * 100) + '%';
+    return '<span class="quality-badge" data-quality-rank="' + esc(m.quality_rank) +
+      '" data-quality-score="' + esc(m.quality_score) + '" data-quality-coverage="' + esc(m.quality_coverage) + '">' +
+      esc(t('curated.qualityBadge', {
+        rank: m.quality_rank, score: scoreText, coverage: covText
+      })) + '</span>';
+  }
+
   function cardHtml(m) {
     var cats = Array.isArray(m.categories) ? m.categories : (m.categories ? [m.categories] : []);
     var badge = '';
@@ -35,6 +59,7 @@
       badge = '<span class="relevance-badge ' + cls + '">' + t('papers.relevance', { score: s }) +
               (m.topic ? ' · ' + esc(m.topic) : '') + '</span>';
     }
+    var curation = curatedBadgeHtml(m);
     // 审稿结论:后端在 /api/marks 里就把每篇最深的那份联查出来了,
     // 收藏列表直接看得到结论,不用再点进详情。
     var rv = '';
@@ -63,7 +88,7 @@
       '<div class="paper-ref-foot">' +
         '<button class="mark-btn is-marked" data-id="' + esc(m.id) + '" type="button" ' +
         'title="' + esc(t('marked.unmark')) + '" aria-label="' + esc(t('marked.unmark')) + '">' + STAR + '</button>' +
-        '<div class="paper-card-categories" style="margin:0">' + badge +
+        '<div class="paper-card-categories" style="margin:0">' + curation + badge +
         cats.slice(0, 3).map(function (c) { return '<span class="category-tag">' + esc(c) + '</span>'; }).join('') +
         '</div>' +
         '<span class="paper-card-date" style="margin-left:auto">' + esc(m.date || '') + '</span>' +

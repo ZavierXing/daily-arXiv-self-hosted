@@ -17,7 +17,7 @@
     papersByCategory: {},   // 类别 -> 论文数组
     allPapers: [],
     category: 'all',
-    sort: 'relevance',      // 'relevance' | 'date'
+    sort: 'quality',        // 'quality' | 'relevance' | 'date'
     search: '',
     userKeywords: [],
     activeKeywords: [],
@@ -30,6 +30,11 @@
     renderedRange: null,
     renderedRevision: null,
     renderedWant: null,
+    hasCuratedFile: false,
+    rejectedUnverifiedCount: 0,
+    hasMultipleDates: false,
+    promoteFocus: false,
+    verifiedFilters: { organization: false, lab: false, author: false, project: false },
     evidenceFilters: { repository: false, publication: false, trusted: false, any: false },
     evidenceTimer: null
   };
@@ -64,12 +69,70 @@
   function fmtDate(d) { return d || ''; }
 
   function haystack(p) {
+    var names = global.Curated && Curated.verifiedNames ? Curated.verifiedNames(p) : [];
     return [p.title, p.authors, (p.category || []).join(' '), p.summary, p.details,
-            p.motivation, p.method, p.result, p.conclusion].join(' ').toLowerCase();
+            p.motivation, p.method, p.result, p.conclusion, names.join(' ')].join(' ').toLowerCase();
   }
 
   function score(p) {
     return typeof p.relevance_score === 'number' ? p.relevance_score : -1;
+  }
+
+  function recordKindOf(p) {
+    if (!p) return 'legacy';
+    if (p.recordKind === 'curated' || p.curated === true) return 'curated';
+    return 'legacy';
+  }
+
+  function isCuratedPaper(p) {
+    return recordKindOf(p) === 'curated';
+  }
+
+  function verifiedBasisOf(p) {
+    if (!global.Curated || !Curated.verifiedBasis) {
+      return { organization: false, lab: false, author: false, project: false };
+    }
+    return Curated.verifiedBasis(p);
+  }
+
+  function verifiedBasisAny(p) {
+    var basis = verifiedBasisOf(p);
+    return !!(basis.organization || basis.lab || basis.author || basis.project);
+  }
+
+  function basisLabel(key) {
+    return t('curated.filter.' + key);
+  }
+
+  function qualityBadgeHtml(p) {
+    if (!isCuratedPaper(p)) return '';
+    var rank = p.qualityRank;
+    var scoreValue = p.qualityScore;
+    var coverage = p.qualityCoverage;
+    if (typeof rank !== 'number' || typeof scoreValue !== 'number') return '';
+    var scoreText = scoreValue.toFixed(1).replace(/\.0$/, '');
+    var covText = typeof coverage === 'number'
+      ? Math.round(coverage * 100) + '%' : '—';
+    return '<span class="quality-badge" data-quality-rank="' + esc(rank) +
+      '" data-quality-score="' + esc(scoreValue) + '" data-quality-coverage="' + esc(coverage) +
+      '" title="' + esc(t('curated.qualityBadgeTitle', { rank: rank, score: scoreText, coverage: covText })) + '">' +
+      esc(t('curated.qualityBadge', { rank: rank, score: scoreText, coverage: covText })) + '</span>';
+  }
+
+  function verifiedBadgesHtml(p) {
+    if (!isCuratedPaper(p)) return '';
+    var basis = verifiedBasisOf(p);
+    return ['organization', 'lab', 'author', 'project'].filter(function (key) {
+      return basis[key] === true;
+    }).map(function (key) {
+      return '<span class="verified-badge" data-verified-basis="' + key + '">' +
+        esc(basisLabel(key)) + '</span>';
+    }).join('');
+  }
+
+  function legacyTagHtml(p) {
+    if (isCuratedPaper(p)) return '';
+    return '<span class="legacy-tag" data-legacy-tag="true">' + esc(t('legacy.tag')) + '</span>';
   }
 
   /* ============================================================ 来源证据 */
@@ -328,68 +391,192 @@
       '<h4>' + esc(t('trusted.detailTitle')) + '</h4>' + parts.join('') + '</div>';
   }
 
+  function anyVerifiedFilterActive() {
+    return Object.keys(state.verifiedFilters).some(function (k) { return state.verifiedFilters[k]; });
+  }
+
   function anyEvidenceFilterActive() {
-    return Object.keys(state.evidenceFilters).some(function (k) { return state.evidenceFilters[k]; });
+    return Object.keys(state.evidenceFilters).some(function (k) { return state.evidenceFilters[k]; }) ||
+      anyVerifiedFilterActive();
   }
 
   function evidenceFilterMatches(p, now) {
     if (!anyEvidenceFilterActive()) return true;
-    if (!global.Evidence) return false;
-    var ev = Evidence.evaluate(p, now);
-    return Object.keys(state.evidenceFilters).every(function (key) {
+    var ev = null;
+    var needsEvidence = ['repository', 'publication', 'any'].some(function (key) {
+      return state.evidenceFilters[key];
+    });
+    if (needsEvidence) {
+      if (!global.Evidence) return false;
+      ev = Evidence.evaluate(p, now);
+    }
+    var evidenceOk = Object.keys(state.evidenceFilters).every(function (key) {
       if (!state.evidenceFilters[key]) return true;
       if (key === 'repository') return ev.repository.eligible;
       if (key === 'publication') return ev.publication.eligible;
-      if (key === 'trusted') return trustedBacked(p);
+      if (key === 'trusted') {
+        return isCuratedPaper(p) ? verifiedBasisAny(p) : trustedBacked(p);
+      }
       if (key === 'any') return ev.publication.eligible || ev.repository.eligible;
       return true;
+    });
+    if (!evidenceOk) return false;
+    var basis = null;
+    return Object.keys(state.verifiedFilters).every(function (key) {
+      if (!state.verifiedFilters[key]) return true;
+      if (!isCuratedPaper(p)) return false;
+      if (!basis) basis = verifiedBasisOf(p);
+      return basis[key] === true;
     });
   }
 
   /* ============================================================ 数据解析 */
 
-  function parseJsonl(text, date, resolved) {
-    var out = [];
-    text.trim().split('\n').forEach(function (line) {
-      if (!line) return;
-      try {
-        var p = JSON.parse(line);
-        if (!p || typeof p !== 'object') return;
-        var cats = Array.isArray(p.categories) ? p.categories : (p.categories ? [p.categories] : []);
-        if (!cats.length && !(typeof p.id === 'string' && (p.title || p.summary || p.AI))) return;
-        var paper = {
-          id: p.id,
-          title: p.title || '',
-          url: p.abs || p.pdf || ('https://arxiv.org/abs/' + p.id),
-          authors: Array.isArray(p.authors) ? p.authors.join(', ') : (p.authors || ''),
-          category: cats,
-          primary: cats[0],
-          summary: (p.AI && p.AI.tldr) ? p.AI.tldr : (p.summary || ''),
-          details: p.summary || '',
-          motivation: (p.AI && p.AI.motivation) || '',
-          method: (p.AI && p.AI.method) || '',
-          result: (p.AI && p.AI.result) || '',
-          conclusion: (p.AI && p.AI.conclusion) || '',
-          relevance_score: typeof p.relevance_score === 'number' ? p.relevance_score : undefined,
-          base_relevance_score: typeof p.base_relevance_score === 'number' ? p.base_relevance_score : undefined,
-          trusted_author_matches: Array.isArray(p.trusted_author_matches) ? p.trusted_author_matches : [],
-          trusted_institution_matches: Array.isArray(p.trusted_institution_matches) ? p.trusted_institution_matches : [],
-          relevance_reason: p.relevance_reason || '',
-          topic: p.topic || '',
-          content_tags: Array.isArray(p.content_tags) ? p.content_tags : [],
-          deep: p.deep === true,
-          date: date
-        };
-        if (global.Evidence && Evidence.prepare) {
-          try {
-            var meta = Object.assign({ dateStr: date }, resolved || {});
-            paper.evidenceData = Evidence.prepare(paper, p, meta);
-          } catch (e) { paper.evidenceData = null; }
-        }
-        out.push(paper);
-      } catch (e) { /* 单行坏了不影响整天 */ }
+  function parseCuratedFile(text, date, resolved) {
+    if (!global.Curated || !Curated.parseJsonl) return [];
+    return Curated.parseJsonl(text, date, resolved);
+  }
+
+  function metricNumber(value) {
+    if (typeof value !== 'number' || !isFinite(value)) return '—';
+    return String(Math.round(value * 10000) / 10000);
+  }
+
+  function matchedListHtml(titleKey, items) {
+    if (!items || !items.length) return '';
+    return '<div class="curated-match-group"><strong>' + esc(t(titleKey)) + ':</strong> ' +
+      items.map(function (item) { return esc(item); }).join(', ') + '</div>';
+  }
+
+  function curatedDetailHtml(p) {
+    if (!isCuratedPaper(p)) return '';
+    var res = p.identityResolution || p.identity_resolution || null;
+    var identity = p.identity || null;
+    var workId = res && res.work_id ? res.work_id : (p.workId || '—');
+    var basis = verifiedBasisOf(p);
+    var rank = p.qualityRank != null ? p.qualityRank : p.quality_rank;
+    var scoreValue = p.qualityScore != null ? p.qualityScore : p.quality_score;
+    var coverage = p.qualityCoverage != null ? p.qualityCoverage : p.quality_coverage;
+    var rule = p.qualityRuleVersion || p.quality_rule_version || '';
+    var tags = Array.isArray(p.qualityTags) ? p.qualityTags : (p.quality_tags || []);
+    var components = p.qualityComponents || p.quality_components || {};
+
+    var out = '<div class="paper-section curated-detail" data-curated-detail="true">' +
+      '<h4>' + esc(t('curated.detailTitle')) + '</h4>' +
+      '<p class="curated-quality-summary">' + esc(t('curated.qualitySummary', {
+        rank: rank != null ? rank : '—',
+        score: metricNumber(scoreValue),
+        coverage: typeof coverage === 'number' ? Math.round(coverage * 100) + '%' : '—'
+      })) + '</p>' +
+      '<p class="hint">' + esc(t('curated.ruleVersion', { version: rule || '—' })) + '</p>';
+
+    var badges = ['organization', 'lab', 'author', 'project'].filter(function (key) {
+      return basis[key] === true;
+    }).map(function (key) {
+      return '<span class="verified-badge" data-verified-basis="' + key + '">' +
+        esc(basisLabel(key)) + '</span>';
+    }).join('');
+    if (badges) out += '<div class="paper-card-categories curated-verified-badges">' + badges + '</div>';
+
+    if (tags.length) {
+      out += '<div class="paper-card-categories curated-tags">' + tags.map(function (tag) {
+        var key = 'curated.tag.' + tag;
+        var label = t(key);
+        return '<span class="category-tag" data-quality-tag="' + esc(tag) + '">' +
+          esc(label === key ? tag : label) + '</span>';
+      }).join('') + '</div>';
+    }
+
+    out += '<div class="curated-matches" data-curated-matches="true">' +
+      '<p class="curated-work-id" data-work-id="' + esc(workId) + '"><strong>' +
+      esc(t('curated.workId')) + ':</strong> ' + esc(workId) + '</p>';
+
+    var matchGroups = '';
+    if (res) {
+      if (Array.isArray(res.matched_authors)) {
+        matchGroups += matchedListHtml('curated.matched.authors', res.matched_authors.map(function (item) {
+          return item && item.registry_name
+            ? item.registry_name + (item.author_id ? ' (' + item.author_id + ')' : '')
+            : '';
+        }).filter(Boolean));
+      }
+      if (Array.isArray(res.matched_organizations)) {
+        matchGroups += matchedListHtml('curated.matched.organizations', res.matched_organizations.map(function (item) {
+          return item && item.name
+            ? item.name + (item.openalex_id ? ' (' + item.openalex_id + ')' : '')
+            : '';
+        }).filter(Boolean));
+      }
+      if (Array.isArray(res.matched_labs)) {
+        matchGroups += matchedListHtml('curated.matched.labs', res.matched_labs.map(function (item) {
+          return item && item.name
+            ? item.name + (item.lab_id ? ' (' + item.lab_id + ')' : '')
+            : '';
+        }).filter(Boolean));
+      }
+      if (Array.isArray(res.matched_projects)) {
+        matchGroups += matchedListHtml('curated.matched.projects', res.matched_projects.filter(function (item) {
+          return item && item.verified === true;
+        }).map(function (item) {
+          return item.name + (item.project_id ? ' (' + item.project_id + ')' : '');
+        }));
+      }
+    } else if (identity && Array.isArray(identity.matched_entity_ids)) {
+      matchGroups += matchedListHtml('curated.entityIds', identity.matched_entity_ids);
+    }
+    if (matchGroups) {
+      out += '<h5>' + esc(t('curated.verifiedMatches')) + '</h5>' + matchGroups;
+    }
+    var resFp = res && res.resolution_fingerprint
+      ? res.resolution_fingerprint : (identity && identity.resolution_fingerprint || '');
+    var metaFp = res && res.metadata_observation_fingerprint
+      ? res.metadata_observation_fingerprint : (identity && identity.metadata_observation_fingerprint || '');
+    if (resFp || metaFp) {
+      out += '<div class="curated-fingerprints">' +
+        (resFp ? '<p><strong>' + esc(t('curated.resolutionFingerprint')) + ':</strong> ' + esc(resFp) + '</p>' : '') +
+        (metaFp ? '<p><strong>' + esc(t('curated.metadataFingerprint')) + ':</strong> ' + esc(metaFp) + '</p>' : '') +
+        '</div>';
+    }
+    out += '</div>';
+
+    out += '<h5>' + esc(t('curated.componentsTitle')) + '</h5>' +
+      '<div class="quality-components-wrap"><table class="quality-components">' +
+      '<thead><tr>' +
+        '<th>' + esc(t('curated.componentColumn')) + '</th>' +
+        '<th>' + esc(t('curated.weight')) + '</th>' +
+        '<th>' + esc(t('curated.state')) + '</th>' +
+        '<th>' + esc(t('curated.value')) + '</th>' +
+        '<th>' + esc(t('curated.effective')) + '</th>' +
+        '<th>' + esc(t('curated.contribution')) + '</th>' +
+      '</tr></thead><tbody>';
+
+    var order = (global.Curated && Curated.COMPONENT_ORDER) || [
+      'relevance', 'engineering_innovation', 'experiment_credibility',
+      'author_track_record', 'organization_lab', 'code_reproducibility', 'venue'
+    ];
+    order.forEach(function (name) {
+      var comp = components && components[name] ? components[name] : null;
+      var stateName = comp && comp.state ? comp.state : 'unknown';
+      var stateLabel = t('curated.state.' + stateName);
+      var reason = comp && comp.reason ? comp.reason : '';
+      out += '<tr data-component="' + esc(name) + '" data-state="' + esc(stateName) + '">' +
+        '<td>' + esc(t('curated.component.' + name)) + '</td>' +
+        '<td>' + esc(comp && comp.weight != null ? comp.weight : '—') + '</td>' +
+        '<td><span class="component-state component-state-' + esc(stateName) + '">' + esc(stateLabel) + '</span></td>' +
+        '<td>' + (stateName === 'unknown' ? '—' : esc(comp ? metricNumber(comp.value) : '—')) + '</td>' +
+        '<td>' + esc(comp ? metricNumber(comp.effective_value) : '—') + '</td>' +
+        '<td>' + esc(comp ? metricNumber(comp.contribution) : '—') +
+          (reason ? ' <span class="hint" title="' + esc(reason) + '">· ' + esc(t('curated.reason.' + reason) === 'curated.reason.' + reason ? reason : t('curated.reason.' + reason)) + '</span>' : '') +
+        '</td></tr>';
     });
+    out += '</tbody></table></div></div>';
     return out;
+  }
+
+  function legacyNoticeHtml(p) {
+    if (isCuratedPaper(p)) return '';
+    return '<div class="paper-section legacy-notice" data-legacy-notice="true">' +
+      '<h4>' + esc(t('legacy.tag')) + '</h4><p>' + esc(t('legacy.notice')) + '</p></div>';
   }
 
   /* ============================================================ 筛选渲染 */
@@ -431,6 +618,30 @@
       });
     }
 
+    var promote = chip(t('papers.promoteFocus'), !!state.promoteFocus, function () {
+      state.promoteFocus = !state.promoteFocus;
+      renderFilterChips();
+      render();
+    }, 'promote-focus');
+    promote.setAttribute('data-personalize-promote', 'true');
+    box.appendChild(promote);
+
+    var vLabel = document.createElement('span');
+    vLabel.className = 'subbar-label verified-filter-label';
+    vLabel.textContent = t('curated.filtersLabel');
+    box.appendChild(vLabel);
+    ['organization', 'lab', 'author', 'project'].forEach(function (key) {
+      var on = !!state.verifiedFilters[key];
+      var b = chip(basisLabel(key), on, function () {
+        state.verifiedFilters[key] = !state.verifiedFilters[key];
+        renderFilterChips();
+        render();
+      }, 'verified-filter');
+      b.dataset.verifiedFilter = key;
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      box.appendChild(b);
+    });
+
     var evLabel = document.createElement('span');
     evLabel.className = 'subbar-label evidence-filter-label';
     evLabel.textContent = t('evidence.filtersLabel');
@@ -446,6 +657,14 @@
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
       box.appendChild(b);
     });
+
+    if (state.rejectedUnverifiedCount > 0) {
+      var rejected = document.createElement('span');
+      rejected.className = 'subbar-note subbar-warn rejected-note';
+      rejected.dataset.rejectedCount = String(state.rejectedUnverifiedCount);
+      rejected.textContent = t('papers.rejectedNotice', { n: state.rejectedUnverifiedCount });
+      box.appendChild(rejected);
+    }
   }
 
   function chip(text, on, onClick, extra) {
@@ -512,12 +731,25 @@
 
     papers.forEach(function (p) { p.isMatched = false; });
 
-    // 基准序:相关度或日期。后面的「匹配优先」是稳定排序,
-    // 所以基准序会在各分组内部保留下来。
+    // 基准序:精选默认沿用服务端质量序；日期/相关度排序仅在显式切换后生效。
     if (state.sort === 'date') {
-      papers.sort(function (a, b) { return a.date < b.date ? 1 : (a.date > b.date ? -1 : score(b) - score(a)); });
+      papers.sort(function (a, b) {
+        return global.Curated && Curated.compareDateOrder
+          ? Curated.compareDateOrder(a, b)
+          : (a.date < b.date ? 1 : (a.date > b.date ? -1 : score(b) - score(a)));
+      });
+    } else if (state.sort === 'relevance') {
+      papers.sort(function (a, b) {
+        return global.Curated && Curated.compareRelevanceOrder
+          ? Curated.compareRelevanceOrder(a, b)
+          : score(b) - score(a);
+      });
     } else {
-      papers.sort(function (a, b) { return score(b) - score(a); });
+      papers.sort(function (a, b) {
+        return global.Curated && Curated.compareDefaultOrder
+          ? Curated.compareDefaultOrder(a, b, state.hasMultipleDates)
+          : score(b) - score(a);
+      });
     }
 
     var q = state.search.trim().toLowerCase();
@@ -525,15 +757,17 @@
       papers.forEach(function (p) { p.isMatched = haystack(p).indexOf(q) >= 0; });
     } else if (state.activeKeywords.length || state.activeAuthors.length) {
       papers.forEach(function (p) {
-        var t = (p.title + ' ' + p.summary).toLowerCase();
-        var au = p.authors.toLowerCase();
+        var text = (p.title + ' ' + p.summary).toLowerCase();
+        var full = haystack(p);
         p.isMatched =
-          state.activeKeywords.some(function (k) { return t.indexOf(k.toLowerCase()) >= 0; }) ||
-          state.activeAuthors.some(function (a) { return au.indexOf(a.toLowerCase()) >= 0; });
+          state.activeKeywords.some(function (k) { return text.indexOf(k.toLowerCase()) >= 0; }) ||
+          state.activeAuthors.some(function (a) { return full.indexOf(a.toLowerCase()) >= 0; });
       });
     }
-    // 匹配的排前面,但不隐藏其余的 —— 隐藏会让人以为当天就这么点论文
-    papers.sort(function (a, b) { return (b.isMatched ? 1 : 0) - (a.isMatched ? 1 : 0); });
+    // 匹配优先只在显式开启时重排；默认保留基准序并只标记命中项。
+    if (state.promoteFocus && (q || state.activeKeywords.length || state.activeAuthors.length)) {
+      papers.sort(function (a, b) { return (b.isMatched ? 1 : 0) - (a.isMatched ? 1 : 0); });
+    }
 
     state.visible = papers;
     state.shown = 0;
@@ -542,7 +776,14 @@
     c.innerHTML = '';
     if (!papers.length) {
       clearEvidenceTimer();
-      c.innerHTML = '<div class="empty-state"><p>' + esc(t('papers.emptyRange')) + '</p></div>';
+      var emptyState = state.allPapers.length ? 'filtered' : 'curated';
+      var emptyKey = state.allPapers.length ? 'papers.emptyFiltered' : 'papers.emptyCurated';
+      var hint = state.rejectedUnverifiedCount > 0
+        ? '<p class="hint" data-rejected-count="' + state.rejectedUnverifiedCount + '">' +
+          esc(t('papers.rejectedNotice', { n: state.rejectedUnverifiedCount })) + '</p>'
+        : '';
+      c.innerHTML = '<div class="empty-state" data-empty-state="' + emptyState + '"><p>' +
+        esc(t(emptyKey)) + '</p>' + hint + '</div>';
       updateCount();
       return;
     }
@@ -597,6 +838,10 @@
     var d = document.createElement('article');
     d.className = 'paper-card';
     var cardNow = typeof now === 'number' ? now : Date.now();
+    var kind = recordKindOf(p);
+    d.dataset.paperId = p.id;
+    d.dataset.recordKind = kind;
+    if (kind === 'curated' && p.qualityRank != null) d.dataset.qualityRank = String(p.qualityRank);
 
     var badge = '';
     if (typeof p.relevance_score === 'number') {
@@ -606,6 +851,9 @@
             + t('papers.relevance', { score: s }) + (p.deep ? ' ★' : '')
             + (p.topic ? ' · ' + esc(p.topic) : '') + '</span>';
     }
+    var curationBadges = kind === 'curated'
+      ? qualityBadgeHtml(p) + verifiedBadgesHtml(p)
+      : legacyTagHtml(p) + trustedBadgeHtml(p);
 
     d.innerHTML =
       (p.isMatched ? '<div class="match-badge" title="' + esc(t('papers.matched')) + '"></div>' : '') +
@@ -613,7 +861,7 @@
       '<div class="paper-card-header">' +
         '<h3 class="paper-card-title">' + highlight(p.title, kwTerms) + '</h3>' +
         '<p class="paper-card-authors" title="' + esc(p.authors) + '">' + highlight(p.authors, auTerms) + '</p>' +
-        '<div class="paper-card-categories">' + badge + trustedBadgeHtml(p) +
+        '<div class="paper-card-categories">' + curationBadges + badge +
           (p.content_tags || []).map(function (tag) {
             return '<span class="category-tag">' + esc(I18n.contentTag(tag)) + '</span>';
           }).join('') +
@@ -647,11 +895,33 @@
            '" type="button" title="' + esc(t('papers.mark')) + '" aria-label="' + esc(t('papers.markLabel')) + '">' + STAR + '</button>';
   }
 
+  function markMetadata(p) {
+    var kind = recordKindOf(p);
+    var meta = {
+      title: p.title,
+      url: p.url,
+      authors: p.authors,
+      date: p.date,
+      summary: p.summary,
+      relevance_score: typeof p.relevance_score === 'number' ? p.relevance_score : null,
+      recordKind: kind,
+      curated: kind === 'curated'
+    };
+    if (kind === 'curated') {
+      meta.quality_rank = p.qualityRank;
+      meta.quality_score = p.qualityScore;
+      meta.quality_coverage = p.qualityCoverage;
+      meta.quality_rule_version = p.qualityRuleVersion;
+      meta.quality_tags = Array.isArray(p.qualityTags) ? p.qualityTags.slice() : [];
+    }
+    return meta;
+  }
+
   function wireMark(btn, p) {
     if (!btn || !global.Marks) return;
     btn.addEventListener('click', function (e) {
       e.stopPropagation();
-      Marks.toggle(p.id, { title: p.title, url: p.url, authors: p.authors, date: p.date, summary: p.summary });
+      Marks.toggle(p.id, markMetadata(p));
     });
   }
 
@@ -691,13 +961,16 @@
                '<span class="category-tag">' + fmtDate(p.date) + '</span></div>';
 
     var detailNow = Date.now();
+    var curationSection = isCuratedPaper(p)
+      ? curatedDetailHtml(p)
+      : legacyNoticeHtml(p) + trustedDetailHtml(p);
     document.getElementById('modalBody').innerHTML =
       meta +
       '<div class="paper-section"><h4>' + esc(t('detail.tldr')) + '</h4><p>' + highlight(p.summary, kw) + '</p></div>' +
       '<div class="paper-sections" style="margin-top:16px">' + sections + '</div>' +
       (p.details ? '<div class="paper-section" style="margin-top:16px"><h4>' + esc(t('detail.abstract')) + '</h4>' +
                    '<p class="original-abstract">' + highlight(p.details, kw) + '</p></div>' : '') +
-      trustedDetailHtml(p) +
+      curationSection +
       '<div class="paper-section evidence-wrap" style="margin-top:16px">' + evidenceDetailHtml(p, detailNow) + '</div>';
 
     var paperSafe = safeHref(p.url);
@@ -942,7 +1215,7 @@
 
   /* ================================================================ 加载 */
 
-  function resetViewForEmpty(messageKey, snapshot) {
+  function resetViewForEmpty(messageKey, snapshot, emptyState) {
     clearDetailState();
     state.allPapers = [];
     state.papersByCategory = {};
@@ -953,7 +1226,12 @@
     clearEvidenceTimer();
     if (el.container) {
       el.container.classList.remove('is-refetching');
-      el.container.innerHTML = '<div class="empty-state"><p>' + esc(t(messageKey)) + '</p></div>';
+      var hint = state.rejectedUnverifiedCount > 0
+        ? '<p class="hint" data-rejected-count="' + state.rejectedUnverifiedCount + '">' +
+          esc(t('papers.rejectedNotice', { n: state.rejectedUnverifiedCount })) + '</p>'
+        : '';
+      el.container.innerHTML = '<div class="empty-state" data-empty-state="' +
+        esc(emptyState || 'curated') + '"><p>' + esc(t(messageKey)) + '</p>' + hint + '</div>';
     }
     if (snapshot) {
       state.renderedRange = Store.rangeKey(snapshot);
@@ -982,7 +1260,10 @@
     var dates = Store.datesInSnapshot(snapshot);
     if (requestId !== rangeSeq) return;
     if (!dates.length) {
-      resetViewForEmpty('papers.emptyDates', snapshot);
+      state.hasCuratedFile = false;
+      state.rejectedUnverifiedCount = 0;
+      state.hasMultipleDates = false;
+      resetViewForEmpty('papers.emptyDates', snapshot, 'curated');
       return;
     }
     // 保留上一屏并降透明度,不用骨架屏 —— 骨架屏会让布局跳一下
@@ -996,11 +1277,25 @@
       return;
     }
     if (requestId !== rangeSeq) return;
+
+    state.hasCuratedFile = false;
+    state.rejectedUnverifiedCount = 0;
     var all = [];
-    files.forEach(function (f) { all = all.concat(parseJsonl(f.text, f.date, f)); });
+    files.forEach(function (f) {
+      var parsed = parseCuratedFile(f.text, f.date, f);
+      if (parsed && (parsed.recordKind === 'curated' || parsed.hasCurated)) {
+        state.hasCuratedFile = true;
+      }
+      if (parsed) state.rejectedUnverifiedCount += (parsed.rejected || parsed.dropped || 0);
+      all = all.concat(parsed || []);
+    });
+    var dateSet = {};
+    all.forEach(function (p) { if (p.date) dateSet[p.date] = true; });
+    state.hasMultipleDates = Object.keys(dateSet).length > 1;
 
     if (!all.length) {
-      resetViewForEmpty('papers.emptyRange', files.snapshot || snapshot);
+      resetViewForEmpty('papers.emptyCurated', files.snapshot || snapshot, 'curated');
+      if (el.filterTags) renderFilterChips();
       return;
     }
     // A successful nonempty reload replaces the whole list and may have
@@ -1022,6 +1317,7 @@
     state.renderedWant = files.want || finalSnap.want;
     el.container.classList.remove('is-refetching');
     paintLangNotice(files, files.want || finalSnap.want);
+    renderFilterChips();
     renderCategoryChips();
     render();
   }
@@ -1056,6 +1352,21 @@
 
   /* ================================================================ 视图 */
 
+  var SORT_ORDER = ['quality', 'relevance', 'date'];
+
+  function sortLabelKey() {
+    if (state.sort === 'relevance') return 'papers.sortRelevance';
+    if (state.sort === 'date') return 'papers.sortDate';
+    return 'papers.sortQuality';
+  }
+
+  function paintSortToggle() {
+    if (!el.sortToggle) return;
+    el.sortToggle.textContent = t(sortLabelKey());
+    el.sortToggle.setAttribute('title', t('papers.sortTitle'));
+    el.sortToggle.dataset.sort = state.sort;
+  }
+
   async function init() {
     el.container = document.getElementById('paperContainer');
     el.categoryFilter = document.getElementById('categoryFilter');
@@ -1065,6 +1376,7 @@
     el.sortToggle = document.getElementById('sortToggle');
 
     loadPrefs();
+    paintSortToggle();
     renderFilterChips();
 
     var searchTimer = null;
@@ -1080,8 +1392,9 @@
     });
 
     el.sortToggle.addEventListener('click', function () {
-      state.sort = state.sort === 'relevance' ? 'date' : 'relevance';
-      el.sortToggle.textContent = t(state.sort === 'relevance' ? 'papers.sortRelevance' : 'papers.sortDate');
+      var idx = SORT_ORDER.indexOf(state.sort);
+      state.sort = SORT_ORDER[(idx + 1) % SORT_ORDER.length];
+      paintSortToggle();
       render();
     });
 
@@ -1142,9 +1455,7 @@
 
   /** 换语言后整块重画并重新解析当前语言的摘要/证据。 */
   async function rerender() {
-    if (el.sortToggle) {
-      el.sortToggle.textContent = t(state.sort === 'relevance' ? 'papers.sortRelevance' : 'papers.sortDate');
-    }
+    paintSortToggle();
     renderFilterChips();
     if (!el.container) return;
     await loadRange(false);
