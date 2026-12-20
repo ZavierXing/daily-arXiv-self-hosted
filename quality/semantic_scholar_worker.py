@@ -62,6 +62,7 @@ from quality.provider_spacing import (
     advance_request_spacing,
     default_disk_free_bytes as _default_disk_free_bytes,
     fetch_with_resume,
+    latest_evidence_observed_at,
     record_redirect_outcome,
     select_cached_observation_row,
 )
@@ -647,9 +648,10 @@ def _record_resolution_for_combined(
         and int(existing["pre_analysis_eligible"]) == int(eligibility.eligible)
     ):
         return int(existing["resolution_id"]), eligibility, False
+    evidence_observed_at = latest_evidence_observed_at(observations, observed_at)
     resolution_observed_at = (
-        observed_at
-        if evidence_cutoff_ms is None or observed_at <= evidence_cutoff_ms
+        evidence_observed_at
+        if evidence_cutoff_ms is None or evidence_observed_at <= evidence_cutoff_ms
         else evidence_cutoff_ms
     )
     evidence_fp = _resolution_evidence_fingerprint(
@@ -1559,6 +1561,7 @@ def run_semantic_scholar_worker(
             provider=PROVIDER_SEMANTIC_SCHOLAR,
             now_ms=now_ms,
             min_interval_ms=cfg.min_interval_ms,
+            clock=sample_clock,
         )
         if admission.fetch_token is None:
             wait_until_ms = admission.wait_until_ms
@@ -1582,6 +1585,8 @@ def run_semantic_scholar_worker(
             )
             break
         token = admission.fetch_token
+        if admission.admitted_at_ms is not None:
+            now_ms = admission.admitted_at_ms
         if current_monotonic() >= deadline:
             rollback_identity_provider_admission(
                 conn, provider=PROVIDER_SEMANTIC_SCHOLAR, admission=admission

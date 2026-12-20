@@ -141,6 +141,7 @@ def claim_jobs_in_session(
     active_registry_snapshot_id: str | None = None,
     registry: Any = None,
     registry_path: str | os.PathLike[str] | None = None,
+    now_ms_fn: Callable[[], int] | None = None,
 ) -> list[ClaimedJob]:
     """Enforce that claim_jobs() only executes inside a verified active account session."""
     if not getattr(session, "is_active", False):
@@ -160,6 +161,7 @@ def claim_jobs_in_session(
         active_registry_snapshot_id=active_registry_snapshot_id,
         registry=registry,
         registry_path=registry_path,
+        now_ms_fn=now_ms_fn,
     )
 
 
@@ -1039,6 +1041,7 @@ def run_consumer_once(
                                     cfg.authorization_registry_snapshot_id
                                 ),
                                 registry_path=cfg.authorization_registry_path,
+                                now_ms_fn=now_ms_fn,
                             )
                             if not batch_jobs:
                                 if cfg.authorization_enforcement:

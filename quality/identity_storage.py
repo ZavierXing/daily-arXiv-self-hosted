@@ -6,7 +6,7 @@ import re
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from storage.schema import dumps_json_strict, parse_json_strict
 
@@ -762,6 +762,7 @@ class IdentityProviderAdmission:
     previous_last_attempt_at: int | None = None
     previous_revision: int | None = None
     previous_updated_at: int | None = None
+    admitted_at_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -903,11 +904,16 @@ def admit_identity_provider_request(
     provider: str,
     now_ms: int,
     min_interval_ms: int = 0,
+    clock: Callable[[], int] | None = None,
 ) -> IdentityProviderAdmission:
     provider = _require_identity_provider(provider)
     now = _require_int(now_ms, "now_ms")
     interval = _require_int(min_interval_ms, "min_interval_ms", minimum=0)
+    if clock is not None and not callable(clock):
+        raise IdentityStorageError("invalid_input", "clock must be callable or None")
     with _atomic_write(conn) as c:
+        if clock is not None:
+            now = _require_int(clock(), "now_ms")
         existed = c.execute(
             "SELECT 1 FROM quality_identity_provider_state WHERE provider=?",
             (provider,),
@@ -915,7 +921,11 @@ def admit_identity_provider_request(
         row = _ensure_identity_provider_row(c, provider, now)
         wait_until = _provider_wait_until_from_row(row, now, interval)
         if wait_until is not None:
-            return IdentityProviderAdmission(fetch_token=None, wait_until_ms=wait_until)
+            return IdentityProviderAdmission(
+                fetch_token=None,
+                wait_until_ms=wait_until,
+                admitted_at_ms=now,
+            )
         previous_last_attempt_at = row["last_attempt_at"]
         previous_revision = int(row["revision"])
         previous_updated_at = int(row["updated_at"])
@@ -935,6 +945,7 @@ def admit_identity_provider_request(
             previous_last_attempt_at=previous_last_attempt_at,
             previous_revision=previous_revision,
             previous_updated_at=previous_updated_at,
+            admitted_at_ms=now,
         )
 
 

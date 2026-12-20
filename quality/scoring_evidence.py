@@ -28,6 +28,11 @@ _NEGATIVE_VENUE_RE = re.compile(
     r"not\s+(?:yet\s+|currently\s+|formally\s+)?(?:be\s+)?"
     r"(?:accepted|published|appear(?:ing)?|presented|oral|spotlight|"
     r"poster|in\s+press|to\s+appear)|"
+    r"(?:wasn['’]t|isn['’]t|weren['’]t|aren['’]t|hasn['’]t|haven['’]t|"
+    r"hadn['’]t|don['’]t|doesn['’]t|didn['’]t|won['’]t|wouldn['’]t)\s+"
+    r"(?:yet\s+|currently\s+|formally\s+)?(?:been\s+|be\s+)?"
+    r"(?:accepted|published|appear(?:ing)?|presented|oral|spotlight|"
+    r"poster|in\s+press|to\s+appear)|"
     r"no\s+(?:acceptance|publication|presentation)|"
     r"(?:conditional(?:ly)?|tentative(?:ly)?|provisional(?:ly)?)\s+"
     r"accept(?:ed|ance)|"
@@ -337,7 +342,7 @@ def _field_venue_evidence(
     if not isinstance(text, str) or not text.strip():
         return []
     found: list[VenueEvidence] = []
-    for segment in re.split(r"[.;\n]+", text):
+    for segment in re.split(r"[.;]+", text):
         if (
             not segment.strip()
             or _NEGATIVE_VENUE_RE.search(segment)

@@ -364,10 +364,11 @@ def _validate_target_schema(c: sqlite3.Connection, ref: sqlite3.Connection) -> l
 
 
 def _validate_persisted_resolution_rows(c: sqlite3.Connection) -> None:
-    rows = c.execute(
+    cursor = c.execute(
         "SELECT * FROM quality_identity_resolutions ORDER BY resolution_id"
-    ).fetchall()
-    if not rows:
+    )
+    first = cursor.fetchone()
+    if first is None:
         return
     spec = TARGET_TABLE_MAP["quality_identity_resolutions"]
     checker = sqlite3.connect(":memory:")
@@ -385,7 +386,8 @@ def _validate_persisted_resolution_rows(c: sqlite3.Connection) -> None:
             f"INSERT INTO quality_identity_resolutions ({column_sql}) "
             f"VALUES ({placeholders})"
         )
-        for row in rows:
+        row = first
+        while row is not None:
             try:
                 checker.execute(
                     insert_sql, tuple(row[column] for column in columns)
@@ -395,7 +397,13 @@ def _validate_persisted_resolution_rows(c: sqlite3.Connection) -> None:
                     "Invalid persisted identity resolution row "
                     f"{row['resolution_id']}: {exc}"
                 ) from exc
+            checker.execute(
+                "DELETE FROM quality_identity_resolutions WHERE resolution_id=?",
+                (row["resolution_id"],),
+            )
+            row = cursor.fetchone()
     finally:
+        cursor.close()
         checker.close()
 
 
@@ -1699,17 +1707,16 @@ def initialize_database(
                         and not _needs_reviews_cleanup(c)
                         and _test_fail_hook is None
                     ):
+                        fk_errors = c.execute("PRAGMA foreign_key_check").fetchall()
+                        if fk_errors:
+                            raise MigrationError(
+                                f"PRAGMA foreign_key_check failed with {len(fk_errors)} violation(s)"
+                            )
+                        quick = c.execute("PRAGMA quick_check").fetchall()
+                        if [r[0] for r in quick] != ["ok"]:
+                            raise MigrationError(f"PRAGMA quick_check failed: {quick}")
                         c.execute("BEGIN IMMEDIATE")
                         try:
-                            fk_errors = c.execute("PRAGMA foreign_key_check").fetchall()
-                            if fk_errors:
-                                raise MigrationError(
-                                    f"PRAGMA foreign_key_check failed with {len(fk_errors)} violation(s)"
-                                )
-                            quick = c.execute("PRAGMA quick_check").fetchall()
-                            if [r[0] for r in quick] != ["ok"]:
-                                raise MigrationError(f"PRAGMA quick_check failed: {quick}")
-                            _validate_persisted_resolution_rows(c)
                             c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
                             c.execute("COMMIT")
                         except BaseException:

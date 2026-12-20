@@ -61,6 +61,21 @@ def default_disk_free_bytes(conn: sqlite3.Connection) -> int:
     return int(shutil.disk_usage(Path.cwd()).free)
 
 
+def latest_evidence_observed_at(
+    observations: Any, fallback: int
+) -> int:
+    latest = int(fallback)
+    for observation in observations or ():
+        observed_at = getattr(observation, "observed_at", None)
+        if (
+            isinstance(observed_at, int)
+            and not isinstance(observed_at, bool)
+            and observed_at > latest
+        ):
+            latest = observed_at
+    return latest
+
+
 def select_cached_observation_row(
     conn: Any,
     provider: str,

@@ -3766,6 +3766,7 @@ def claim_jobs(
     active_registry_snapshot_id: str | None = None,
     registry: Any = None,
     registry_path: str | os.PathLike[str] | None = None,
+    now_ms_fn: Callable[[], int] | None = None,
 ) -> list[ClaimedJob]:
     """Atomically claim up to limit eligible current-profile latest-version jobs."""
     if limit <= 0:
@@ -3782,8 +3783,9 @@ def claim_jobs(
         effective_registry_snapshot_id = enforcement_bundle.snapshot_id
     else:
         effective_registry_snapshot_id = active_registry_snapshot_id
-    lease_until_ms = int(now_ms) + int(lease_seconds) * 1000
     with write_tx(c):
+        lock_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
+        lease_until_ms = int(lock_now_ms) + int(lease_seconds) * 1000
         if supersede_obsolete_first:
             c.execute(
                 """UPDATE analysis_jobs
@@ -3837,10 +3839,10 @@ def claim_jobs(
                     worker_id,
                     run_id,
                     run_id,
-                    now_ms,
+                    lock_now_ms,
                     lease_until_ms,
                     current_profile,
-                    now_ms,
+                    lock_now_ms,
                     run_max_job_id,
                     run_id,
                     limit,
@@ -3882,10 +3884,10 @@ def claim_jobs(
                    ORDER BY aj.created_at, aj.job_id""",
                 (
                     current_profile,
-                    now_ms,
+                    lock_now_ms,
                     run_max_job_id,
                     run_id,
-                    now_ms,
+                    lock_now_ms,
                     IDENTITY_RESOLUTION_RULE_VERSION,
                     PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
                     effective_registry_snapshot_id,
@@ -3898,7 +3900,7 @@ def claim_jobs(
                     arxiv_id=str(candidate["arxiv_id"]),
                     version=int(candidate["version"]),
                     analysis_profile=str(candidate["analysis_profile"]),
-                    now_ms=int(now_ms),
+                    now_ms=int(lock_now_ms),
                     active_registry_snapshot_id=effective_registry_snapshot_id,
                     registry=enforcement_bundle,
                 )
@@ -3906,6 +3908,29 @@ def claim_jobs(
                     selected_ids.append(int(candidate["job_id"]))
                     if len(selected_ids) >= limit:
                         break
+            if selected_ids and now_ms_fn is not None:
+                final_now_ms = _resolve_now_ms(now_ms, now_ms_fn)
+                if final_now_ms != lock_now_ms:
+                    candidates_by_id = {
+                        int(row["job_id"]): row for row in candidate_rows
+                    }
+                    selected_ids = [
+                        job_id
+                        for job_id in selected_ids
+                        if check_claim_authorization(
+                            c,
+                            arxiv_id=str(candidates_by_id[job_id]["arxiv_id"]),
+                            version=int(candidates_by_id[job_id]["version"]),
+                            analysis_profile=str(
+                                candidates_by_id[job_id]["analysis_profile"]
+                            ),
+                            now_ms=int(final_now_ms),
+                            active_registry_snapshot_id=effective_registry_snapshot_id,
+                            registry=enforcement_bundle,
+                        )[0]
+                    ]
+                    lock_now_ms = final_now_ms
+                    lease_until_ms = lock_now_ms + int(lease_seconds) * 1000
             if not selected_ids:
                 rows = []
             else:
@@ -3928,7 +3953,7 @@ def claim_jobs(
                         worker_id,
                         run_id,
                         run_id,
-                        now_ms,
+                        lock_now_ms,
                         lease_until_ms,
                         *selected_ids,
                     ),

@@ -52,6 +52,7 @@ from quality.provider_spacing import (
     advance_request_spacing,
     default_disk_free_bytes as _default_disk_free_bytes,
     fetch_with_resume,
+    latest_evidence_observed_at,
     record_redirect_outcome,
     select_cached_observation_row,
 )
@@ -615,15 +616,19 @@ def _record_resolution_for_observations(
         candidate.fingerprint,
         as_of_ms=evidence_cutoff_ms,
     )
+    combined_observations = (*tuple(observations), *tuple(supplemental))
     eligibility = pre_analysis_eligible(
         candidate.metadata,
         registry,
-        (*tuple(observations), *tuple(supplemental)),
+        combined_observations,
         evidence_cutoff_ms=evidence_cutoff_ms,
     )
+    evidence_observed_at = latest_evidence_observed_at(
+        combined_observations, observed_at
+    )
     resolution_observed_at = (
-        observed_at
-        if evidence_cutoff_ms is None or observed_at <= evidence_cutoff_ms
+        evidence_observed_at
+        if evidence_cutoff_ms is None or evidence_observed_at <= evidence_cutoff_ms
         else evidence_cutoff_ms
     )
     evidence_fp = _resolution_evidence_fingerprint(
@@ -1646,6 +1651,7 @@ def run_identity_worker(
             provider=PROVIDER_OPENALEX,
             now_ms=now_ms,
             min_interval_ms=cfg.min_interval_ms,
+            clock=sample_clock,
         )
         if admission.fetch_token is None:
             wait_until_ms = admission.wait_until_ms
@@ -1667,6 +1673,8 @@ def run_identity_worker(
             )
             break
         token = admission.fetch_token
+        if admission.admitted_at_ms is not None:
+            now_ms = admission.admitted_at_ms
         if current_monotonic() >= deadline:
             rollback_identity_provider_admission(
                 conn, provider=PROVIDER_OPENALEX, admission=admission
