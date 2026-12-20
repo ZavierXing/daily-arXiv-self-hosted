@@ -110,6 +110,12 @@ from publisher.render import (
     parse_evidence_filename,
     render_date_publication,
 )
+from publisher.selection_fingerprints import (
+    SUMMARY_SELECTION_KEY,
+    _compute_selection_fingerprints,
+    _load_selection_fingerprints,
+    _save_selection_fingerprints_if_changed,
+)
 from publisher.selection import (
     SelectionContext,
     TargetResolution,
@@ -121,6 +127,20 @@ from publisher.selection import (
     resolve_version_target,
     select_displayed_records,
 )
+from publisher.curated import (
+    CuratedPublicationConfig,
+    CuratedPublicationContext,
+    curated_fingerprint_for_rows,
+    curated_historical_dates,
+    curated_historical_en_names,
+    load_curated_context,
+    prepare_curated_rebuild_fingerprints,
+    refresh_curated_fingerprints_for_drain,
+    resolve_curated_config,
+    select_curated_records,
+    unboosted_relevance,
+    validate_curated_record_fields,
+)
 
 _MANAGED_ZH_RE = re.compile(
     r"\A(?:data/)?(?P<name>(?P<date>\d{4}-\d{2}-\d{2})_AI_enhanced_Chinese\.jsonl)\Z"
@@ -130,7 +150,6 @@ _MANAGED_EN_LINE_RE = re.compile(
 )
 _REQUIRED_CORE_AI_KEYS = ("tldr", "motivation", "method", "result", "conclusion")
 _TOP_LEVEL_META_KEYS = {"topic", "relevance_reason", "deep", "trend_tags", "legacy_relevance_exact"}
-SUMMARY_SELECTION_KEY = "quality_manifest_selection_fingerprint_v1"
 
 
 _APPENDIX_C_BASE_SQL = build_appendix_c_sql(pushdown_date=False)
@@ -237,6 +256,8 @@ def format_jsonl_record(
     evidence: Mapping[str, Any] | None = None,
     *,
     date_evidence: Mapping[str, Any] | None = None,
+    curated_payload: Mapping[str, Any] | None = None,
+    disable_legacy_boost: bool = False,
 ) -> dict[str, Any]:
     """Convert a selected SQLite row into the frontend JSONL contract dict.
 
@@ -299,29 +320,16 @@ def format_jsonl_record(
     else:
         topic = "" if raw_topics is None else str(raw_topics)
 
-    raw_rel = row["relevance"]
-    if "legacy_relevance_exact" in payload:
-        exact_rel = payload["legacy_relevance_exact"]
-        if exact_rel is not None and (isinstance(exact_rel, bool) or not isinstance(exact_rel, (int, float))):
-            raise PublisherError(
-                f"Invalid legacy_relevance_exact type for {row['arxiv_id']}: {type(exact_rel).__name__}"
-            )
-        relevance_score = exact_rel
-    elif raw_rel is None:
-        relevance_score = None
-    elif isinstance(raw_rel, bool):
-        raise PublisherError(f"Invalid boolean relevance for {row['arxiv_id']}")
-    elif isinstance(raw_rel, (int, float)):
-        relevance_score = raw_rel
+    relevance_score = unboosted_relevance(row, payload)
+    if curated_payload is not None or disable_legacy_boost:
+        trusted_fields = {}
     else:
-        raise PublisherError(f"Invalid relevance type for {row['arxiv_id']}: {type(raw_rel).__name__}")
-
-    try:
-        relevance_score, trusted_fields = apply_relevance_boost(
-            relevance_score, authors
-        )
-    except TrustedEntitiesError as exc:
-        raise PublisherError(str(exc)) from exc
+        try:
+            relevance_score, trusted_fields = apply_relevance_boost(
+                relevance_score, authors
+            )
+        except TrustedEntitiesError as exc:
+            raise PublisherError(str(exc)) from exc
 
     relevance_reason = str(payload.get("relevance_reason") or "")
     deep = bool(payload.get("deep", False))
@@ -366,7 +374,14 @@ def format_jsonl_record(
         "deep": deep,
         "trend_tags": trend_tags,
     }
-    record.update(trusted_fields)
+    if curated_payload is not None:
+        if not isinstance(curated_payload, Mapping):
+            raise PublisherError(
+                f"Invalid curated payload for {row['arxiv_id']}: expected object"
+            )
+        record.update(dict(curated_payload))
+    else:
+        record.update(trusted_fields)
     if supplied_evidence is not None:
         if not isinstance(supplied_evidence, Mapping):
             raise PublisherError(
@@ -460,7 +475,35 @@ def validate_jsonl_record(record: dict[str, Any]) -> dict[str, Any]:
         raise PublisherError("version and displayed_version must match")
     if "evidence" in record and not isinstance(record["evidence"], dict):
         raise PublisherError("evidence must be an object")
+    if "curated" in record:
+        if not isinstance(record["curated"], bool):
+            raise PublisherError("curated must be a boolean")
+        if record["curated"] is True:
+            validate_curated_record_fields(record)
     return record
+
+
+def select_publication_rows(
+    conn: sqlite3.Connection,
+    selection_context: SelectionContext,
+    *,
+    paper_date: str | None = None,
+    curated_context: CuratedPublicationContext | None = None,
+    as_of_ms: int | None = None,
+) -> list[dict[str, Any]]:
+    if curated_context is None:
+        return select_displayed_records(
+            conn, selection_context, paper_date=paper_date
+        )
+    if as_of_ms is None:
+        raise PublisherError("curated selection requires as_of_ms")
+    return select_curated_records(
+        conn,
+        selection_context,
+        context=curated_context,
+        as_of_ms=int(as_of_ms),
+        paper_date=paper_date,
+    )
 
 
 def _fsync_dir(dir_path: Path) -> None:
@@ -580,74 +623,6 @@ def _load_summary_provenance(c: sqlite3.Connection) -> dict[str, dict[str, str]]
     }
 
 
-def _load_selection_fingerprints(c: sqlite3.Connection) -> dict[str, str]:
-    row = c.execute(
-        "SELECT value FROM schema_meta WHERE key=?", (SUMMARY_SELECTION_KEY,)
-    ).fetchone()
-    if row is None:
-        return {}
-    try:
-        payload = parse_json_strict(str(row["value"]))
-    except Exception as exc:
-        raise PublisherError("corrupt summary selection metadata") from exc
-    if (
-        not isinstance(payload, dict)
-        or set(payload.keys()) != {"version", "dates"}
-        or payload.get("version") != 1
-        or not isinstance(payload.get("dates"), dict)
-    ):
-        raise PublisherError("corrupt summary selection metadata")
-    result: dict[str, str] = {}
-    for date_str, fingerprint in payload["dates"].items():
-        if (
-            not isinstance(date_str, str)
-            or not is_valid_date_str(date_str)
-            or not isinstance(fingerprint, str)
-            or len(fingerprint) != 64
-            or any(ch not in "0123456789abcdef" for ch in fingerprint)
-        ):
-            raise PublisherError("corrupt summary selection metadata")
-        result[date_str] = fingerprint
-    return result
-
-
-def _save_selection_fingerprints_if_changed(
-    c: sqlite3.Connection,
-    fingerprints: Mapping[str, str],
-    dates: Iterable[str],
-) -> None:
-    existing = _load_selection_fingerprints(c)
-    next_map = {
-        str(date_str): str(fingerprints[date_str])
-        for date_str in sorted(set(dates))
-        if date_str in fingerprints
-    }
-    if next_map == existing:
-        return
-    payload = {"version": 1, "dates": next_map}
-    c.execute(
-        """INSERT INTO schema_meta(key, value) VALUES (?, ?)
-           ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-        (SUMMARY_SELECTION_KEY, dumps_json_strict(payload)),
-    )
-
-
-def _compute_selection_fingerprints(
-    c: sqlite3.Connection,
-    selection_context: SelectionContext,
-    dates: Iterable[str],
-) -> dict[str, str]:
-    fingerprints: dict[str, str] = {}
-    with read_tx(c):
-        for date_str in sorted(set(dates)):
-            rows = select_displayed_records(
-                c, selection_context, paper_date=date_str
-            )
-            payload = dumps_json_strict(rows).encode("utf-8")
-            fingerprints[date_str] = hashlib.sha256(payload).hexdigest()
-    return fingerprints
-
-
 def _build_plaintext_provenance_records(
     *,
     manifest_entries: Iterable[str],
@@ -721,6 +696,7 @@ class CapturedManifestState:
     selection_changed_dates: set[str]
     unregistered_preserved_en_dates: set[str]
     temp_context: tempfile.TemporaryDirectory[str] | None = None
+    curated_historical_dates: set[str] = field(default_factory=set)
 
     def cleanup(self) -> None:
         if self.temp_context is not None:
@@ -745,6 +721,9 @@ def _capture_manifest_state(
     data_dir: Path,
     selection_context: SelectionContext,
     active: ActiveManifest,
+    *,
+    curated_context: CuratedPublicationContext | None = None,
+    as_of_ms: int | None = None,
 ) -> CapturedManifestState:
     """Capture manifest entries, provenance, and preserved bytes under publish lock."""
     if active.format == "digest":
@@ -783,7 +762,11 @@ def _capture_manifest_state(
         manifest_dates = sorted(manifest["dates"].keys())
         stored_fingerprints = _load_selection_fingerprints(c)
         fingerprints = _compute_selection_fingerprints(
-            c, selection_context, manifest_dates
+            c,
+            selection_context,
+            manifest_dates,
+            curated_context=curated_context,
+            as_of_ms=as_of_ms,
         )
         changed_dates = {
             date_str
@@ -791,6 +774,21 @@ def _capture_manifest_state(
             if date_str in stored_fingerprints
             and stored_fingerprints[date_str] != fingerprint
         }
+        historical = curated_historical_dates(
+            provenance,
+            curated_context.config if curated_context is not None else None,
+            conn=c,
+        )
+        for date_str in historical:
+            target = temp_dir / f"{date_str}_AI_enhanced_English.jsonl"
+            if target.is_file():
+                paths = preserved_paths.setdefault(date_str, [])
+                if target not in paths:
+                    paths.append(target)
+                paths.sort(key=lambda path: path.name)
+            for name in all_en:
+                if name.startswith(f"{date_str}_") and name not in preserved_en_snapshots:
+                    preserved_en_snapshots.append(name)
         return CapturedManifestState(
             active=active,
             preserved_zh=all_zh,
@@ -803,6 +801,7 @@ def _capture_manifest_state(
             selection_changed_dates=changed_dates,
             unregistered_preserved_en_dates=set(),
             temp_context=temp_context,
+            curated_historical_dates=historical,
         )
     entries = _plaintext_manifest_entries(file_list_path)
     provenance_initialized = _summary_provenance_exists(c)
@@ -869,7 +868,11 @@ def _capture_manifest_state(
     manifest_dates = sorted({date for date, _locale, _name in entries})
     stored_fingerprints = _load_selection_fingerprints(c)
     fingerprints = _compute_selection_fingerprints(
-        c, selection_context, manifest_dates
+        c,
+        selection_context,
+        manifest_dates,
+        curated_context=curated_context,
+        as_of_ms=as_of_ms,
     )
     changed_dates = {
         date_str
@@ -877,19 +880,38 @@ def _capture_manifest_state(
         if date_str in stored_fingerprints
         and stored_fingerprints[date_str] != fingerprint
     }
+    historical = curated_historical_dates(
+        updated,
+        curated_context.config if curated_context is not None else None,
+        conn=c,
+    )
+    preserved_map = _preserved_paths_by_date(
+        preserved_zh, preserved_en_snapshots, data_dir
+    )
+    for date_str in historical:
+        for name in preserved_en:
+            if not name.startswith(f"{date_str}_"):
+                continue
+            if name not in preserved_en_snapshots:
+                preserved_en_snapshots.append(name)
+            path = data_dir / name
+            if path.is_file():
+                paths = preserved_map.setdefault(date_str, [])
+                if path not in paths:
+                    paths.append(path)
+                paths.sort(key=lambda path: path.name)
     return CapturedManifestState(
         active=active,
         preserved_zh=preserved_zh,
         preserved_en=preserved_en,
         preserved_en_snapshots=preserved_en_snapshots,
-        preserved_paths_by_date=_preserved_paths_by_date(
-            preserved_zh, preserved_en_snapshots, data_dir
-        ),
+        preserved_paths_by_date=preserved_map,
         bootstrap_data_dir=data_dir,
         provenance=updated,
         selection_fingerprints=fingerprints,
         selection_changed_dates=changed_dates,
         unregistered_preserved_en_dates=unregistered_preserved_en_dates,
+        curated_historical_dates=historical,
     )
 
 
@@ -901,12 +923,15 @@ def _plan_date_inputs(
     replace_all: bool,
     dirty_token: int | None,
     evidence_token: int | None,
+    historical: bool = False,
 ) -> tuple[list[dict[str, Any]], list[Path]]:
     """Choose the final summary locale inputs for one date under the publish lock."""
     provenance_en = captured.provenance.get(paper_date, {}).get("English")
     preserved_paths = list(
         captured.preserved_paths_by_date.get(paper_date, ())
     )
+    if historical:
+        return [], preserved_paths
     english_name = f"{paper_date}_AI_enhanced_English.jsonl"
     if provenance_en == "preserved_snapshot":
         selection_changed = paper_date in captured.selection_changed_dates
@@ -1275,16 +1300,10 @@ def _commit_staged_publish(
                 resolved_data_dir,
             )
             if selection_fingerprints is not None:
-                manifest_dates = [
-                    info[0]
-                    for name in manifest_entries
-                    for info in (_managed_summary_info(name),)
-                    if info is not None
-                ]
                 _save_selection_fingerprints_if_changed(
                     c,
                     selection_fingerprints,
-                    manifest_dates,
+                    selection_fingerprints.keys(),
                 )
     finally:
         if tmp_manifest is not None:
@@ -1309,7 +1328,19 @@ def _resolve_publish_context(
     assets_dir: str | os.PathLike[str] | None,
     current_profile: str | None,
     legacy_profiles: list[str] | None,
-) -> tuple[Path, Path, Path, Path, str, list[str], SelectionContext]:
+    curated_only: bool | None = None,
+    registry_path: str | os.PathLike[str] | None = None,
+    curated_start_date: str | None = None,
+) -> tuple[
+    Path,
+    Path,
+    Path,
+    Path,
+    str,
+    list[str],
+    SelectionContext,
+    CuratedPublicationConfig,
+]:
     resolved_data_dir = get_data_dir(data_dir)
     resolved_assets_dir = get_assets_dir(assets_dir)
     resolved_store_dir = get_store_dir(store_dir)
@@ -1326,6 +1357,11 @@ def _resolve_publish_context(
         current_profile=resolved_current,
         legacy_profiles=resolved_legacy,
     )
+    curated_config = resolve_curated_config(
+        curated_only=curated_only,
+        registry_path=registry_path,
+        curated_start_date=curated_start_date,
+    )
     return (
         resolved_data_dir,
         resolved_assets_dir,
@@ -1334,6 +1370,7 @@ def _resolve_publish_context(
         resolved_current,
         resolved_legacy,
         selection_context,
+        curated_config,
     )
 
 
@@ -1441,6 +1478,9 @@ def rebuild_all_from_db(
     now_ms: int | None = None,
     policy: FreshnessPolicy | None = None,
     operation_start_mono: float | None = None,
+    curated_only: bool | None = None,
+    registry_path: str | os.PathLike[str] | None = None,
+    curated_start_date: str | None = None,
 ) -> RebuildReport:
     """Rebuild all managed summary and evidence files from one guarded snapshot."""
     (
@@ -1451,6 +1491,7 @@ def rebuild_all_from_db(
         resolved_current,
         resolved_legacy,
         selection_context,
+        curated_config,
     ) = _resolve_publish_context(
         db_path=db_path,
         store_dir=store_dir,
@@ -1458,7 +1499,11 @@ def rebuild_all_from_db(
         assets_dir=assets_dir,
         current_profile=current_profile,
         legacy_profiles=legacy_profiles,
+        curated_only=curated_only,
+        registry_path=registry_path,
+        curated_start_date=curated_start_date,
     )
+    curated_context = load_curated_context(curated_config)
 
     def _run_with_lock() -> RebuildReport:
         file_list_path = _prepare_public_dirs(resolved_data_dir, resolved_assets_dir)
@@ -1494,6 +1539,8 @@ def rebuild_all_from_db(
                 resolved_data_dir,
                 selection_context,
                 active_manifest,
+                curated_context=curated_context,
+                as_of_ms=as_of_ms,
             )
             preserved_zh = captured.preserved_zh
             preserved_en = captured.preserved_en
@@ -1515,18 +1562,21 @@ def rebuild_all_from_db(
                 effective_policy=effective_policy,
                 as_of_ms=as_of_ms,
                 mode="full",
+                curated_context=curated_context,
             )
             observed_dirty = prepared.observed_dirty
             rendered_memberships = dict(prepared.rendered_memberships)
             snapshot_dates = list(prepared.snapshot_dates)
             for pdate in prepared.snapshot_dates:
-                _stage_rendered_date(
-                    prepared.rendered_by_date[pdate],
-                    resolved_data_dir=resolved_data_dir,
-                    summary_temp_files=summary_temp_files,
-                    evidence_temp_files=evidence_temp_files,
-                    report=report,
-                )
+                rendered = prepared.rendered_by_date.get(pdate)
+                if rendered is not None:
+                    _stage_rendered_date(
+                        rendered,
+                        resolved_data_dir=resolved_data_dir,
+                        summary_temp_files=summary_temp_files,
+                        evidence_temp_files=evidence_temp_files,
+                        report=report,
+                    )
 
             written_names = {
                 target_path.name
@@ -1541,8 +1591,10 @@ def rebuild_all_from_db(
                 f"{date}_AI_enhanced_English.jsonl"
                 for date in captured.unregistered_preserved_en_dates
             }
-            preserved_kept_names = set(preserved_zh) | (
-                set(preserved_en_snapshots) - unregistered_names
+            preserved_kept_names = (
+                set(preserved_zh)
+                | (set(preserved_en_snapshots) - unregistered_names)
+                | curated_historical_en_names(captured)
             )
             manifest_entries = sorted(preserved_kept_names | written_names)
             if captured.active.format == "digest":
@@ -1565,10 +1617,26 @@ def rebuild_all_from_db(
                             or (
                                 parse_evidence_filename(entry.name) is not None
                                 and entry.name not in written_evidence_names
+                                and parse_evidence_filename(entry.name)
+                                not in captured.curated_historical_dates
                             )
                         )
                     )
                 ]
+            if curated_context is not None:
+                prepare_curated_rebuild_fingerprints(
+                    c,
+                    selection_context,
+                    captured,
+                    [
+                        info[0]
+                        for name in manifest_entries
+                        for info in (_managed_summary_info(name),)
+                        if info is not None
+                    ],
+                    curated_context,
+                    as_of_ms,
+                )
             _commit_staged_publish(
                 c,
                 resolved_data_dir=resolved_data_dir,
@@ -1620,6 +1688,9 @@ def drain_dirty_from_db(
     legacy_profiles: list[str] | None = None,
     now_ms: int | None = None,
     policy: FreshnessPolicy | None = None,
+    curated_only: bool | None = None,
+    registry_path: str | os.PathLike[str] | None = None,
+    curated_start_date: str | None = None,
 ) -> RebuildReport:
     """Publish dirty dates incrementally through the shared guarded renderer."""
     (
@@ -1630,6 +1701,7 @@ def drain_dirty_from_db(
         resolved_current,
         resolved_legacy,
         selection_context,
+        curated_config,
     ) = _resolve_publish_context(
         db_path=db_path,
         store_dir=store_dir,
@@ -1637,7 +1709,11 @@ def drain_dirty_from_db(
         assets_dir=assets_dir,
         current_profile=current_profile,
         legacy_profiles=legacy_profiles,
+        curated_only=curated_only,
+        registry_path=registry_path,
+        curated_start_date=curated_start_date,
     )
+    curated_context = load_curated_context(curated_config)
 
     def _run_with_lock() -> RebuildReport:
         owns_conn = conn is None
@@ -1677,6 +1753,9 @@ def drain_dirty_from_db(
                     legacy_profiles=resolved_legacy,
                     now_ms=as_of_ms,
                     policy=policy,
+                    curated_only=curated_config.curated_only,
+                    registry_path=curated_config.registry_path,
+                    curated_start_date=curated_config.curated_start_date,
                 )
 
             file_list_path = resolved_assets_dir / "file-list.txt"
@@ -1695,6 +1774,8 @@ def drain_dirty_from_db(
                 resolved_data_dir,
                 selection_context,
                 active_manifest,
+                curated_context=curated_context,
+                as_of_ms=as_of_ms,
             )
             pinned_zh = captured.preserved_zh
             pinned_en = captured.preserved_en
@@ -1710,6 +1791,10 @@ def drain_dirty_from_db(
                 as_of_ms=as_of_ms,
                 policy=policy,
             )
+            if curated_context is not None:
+                refresh_curated_fingerprints_for_drain(
+                    c, selection_context, captured, curated_context, as_of_ms
+                )
             with read_tx(c):
                 planned_dirty = _read_dirty_tokens(c)
             if not planned_dirty:
@@ -1732,17 +1817,20 @@ def drain_dirty_from_db(
                 as_of_ms=as_of_ms,
                 mode="dirty",
                 initial_dirty_dates=[pdate for pdate, _ in planned_dirty],
+                curated_context=curated_context,
             )
             observed_dirty = prepared.observed_dirty
             rendered_memberships = dict(prepared.rendered_memberships)
             for pdate in prepared.dirty_dates:
-                _stage_rendered_date(
-                    prepared.rendered_by_date[pdate],
-                    resolved_data_dir=resolved_data_dir,
-                    summary_temp_files=summary_temp_files,
-                    evidence_temp_files=evidence_temp_files,
-                    report=report,
-                )
+                rendered = prepared.rendered_by_date.get(pdate)
+                if rendered is not None:
+                    _stage_rendered_date(
+                        rendered,
+                        resolved_data_dir=resolved_data_dir,
+                        summary_temp_files=summary_temp_files,
+                        evidence_temp_files=evidence_temp_files,
+                        report=report,
+                    )
 
             if not observed_dirty:
                 _cleanup_temp_files(summary_temp_files)
@@ -1763,7 +1851,11 @@ def drain_dirty_from_db(
                 )
                 for pdate, _ in observed_dirty
             }
-            preserved_kept_names = set(pinned_zh) | set(pinned_en_snapshots)
+            preserved_kept_names = (
+                set(pinned_zh)
+                | set(pinned_en_snapshots)
+                | curated_historical_en_names(captured)
+            )
             if captured.active.format == "digest":
                 prune_paths: list[Path] = []
             else:
@@ -1772,10 +1864,14 @@ def drain_dirty_from_db(
                     for fname in sorted(dirty_filenames)
                     if fname not in written_names
                     and fname not in preserved_kept_names
+                    and fname[:10] not in captured.curated_historical_dates
                 ]
                 for pdate, _ in observed_dirty:
                     ename = evidence_filename_for_date(pdate)
-                    if ename not in written_evidence_names:
+                    if (
+                        ename not in written_evidence_names
+                        and pdate not in captured.curated_historical_dates
+                    ):
                         prune_paths.append(resolved_data_dir / ename)
             unaffected_en = {
                 name for name in pinned_en if name not in dirty_filenames

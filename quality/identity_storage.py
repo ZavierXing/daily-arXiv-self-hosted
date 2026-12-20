@@ -211,7 +211,17 @@ def record_identity_observation(
                 payload_json,
             ),
         )
-        return int(cur.lastrowid)
+        observation_id = int(cur.lastrowid)
+        from quality.publication_state import record_evidence_dirty
+
+        record_evidence_dirty(
+            c,
+            source="identity",
+            arxiv_id=base,
+            version=canonical_version,
+            now_ms=observed,
+        )
+        return observation_id
 
 
 def record_identity_resolution(
@@ -374,7 +384,17 @@ def record_identity_resolution(
                 cutoff,
             ),
         )
-        return int(cur.lastrowid)
+        resolution_id = int(cur.lastrowid)
+        from quality.publication_state import record_evidence_dirty
+
+        record_evidence_dirty(
+            c,
+            source="identity",
+            arxiv_id=base,
+            version=canonical_version,
+            now_ms=observed,
+        )
+        return resolution_id
 
 
 def _validate_authorization(authorization: Any) -> tuple[str, int]:

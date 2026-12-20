@@ -272,7 +272,15 @@ def render_date_publication(
         _strip_legacy_citations(evidence)
         summary_lines: list[str] = []
         for row in selected_rows:
-            record = formatter(row, evidence=evidence)
+            curated_payload = (
+                row.get("_curated_payload") if isinstance(row, Mapping) else None
+            )
+            if curated_payload is not None:
+                record = formatter(
+                    row, evidence=evidence, curated_payload=curated_payload
+                )
+            else:
+                record = formatter(row, evidence=evidence)
             summary_lines.append(dumps_json_strict(record) + "\n")
         summary_bytes = "".join(summary_lines).encode("utf-8")
         evidence_bytes = (dumps_json_strict(evidence) + "\n").encode("utf-8")

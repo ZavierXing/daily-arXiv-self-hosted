@@ -756,6 +756,22 @@ def record_evidence_dirty(
             paper_date = _paper_date(conn, arxiv_id)
             if paper_date is not None:
                 dates = [paper_date]
+    elif source == "identity":
+        if arxiv_id is None:
+            return []
+        affected: set[str] = set()
+        if version is not None:
+            version_dates, _has_state = membership_dates_for_version(
+                conn, arxiv_id, int(version)
+            )
+            affected.update(version_dates)
+        else:
+            paper_dates, _has_state = membership_dates_for_paper(conn, arxiv_id)
+            affected.update(paper_dates)
+        paper_date = _paper_date(conn, arxiv_id)
+        if paper_date is not None:
+            affected.add(paper_date)
+        dates = sorted(affected)
     elif source == "repository":
         if repo_key is None:
             return []

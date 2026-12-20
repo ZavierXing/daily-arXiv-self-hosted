@@ -241,7 +241,8 @@ SELECT
     x.decision,
     x.relevance,
     x.relevance,
-    x.analysis_profile
+    x.analysis_profile,
+    x.updated_at
 FROM ranked x
 JOIN paper_versions pv
   ON pv.arxiv_id = x.arxiv_id

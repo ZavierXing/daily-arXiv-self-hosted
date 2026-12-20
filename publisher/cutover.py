@@ -241,6 +241,7 @@ def cutover_to_digest(
         resolved_current,
         resolved_legacy,
         selection_context,
+        _curated_config,
     ) = pub._resolve_publish_context(
         db_path=db_path,
         store_dir=store_dir,

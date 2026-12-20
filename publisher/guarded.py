@@ -33,7 +33,12 @@ def selection_fingerprint(rows: Iterable[Mapping[str, Any]]) -> str:
 
 
 def _validate_dates(
-    dates: Iterable[str], selection_context: Any, conn: sqlite3.Connection
+    dates: Iterable[str],
+    selection_context: Any,
+    conn: sqlite3.Connection,
+    *,
+    curated_context: Any = None,
+    as_of_ms: int | None = None,
 ) -> tuple[list[str], dict[str, list[dict[str, Any]]]]:
     from publisher import publisher as pub
 
@@ -44,8 +49,12 @@ def _validate_dates(
         )
         rows_by_date[pdate] = [
             dict(row)
-            for row in pub.select_displayed_records(
-                conn, selection_context, paper_date=pdate
+            for row in pub.select_publication_rows(
+                conn,
+                selection_context,
+                paper_date=pdate,
+                curated_context=curated_context,
+                as_of_ms=as_of_ms,
             )
         ]
     return sorted(set(dates)), rows_by_date
@@ -62,6 +71,7 @@ def prepare_guarded_publication(
     initial_dirty_dates: Iterable[str] = (),
     carry_dates: Iterable[str] = (),
     carry_memberships: Mapping[str, Any] | None = None,
+    curated_context: Any = None,
 ) -> GuardedPreparation:
     """Stage final memberships, verify coverage, and render in one final snapshot."""
     from publisher import publisher as pub
@@ -101,8 +111,11 @@ def prepare_guarded_publication(
                 with read_tx(conn):
                     preliminary_rows = [
                         dict(row)
-                        for row in pub.select_displayed_records(
-                            conn, selection_context
+                        for row in pub.select_publication_rows(
+                            conn,
+                            selection_context,
+                            curated_context=curated_context,
+                            as_of_ms=as_of_ms,
                         )
                     ]
                 candidate_rows_by_date = {}
@@ -122,7 +135,11 @@ def prepare_guarded_publication(
                 candidate_evidence_tokens = pub.load_evidence_dirty_tokens(conn)
                 if mode == "dirty":
                     _dates, rows_by_date = _validate_dates(
-                        candidate_dates, selection_context, conn
+                        candidate_dates,
+                        selection_context,
+                        conn,
+                        curated_context=curated_context,
+                        as_of_ms=as_of_ms,
                     )
                     candidate_rows_by_date.update(rows_by_date)
                 else:
@@ -132,7 +149,11 @@ def prepare_guarded_publication(
                         if pdate not in carry_sorted or pdate in planned_map
                     ]
                     _dates, rows_by_date = _validate_dates(
-                        dirty_candidate_dates, selection_context, conn
+                        dirty_candidate_dates,
+                        selection_context,
+                        conn,
+                        curated_context=curated_context,
+                        as_of_ms=as_of_ms,
                     )
                     candidate_rows_by_date.update(rows_by_date)
         else:
@@ -145,6 +166,7 @@ def prepare_guarded_publication(
             if mode == "cutover" and pdate in carry_sorted and dirty_token is None:
                 staged[pdate] = carry_map.get(pdate, {"papers": {}})
                 continue
+            historical = pdate in getattr(captured, "curated_historical_dates", set())
             final_rows, final_paths = pub._plan_date_inputs(
                 captured,
                 pdate,
@@ -152,6 +174,7 @@ def prepare_guarded_publication(
                 replace_all=(mode == "full"),
                 dirty_token=None if mode == "full" else dirty_token,
                 evidence_token=None if mode == "full" else evidence_tokens.get(pdate),
+                historical=historical,
             )
             staged[pdate] = pub.merge_membership_sources(
                 final_rows, final_paths
@@ -178,8 +201,11 @@ def prepare_guarded_publication(
             final_inputs = {}
             if mode == "full":
                 snapshot_rows_by_date = {}
-                for row in pub.select_displayed_records(
-                    conn, selection_context
+                for row in pub.select_publication_rows(
+                    conn,
+                    selection_context,
+                    curated_context=curated_context,
+                    as_of_ms=as_of_ms,
                 ):
                     snapshot_rows_by_date.setdefault(
                         str(row["paper_date"]), []
@@ -196,6 +222,7 @@ def prepare_guarded_publication(
                         replace_all=True,
                         dirty_token=None,
                         evidence_token=None,
+                        historical=pdate in getattr(captured, "curated_historical_dates", set()),
                     )
                 coverage_dates = snapshot_dates
             elif mode == "dirty":
@@ -204,7 +231,11 @@ def prepare_guarded_publication(
                 snapshot_dates = sorted(set(dirty_dates))
                 snapshot_rows_by_date = {}
                 _dates, rows_by_date = _validate_dates(
-                    dirty_dates, selection_context, conn
+                    dirty_dates,
+                    selection_context,
+                    conn,
+                    curated_context=curated_context,
+                    as_of_ms=as_of_ms,
                 )
                 snapshot_rows_by_date.update(rows_by_date)
                 for pdate in dirty_dates:
@@ -215,6 +246,7 @@ def prepare_guarded_publication(
                         replace_all=False,
                         dirty_token=dirty_map.get(pdate),
                         evidence_token=live_evidence.get(pdate),
+                        historical=pdate in getattr(captured, "curated_historical_dates", set()),
                     )
                 coverage_dates = dirty_dates
             else:
@@ -223,7 +255,11 @@ def prepare_guarded_publication(
                 snapshot_dates = sorted(set(carry_sorted) | set(dirty_dates))
                 snapshot_rows_by_date = {}
                 _dates, rows_by_date = _validate_dates(
-                    dirty_dates, selection_context, conn
+                    dirty_dates,
+                    selection_context,
+                    conn,
+                    curated_context=curated_context,
+                    as_of_ms=as_of_ms,
                 )
                 snapshot_rows_by_date.update(rows_by_date)
                 final_inputs = {}
@@ -235,6 +271,7 @@ def prepare_guarded_publication(
                         replace_all=False,
                         dirty_token=dirty_map.get(pdate),
                         evidence_token=live_evidence.get(pdate),
+                        historical=pdate in getattr(captured, "curated_historical_dates", set()),
                     )
                 coverage_dates = dirty_dates
 
@@ -260,6 +297,11 @@ def prepare_guarded_publication(
                 )
                 for pdate in render_dates:
                     rows, paths = final_inputs[pdate]
+                    if pdate in getattr(captured, "curated_historical_dates", set()):
+                        rendered_memberships[pdate] = staged.get(
+                            pdate, {"papers": {}}
+                        )
+                        continue
                     rendered = pub.render_date_publication(
                         conn,
                         paper_date=pdate,

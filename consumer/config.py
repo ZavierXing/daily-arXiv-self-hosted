@@ -117,6 +117,7 @@ class ConsumerConfig:
     authorization_enforcement: bool = False
     authorization_registry_path: str | None = None
     authorization_registry_snapshot_id: str | None = None
+    publish_dirty_dates: bool = True
 
 
 def load_consumer_config(
@@ -133,6 +134,7 @@ def load_consumer_config(
     authorization_enforcement: bool | None = None,
     authorization_registry_path: str | os.PathLike[str] | None = None,
     authorization_registry_snapshot_id: str | None = None,
+    publish_dirty_dates: bool | None = None,
 ) -> ConsumerConfig:
     """Load and strictly validate consumer configuration via storage.config helpers."""
     try:
@@ -242,6 +244,15 @@ def load_consumer_config(
             "authorization_registry_snapshot_id must be a sha256 fingerprint"
         )
 
+    if publish_dirty_dates is None:
+        dirty_dates_enabled = _parse_bool_env(
+            ("CONSUMER_PUBLISH_DIRTY_DATES",), True
+        )
+    elif isinstance(publish_dirty_dates, bool):
+        dirty_dates_enabled = publish_dirty_dates
+    else:
+        raise ConsumerConfigError("publish_dirty_dates must be boolean")
+
     return ConsumerConfig(
         analysis_profile=snap.analysis_profile,
         focus_text=snap.focus_text,
@@ -260,4 +271,5 @@ def load_consumer_config(
         authorization_enforcement=auth_enabled,
         authorization_registry_path=auth_registry_path,
         authorization_registry_snapshot_id=auth_snapshot,
+        publish_dirty_dates=dirty_dates_enabled,
     )

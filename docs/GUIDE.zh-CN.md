@@ -295,6 +295,12 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 后端 `deploy/api/server.py` 的 `LANGS` 白名单里加同名条目。缺词条时 `t()` 回落到英文,
 再缺就显示 key 本身,方便一眼看出漏翻。
 
+## 发布隔离与精选输出
+
+单独停用 `arxiv-publisher.timer` **不能**隔离发布，因为 `consumer/consumer.py` 在成功任务后和退出时都会自动调用 `drain_dirty_from_db`。实现隔离必须同时停止/停用 `arxiv-publisher.timer` 与 `arxiv-consumer.timer`，或设置 `CONSUMER_PUBLISH_DIRTY_DATES=0`（保留 `publisher_dirty_dates` 供显式发布），并使用隔离的 `DATA_DIR`/`ASSETS_DIR`。
+
+可选精选模式默认关闭；设置 `QUALITY_CURATED_ONLY=1` 且提供有效 `QUALITY_RANKING_REGISTRY_DIR` 后，会先按冻结单胜者规则选择，再与 `INCLUDE` 及精确胜者版本精选门禁取交集。精选 JSONL 带附加质量/身份/排名字段，关闭旧版相关性加成/信任数组，清理空的受管日期，并保持历史保留快照以及早于 `QUALITY_CURATED_START_DATE` 的日期不变。增量脏日期发布与全量重建使用同一精选路径，输出的 JSONL、Evidence JSON 和 `assets/file-list.txt` 完全一致。
+
 ## 配置项详解
 
 全部在 `.env.local`（从 `.env.local.example` 复制）。
@@ -322,6 +328,11 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 | `CLEANUP_DRY_RUN` | `true` | 采样确认后设为 `false` 再启用 `arxiv-retention.timer` |
 | `PUBLISH_DECISIONS` | `INCLUDE,UNCERTAIN` | 发布到站点的决策，逗号分隔；设为 `INCLUDE` 只展示模型明确判为相关的论文 |
 | `PUBLISH_EXCLUDED_CATEGORIES` | 空 | 永不发布的 primary arXiv 类别，逗号分隔，如 `cs.CR,cs.NE` |
+| `QUALITY_CURATED_ONLY` | `0` | 可选精选发布门禁；DEC-4 前默认关闭 |
+| `QUALITY_RANKING_REGISTRY_DIR` | 空 | 启用 `QUALITY_CURATED_ONLY=1` 时必需的已校验注册表目录 |
+| `QUALITY_RANKING_RULE_VERSION` | `v1` | 精选模式只接受冻结的 `v1` 质量规则 |
+| `QUALITY_CURATED_START_DATE` | 空 | 可选 `YYYY-MM-DD` 历史边界，早于该日期的文件保持不变 |
+| `CONSUMER_PUBLISH_DIRTY_DATES` | `1` | 设为 `0` 时禁止 Consumer 自动执行脏日期发布，保留脏标记供显式 Publisher 运行 |
 | `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `365` / `24` | 保留天数与暂存保护时长 |
 
 ### 队列

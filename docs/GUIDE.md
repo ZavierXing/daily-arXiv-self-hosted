@@ -208,6 +208,11 @@ Everything lives in `.env.local` (copy from `.env.local.example`).
 | `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `365` / `24` | retention window and staging protection TTL |
 | `PUBLISH_DECISIONS` | `INCLUDE,UNCERTAIN` | comma-separated decisions written to the site; `INCLUDE` shows only model-approved papers |
 | `PUBLISH_EXCLUDED_CATEGORIES` | unset | comma-separated primary arXiv categories never published, e.g. `cs.CR,cs.NE` |
+| `QUALITY_CURATED_ONLY` | `0` | opt-in curated publication gate; disabled by default before DEC-4 |
+| `QUALITY_RANKING_REGISTRY_DIR` | unset | required validated registry bundle directory when `QUALITY_CURATED_ONLY=1` |
+| `QUALITY_RANKING_RULE_VERSION` | `v1` | must match frozen quality rule `v1` when curated mode is enabled |
+| `QUALITY_CURATED_START_DATE` | unset | optional `YYYY-MM-DD` historical boundary; earlier dates remain untouched |
+| `CONSUMER_PUBLISH_DIRTY_DATES` | `1` | set `0` to stop the consumer's automatic dirty-date publication drain while keeping rows dirty for an explicit publisher run |
 | `MAX_PAPERS_PER_TRIGGER` | unset | optional cap on papers claimed per Consumer trigger |
 | `LLM_BATCH_SIZE` | `5` | papers per LLM request |
 | `MAX_JOB_ATTEMPTS` | `3` | attempts before a job is marked failed |
@@ -215,6 +220,25 @@ Everything lives in `.env.local` (copy from `.env.local.example`).
 | `REVIEW_PORT` | `8801` | |
 | `ARXIV_STORE_DIR` | `<repo>/var` | sqlite directory, local disk only |
 | `ARXIV_LANGUAGE` | `Chinese` | see the gotcha below |
+
+## Publication isolation and curated output
+
+Disabling `arxiv-publisher.timer` alone does **not** isolate publication:
+`consumer/consumer.py` automatically calls `drain_dirty_from_db` after successful
+jobs and on consumer exit. Publication isolation requires stopping/disabling both
+`arxiv-publisher.timer` and `arxiv-consumer.timer`, or setting
+`CONSUMER_PUBLISH_DIRTY_DATES=0` (which leaves `publisher_dirty_dates` durable for
+an explicit publisher run) together with isolated `DATA_DIR`/`ASSETS_DIR` paths.
+
+Opt-in curated mode (`QUALITY_CURATED_ONLY=1` plus a valid
+`QUALITY_RANKING_REGISTRY_DIR`) applies the frozen single-winner rule before
+intersecting configured decisions with `INCLUDE` and the exact winner-version
+curated gate. Curated JSONL records include additive quality/identity/rank fields,
+disable legacy relevance boost/trust arrays, prune empty managed dates, and leave
+historical preserved snapshot files (and dates before `QUALITY_CURATED_START_DATE`)
+untouched. Incremental dirty drains and full rebuilds use the same curated
+selection and emit identical JSONL, Evidence JSON, and `assets/file-list.txt`
+membership.
 
 ## Gotchas
 

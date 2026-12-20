@@ -101,6 +101,16 @@ chmod 600 "$STAGE/var/store.sqlite3"
     --source-assets-dir "$BACKUP/assets"
 ```
 
+### Publication isolation note
+
+Disabling `arxiv-publisher.timer` alone does **not** isolate publication:
+`consumer/consumer.py` calls `publisher.publisher.drain_dirty_from_db`
+automatically after successful jobs and during consumer exit. To isolate
+publication, stop/disable both `arxiv-publisher.timer` and
+`arxiv-consumer.timer`, or set `CONSUMER_PUBLISH_DIRTY_DATES=0` (leaving
+`publisher_dirty_dates` intact for an explicit publisher run) and use isolated
+`DATA_DIR`/`ASSETS_DIR` paths. Do not rely on a disabled publisher timer alone.
+
 ## 2. Host Enablement & `systemd --user` Installation
 
 1. Enable user lingering so timers and `arxiv-api.service` stay active after logout:

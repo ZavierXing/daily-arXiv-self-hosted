@@ -945,6 +945,8 @@ def run_consumer_once(
     report = ConsumerReport()
 
     def _drain_dirty_outside_account_lock(conn_obj: sqlite3.Connection) -> None:
+        if not cfg.publish_dirty_dates:
+            return
         drain_dirty_from_db(
             conn_obj,
             db_path=resolved_db_path,
