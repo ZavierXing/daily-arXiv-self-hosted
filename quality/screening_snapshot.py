@@ -81,6 +81,7 @@ from quality.screening import (
     _validate_run_arguments,
     _write_outputs_safely,
 )
+from quality.screening_snapshot_attempts import reconcile_snapshot_attempts
 from storage.schema import (
     compute_content_hash,
     is_valid_arxiv_id,
@@ -122,6 +123,8 @@ _REQUIRED_TABLES = frozenset(
         "quality_repository_observations",
         "quality_identity_observations",
         "quality_identity_resolutions",
+        "quality_identity_candidate_attempts",
+        "quality_identity_provider_attempts",
     }
 )
 _SNAPSHOT_TARGET_SCHEMA = "6"
@@ -171,23 +174,28 @@ def _snapshot_digest(path: Path) -> str:
 
 
 def _assert_snapshot_self_contained(path: Path) -> None:
-    for suffix in ("-wal", "-journal"):
-        sidecar = Path(str(path) + suffix)
-        try:
-            info = sidecar.stat()
-        except FileNotFoundError:
+    checked: set[Path] = set()
+    for candidate in (path, path.resolve()):
+        if candidate in checked:
             continue
-        except OSError as exc:
-            raise ScreeningInputError(
-                "invalid_snapshot", f"cannot inspect snapshot sidecar {sidecar}: {exc}"
-            ) from exc
-        if info.st_size > 0:
-            raise ScreeningInputError(
-                "snapshot_not_self_contained",
-                f"snapshot has pending {suffix} data ({sidecar.name}); create a "
-                "standalone SQLite backup (for example with sqlite3 .backup) after "
-                "closing or checkpointing the source connection",
-            )
+        checked.add(candidate)
+        for suffix in ("-wal", "-journal"):
+            sidecar = Path(str(candidate) + suffix)
+            try:
+                info = sidecar.stat()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise ScreeningInputError(
+                    "invalid_snapshot", f"cannot inspect snapshot sidecar {sidecar}: {exc}"
+                ) from exc
+            if info.st_size > 0:
+                raise ScreeningInputError(
+                    "snapshot_not_self_contained",
+                    f"snapshot has pending {suffix} data ({sidecar.name}); create a "
+                    "standalone SQLite backup (for example with sqlite3 .backup) after "
+                    "closing or checkpointing the source connection",
+                )
 
 
 def _open_snapshot(path: Path) -> sqlite3.Connection:
@@ -762,6 +770,7 @@ def _load_snapshot_papers(
                        revision, identity_provenance
                 FROM quality_arxiv_metadata_observations
                 WHERE arxiv_id IN ({_placeholders(paper_ids)})
+                  AND source='arxiv'
                   AND observed_at <= ?
                 ORDER BY arxiv_id, version, fetch_token DESC, observation_id DESC""",
             (*paper_ids, int(cutoff_ms)),
@@ -778,7 +787,9 @@ def _load_snapshot_papers(
         declaration_rows = conn.execute(
             f"""SELECT d.declaration_id, d.arxiv_id, d.version, d.observation_id,
                        d.repo_key, d.declared_url, d.declared_at,
-                       d.declaration_provenance, mo.observed_at AS metadata_observed_at
+                       d.declaration_provenance, mo.observed_at AS metadata_observed_at,
+                       mo.identity_provenance AS metadata_identity_provenance,
+                       mo.source AS metadata_source
                 FROM quality_repository_declarations d
                 JOIN quality_arxiv_metadata_observations mo
                   ON mo.observation_id = d.observation_id
@@ -800,6 +811,10 @@ def _load_snapshot_papers(
                     "declared_at": int(row["declared_at"]),
                     "declaration_provenance": str(row["declaration_provenance"]),
                     "metadata_observed_at": int(row["metadata_observed_at"]),
+                    "metadata_identity_provenance": str(
+                        row["metadata_identity_provenance"]
+                    ),
+                    "metadata_source": str(row["metadata_source"]),
                 }
             )
 
@@ -811,8 +826,14 @@ def _load_snapshot_papers(
                        o.observation_id, o.repo_key, o.canonical_url,
                        o.archived, o.stars, o.forks, o.pushed_at,
                        o.observed_at, o.source, o.source_version,
-                       o.fact_provenance
+                       o.fact_provenance,
+                       a.declaration_provenance AS association_provenance,
+                       mo.identity_provenance AS metadata_identity_provenance,
+                       mo.source AS metadata_source
                 FROM quality_repository_associations a
+                JOIN quality_arxiv_metadata_observations mo
+                  ON mo.observation_id = a.started_observation_id
+                 AND mo.arxiv_id = a.arxiv_id AND mo.version = a.version
                 JOIN quality_repository_association_observations ao
                   ON ao.association_id = a.association_id
                 JOIN quality_repository_observations o
@@ -821,8 +842,9 @@ def _load_snapshot_papers(
                   AND o.observed_at <= ?
                   AND a.started_at <= ?
                   AND ao.linked_at <= ?
+                  AND (a.ended_at IS NULL OR a.ended_at > ?)
                 ORDER BY o.observation_id""",
-            (*paper_ids, int(cutoff_ms), int(cutoff_ms), int(cutoff_ms)),
+            (*paper_ids, int(cutoff_ms), int(cutoff_ms), int(cutoff_ms), int(cutoff_ms)),
         ).fetchall()
         seen_repo_observation_keys: set[tuple[str, int, int]] = set()
         for row in repo_rows:
@@ -850,12 +872,37 @@ def _load_snapshot_papers(
                     "source": str(row["source"]),
                     "source_version": str(row["source_version"]),
                     "fact_provenance": str(row["fact_provenance"]),
+                    "declaration_provenance": str(row["association_provenance"]),
+                    "metadata_identity_provenance": str(
+                        row["metadata_identity_provenance"]
+                    ),
+                    "metadata_source": str(row["metadata_source"]),
                 }
             )
         repository_observations_total = len(seen_repo_observation_keys)
 
+    association_states: dict[tuple[str, int, str], dict[str, bool]] = {}
+    if paper_ids:
+        association_rows = conn.execute(
+            f"""SELECT arxiv_id, version, repo_key,
+                       MAX(CASE WHEN started_at <= ?
+                                  AND (ended_at IS NULL OR ended_at > ?)
+                                THEN 1 ELSE 0 END) AS active,
+                       MAX(CASE WHEN ended_at IS NOT NULL AND ended_at <= ?
+                                THEN 1 ELSE 0 END) AS ended
+                FROM quality_repository_associations
+                WHERE arxiv_id IN ({_placeholders(paper_ids)})
+                GROUP BY arxiv_id, version, repo_key""",
+            (int(cutoff_ms), int(cutoff_ms), int(cutoff_ms), *paper_ids),
+        ).fetchall()
+        for row in association_rows:
+            association_states[
+                (str(row["arxiv_id"]), int(row["version"]), str(row["repo_key"]).strip().lower())
+            ] = {"active": bool(row["active"]), "ended": bool(row["ended"])}
+
     identity_obs_by_version: dict[tuple[str, int], sqlite3.Row] = {}
     identity_obs_total = 0
+    identity_rows: list[sqlite3.Row] = []
     if paper_ids:
         identity_rows = conn.execute(
             f"""SELECT observation_id, arxiv_id, version, provider, fetch_token,
@@ -889,153 +936,14 @@ def _load_snapshot_papers(
             if key not in resolutions_by_version:
                 resolutions_by_version[key] = row
 
-    all_identity_rows: list[sqlite3.Row] = []
-    if paper_ids:
-        all_identity_rows = conn.execute(
-            f"""SELECT observation_id, arxiv_id, version, provider, fetch_token,
-                       observed_at, source, source_version, identity_provenance,
-                       normalized_payload_json
-                FROM quality_identity_observations
-                WHERE arxiv_id IN ({_placeholders(paper_ids)})
-                  AND observed_at <= ?
-                ORDER BY observation_id""",
-            (*paper_ids, int(cutoff_ms)),
-        ).fetchall()
-    obs_tokens_by_version: dict[tuple[str, int, str, int], int] = {}
-    obs_token_versions: dict[tuple[str, int], set[tuple[str, int]]] = {}
-    for row in all_identity_rows:
-        token = int(row["fetch_token"])
-        provider_name = str(row["provider"])
-        version_key = (str(row["arxiv_id"]), int(row["version"]))
-        obs_tokens_by_version[
-            (version_key[0], version_key[1], provider_name, token)
-        ] = int(row["observation_id"])
-        obs_token_versions.setdefault((provider_name, token), set()).add(version_key)
-
-    candidate_attempts_by_version: dict[tuple[str, int], list[dict[str, Any]]] = {}
-    candidate_token_versions: dict[tuple[str, int], set[tuple[str, int]]] = {}
-    candidate_attempt_rows_total = 0
-    candidate_attempts_total = 0
-    candidate_outcome_counts: dict[str, int] = {}
-    failed_attempts_without_observation = 0
-    pre_request_attempts_without_token = 0
-    if paper_ids:
-        attempt_rows = conn.execute(
-            f"""SELECT provider, arxiv_id, version, metadata_observation_fingerprint,
-                       attempts, last_fetch_token, last_outcome, last_error_class,
-                       last_attempt_at, retry_at, terminal, updated_at
-                FROM quality_identity_candidate_attempts
-                WHERE arxiv_id IN ({_placeholders(paper_ids)})
-                  AND (last_attempt_at IS NULL OR last_attempt_at <= ?)
-                ORDER BY arxiv_id, version, updated_at, metadata_observation_fingerprint""",
-            (*paper_ids, int(cutoff_ms)),
-        ).fetchall()
-        candidate_attempt_rows_total = len(attempt_rows)
-        for row in attempt_rows:
-            arxiv_id = str(row["arxiv_id"])
-            version = int(row["version"])
-            key = (arxiv_id, version)
-            token = row["last_fetch_token"]
-            mapped_observation_id = (
-                obs_tokens_by_version.get(
-                    (arxiv_id, version, str(row["provider"]), int(token))
-                )
-                if token is not None
-                else None
-            )
-            if token is None:
-                attribution = "no_provider_token"
-                pre_request_attempts_without_token += 1
-            elif mapped_observation_id is not None:
-                attribution = "mapped_observation"
-            else:
-                attribution = "unmapped_token"
-                failed_attempts_without_observation += 1
-            if token is not None:
-                candidate_token_versions.setdefault(
-                    (str(row["provider"]), int(token)), set()
-                ).add(key)
-            outcome = row["last_outcome"]
-            if isinstance(outcome, str):
-                candidate_outcome_counts[outcome] = (
-                    candidate_outcome_counts.get(outcome, 0) + 1
-                )
-            candidate_attempts_total += int(row["attempts"])
-            candidate_attempts_by_version.setdefault(key, []).append(
-                {
-                    "source": "candidate_attempt",
-                    "provider": str(row["provider"]),
-                    "metadata_observation_fingerprint": str(
-                        row["metadata_observation_fingerprint"]
-                    ),
-                    "attempts": int(row["attempts"]),
-                    "last_fetch_token": token,
-                    "last_outcome": outcome,
-                    "last_error_class": row["last_error_class"],
-                    "last_attempt_at": row["last_attempt_at"],
-                    "retry_at": row["retry_at"],
-                    "terminal": bool(row["terminal"]),
-                    "updated_at": int(row["updated_at"]),
-                    "mapped_observation_id": mapped_observation_id,
-                    "attribution": attribution,
-                }
-            )
-
-    provider_attempts_by_version: dict[tuple[str, int], list[dict[str, Any]]] = {}
-    provider_attempt_rows_total = 0
-    provider_attempts_attributed = 0
-    failed_provider_attempts_without_observation = 0
-    unattributed_provider_tokens: list[int] = []
-    unattributed_provider_attempts: list[dict[str, Any]] = []
-    provider_attempt_rows = conn.execute(
-        """SELECT provider, fetch_token, outcome, error_class, received_at,
-                  pause_until, retry_at, revision
-           FROM quality_identity_provider_attempts
-           WHERE received_at <= ?
-           ORDER BY received_at, fetch_token""",
-        (int(cutoff_ms),),
-    ).fetchall()
-    provider_attempt_rows_total = len(provider_attempt_rows)
-    for row in provider_attempt_rows:
-        provider_name = str(row["provider"])
-        token = int(row["fetch_token"])
-        versions = obs_token_versions.get((provider_name, token), set()) | candidate_token_versions.get((provider_name, token), set())
-        if len(versions) != 1:
-            reason = "no_matching_attempt_context" if not versions else "ambiguous_provider_token"
-            unattributed_provider_tokens.append(token)
-            unattributed_provider_attempts.append(
-                {
-                    "provider": provider_name,
-                    "fetch_token": token,
-                    "outcome": str(row["outcome"]),
-                    "received_at": int(row["received_at"]),
-                    "reason": reason,
-                }
-            )
-            continue
-        provider_attempts_attributed += 1
-        version_key = next(iter(versions))
-        mapped_obs = obs_tokens_by_version.get(
-            (version_key[0], version_key[1], provider_name, token)
+    attempts_by_version, attempt_counts, attempts_reconciliation = (
+        reconcile_snapshot_attempts(
+            conn,
+            paper_ids=paper_ids,
+            cutoff_ms=cutoff_ms,
+            scoped_identity_rows=identity_rows,
         )
-        if mapped_obs is None:
-            failed_provider_attempts_without_observation += 1
-        provider_attempts_by_version.setdefault(version_key, []).append(
-            {
-                "source": "provider_attempt",
-                "provider": provider_name,
-                "fetch_token": token,
-                "outcome": str(row["outcome"]),
-                "error_class": row["error_class"],
-                "received_at": int(row["received_at"]),
-                "pause_until": row["pause_until"],
-                "retry_at": row["retry_at"],
-                "revision": int(row["revision"]),
-                "mapped_observation_id": mapped_obs,
-            }
-        )
-
-    snapshot_papers: list[_SnapshotPaper] = []
+    )
     evidence_counts = {
         "metadata_observations_scoped": metadata_total,
         "identity_observations_scoped": identity_obs_total,
@@ -1043,17 +951,9 @@ def _load_snapshot_papers(
         "repository_declarations_scoped": declarations_total,
         "repository_observations_scoped": repository_observations_total,
         "analysis_results_scoped": result_total,
-        "candidate_attempt_rows_scoped": candidate_attempt_rows_total,
-        "candidate_attempts_scoped": candidate_attempts_total,
-        "provider_attempts_scoped": provider_attempt_rows_total,
-        "provider_attempts_attributed": provider_attempts_attributed,
-        "provider_attempts_unattributed": len(unattributed_provider_tokens),
-        "failed_attempts_without_observation": failed_attempts_without_observation,
-        "failed_provider_attempts_without_observation": (
-            failed_provider_attempts_without_observation
-        ),
-        "pre_request_attempts_without_token": pre_request_attempts_without_token,
+        **attempt_counts,
     }
+    snapshot_papers: list[_SnapshotPaper] = []
     for paper_row in paper_rows:
         arxiv_id = str(paper_row["arxiv_id"])
         version_entries: list[_SnapshotVersion] = []
@@ -1119,10 +1019,7 @@ def _load_snapshot_papers(
             lookup_works = int(lookup["works"])
             lookup_observation_id = lookup["observation_id"]
             lookup_observed_at = lookup["observed_at"]
-            version_attempts = tuple(
-                list(candidate_attempts_by_version.get(key, ()))
-                + list(provider_attempts_by_version.get(key, ()))
-            )
+            version_attempts = tuple(attempts_by_version.get(key, ()))
 
             identity: IdentityResolution | None = None
             eligible = False
@@ -1264,6 +1161,21 @@ def _load_snapshot_papers(
             seen_repo_project: set[tuple[str, str]] = set()
             for declaration in declarations:
                 repo_key = declaration["repo_key"].strip().lower()
+                if (
+                    declaration["declaration_provenance"] != "verified_exact"
+                    or declaration["metadata_identity_provenance"] != "verified_exact"
+                    or declaration["metadata_source"] != "arxiv"
+                ):
+                    continue
+                association_state = association_states.get(
+                    (arxiv_id, version, repo_key)
+                )
+                if (
+                    association_state is not None
+                    and association_state["ended"]
+                    and not association_state["active"]
+                ):
+                    continue
                 url = declaration["declared_url"].strip().lower()
                 for project in projects:
                     if repo_key == project.repo.strip().lower() or url in {
@@ -1280,7 +1192,12 @@ def _load_snapshot_papers(
                             seen_repo_project.add(marker)
                             repositories_evidence.append(evidence)
             for observation in raw_repo_observations:
-                if observation["fact_provenance"] != "verified_exact":
+                if (
+                    observation["fact_provenance"] != "verified_exact"
+                    or observation["declaration_provenance"] != "verified_exact"
+                    or observation["metadata_identity_provenance"] != "verified_exact"
+                    or observation["metadata_source"] != "arxiv"
+                ):
                     continue
                 repo_key = observation["repo_key"].strip().lower()
                 url = observation["canonical_url"].strip().lower()
@@ -1389,24 +1306,7 @@ def _load_snapshot_papers(
         },
         "results": {"total": result_total},
         "evidence": evidence_counts,
-        "attempts": {
-            "candidate_attempt_rows": candidate_attempt_rows_total,
-            "candidate_attempts_total": candidate_attempts_total,
-            "candidate_outcomes": {
-                key: candidate_outcome_counts[key]
-                for key in sorted(candidate_outcome_counts)
-            },
-            "failed_attempts_without_observation": failed_attempts_without_observation,
-            "failed_provider_attempts_without_observation": (
-                failed_provider_attempts_without_observation
-            ),
-            "pre_request_attempts_without_token": pre_request_attempts_without_token,
-            "provider_attempts_total": provider_attempt_rows_total,
-            "provider_attempts_attributed": provider_attempts_attributed,
-            "provider_attempts_unattributed": len(unattributed_provider_tokens),
-            "unattributed_provider_tokens": sorted(unattributed_provider_tokens),
-            "unattributed_provider_attempts": unattributed_provider_attempts,
-        },
+        "attempts": attempts_reconciliation,
     }
     return snapshot_papers, reconciliation
 
@@ -1531,6 +1431,8 @@ def screen_snapshot(
     counts_eligible = 0
     counts_analyzed_papers = 0
     observed_non_candidates: list[dict[str, Any]] = []
+    non_candidate_versions = 0
+    unresolved_non_candidates = 0
     versions_with_identity_evidence = 0
     manifest_authorizations: list[AnalysisAuthorization] = []
     paper_reports: list[dict[str, Any]] = []
@@ -1585,35 +1487,36 @@ def screen_snapshot(
                         f"eligible version {paper.arxiv_id} v{version.version} lacks authorization",
                     )
                 manifest_authorizations.append(version.authorization)
-            if (
-                version.metadata is not None
-                and not version.recall.is_candidate
-                and version.observed_evidence
-            ):
-                sufficient_label = (
-                    version.lookup_status in (LOOKUP_STATUS_FOUND, LOOKUP_STATUS_NOT_FOUND)
-                    and version.lookup_outcome_status
-                    in (LOOKUP_STATUS_FOUND, LOOKUP_STATUS_NOT_FOUND)
-                )
-                observed_non_candidates.append(
-                    {
-                        "arxiv_id": paper.arxiv_id,
-                        "version": version.version,
-                        "paper_date": paper.paper_date,
-                        "lookup_status": version.lookup_status,
-                        "outcome_status": version.lookup_outcome_status,
-                        "evidence_status": (
-                            version.lookup_outcome_status or version.lookup_status
-                        ),
-                        "sufficient_label": sufficient_label,
-                        "final_outcome": version.final_outcome,
-                        "identity_status": (
-                            version.identity.identity_status
-                            if version.identity is not None
-                            else None
-                        ),
-                    }
-                )
+            if version.metadata is not None and not version.recall.is_candidate:
+                non_candidate_versions += 1
+                if version.lookup_status in ("unresolved", "unavailable"):
+                    unresolved_non_candidates += 1
+                if version.observed_evidence:
+                    retrieved_evidence = (
+                        version.lookup_status == LOOKUP_STATUS_FOUND
+                        and version.lookup_outcome_status == "found"
+                        and version.lookup_works > 0
+                    )
+                    observed_non_candidates.append(
+                        {
+                            "arxiv_id": paper.arxiv_id,
+                            "version": version.version,
+                            "paper_date": paper.paper_date,
+                            "lookup_status": version.lookup_status,
+                            "outcome_status": version.lookup_outcome_status,
+                            "evidence_status": (
+                                version.lookup_outcome_status or version.lookup_status
+                            ),
+                            "retrieved_evidence": retrieved_evidence,
+                            "sufficient_label": False,
+                            "final_outcome": version.final_outcome,
+                            "identity_status": (
+                                version.identity.identity_status
+                                if version.identity is not None
+                                else None
+                            ),
+                        }
+                    )
             version_reports.append(
                 {
                     "version": version.version,
@@ -1852,24 +1755,27 @@ def screen_snapshot(
         sample_reason = "no_observed_non_candidates"
     elif len(sample) < sample_limit:
         sample_reason = "insufficient_observed_non_candidates"
-    elif any(not item["sufficient_label"] for item in sample):
-        sample_reason = "insufficient_labeled_evidence"
+    elif any(not item["retrieved_evidence"] for item in sample):
+        sample_reason = "insufficient_retrieved_evidence"
     else:
-        sample_reason = None
-    recall_estimate_available = (
-        sample_available
-        and len(sample) >= sample_limit
-        and all(item["sufficient_label"] for item in sample)
-    )
+        sample_reason = "review_labels_required"
     non_candidate_sample = {
         "available": sample_available,
-        "recall_estimate_available": recall_estimate_available,
+        "recall_estimate_available": False,
         "requested": sample_limit,
         "denominator_versions": counts_total_versions,
         "versions_with_identity_evidence": versions_with_identity_evidence,
+        "non_candidate_versions": non_candidate_versions,
         "observed_non_candidates": len(observed_non_candidates),
+        "unretrieved_non_candidates": sum(
+            1 for item in observed_non_candidates if not item["retrieved_evidence"]
+        ),
+        "unresolved_non_candidates": unresolved_non_candidates,
         "sampled": len(sample),
-        "labeled_sampled": sum(1 for item in sample if item["sufficient_label"]),
+        "retrieved_sampled": sum(
+            1 for item in sample if item["retrieved_evidence"]
+        ),
+        "labeled_sampled": 0,
         "shortfall": max(0, sample_limit - len(sample)),
         "reason": sample_reason,
         "sample": sample,
