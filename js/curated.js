@@ -878,7 +878,7 @@
   }
 
   function verifiedBasis(paper) {
-    var basis = { organization: false, lab: false, author: false, project: false };
+    var basis = { university: false, company: false, lab: false, author: false, project: false };
     if (!paper || recordKindOf(paper) !== 'curated') return basis;
     var resolution = identityResolutionOf(paper);
     if (resolution) {
@@ -891,8 +891,14 @@
         return isObj(item) && isNonEmptyString(item.author_id) &&
           item.tier === 'A' && item.qualifying === true;
       });
-      basis.organization = orgs.some(function (item) {
-        return isObj(item) && isNonEmptyString(item.openalex_id);
+      basis.university = orgs.some(function (item) {
+        return isObj(item) && isNonEmptyString(item.openalex_id) &&
+          (item.organization_type === 'university' ||
+           item.organization_type === 'research_institute');
+      });
+      basis.company = orgs.some(function (item) {
+        return isObj(item) && isNonEmptyString(item.openalex_id) &&
+          item.organization_type === 'company';
       });
       basis.lab = labs.some(function (item) {
         return isObj(item) && isNonEmptyString(item.lab_id);
@@ -913,7 +919,9 @@
       isObj(authorComp) &&
       authorComp.state === 'known' &&
       authorComp.value === 1;
-    basis.organization = tags.indexOf('verified_organization') >= 0 &&
+    // Legacy/synthetic records without matched_organizations cannot distinguish
+    // organization types; keep the generic verified-organization fallback.
+    basis.university = tags.indexOf('verified_organization') >= 0 &&
       isObj(orgComp) &&
       orgComp.state === 'known';
     basis.lab = tags.indexOf('verified_lab') >= 0 &&

@@ -102,7 +102,7 @@ function badgesIn(node, selector) {
 }
 
 function basisOfCard(card) {
-  const map = { organization: false, lab: false, author: false, project: false };
+  const map = { university: false, company: false, lab: false, author: false, project: false };
   badgesIn(card, '.verified-badge').forEach((badge) => {
     const key = badge.getAttribute('data-verified-basis');
     if (Object.prototype.hasOwnProperty.call(map, key)) map[key] = true;
@@ -198,18 +198,19 @@ async function task5Scenario(scenario) {
   assert.equal(badges[0].getAttribute('data-quality-rank'), '1');
   assert.equal(badges[0].getAttribute('data-quality-score'), '45.5');
   assert.deepEqual(basisOfCard(cardFor(harness, '2605.10004')),
-    { organization: true, lab: false, author: false, project: true });
+    { university: true, company: false, lab: false, author: false, project: true });
   assert.deepEqual(basisOfCard(cardFor(harness, '2605.10005')),
-    { organization: false, lab: false, author: true, project: false });
+    { university: false, company: false, lab: false, author: true, project: false });
   assert.deepEqual(basisOfCard(cardFor(harness, '2605.10003')),
-    { organization: true, lab: false, author: false, project: false });
+    { university: true, company: false, lab: false, author: false, project: false });
   assert.match(cardFor(harness, '2605.10004').querySelector('.relevance-badge').textContent, /9/);
 
   const verifiedFilters = harness.doc.querySelectorAll('.verified-filter');
-  assert.equal(verifiedFilters.length, 4);
+  assert.equal(verifiedFilters.length, 5);
   assert.deepEqual(verifiedFilters.map((node) => node.getAttribute('data-verified-filter')),
-    ['organization', 'lab', 'author', 'project']);
-  assert.ok(verifiedFilters.some((node) => node.textContent === 'Organization / university'));
+    ['university', 'company', 'lab', 'author', 'project']);
+  assert.ok(verifiedFilters.some((node) => node.textContent === 'University / institute'));
+  assert.ok(verifiedFilters.some((node) => node.textContent === 'Company'));
   assert.equal(harness.doc.querySelectorAll('[data-personalize-promote]').length, 0);
 
   let modal = openCardDetail(harness, '2605.10004');
@@ -231,7 +232,8 @@ async function task5Scenario(scenario) {
   await switchLanguage(harness, 'zh-CN');
   await harness.waitFor(() => harness.doc.getElementById('sortToggle').textContent === '质量' &&
     cards(harness).some((card) => /第 1 名/.test(card.textContent)), 6000);
-  assert.ok(filterButton(harness, 'verified', 'organization').textContent.includes('机构/高校'));
+  assert.ok(filterButton(harness, 'verified', 'university').textContent.includes('高校/科研机构'));
+  assert.ok(filterButton(harness, 'verified', 'company').textContent.includes('公司'));
   assert.match(cardFor(harness, '2605.10004').querySelector('.quality-badge').textContent, /第 1 名/);
   modal = openCardDetail(harness, '2605.10004');
   assert.match(modal.textContent, /未知/);
@@ -239,8 +241,12 @@ async function task5Scenario(scenario) {
 
   await switchLanguage(harness, 'en');
   await harness.waitFor(() => harness.doc.getElementById('sortToggle').textContent === 'Quality', 6000);
-  clickFilter(harness, 'verified', 'organization');
+  clickFilter(harness, 'verified', 'university');
   assert.deepEqual(cardIds(harness), ['2605.10004', '2605.10003']);
+  clickFilter(harness, 'verified', 'university');
+  clickFilter(harness, 'verified', 'company');
+  assert.equal(cards(harness).length, 0);
+  clickFilter(harness, 'verified', 'company');
   clickFilter(harness, 'verified', 'project');
   assert.deepEqual(cardIds(harness), ['2605.10004']);
   clickFilter(harness, 'verified', 'lab');
@@ -249,6 +255,43 @@ async function task5Scenario(scenario) {
   assert.equal(empty.getAttribute('data-empty-state'), 'filtered');
 
   return { cards: 3, languages: ['en', 'zh-CN'], emptyState: 'filtered' };
+}
+
+async function organizationSplitScenario(scenario) {
+  const university = recordFromDate(scenario, '2026-12-10', '2605.90002');
+  const company = clone(university);
+  company.id = '2605.90004';
+  company.arxiv_id = '2605.90004';
+  company.title = 'Company Only Paper';
+  company.identity_resolution.matched_organizations = [{
+    openalex_id: 'I1001',
+    name: 'NVIDIA',
+    organization_type: 'company',
+    position: 0,
+    basis: 'work_authorship_institution_id'
+  }];
+  company.identity_resolution.endorsements = ['verified_organization'];
+  company.registry_matches.organizations = ['NVIDIA'];
+  company.quality_components.organization_lab.matched = ['I1001'];
+  const harness = await bootPapers({
+    dates: ['2026-12-10'],
+    fileTexts: { '2026-12-10': jsonl([university, company]) },
+    language: 'en'
+  });
+  await waitForIds(harness, ['2605.90002', '2605.90004']);
+  assert.equal(cards(harness).length, 2);
+  assert.deepEqual(basisOfCard(cardFor(harness, '2605.90002')),
+    { university: true, company: false, lab: false, author: false, project: false });
+  assert.deepEqual(basisOfCard(cardFor(harness, '2605.90004')),
+    { university: false, company: true, lab: false, author: false, project: false });
+  assert.ok(cardFor(harness, '2605.90002').querySelector('.verified-badge[data-verified-basis="university"]'));
+  assert.ok(cardFor(harness, '2605.90004').querySelector('.verified-badge[data-verified-basis="company"]'));
+  clickFilter(harness, 'verified', 'company');
+  assert.deepEqual(cardIds(harness), ['2605.90004']);
+  clickFilter(harness, 'verified', 'company');
+  clickFilter(harness, 'verified', 'university');
+  assert.deepEqual(cardIds(harness), ['2605.90002']);
+  return { companyCards: 1, universityCards: 1 };
 }
 
 function injectLegacyTrust(text, id) {
@@ -371,7 +414,7 @@ function negativeParseChecks(scenario, harness) {
   assert.equal(injectedParsed[0].trusted_relevance_boost, undefined);
   assert.deepEqual(
     Object.assign({}, C.verifiedBasis(injectedParsed[0])),
-    { organization: true, lab: false, author: true, project: true }
+    { university: true, company: false, lab: false, author: true, project: true }
   );
   assert.deepEqual(
     Object.assign({}, C.verifiedBasis({
@@ -380,7 +423,7 @@ function negativeParseChecks(scenario, harness) {
       trusted_institution_matches: ['Legacy Organization'],
       relevance_score: 10
     })),
-    { organization: false, lab: false, author: false, project: false }
+    { university: false, company: false, lab: false, author: false, project: false }
   );
 
   const cases = {
@@ -538,12 +581,12 @@ function negativeParseChecks(scenario, harness) {
   assert.equal(taskInaccessibleParsed.length, 1);
   assert.deepEqual(
     Object.assign({}, C.verifiedBasis(taskInaccessibleParsed[0])),
-    { organization: true, lab: false, author: false, project: false }
+    { university: true, company: false, lab: false, author: false, project: false }
   );
 
   assert.deepEqual(
     Object.assign({}, C.verifiedBasis({ curated: true, qualityTags: ['trusted_author'] })),
-    { organization: false, lab: false, author: false, project: false }
+    { university: false, company: false, lab: false, author: false, project: false }
   );
 
   const legacyRow = {
@@ -618,10 +661,10 @@ async function publisherScenario(scenario) {
   await waitForIds(harness, ['2605.90001', '2605.90003', '2605.90002']);
   assert.equal(harness.doc.querySelectorAll('.legacy-tag').length, 0);
   const p2 = cardFor(harness, '2605.90002');
-  assert.deepEqual(basisOfCard(p2), { organization: true, lab: false, author: false, project: false });
+  assert.deepEqual(basisOfCard(p2), { university: true, company: false, lab: false, author: false, project: false });
   assert.equal(badgesIn(p2, '.verified-badge[data-verified-basis="project"]').length, 0);
   assert.deepEqual(basisOfCard(cardFor(harness, '2605.90001')),
-    { organization: true, lab: false, author: true, project: true });
+    { university: true, company: false, lab: false, author: true, project: true });
 
   async function expectFilteredSearch(query) {
     setSearch(harness, query);
@@ -967,6 +1010,7 @@ async function statsScenario(scenario) {
   const scenario = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
   const results = {};
   results.task5 = await task5Scenario(scenario);
+  results.organizationSplit = await organizationSplitScenario(scenario);
   results.publisher = await publisherScenario(scenario);
   results.focus = await focusScenario(scenario);
   results.legacy = await legacyScenario(scenario);

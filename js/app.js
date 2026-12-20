@@ -34,7 +34,7 @@
     rejectedUnverifiedCount: 0,
     hasMultipleDates: false,
     promoteFocus: false,
-    verifiedFilters: { organization: false, lab: false, author: false, project: false },
+    verifiedFilters: { university: false, company: false, lab: false, author: false, project: false },
     evidenceFilters: { repository: false, publication: false, trusted: false, any: false },
     evidenceTimer: null
   };
@@ -90,14 +90,14 @@
 
   function verifiedBasisOf(p) {
     if (!global.Curated || !Curated.verifiedBasis) {
-      return { organization: false, lab: false, author: false, project: false };
+      return { university: false, company: false, lab: false, author: false, project: false };
     }
     return Curated.verifiedBasis(p);
   }
 
   function verifiedBasisAny(p) {
     var basis = verifiedBasisOf(p);
-    return !!(basis.organization || basis.lab || basis.author || basis.project);
+    return !!(basis.university || basis.company || basis.lab || basis.author || basis.project);
   }
 
   function basisLabel(key) {
@@ -122,7 +122,7 @@
   function verifiedBadgesHtml(p) {
     if (!isCuratedPaper(p)) return '';
     var basis = verifiedBasisOf(p);
-    return ['organization', 'lab', 'author', 'project'].filter(function (key) {
+    return ['university', 'company', 'lab', 'author', 'project'].filter(function (key) {
       return basis[key] === true;
     }).map(function (key) {
       return '<span class="verified-badge" data-verified-basis="' + key + '">' +
@@ -470,7 +470,7 @@
       })) + '</p>' +
       '<p class="hint">' + esc(t('curated.ruleVersion', { version: rule || '—' })) + '</p>';
 
-    var badges = ['organization', 'lab', 'author', 'project'].filter(function (key) {
+    var badges = ['university', 'company', 'lab', 'author', 'project'].filter(function (key) {
       return basis[key] === true;
     }).map(function (key) {
       return '<span class="verified-badge" data-verified-basis="' + key + '">' +
@@ -634,7 +634,7 @@
     vLabel.className = 'subbar-label verified-filter-label';
     vLabel.textContent = t('curated.filtersLabel');
     box.appendChild(vLabel);
-    ['organization', 'lab', 'author', 'project'].forEach(function (key) {
+    ['university', 'company', 'lab', 'author', 'project'].forEach(function (key) {
       var on = !!state.verifiedFilters[key];
       var b = chip(basisLabel(key), on, function () {
         state.verifiedFilters[key] = !state.verifiedFilters[key];
