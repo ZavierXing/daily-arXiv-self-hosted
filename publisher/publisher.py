@@ -503,6 +503,7 @@ def select_publication_rows(
         context=curated_context,
         as_of_ms=int(as_of_ms),
         paper_date=paper_date,
+        pin_evidence_cutoff=True,
     )
 
 

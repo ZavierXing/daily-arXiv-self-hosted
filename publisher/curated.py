@@ -27,8 +27,6 @@ from quality.identity_models import QUALIFYING_ENDORSEMENTS
 from quality.registry import RegistryBundle, RegistryError, load_registry_bundle
 from quality.scoring import (
     QUALITY_RULE_VERSION,
-    REPOSITORY_ACCESSIBLE,
-    REPOSITORY_ARCHIVED,
     REPOSITORY_DECLARED,
     QualityProjection,
     RepositoryEvidence,
@@ -39,6 +37,11 @@ from quality.scoring import (
     project_quality,
     quality_sort_key,
 )
+from quality.scoring_evidence import (
+    project_matches_repo as _project_matches_repo,
+    repository_evidence_from_observations,
+    venue_evidence_from_metadata,
+)
 from storage.schema import (
     dumps_json_strict,
     is_valid_date_str,
@@ -48,6 +51,7 @@ from storage.schema import (
 
 
 _SHA256_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+CURATED_CUTOFF_KEY = "quality_curated_evidence_cutoff_v1"
 _CURATED_REQUIRED_FIELDS = (
     "curated",
     "quality_rank",
@@ -358,6 +362,139 @@ def load_curated_context(
     )
 
 
+def _load_curated_evidence_cutoffs(conn: sqlite3.Connection) -> dict[str, int]:
+    row = conn.execute(
+        "SELECT value FROM schema_meta WHERE key=?", (CURATED_CUTOFF_KEY,)
+    ).fetchone()
+    if row is None:
+        return {}
+    try:
+        payload = parse_json_strict(str(row["value"]))
+    except Exception as exc:
+        raise _publisher_error("corrupt curated evidence cutoff metadata") from exc
+    if (
+        not isinstance(payload, dict)
+        or set(payload.keys()) != {"version", "dates"}
+        or payload.get("version") != 1
+        or not isinstance(payload.get("dates"), dict)
+    ):
+        raise _publisher_error("corrupt curated evidence cutoff metadata")
+    result: dict[str, int] = {}
+    for date_str, cutoff in payload["dates"].items():
+        if (
+            not isinstance(date_str, str)
+            or not is_valid_date_str(date_str)
+            or isinstance(cutoff, bool)
+            or not isinstance(cutoff, int)
+            or cutoff < 0
+        ):
+            raise _publisher_error("corrupt curated evidence cutoff metadata")
+        result[date_str] = int(cutoff)
+    return result
+
+
+def _curated_evidence_high_ts(
+    conn: sqlite3.Connection, paper_date: str, now_ms: int
+) -> int:
+    row = conn.execute(
+        """WITH date_papers AS (
+               SELECT arxiv_id FROM papers WHERE paper_date = ?
+           )
+           SELECT MAX(ts) AS high_ts FROM (
+               SELECT mo.observed_at AS ts
+                 FROM quality_arxiv_metadata_observations mo
+                 JOIN date_papers p ON p.arxiv_id = mo.arxiv_id
+               UNION ALL
+               SELECT io.observed_at AS ts
+                 FROM quality_identity_observations io
+                 JOIN date_papers p ON p.arxiv_id = io.arxiv_id
+               UNION ALL
+               SELECT ir.observed_at AS ts
+                 FROM quality_identity_resolutions ir
+                 JOIN date_papers p ON p.arxiv_id = ir.arxiv_id
+               UNION ALL
+               SELECT rd.declared_at AS ts
+                 FROM quality_repository_declarations rd
+                 JOIN date_papers p ON p.arxiv_id = rd.arxiv_id
+               UNION ALL
+               SELECT ra.started_at AS ts
+                 FROM quality_repository_associations ra
+                 JOIN date_papers p ON p.arxiv_id = ra.arxiv_id
+               UNION ALL
+               SELECT ra.ended_at AS ts
+                 FROM quality_repository_associations ra
+                 JOIN date_papers p ON p.arxiv_id = ra.arxiv_id
+                WHERE ra.ended_at IS NOT NULL
+               UNION ALL
+               SELECT ao.linked_at AS ts
+                 FROM quality_repository_association_observations ao
+                 JOIN quality_repository_associations ra
+                   ON ra.association_id = ao.association_id
+                 JOIN date_papers p ON p.arxiv_id = ra.arxiv_id
+               UNION ALL
+               SELECT ro.observed_at AS ts
+                 FROM quality_repository_observations ro
+                 JOIN quality_repository_association_observations ao
+                   ON ao.observation_id = ro.observation_id
+                 JOIN quality_repository_associations ra
+                   ON ra.association_id = ao.association_id
+                 JOIN date_papers p ON p.arxiv_id = ra.arxiv_id
+               UNION ALL
+               SELECT ar.updated_at AS ts
+                 FROM analysis_results ar
+                 JOIN date_papers p ON p.arxiv_id = ar.arxiv_id
+           )
+           WHERE ts IS NOT NULL AND ts <= ?""",
+        (paper_date, int(now_ms)),
+    ).fetchone()
+    if row is None or row["high_ts"] is None:
+        return 0
+    return int(row["high_ts"])
+
+
+def curated_effective_cutoff_ms(
+    conn: sqlite3.Connection,
+    paper_date: str,
+    now_ms: int,
+    *,
+    cutoffs: Mapping[str, int] | None = None,
+) -> int:
+    """Return the per-date pinned evidence cutoff, advancing only for visible inputs."""
+    current = int(now_ms)
+    stored_map = _load_curated_evidence_cutoffs(conn) if cutoffs is None else cutoffs
+    stored = stored_map.get(paper_date)
+    base = current if stored is None else int(stored)
+    high = _curated_evidence_high_ts(conn, paper_date, current)
+    return max(base, high)
+
+
+def _normalized_curated_cutoffs(
+    cutoffs: Mapping[str, int], dates: Iterable[str]
+) -> dict[str, int]:
+    return {
+        str(date_str): int(cutoffs[date_str])
+        for date_str in sorted(set(dates))
+        if date_str in cutoffs
+    }
+
+
+def _save_curated_evidence_cutoffs_if_changed(
+    conn: sqlite3.Connection,
+    cutoffs: Mapping[str, int],
+    dates: Iterable[str],
+) -> None:
+    existing = _load_curated_evidence_cutoffs(conn)
+    next_map = _normalized_curated_cutoffs(cutoffs, dates)
+    if next_map == existing:
+        return
+    payload = {"version": 1, "dates": next_map}
+    conn.execute(
+        """INSERT INTO schema_meta(key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+        (CURATED_CUTOFF_KEY, dumps_json_strict(payload)),
+    )
+
+
 def parse_jsonl_payload(row: Mapping[str, Any], context: str) -> dict[str, Any]:
     try:
         payload = parse_json_strict(row["payload_json"])
@@ -375,15 +512,19 @@ def unboosted_relevance(
     context = str(row["arxiv_id"])
     if payload is None:
         payload = parse_jsonl_payload(row, context)
-    if "legacy_relevance_exact" in payload:
-        exact = payload["legacy_relevance_exact"]
-        if exact is not None and (
-            isinstance(exact, bool) or not isinstance(exact, (int, float))
-        ):
-            raise _publisher_error(
-                f"Invalid legacy_relevance_exact type for {context}: {type(exact).__name__}"
-            )
-        return exact
+    for key in ("legacy_relevance_exact", "base_relevance_score"):
+        if key in payload:
+            exact = payload[key]
+            if exact is not None and (
+                isinstance(exact, bool)
+                or not isinstance(exact, (int, float))
+                or (isinstance(exact, float) and not math.isfinite(exact))
+            ):
+                raise _publisher_error(
+                    f"Invalid {key} type for {context}: {type(exact).__name__}"
+                )
+            if exact is not None:
+                return exact
     raw = row["relevance"]
     if raw is None:
         return None
@@ -394,15 +535,6 @@ def unboosted_relevance(
     raise _publisher_error(
         f"Invalid relevance type for {context}: {type(raw).__name__}"
     )
-
-
-def _project_matches_repo(project: Any, repo_key: str, url: str) -> bool:
-    if repo_key and repo_key == str(project.repo).strip().lower():
-        return True
-    project_urls = {
-        str(item).strip().lower() for item in (project.urls or ()) if str(item).strip()
-    }
-    return bool(url) and url in project_urls
 
 
 def load_curated_repository_evidence(
@@ -503,6 +635,7 @@ def load_curated_repository_evidence(
                     observed_at=int(row["declared_at"]),
                 )
             )
+    eligible_observations: list[dict[str, Any]] = []
     seen_observations: set[int] = set()
     for row in observation_rows:
         if (
@@ -516,26 +649,18 @@ def load_curated_repository_evidence(
         if observation_id in seen_observations:
             continue
         seen_observations.add(observation_id)
-        repo_key = str(row["repo_key"]).strip().lower()
-        url = str(row["canonical_url"]).strip().lower()
-        repo_state = (
-            REPOSITORY_ARCHIVED if row["archived"] else REPOSITORY_ACCESSIBLE
+        eligible_observations.append(
+            {
+                "observation_id": observation_id,
+                "repo_key": row["repo_key"],
+                "canonical_url": row["canonical_url"],
+                "archived": row["archived"],
+                "observed_at": row["observed_at"],
+            }
         )
-        for project in projects:
-            if not _project_matches_repo(project, repo_key, url):
-                continue
-            marker = (project.project_id, repo_state)
-            if marker in seen:
-                continue
-            seen.add(marker)
-            evidence.append(
-                RepositoryEvidence(
-                    project_id=project.project_id,
-                    state=repo_state,
-                    verified=True,
-                    observed_at=int(row["observed_at"]),
-                )
-            )
+    evidence.extend(
+        repository_evidence_from_observations(eligible_observations, projects)
+    )
     return tuple(evidence)
 
 
@@ -652,6 +777,7 @@ def _evaluate_curated_row(
         registry=context.registry,
         as_of_ms=int(as_of_ms),
     )
+    venue_evidence = venue_evidence_from_metadata(metadata, context.venue_table)
     try:
         projection = project_quality(
             ScoringInput(
@@ -663,7 +789,7 @@ def _evaluate_curated_row(
                 decision=str(row["decision"]),
                 identity=eligibility.identity,
                 repositories=repository_evidence,
-                venues=(),
+                venues=venue_evidence,
                 evidence_cutoff_ms=int(as_of_ms),
             ),
             context.registry,
@@ -712,6 +838,7 @@ def select_curated_records(
     context: CuratedPublicationContext,
     as_of_ms: int,
     paper_date: str | None = None,
+    pin_evidence_cutoff: bool = False,
 ) -> list[dict[str, Any]]:
     """Select single winners, apply the curated gate, and order/rank within dates."""
     from publisher.selection import select_displayed_records
@@ -727,8 +854,18 @@ def select_curated_records(
             continue
         grouped.setdefault(str(row["paper_date"]), []).append(dict(row))
     dates = sorted(grouped) if paper_date is None else [paper_date]
+    stored_cutoffs = (
+        _load_curated_evidence_cutoffs(conn) if pin_evidence_cutoff else {}
+    )
     result: list[dict[str, Any]] = []
     for pdate in dates:
+        effective_as_of = (
+            curated_effective_cutoff_ms(
+                conn, pdate, int(as_of_ms), cutoffs=stored_cutoffs
+            )
+            if pin_evidence_cutoff
+            else int(as_of_ms)
+        )
         evaluated: list[_EvaluatedCuratedRow] = []
         for row in grouped.get(pdate, ()):
             item = _evaluate_curated_row(
@@ -736,7 +873,7 @@ def select_curated_records(
                 row,
                 selection_context=selection_context,
                 context=context,
-                as_of_ms=as_of_ms,
+                as_of_ms=effective_as_of,
             )
             if item is not None:
                 evaluated.append(item)
@@ -744,7 +881,7 @@ def select_curated_records(
         for rank, item in enumerate(evaluated, start=1):
             out_row = dict(item.row)
             out_row["_curated_payload"] = _curated_payload(
-                item, rank=rank, context=context, as_of_ms=as_of_ms
+                item, rank=rank, context=context, as_of_ms=effective_as_of
             )
             out_row["_curated_relevance"] = item.relevance
             result.append(out_row)
@@ -913,6 +1050,18 @@ def refresh_curated_fingerprints_for_commit(
             curated_context=context,
             as_of_ms=as_of_ms,
         )
+        stored_cutoffs = _load_curated_evidence_cutoffs(conn)
+        current_cutoffs = {
+            date_str: curated_effective_cutoff_ms(
+                conn, date_str, int(as_of_ms), cutoffs=stored_cutoffs
+            )
+            for date_str in active_dates
+        }
+    if _normalized_curated_cutoffs(current_cutoffs, active_dates) != stored_cutoffs:
+        with pub.write_tx(conn):
+            _save_curated_evidence_cutoffs_if_changed(
+                conn, current_cutoffs, active_dates
+            )
     captured.selection_fingerprints = dict(current)
     return current
 

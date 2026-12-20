@@ -1023,6 +1023,16 @@ CREATE TABLE marks (
         ),
     ),
     TableSpec(
+        name="mark_metadata",
+        create_sql="""
+CREATE TABLE mark_metadata (
+    user      TEXT NOT NULL,
+    id        TEXT NOT NULL,
+    meta_json TEXT NOT NULL CHECK (json_valid(meta_json) = 1),
+    PRIMARY KEY (user, id)
+)""".strip(),
+    ),
+    TableSpec(
         name="reviews",
         create_sql="""
 CREATE TABLE reviews (

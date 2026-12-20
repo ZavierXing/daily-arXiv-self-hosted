@@ -105,7 +105,16 @@ def coerce_numeric_relevance(raw_rel: Any) -> int | float | None:
 
 
 def build_legacy_payload(row: dict[str, Any]) -> tuple[int | float | None, str]:
-    relevance = coerce_numeric_relevance(row.get("relevance_score"))
+    display_relevance = coerce_numeric_relevance(row.get("relevance_score"))
+    base_relevance = None
+    if "base_relevance_score" in row and row.get("base_relevance_score") is not None:
+        base_relevance = coerce_numeric_relevance(row.get("base_relevance_score"))
+    relevance = base_relevance if base_relevance is not None else display_relevance
+    boost = None
+    if "trusted_relevance_boost" in row and row.get("trusted_relevance_boost") is not None:
+        boost = coerce_numeric_relevance(row.get("trusted_relevance_boost"))
+        if isinstance(boost, (int, float)) and boost < 0:
+            raise ValueError("trusted_relevance_boost must be non-negative")
 
     raw_ai = row.get("AI")
     if raw_ai is None:
@@ -142,6 +151,18 @@ def build_legacy_payload(row: dict[str, Any]) -> tuple[int | float | None, str]:
         "deep": raw_deep,
         "trend_tags": trend_tags,
     }
+    if base_relevance is not None:
+        payload["base_relevance_score"] = base_relevance
+    if boost is not None:
+        payload["trusted_relevance_boost"] = boost
+    for key in ("trusted_author_matches", "trusted_institution_matches"):
+        if key in row and row.get(key) is not None:
+            raw_matches = row.get(key)
+            if not isinstance(raw_matches, list) or any(
+                not isinstance(item, str) for item in raw_matches
+            ):
+                raise ValueError(f"{key} must be a list of strings")
+            payload[key] = list(raw_matches)
     if isinstance(relevance, float) and relevance.is_integer():
         payload["legacy_relevance_exact"] = relevance
     return relevance, dumps_json_strict(payload)

@@ -62,7 +62,24 @@ _DEFAULT_DB_PATH = os.path.join(STORE_DIR, "store.sqlite3")
 DB_PATH = _DEFAULT_DB_PATH
 
 MODE_RANK = {"quick": 1, "normal": 2, "deep": 3}
-MARK_FIELDS = ("title", "url", "date", "categories", "relevance_score", "topic")
+_CURATED_MARK_FIELDS = (
+    "recordKind",
+    "curated",
+    "quality_rank",
+    "quality_score",
+    "quality_coverage",
+    "quality_rule_version",
+    "quality_tags",
+)
+MARK_FIELDS = (
+    "title",
+    "url",
+    "date",
+    "categories",
+    "relevance_score",
+    "topic",
+    *_CURATED_MARK_FIELDS,
+)
 REVIEW_CLEANUP_SUBDIR = "review_cleanup_pending"
 _SAFE_CLEANUP_SEG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _VALID_CLEANUP_OUTCOMES = frozenset({"success", "review_failed", "review_parse_error"})
@@ -165,10 +182,96 @@ def _normalize_sections_and_recommend(result: dict) -> tuple[dict, str | None]:
 # --------------------------------------------------------------------------- #
 
 
+def _sanitize_curated_mark_meta(meta: Any) -> dict[str, Any] | None:
+    if not isinstance(meta, dict):
+        return None
+    if meta.get("curated") is not True:
+        return None
+    record_kind = meta.get("recordKind")
+    if record_kind is not None and record_kind != "curated":
+        return None
+    rank = meta.get("quality_rank")
+    if isinstance(rank, bool) or not isinstance(rank, int) or rank < 1:
+        return None
+    score = meta.get("quality_score")
+    coverage = meta.get("quality_coverage")
+    if (
+        isinstance(score, bool)
+        or not isinstance(score, (int, float))
+        or not math.isfinite(float(score))
+        or not 0 <= float(score) <= 100
+    ):
+        return None
+    if (
+        isinstance(coverage, bool)
+        or not isinstance(coverage, (int, float))
+        or not math.isfinite(float(coverage))
+        or not 0 <= float(coverage) <= 1
+    ):
+        return None
+    out: dict[str, Any] = {
+        "curated": True,
+        "recordKind": "curated",
+        "quality_rank": int(rank),
+        "quality_score": score,
+        "quality_coverage": coverage,
+    }
+    if "quality_rule_version" in meta:
+        rule_version = meta.get("quality_rule_version")
+        if not isinstance(rule_version, str) or not rule_version.strip():
+            return None
+        out["quality_rule_version"] = rule_version
+    if "quality_tags" in meta:
+        tags = meta.get("quality_tags")
+        if not isinstance(tags, list) or any(
+            not isinstance(tag, str) or not tag for tag in tags
+        ):
+            return None
+        out["quality_tags"] = list(tags)
+    return out
+
+
+def _encode_curated_mark_meta(meta: Any) -> str | None:
+    sanitized = _sanitize_curated_mark_meta(meta)
+    if sanitized is None:
+        return None
+    return json.dumps(
+        sanitized, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+
+
+def _decode_curated_mark_meta(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return {}
+    sanitized = _sanitize_curated_mark_meta(parsed)
+    return sanitized or {}
+
+
+def _write_mark_metadata(
+    c: sqlite3.Connection, user: str, base_id: str, meta_json: str | None
+) -> None:
+    if meta_json is None:
+        c.execute(
+            "DELETE FROM mark_metadata WHERE user=? AND id=?", (user, base_id)
+        )
+        return
+    c.execute(
+        """INSERT INTO mark_metadata (user, id, meta_json)
+           VALUES (?,?,?)
+           ON CONFLICT(user, id) DO UPDATE SET meta_json=excluded.meta_json""",
+        (user, base_id, meta_json),
+    )
+
+
 def mark_put(user: str, pid: str, meta: dict) -> int:
     base_id = normalize_arxiv_id(pid)
     cats = meta.get("categories")
     cats_json = json.dumps(cats, ensure_ascii=False) if cats is not None else None
+    meta_json = _encode_curated_mark_meta(meta)
     ts = now_ms()
     with _open_conn() as c:
         with write_tx(c):
@@ -195,6 +298,7 @@ def mark_put(user: str, pid: str, meta: dict) -> int:
                     marked_at,
                 ),
             )
+            _write_mark_metadata(c, user, base_id, meta_json)
     return marked_at
 
 
@@ -204,6 +308,9 @@ def mark_delete(user: str, pid: str) -> bool:
     with _open_conn() as c:
         with write_tx(c):
             cur = c.execute("DELETE FROM marks WHERE user=? AND id=?", (user, base_id))
+            c.execute(
+                "DELETE FROM mark_metadata WHERE user=? AND id=?", (user, base_id)
+            )
             return cur.rowcount > 0
 
 
@@ -215,8 +322,17 @@ def mark_list(user: str) -> list[dict]:
 
         ids = [r["id"] for r in rows]
         reviews: dict[str, dict] = {}
+        metadata: dict[str, dict[str, Any]] = {}
         if ids:
             placeholders = ",".join("?" * len(ids))
+            for mr in c.execute(
+                f"SELECT id, meta_json FROM mark_metadata "
+                f"WHERE user=? AND id IN ({placeholders})",
+                (user, *ids),
+            ).fetchall():
+                decoded = _decode_curated_mark_meta(mr["meta_json"])
+                if decoded:
+                    metadata[str(mr["id"])] = decoded
             for rv in c.execute(
                 f"SELECT id, mode, lang, venue, model, rating, recommend, confidence "
                 f"FROM reviews WHERE user=? AND id IN ({placeholders})",
@@ -234,6 +350,7 @@ def mark_list(user: str) -> list[dict]:
                     item["categories"] = json.loads(item["categories"])
                 except Exception:
                     item["categories"] = []
+            item.update(metadata.get(str(r["id"]), {}))
             rv = reviews.get(r["id"])
             if rv:
                 rv.pop("id", None)
@@ -290,6 +407,7 @@ def mark_put_checked(
     base_id = normalize_arxiv_id(pid)
     cats = meta.get("categories")
     cats_json = json.dumps(cats, ensure_ascii=False) if cats is not None else None
+    meta_json = _encode_curated_mark_meta(meta)
     ts = now_ms()
     with _publish_locked_conn(
         lock_timeout=lock_timeout,
@@ -325,6 +443,7 @@ def mark_put_checked(
                     marked_at,
                 ),
             )
+            _write_mark_metadata(c, user, base_id, meta_json)
             return True, marked_at
 
 
@@ -345,6 +464,9 @@ def mark_delete_locked(
     ) as (c, _sdir):
         with write_tx(c, deadline_mono=deadline_mono, busy_cap_ms=busy_timeout_ms):
             cur = c.execute("DELETE FROM marks WHERE user=? AND id=?", (user, base_id))
+            c.execute(
+                "DELETE FROM mark_metadata WHERE user=? AND id=?", (user, base_id)
+            )
             return cur.rowcount > 0
 
 
@@ -1245,6 +1367,9 @@ def import_marks_json(path: str, user: str) -> int:
                         int(meta.get("marked_at") or now_ms()),
                     ),
                 )
+                meta_json = _encode_curated_mark_meta(meta)
+                if meta_json is not None:
+                    _write_mark_metadata(c, user, base_id, meta_json)
                 n += 1
     return n
 
@@ -1277,7 +1402,9 @@ def rekey_user(src: str, dst: str) -> tuple[int, int]:
         with write_tx(c):
             n1 = c.execute("UPDATE OR IGNORE marks SET user=? WHERE user=?", (dst, src)).rowcount
             n2 = c.execute("UPDATE OR IGNORE reviews SET user=? WHERE user=?", (dst, src)).rowcount
+            c.execute("UPDATE OR IGNORE mark_metadata SET user=? WHERE user=?", (dst, src))
             c.execute("DELETE FROM marks WHERE user=?", (src,))
+            c.execute("DELETE FROM mark_metadata WHERE user=?", (src,))
             c.execute("DELETE FROM reviews WHERE user=?", (src,))
             return int(n1), int(n2)
 

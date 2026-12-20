@@ -1401,13 +1401,17 @@ def run_identity_worker(
         if disk_free_bytes is not None
         else (lambda: _default_disk_free_bytes(conn))
     )
-    try:
-        now_ms = current_clock()
-    except Exception as exc:
-        raise IdentityWorkerError("clock failed") from exc
-    if isinstance(now_ms, bool) or not isinstance(now_ms, int):
-        raise IdentityWorkerError("clock must return integer milliseconds")
-    run_clock = lambda: now_ms
+
+    def sample_clock() -> int:
+        try:
+            sampled = current_clock()
+        except Exception as exc:
+            raise IdentityWorkerError("clock failed") from exc
+        if isinstance(sampled, bool) or not isinstance(sampled, int):
+            raise IdentityWorkerError("clock must return integer milliseconds")
+        return sampled
+
+    now_ms = sample_clock()
     deadline = current_monotonic() + cfg.max_elapsed_ms / 1000.0
     cached_skip_outcomes: list[IdentityWorkerOutcome] = []
     selected: list[tuple[str, _CandidateMetadata, _CachedObservation | None]] = []
@@ -1450,7 +1454,7 @@ def run_identity_worker(
                 if attempt_skip == "candidate_backoff" and attempt.retry_at is not None:
                     if (
                         candidate_backoff_until is None
-                        or attempt.retry_at > candidate_backoff_until
+                        or attempt.retry_at < candidate_backoff_until
                     ):
                         candidate_backoff_until = int(attempt.retry_at)
                 add_skip(
@@ -1654,7 +1658,7 @@ def run_identity_worker(
         adapter, hop_counter = _candidate_adapter(
             transport=transport,
             config=cfg,
-            clock=run_clock,
+            clock=sample_clock,
             monotonic=current_monotonic,
             deadline=deadline,
             requests_remaining=max(0, cfg.max_requests - requests_sent),
@@ -1667,7 +1671,7 @@ def run_identity_worker(
                 revision=token,
                 metadata_doi=candidate.metadata.doi,
                 deadline_mono=deadline,
-                clock=run_clock,
+                clock=sample_clock,
             )
         except Exception as exc:
             fetch_outcome = None

@@ -9,6 +9,8 @@ from typing import Iterable, Mapping
 
 from publisher.curated import (
     CuratedPublicationContext,
+    _load_curated_evidence_cutoffs,
+    curated_effective_cutoff_ms,
     curated_fingerprint_for_rows,
     select_curated_records,
 )
@@ -88,22 +90,34 @@ def _compute_selection_fingerprints(
     fingerprints: dict[str, str] = {}
     tx = nullcontext() if c.in_transaction else read_tx(c)
     with tx:
+        pinned_cutoffs = (
+            _load_curated_evidence_cutoffs(c)
+            if curated_context is not None
+            else {}
+        )
         for date_str in sorted(set(dates)):
             if curated_context is not None:
                 if as_of_ms is None:
                     raise _error("curated fingerprint requires as_of_ms")
+                effective_cutoff = curated_effective_cutoff_ms(
+                    c,
+                    date_str,
+                    int(as_of_ms),
+                    cutoffs=pinned_cutoffs,
+                )
                 rows = select_curated_records(
                     c,
                     selection_context,
                     context=curated_context,
                     as_of_ms=int(as_of_ms),
                     paper_date=date_str,
+                    pin_evidence_cutoff=True,
                 )
                 fingerprints[date_str] = curated_fingerprint_for_rows(
                     rows,
                     selection_context=selection_context,
                     context=curated_context,
-                    as_of_ms=int(as_of_ms),
+                    as_of_ms=effective_cutoff,
                 )
             else:
                 rows = select_displayed_records(

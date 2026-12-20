@@ -50,8 +50,6 @@ from quality.registry import RegistryBundle, RegistryError, load_registry_bundle
 from quality.screening_snapshot_queries import chunked_in_rows
 from quality.scoring import (
     QUALITY_RULE_VERSION,
-    REPOSITORY_ACCESSIBLE,
-    REPOSITORY_ARCHIVED,
     REPOSITORY_DECLARED,
     RepositoryEvidence,
     ScoringInput,
@@ -60,6 +58,11 @@ from quality.scoring import (
     load_venue_table,
     project_quality,
     quality_sort_key,
+)
+from quality.scoring_evidence import (
+    project_matches_repo,
+    repository_evidence_from_observations,
+    venue_evidence_from_metadata,
 )
 from quality.screening import (
     ANALYSIS_DECISIONS,
@@ -771,6 +774,8 @@ def _load_snapshot_papers(
                 )
             if "legacy_relevance_exact" in payload:
                 relevance = payload["legacy_relevance_exact"]
+            elif "base_relevance_score" in payload:
+                relevance = payload["base_relevance_score"]
             else:
                 relevance = row["relevance"]
             if relevance is not None and (
@@ -881,12 +886,14 @@ def _load_snapshot_papers(
                JOIN quality_repository_observations o
                  ON o.observation_id = ao.observation_id
                WHERE a.arxiv_id IN ({placeholders})
+                 AND mo.observed_at <= ?
                  AND o.observed_at <= ?
                  AND a.started_at <= ?
                  AND ao.linked_at <= ?
                  AND (a.ended_at IS NULL OR a.ended_at > ?)""",
             paper_ids,
             suffix_params=(
+                int(cutoff_ms),
                 int(cutoff_ms),
                 int(cutoff_ms),
                 int(cutoff_ms),
@@ -1241,49 +1248,31 @@ def _load_snapshot_papers(
                     continue
                 url = declaration["declared_url"].strip().lower()
                 for project in projects:
-                    if repo_key == project.repo.strip().lower() or url in {
-                        item.strip().lower() for item in project.urls
-                    }:
-                        evidence = RepositoryEvidence(
-                            project_id=project.project_id,
-                            state=REPOSITORY_DECLARED,
-                            verified=False,
-                            observed_at=declaration["declared_at"],
-                        )
-                        marker = (project.project_id, REPOSITORY_DECLARED)
-                        if marker not in seen_repo_project:
-                            seen_repo_project.add(marker)
-                            repositories_evidence.append(evidence)
-            for observation in raw_repo_observations:
-                if (
-                    observation["fact_provenance"] != "verified_exact"
-                    or observation["declaration_provenance"] != "verified_exact"
-                    or observation["metadata_identity_provenance"] != "verified_exact"
-                    or observation["metadata_source"] != "arxiv"
-                ):
-                    continue
-                repo_key = observation["repo_key"].strip().lower()
-                url = observation["canonical_url"].strip().lower()
-                state = (
-                    REPOSITORY_ARCHIVED
-                    if observation["archived"]
-                    else REPOSITORY_ACCESSIBLE
+                    if not project_matches_repo(project, repo_key, url):
+                        continue
+                    evidence = RepositoryEvidence(
+                        project_id=project.project_id,
+                        state=REPOSITORY_DECLARED,
+                        verified=False,
+                        observed_at=declaration["declared_at"],
+                    )
+                    marker = (project.project_id, REPOSITORY_DECLARED)
+                    if marker not in seen_repo_project:
+                        seen_repo_project.add(marker)
+                        repositories_evidence.append(evidence)
+            eligible_repo_observations = [
+                observation
+                for observation in raw_repo_observations
+                if observation["fact_provenance"] == "verified_exact"
+                and observation["declaration_provenance"] == "verified_exact"
+                and observation["metadata_identity_provenance"] == "verified_exact"
+                and observation["metadata_source"] == "arxiv"
+            ]
+            repositories_evidence.extend(
+                repository_evidence_from_observations(
+                    eligible_repo_observations, projects
                 )
-                for project in projects:
-                    if repo_key == project.repo.strip().lower() or url in {
-                        item.strip().lower() for item in project.urls
-                    }:
-                        marker = (project.project_id, state)
-                        if marker not in seen_repo_project:
-                            seen_repo_project.add(marker)
-                            repositories_evidence.append(
-                                RepositoryEvidence(
-                                    project_id=project.project_id,
-                                    state=state,
-                                    verified=True,
-                                    observed_at=observation["observed_at"],
-                                )
-                            )
+            )
 
             if identity is not None:
                 eligibility_obj = PreAnalysisEligibility(
@@ -1710,6 +1699,11 @@ def screen_snapshot(
         if publishable and winner is not None and winner_context is not None:
             result = result_map[(winner.version, winner.analysis_profile)]
             projection_cutoff = cutoff
+            venue_evidence = (
+                venue_evidence_from_metadata(winner_context.metadata, venue_table)
+                if winner_context.metadata is not None
+                else ()
+            )
             try:
                 projection = project_quality(
                     ScoringInput(
@@ -1721,7 +1715,7 @@ def screen_snapshot(
                         decision=winner.decision,
                         identity=winner_context.identity,
                         repositories=winner_context.repositories,
-                        venues=(),
+                        venues=venue_evidence,
                         evidence_cutoff_ms=projection_cutoff,
                     ),
                     registry,
