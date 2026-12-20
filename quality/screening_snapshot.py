@@ -41,6 +41,10 @@ from quality.identity import (
     select_publication_winner,
 )
 from quality.identity_models import AUTHORIZATION_STATE_ACTIVE
+from quality.identity_worker_payload import (
+    IdentityWorkerError,
+    _deserialize_work_observations,
+)
 from quality.registry import RegistryBundle, RegistryError, load_registry_bundle
 from quality.scoring import (
     QUALITY_RULE_VERSION,
@@ -85,6 +89,16 @@ from storage.schema import (
 )
 
 LOOKUP_STATUS_UNRESOLVED = "unresolved"
+LOOKUP_STATUS_INCOMPLETE = "incomplete"
+LOOKUP_STATUS_MISMATCHED = "mismatched"
+LOOKUP_STATUSES = (
+    LOOKUP_STATUS_FOUND,
+    LOOKUP_STATUS_NOT_FOUND,
+    LOOKUP_STATUS_INCOMPLETE,
+    LOOKUP_STATUS_MISMATCHED,
+    "unavailable",
+    LOOKUP_STATUS_UNRESOLVED,
+)
 JOB_STATUSES = (
     "PENDING",
     "PROCESSING",
@@ -154,6 +168,26 @@ def _snapshot_digest(path: Path) -> str:
             "invalid_snapshot", f"cannot read snapshot {path}: {exc}"
         ) from exc
     return digest.hexdigest()
+
+
+def _assert_snapshot_self_contained(path: Path) -> None:
+    for suffix in ("-wal", "-journal"):
+        sidecar = Path(str(path) + suffix)
+        try:
+            info = sidecar.stat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ScreeningInputError(
+                "invalid_snapshot", f"cannot inspect snapshot sidecar {sidecar}: {exc}"
+            ) from exc
+        if info.st_size > 0:
+            raise ScreeningInputError(
+                "snapshot_not_self_contained",
+                f"snapshot has pending {suffix} data ({sidecar.name}); create a "
+                "standalone SQLite backup (for example with sqlite3 .backup) after "
+                "closing or checkpointing the source connection",
+            )
 
 
 def _open_snapshot(path: Path) -> sqlite3.Connection:
@@ -380,6 +414,11 @@ class _SnapshotVersion:
     authorization: AnalysisAuthorization | None
     observed_evidence: bool
     categories: tuple[str, ...] = ()
+    lookup_outcome_status: str | None = None
+    lookup_outcome_reason: str | None = None
+    lookup_unavailable_reason: str | None = None
+    attempts: tuple[dict[str, Any], ...] = ()
+    persisted_resolution_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -407,6 +446,103 @@ def _json_safe_metadata_row(row: sqlite3.Row | None) -> dict[str, Any] | None:
         "journal_ref": row["journal_ref"],
         "doi": row["doi"],
     }
+
+
+def _classify_lookup_observation(
+    obs_row: sqlite3.Row | None,
+    *,
+    metadata: PaperMetadata | None,
+    metadata_fp: str | None,
+    arxiv_id: str,
+    version: int,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "status": LOOKUP_STATUS_UNRESOLVED,
+        "outcome_status": None,
+        "outcome_reason": None,
+        "works": 0,
+        "observation_id": int(obs_row["observation_id"]) if obs_row is not None else None,
+        "observed_at": int(obs_row["observed_at"]) if obs_row is not None else None,
+        "unavailable_reason": None,
+        "binding_valid": False,
+    }
+    if obs_row is None:
+        return result
+    context = f"identity observation {obs_row['observation_id']}"
+
+    def malformed(message: str) -> ScreeningInputError:
+        return ScreeningInputError(
+            "malformed_snapshot_identity_observation", f"{context} {message}"
+        )
+
+    payload = _strict_json(
+        obs_row["normalized_payload_json"],
+        code="malformed_snapshot_identity_observation",
+        field=context,
+    )
+    if not isinstance(payload, dict):
+        raise malformed("must be a JSON object")
+    for field in ("metadata_observation_fingerprint", "metadata_observation_id", "metadata_doi"):
+        if field not in payload:
+            raise malformed(f"missing {field}")
+    fp_value = payload.get("metadata_observation_fingerprint")
+    if not isinstance(fp_value, str) or not fp_value.startswith("sha256:"):
+        raise malformed("metadata_observation_fingerprint is invalid")
+    if payload.get("metadata_doi") is not None and not isinstance(payload.get("metadata_doi"), str):
+        raise malformed("metadata_doi is invalid")
+    if obs_row["provider"] != PROVIDER_OPENALEX:
+        result["status"] = "unavailable"
+        result["unavailable_reason"] = "provider_unsupported"
+        return result
+    if obs_row["identity_provenance"] != "verified_exact":
+        result["status"] = "unavailable"
+        result["unavailable_reason"] = "observation_not_verified_exact"
+        return result
+    try:
+        observations = _deserialize_work_observations(
+            payload,
+            row_id=int(obs_row["observation_id"]),
+            row_observed_at=int(obs_row["observed_at"]),
+            row_fetch_token=int(obs_row["fetch_token"]),
+            row_source_version=str(obs_row["source_version"]),
+            row_provenance=str(obs_row["identity_provenance"]),
+            expected_arxiv_id=arxiv_id,
+            expected_version=version,
+        )
+    except (IdentityWorkerError, TypeError, ValueError) as exc:
+        raise malformed(f"envelope is invalid: {exc}") from exc
+    outcome_status = str(payload["outcome_status"])
+    outcome_reason = payload.get("outcome_reason")
+    result["outcome_status"] = outcome_status
+    result["outcome_reason"] = outcome_reason if isinstance(outcome_reason, str) else None
+    result["works"] = len(observations)
+    if metadata is None or metadata_fp is None:
+        result["status"] = "unavailable"
+        result["unavailable_reason"] = "metadata_unavailable"
+        return result
+    if (
+        payload.get("metadata_observation_fingerprint") != metadata_fp
+        or payload.get("metadata_observation_id") != metadata.observation_id
+        or payload.get("metadata_doi") != metadata.doi
+        or payload.get("requested_arxiv_id") != metadata.arxiv_id
+        or payload.get("requested_version") != metadata.version
+    ):
+        result["status"] = "unavailable"
+        result["unavailable_reason"] = "observation_metadata_mismatch"
+        return result
+    result["binding_valid"] = True
+    status_map = {
+        "found": LOOKUP_STATUS_FOUND,
+        "multiple": LOOKUP_STATUS_FOUND,
+        "not_found": LOOKUP_STATUS_NOT_FOUND,
+        "partial": LOOKUP_STATUS_INCOMPLETE,
+        "mismatched": LOOKUP_STATUS_MISMATCHED,
+    }
+    result["status"] = status_map.get(outcome_status, "unavailable")
+    if result["status"] == "unavailable":
+        result["unavailable_reason"] = "unknown_outcome"
+        result["binding_valid"] = False
+    return result
 
 
 def _load_snapshot_papers(
@@ -648,8 +784,9 @@ def _load_snapshot_papers(
                   ON mo.observation_id = d.observation_id
                 WHERE d.arxiv_id IN ({_placeholders(paper_ids)})
                   AND mo.observed_at <= ?
+                  AND d.declared_at <= ?
                 ORDER BY d.declaration_id""",
-            (*paper_ids, int(cutoff_ms)),
+            (*paper_ids, int(cutoff_ms), int(cutoff_ms)),
         ).fetchall()
         declarations_total = len(declaration_rows)
         for row in declaration_rows:
@@ -682,8 +819,10 @@ def _load_snapshot_papers(
                   ON o.observation_id = ao.observation_id
                 WHERE a.arxiv_id IN ({_placeholders(paper_ids)})
                   AND o.observed_at <= ?
+                  AND a.started_at <= ?
+                  AND ao.linked_at <= ?
                 ORDER BY o.observation_id""",
-            (*paper_ids, int(cutoff_ms)),
+            (*paper_ids, int(cutoff_ms), int(cutoff_ms), int(cutoff_ms)),
         ).fetchall()
         seen_repo_observation_keys: set[tuple[str, int, int]] = set()
         for row in repo_rows:
@@ -750,6 +889,152 @@ def _load_snapshot_papers(
             if key not in resolutions_by_version:
                 resolutions_by_version[key] = row
 
+    all_identity_rows: list[sqlite3.Row] = []
+    if paper_ids:
+        all_identity_rows = conn.execute(
+            f"""SELECT observation_id, arxiv_id, version, provider, fetch_token,
+                       observed_at, source, source_version, identity_provenance,
+                       normalized_payload_json
+                FROM quality_identity_observations
+                WHERE arxiv_id IN ({_placeholders(paper_ids)})
+                  AND observed_at <= ?
+                ORDER BY observation_id""",
+            (*paper_ids, int(cutoff_ms)),
+        ).fetchall()
+    obs_tokens_by_version: dict[tuple[str, int, str, int], int] = {}
+    obs_token_versions: dict[tuple[str, int], set[tuple[str, int]]] = {}
+    for row in all_identity_rows:
+        token = int(row["fetch_token"])
+        provider_name = str(row["provider"])
+        version_key = (str(row["arxiv_id"]), int(row["version"]))
+        obs_tokens_by_version[
+            (version_key[0], version_key[1], provider_name, token)
+        ] = int(row["observation_id"])
+        obs_token_versions.setdefault((provider_name, token), set()).add(version_key)
+
+    candidate_attempts_by_version: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    candidate_token_versions: dict[tuple[str, int], set[tuple[str, int]]] = {}
+    candidate_attempt_rows_total = 0
+    candidate_attempts_total = 0
+    candidate_outcome_counts: dict[str, int] = {}
+    failed_attempts_without_observation = 0
+    pre_request_attempts_without_token = 0
+    if paper_ids:
+        attempt_rows = conn.execute(
+            f"""SELECT provider, arxiv_id, version, metadata_observation_fingerprint,
+                       attempts, last_fetch_token, last_outcome, last_error_class,
+                       last_attempt_at, retry_at, terminal, updated_at
+                FROM quality_identity_candidate_attempts
+                WHERE arxiv_id IN ({_placeholders(paper_ids)})
+                  AND (last_attempt_at IS NULL OR last_attempt_at <= ?)
+                ORDER BY arxiv_id, version, updated_at, metadata_observation_fingerprint""",
+            (*paper_ids, int(cutoff_ms)),
+        ).fetchall()
+        candidate_attempt_rows_total = len(attempt_rows)
+        for row in attempt_rows:
+            arxiv_id = str(row["arxiv_id"])
+            version = int(row["version"])
+            key = (arxiv_id, version)
+            token = row["last_fetch_token"]
+            mapped_observation_id = (
+                obs_tokens_by_version.get(
+                    (arxiv_id, version, str(row["provider"]), int(token))
+                )
+                if token is not None
+                else None
+            )
+            if token is None:
+                attribution = "no_provider_token"
+                pre_request_attempts_without_token += 1
+            elif mapped_observation_id is not None:
+                attribution = "mapped_observation"
+            else:
+                attribution = "unmapped_token"
+                failed_attempts_without_observation += 1
+            if token is not None:
+                candidate_token_versions.setdefault(
+                    (str(row["provider"]), int(token)), set()
+                ).add(key)
+            outcome = row["last_outcome"]
+            if isinstance(outcome, str):
+                candidate_outcome_counts[outcome] = (
+                    candidate_outcome_counts.get(outcome, 0) + 1
+                )
+            candidate_attempts_total += int(row["attempts"])
+            candidate_attempts_by_version.setdefault(key, []).append(
+                {
+                    "source": "candidate_attempt",
+                    "provider": str(row["provider"]),
+                    "metadata_observation_fingerprint": str(
+                        row["metadata_observation_fingerprint"]
+                    ),
+                    "attempts": int(row["attempts"]),
+                    "last_fetch_token": token,
+                    "last_outcome": outcome,
+                    "last_error_class": row["last_error_class"],
+                    "last_attempt_at": row["last_attempt_at"],
+                    "retry_at": row["retry_at"],
+                    "terminal": bool(row["terminal"]),
+                    "updated_at": int(row["updated_at"]),
+                    "mapped_observation_id": mapped_observation_id,
+                    "attribution": attribution,
+                }
+            )
+
+    provider_attempts_by_version: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    provider_attempt_rows_total = 0
+    provider_attempts_attributed = 0
+    failed_provider_attempts_without_observation = 0
+    unattributed_provider_tokens: list[int] = []
+    unattributed_provider_attempts: list[dict[str, Any]] = []
+    provider_attempt_rows = conn.execute(
+        """SELECT provider, fetch_token, outcome, error_class, received_at,
+                  pause_until, retry_at, revision
+           FROM quality_identity_provider_attempts
+           WHERE received_at <= ?
+           ORDER BY received_at, fetch_token""",
+        (int(cutoff_ms),),
+    ).fetchall()
+    provider_attempt_rows_total = len(provider_attempt_rows)
+    for row in provider_attempt_rows:
+        provider_name = str(row["provider"])
+        token = int(row["fetch_token"])
+        versions = obs_token_versions.get((provider_name, token), set()) | candidate_token_versions.get((provider_name, token), set())
+        if len(versions) != 1:
+            reason = "no_matching_attempt_context" if not versions else "ambiguous_provider_token"
+            unattributed_provider_tokens.append(token)
+            unattributed_provider_attempts.append(
+                {
+                    "provider": provider_name,
+                    "fetch_token": token,
+                    "outcome": str(row["outcome"]),
+                    "received_at": int(row["received_at"]),
+                    "reason": reason,
+                }
+            )
+            continue
+        provider_attempts_attributed += 1
+        version_key = next(iter(versions))
+        mapped_obs = obs_tokens_by_version.get(
+            (version_key[0], version_key[1], provider_name, token)
+        )
+        if mapped_obs is None:
+            failed_provider_attempts_without_observation += 1
+        provider_attempts_by_version.setdefault(version_key, []).append(
+            {
+                "source": "provider_attempt",
+                "provider": provider_name,
+                "fetch_token": token,
+                "outcome": str(row["outcome"]),
+                "error_class": row["error_class"],
+                "received_at": int(row["received_at"]),
+                "pause_until": row["pause_until"],
+                "retry_at": row["retry_at"],
+                "revision": int(row["revision"]),
+                "mapped_observation_id": mapped_obs,
+            }
+        )
+
     snapshot_papers: list[_SnapshotPaper] = []
     evidence_counts = {
         "metadata_observations_scoped": metadata_total,
@@ -758,6 +1043,16 @@ def _load_snapshot_papers(
         "repository_declarations_scoped": declarations_total,
         "repository_observations_scoped": repository_observations_total,
         "analysis_results_scoped": result_total,
+        "candidate_attempt_rows_scoped": candidate_attempt_rows_total,
+        "candidate_attempts_scoped": candidate_attempts_total,
+        "provider_attempts_scoped": provider_attempt_rows_total,
+        "provider_attempts_attributed": provider_attempts_attributed,
+        "provider_attempts_unattributed": len(unattributed_provider_tokens),
+        "failed_attempts_without_observation": failed_attempts_without_observation,
+        "failed_provider_attempts_without_observation": (
+            failed_provider_attempts_without_observation
+        ),
+        "pre_request_attempts_without_token": pre_request_attempts_without_token,
     }
     for paper_row in paper_rows:
         arxiv_id = str(paper_row["arxiv_id"])
@@ -813,31 +1108,20 @@ def _load_snapshot_papers(
                     unavailable_reason = "metadata_not_verified_exact"
 
             obs_row = identity_obs_by_version.get(key)
-            lookup_status = LOOKUP_STATUS_UNRESOLVED
-            lookup_works = 0
-            if obs_row is not None:
-                try:
-                    obs_payload = _strict_json(
-                        obs_row["normalized_payload_json"],
-                        code="invalid_snapshot_resolution",
-                        field=f"identity observation {obs_row['observation_id']}",
-                    )
-                except ScreeningInputError:
-                    obs_payload = None
-                if isinstance(obs_payload, Mapping):
-                    obs_status = obs_payload.get("outcome_status")
-                    observations_payload = obs_payload.get("observations")
-                    if isinstance(observations_payload, list):
-                        lookup_works = len(observations_payload)
-                    if obs_status == "not_found":
-                        lookup_status = LOOKUP_STATUS_NOT_FOUND
-                    elif obs_status in ("found", "partial", "mismatched", "multiple"):
-                        lookup_status = LOOKUP_STATUS_FOUND
-            lookup_observation_id = (
-                int(obs_row["observation_id"]) if obs_row is not None else None
+            lookup = _classify_lookup_observation(
+                obs_row,
+                metadata=metadata,
+                metadata_fp=metadata_fp,
+                arxiv_id=arxiv_id,
+                version=version,
             )
-            lookup_observed_at = (
-                int(obs_row["observed_at"]) if obs_row is not None else None
+            lookup_status = str(lookup["status"])
+            lookup_works = int(lookup["works"])
+            lookup_observation_id = lookup["observation_id"]
+            lookup_observed_at = lookup["observed_at"]
+            version_attempts = tuple(
+                list(candidate_attempts_by_version.get(key, ()))
+                + list(provider_attempts_by_version.get(key, ()))
             )
 
             identity: IdentityResolution | None = None
@@ -846,13 +1130,15 @@ def _load_snapshot_papers(
             resolution_fp: str | None = None
             resolution_observed_at: int | None = None
             resolution_id_value: int | None = None
+            persisted_resolution_fp: str | None = None
             work_observations: tuple[WorkObservation, ...] = ()
             authorization: AnalysisAuthorization | None = None
             resolution_row = resolutions_by_version.get(key)
             if metadata is not None and metadata_fp is not None and resolution_row is not None:
                 resolution_id_value = int(resolution_row["resolution_id"])
                 resolution_observed_at = int(resolution_row["observed_at"])
-                resolution_fp = str(resolution_row["resolution_fingerprint"])
+                persisted_resolution_fp = str(resolution_row["resolution_fingerprint"])
+                resolution_fp = persisted_resolution_fp
                 resolution_payload = _strict_json(
                     resolution_row["resolution_json"],
                     code="invalid_snapshot_resolution",
@@ -932,13 +1218,15 @@ def _load_snapshot_papers(
                                 metadata,
                                 registry,
                                 work_observations,
-                                evidence_cutoff_ms=identity.evidence_cutoff_ms,
+                                evidence_cutoff_ms=cutoff_ms,
                             )
                         except IdentityContractError as exc:
                             raise ScreeningInputError(
                                 "identity_evaluation_failed",
                                 f"{arxiv_id} v{version}: {exc}",
                             ) from exc
+                        identity = derived.identity
+                        resolution_fp = derived.resolution_fingerprint
                         if not derived.eligible:
                             ok = False
                             reason = "resolution_not_eligible"
@@ -985,7 +1273,7 @@ def _load_snapshot_papers(
                             project_id=project.project_id,
                             state=REPOSITORY_DECLARED,
                             verified=False,
-                            observed_at=None,
+                            observed_at=declaration["declared_at"],
                         )
                         marker = (project.project_id, REPOSITORY_DECLARED)
                         if marker not in seen_repo_project:
@@ -1032,7 +1320,7 @@ def _load_snapshot_papers(
             else:
                 outcome = OUTCOME_UNVERIFIED
                 rejection = tuple(eligibility_reasons)
-            observed_evidence = obs_row is not None or resolution_row is not None
+            observed_evidence = bool(lookup["binding_valid"])
             version_entries.append(
                 _SnapshotVersion(
                     version=version,
@@ -1062,6 +1350,11 @@ def _load_snapshot_papers(
                     authorization=authorization,
                     observed_evidence=observed_evidence,
                     categories=categories,
+                    lookup_outcome_status=lookup["outcome_status"],
+                    lookup_outcome_reason=lookup["outcome_reason"],
+                    lookup_unavailable_reason=lookup["unavailable_reason"],
+                    attempts=version_attempts,
+                    persisted_resolution_fingerprint=persisted_resolution_fp,
                 )
             )
         snapshot_papers.append(
@@ -1096,6 +1389,24 @@ def _load_snapshot_papers(
         },
         "results": {"total": result_total},
         "evidence": evidence_counts,
+        "attempts": {
+            "candidate_attempt_rows": candidate_attempt_rows_total,
+            "candidate_attempts_total": candidate_attempts_total,
+            "candidate_outcomes": {
+                key: candidate_outcome_counts[key]
+                for key in sorted(candidate_outcome_counts)
+            },
+            "failed_attempts_without_observation": failed_attempts_without_observation,
+            "failed_provider_attempts_without_observation": (
+                failed_provider_attempts_without_observation
+            ),
+            "pre_request_attempts_without_token": pre_request_attempts_without_token,
+            "provider_attempts_total": provider_attempt_rows_total,
+            "provider_attempts_attributed": provider_attempts_attributed,
+            "provider_attempts_unattributed": len(unattributed_provider_tokens),
+            "unattributed_provider_tokens": sorted(unattributed_provider_tokens),
+            "unattributed_provider_attempts": unattributed_provider_attempts,
+        },
     }
     return snapshot_papers, reconciliation
 
@@ -1144,6 +1455,7 @@ def screen_snapshot(
         raise ScreeningInputError("missing_snapshot", f"snapshot not found: {snapshot_file}")
     if not snapshot_file.is_file():
         raise ScreeningInputError("missing_snapshot", f"snapshot is not a file: {snapshot_file}")
+    _assert_snapshot_self_contained(snapshot_file)
     digest_before = _snapshot_digest(snapshot_file)
     protected_inputs = _input_protected_identities(snapshot_file, registry_path)
     run_key = _hash_canonical(
@@ -1208,14 +1520,11 @@ def screen_snapshot(
     digest_after = _snapshot_digest(snapshot_file)
     if digest_after != digest_before:
         raise ScreeningInputError("snapshot_changed", "snapshot changed while reading")
+    _assert_snapshot_self_contained(snapshot_file)
 
     outcome_counts = {outcome: 0 for outcome in FINAL_OUTCOMES}
     recall_signal_counts: dict[str, int] = {}
-    lookup_status_counts = {
-        LOOKUP_STATUS_FOUND: 0,
-        LOOKUP_STATUS_NOT_FOUND: 0,
-        LOOKUP_STATUS_UNRESOLVED: 0,
-    }
+    lookup_status_counts = {status: 0 for status in LOOKUP_STATUSES}
     identity_status_counts: dict[str, int] = {}
     counts_total_versions = 0
     counts_recalled = 0
@@ -1281,12 +1590,22 @@ def screen_snapshot(
                 and not version.recall.is_candidate
                 and version.observed_evidence
             ):
+                sufficient_label = (
+                    version.lookup_status in (LOOKUP_STATUS_FOUND, LOOKUP_STATUS_NOT_FOUND)
+                    and version.lookup_outcome_status
+                    in (LOOKUP_STATUS_FOUND, LOOKUP_STATUS_NOT_FOUND)
+                )
                 observed_non_candidates.append(
                     {
                         "arxiv_id": paper.arxiv_id,
                         "version": version.version,
                         "paper_date": paper.paper_date,
                         "lookup_status": version.lookup_status,
+                        "outcome_status": version.lookup_outcome_status,
+                        "evidence_status": (
+                            version.lookup_outcome_status or version.lookup_status
+                        ),
+                        "sufficient_label": sufficient_label,
                         "final_outcome": version.final_outcome,
                         "identity_status": (
                             version.identity.identity_status
@@ -1302,9 +1621,17 @@ def screen_snapshot(
                     "lookup": {
                         "provider": LOOKUP_PROVIDER_OPENALEX,
                         "status": version.lookup_status,
+                        "outcome_status": version.lookup_outcome_status,
+                        "outcome_reason": version.lookup_outcome_reason,
+                        "unavailable_reason": version.lookup_unavailable_reason,
                         "observation_id": version.lookup_observation_id,
                         "observed_at": version.lookup_observed_at,
                         "works": version.lookup_works,
+                        "attempted": bool(
+                            version.attempts
+                            or version.lookup_observation_id is not None
+                        ),
+                        "attempt_records": len(version.attempts),
                     },
                     "recall": {
                         "is_candidate": version.recall.is_candidate,
@@ -1333,7 +1660,11 @@ def screen_snapshot(
                         ),
                         "resolution_id": version.resolution_id,
                         "resolution_observed_at": version.resolution_observed_at,
+                        "persisted_resolution_fingerprint": (
+                            version.persisted_resolution_fingerprint
+                        ),
                     },
+                    "attempts": [dict(item) for item in version.attempts],
                     "repository_declarations": list(version.repository_declarations),
                     "repository_observations": list(version.repository_observations),
                     "analysis_results": [
@@ -1405,11 +1736,7 @@ def screen_snapshot(
         }
         if publishable and winner is not None and winner_context is not None:
             result = result_map[(winner.version, winner.analysis_profile)]
-            projection_cutoff = (
-                winner_context.identity.evidence_cutoff_ms
-                if winner_context.identity is not None
-                else cutoff
-            )
+            projection_cutoff = cutoff
             try:
                 projection = project_quality(
                     ScoringInput(
@@ -1489,6 +1816,7 @@ def screen_snapshot(
             "input_fingerprint": projection.input_fingerprint,
             "identity": {
                 "status": winner_context.identity.identity_status,
+                "evidence_cutoff_ms": winner_context.identity.evidence_cutoff_ms,
                 "resolution_fingerprint": (
                     winner_context.identity.resolution_fingerprint
                 ),
@@ -1515,23 +1843,33 @@ def screen_snapshot(
     sample_limit = non_candidate_sample_size
     observed_non_candidates.sort(key=lambda item: (item["arxiv_id"], item["version"]))
     sample = observed_non_candidates[:sample_limit]
-    sample_available = bool(observed_non_candidates)
+    sample_available = bool(observed_non_candidates) and sample_limit > 0
     if sample_limit == 0:
         sample_reason = "sample_disabled"
-    elif sample_available:
-        sample_reason = None
     elif versions_with_identity_evidence == 0:
         sample_reason = "no_observed_evidence"
-    else:
+    elif not observed_non_candidates:
         sample_reason = "no_observed_non_candidates"
+    elif len(sample) < sample_limit:
+        sample_reason = "insufficient_observed_non_candidates"
+    elif any(not item["sufficient_label"] for item in sample):
+        sample_reason = "insufficient_labeled_evidence"
+    else:
+        sample_reason = None
+    recall_estimate_available = (
+        sample_available
+        and len(sample) >= sample_limit
+        and all(item["sufficient_label"] for item in sample)
+    )
     non_candidate_sample = {
-        "available": sample_available and sample_limit > 0,
-        "recall_estimate_available": sample_available and sample_limit > 0,
+        "available": sample_available,
+        "recall_estimate_available": recall_estimate_available,
         "requested": sample_limit,
         "denominator_versions": counts_total_versions,
         "versions_with_identity_evidence": versions_with_identity_evidence,
         "observed_non_candidates": len(observed_non_candidates),
         "sampled": len(sample),
+        "labeled_sampled": sum(1 for item in sample if item["sufficient_label"]),
         "shortfall": max(0, sample_limit - len(sample)),
         "reason": sample_reason,
         "sample": sample,
@@ -1559,6 +1897,9 @@ def screen_snapshot(
         "versions_with_identity_evidence": versions_with_identity_evidence,
         "lookup_found": lookup_status_counts[LOOKUP_STATUS_FOUND],
         "lookup_not_found": lookup_status_counts[LOOKUP_STATUS_NOT_FOUND],
+        "lookup_incomplete": lookup_status_counts[LOOKUP_STATUS_INCOMPLETE],
+        "lookup_mismatched": lookup_status_counts[LOOKUP_STATUS_MISMATCHED],
+        "lookup_unavailable": lookup_status_counts["unavailable"],
         "lookup_unresolved": lookup_status_counts[LOOKUP_STATUS_UNRESOLVED],
         "pre_analysis_eligible_versions": counts_eligible,
         "not_manifest_versions": counts_total_versions - counts_eligible,
@@ -1631,6 +1972,9 @@ def screen_snapshot(
         + "\n"
         for record in curated_records
     )
+    _assert_snapshot_self_contained(snapshot_file)
+    if _snapshot_digest(snapshot_file) != digest_before:
+        raise ScreeningInputError("snapshot_changed", "snapshot changed before output")
     _write_outputs_safely(
         output_dir,
         {

@@ -206,6 +206,18 @@ def build_snapshot_fixture(tmp_path: Path) -> tuple[Path, dict[str, auth_base.Se
     }
 
 
+def _copy_variant(tmp_path: Path, snapshot_path: Path, name: str, sql: str) -> Path:
+    variant = tmp_path / f"{name}.sqlite3"
+    shutil.copy2(snapshot_path, variant)
+    raw = sqlite3.connect(str(variant))
+    try:
+        raw.executescript(sql)
+        raw.commit()
+    finally:
+        raw.close()
+    return variant
+
+
 def _run_snapshot(
     tmp_path: Path,
     snapshot_path: Path,
@@ -278,6 +290,9 @@ def test_snapshot_report_reconciles_counts_evidence_and_manifest(tmp_path: Path)
     assert counts["lookup_status_counts"] == {
         "found": 4,
         "not_found": 2,
+        "incomplete": 0,
+        "mismatched": 0,
+        "unavailable": 0,
         "unresolved": 0,
     }
     assert counts["job_status_counts"] == {
@@ -344,17 +359,22 @@ def test_snapshot_report_reconciles_counts_evidence_and_manifest(tmp_path: Path)
     assert p5_version["lookup"]["status"] == "not_found"
     sample = report["non_candidate_sample"]
     assert sample["available"] is True
-    assert sample["recall_estimate_available"] is True
+    assert sample["recall_estimate_available"] is False
     assert sample["requested"] == 20
     assert sample["observed_non_candidates"] == 1
     assert sample["sampled"] == 1
+    assert sample["labeled_sampled"] == 1
     assert sample["shortfall"] == 19
+    assert sample["reason"] == "insufficient_observed_non_candidates"
     assert sample["sample"] == [
         {
             "arxiv_id": "2605.50005",
             "version": 1,
             "paper_date": "2026-12-10",
             "lookup_status": "not_found",
+            "outcome_status": "not_found",
+            "evidence_status": "not_found",
+            "sufficient_label": True,
             "final_outcome": "identity_unverified",
             "identity_status": "identity_unverified",
         }
@@ -512,6 +532,9 @@ def test_snapshot_rejects_missing_unsupported_malformed_and_inconsistent_inputs(
     assert empty_run.report["counts"]["lookup_status_counts"] == {
         "found": 0,
         "not_found": 0,
+        "incomplete": 0,
+        "mismatched": 0,
+        "unavailable": 0,
         "unresolved": 6,
     }
     assert empty_run.report["non_candidate_sample"]["available"] is False
@@ -652,3 +675,530 @@ raise SystemExit(screening.main(sys.argv[1:]))
     )
     assert completed_fixture.returncode == 0, completed_fixture.stderr
     assert not production_store.exists()
+
+def test_snapshot_rejects_pending_wal_and_accepts_standalone_backup(
+    tmp_path: Path,
+) -> None:
+    snapshot_path, _ = build_snapshot_fixture(tmp_path)
+    writer = sqlite3.connect(str(snapshot_path))
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute(
+            "DELETE FROM quality_identity_observations WHERE arxiv_id='2605.50001'"
+        )
+        writer.commit()
+        wal_path = Path(str(snapshot_path) + "-wal")
+        assert wal_path.exists() and wal_path.stat().st_size > 0
+        main_before = snapshot_path.read_bytes()
+        wal_before = wal_path.read_bytes()
+        with pytest.raises(ScreeningInputError) as exc_info:
+            _run_snapshot(tmp_path, snapshot_path, output_name="wal-out")
+        assert exc_info.value.code == "snapshot_not_self_contained"
+        assert "standalone SQLite backup" in str(exc_info.value)
+        assert not (tmp_path / "wal-out").exists()
+        assert snapshot_path.read_bytes() == main_before
+        assert wal_path.read_bytes() == wal_before
+
+        backup_path = tmp_path / "standalone_backup.sqlite3"
+        target = sqlite3.connect(str(backup_path))
+        try:
+            writer.backup(target)
+        finally:
+            target.close()
+    finally:
+        writer.close()
+    backup_run = _run_snapshot(tmp_path, backup_path, output_name="backup-out")
+    assert [entry["arxiv_id"] for entry in backup_run.manifest["entries"]] == [
+        "2605.50002",
+        "2605.50002",
+    ]
+    assert backup_run.report["reconciliation"]["validation"]["consistent"] is True
+    backup_sidecar = Path(str(backup_path) + "-wal")
+    assert not backup_sidecar.exists() or backup_sidecar.stat().st_size == 0
+
+    # A pending recovery journal sidecar is likewise rejected untouched.
+    journal_db = tmp_path / "pending_journal.sqlite3"
+    shutil.copy2(snapshot_path, journal_db)
+    journal_sidecar = Path(str(journal_db) + "-journal")
+    journal_sidecar.write_bytes(b"pending recovery journal")
+    journal_before = journal_db.read_bytes()
+    sidecar_before = journal_sidecar.read_bytes()
+    with pytest.raises(ScreeningInputError) as exc_info:
+        _run_snapshot(tmp_path, journal_db, output_name="journal-out")
+    assert exc_info.value.code == "snapshot_not_self_contained"
+    assert "standalone SQLite backup" in str(exc_info.value)
+    assert not (tmp_path / "journal-out").exists()
+    assert journal_db.read_bytes() == journal_before
+    assert journal_sidecar.read_bytes() == sidecar_before
+
+
+def test_snapshot_unresolved_partial_and_attempt_reconciliation(
+    tmp_path: Path,
+) -> None:
+    from storage.schema import dumps_json_strict
+
+    snapshot_path, _ = build_snapshot_fixture(tmp_path)
+
+    # Resolution rows alone do not count as observed evidence or samples.
+    observations_deleted = _copy_variant(
+        tmp_path,
+        snapshot_path,
+        "obs_deleted",
+        "DELETE FROM quality_identity_observations;",
+    )
+    deleted_run = _run_snapshot(tmp_path, observations_deleted, output_name="obs-del-out")
+    assert deleted_run.manifest["entries"] == []
+    assert deleted_run.report["counts"]["lookup_status_counts"] == {
+        "found": 0,
+        "not_found": 0,
+        "incomplete": 0,
+        "mismatched": 0,
+        "unavailable": 0,
+        "unresolved": 6,
+    }
+    assert deleted_run.report["evidence_availability"][
+        "versions_with_resolution"
+    ] == 6
+    assert deleted_run.report["evidence_availability"][
+        "versions_with_identity_evidence"
+    ] == 0
+    sample = deleted_run.report["non_candidate_sample"]
+    assert sample["available"] is False
+    assert sample["recall_estimate_available"] is False
+    assert sample["observed_non_candidates"] == 0
+    assert sample["sampled"] == 0
+    assert sample["reason"] == "no_observed_evidence"
+    for paper in deleted_run.report["papers"]:
+        for version in paper["versions"]:
+            assert version["eligibility"]["resolution_id"] is not None
+            assert version["lookup"]["status"] == "unresolved"
+            assert version["lookup"]["attempted"] is False
+
+    # Empty partial response is incomplete (zero Works), not found.
+    partial_payload = {
+        "payload_version": 1,
+        "provider": "openalex",
+        "metadata_observation_fingerprint": (
+            auth_base.qi.metadata_observation_fingerprint(
+                _p5_metadata(snapshot_path)
+            )
+        ),
+        "metadata_observation_id": _p5_observation_id(snapshot_path),
+        "metadata_doi": None,
+        "requested_arxiv_id": "2605.50005",
+        "requested_version": 1,
+        "requested_doi": auth_base.canonical_arxiv_doi("2605.50005"),
+        "outcome_status": "partial",
+        "outcome_reason": "incomplete_results",
+        "observations": [],
+    }
+    # metadata_observation_id points at the metadata observation, not the identity row.
+    partial_payload["metadata_observation_id"] = _p5_metadata_observation_id(
+        snapshot_path
+    )
+    p5_fp = base_metadata_fp_for(snapshot_path)
+    partial_payload["metadata_observation_fingerprint"] = p5_fp
+    partial_variant = _copy_variant(
+        tmp_path,
+        snapshot_path,
+        "partial_incomplete",
+        "DROP TRIGGER trg_q_identity_obs_immutable; "
+        "UPDATE quality_identity_observations SET normalized_payload_json = "
+        "'" + dumps_json_strict(partial_payload).replace("'", "''") + "' "
+        "WHERE arxiv_id='2605.50005';",
+    )
+    partial_run = _run_snapshot(tmp_path, partial_variant, output_name="partial-out")
+    p5_version = next(
+        paper for paper in partial_run.report["papers"] if paper["arxiv_id"] == "2605.50005"
+    )["versions"][0]
+    assert p5_version["lookup"]["status"] == "incomplete"
+    assert p5_version["lookup"]["outcome_status"] == "partial"
+    assert p5_version["lookup"]["works"] == 0
+    assert p5_version["lookup"]["attempted"] is True
+    assert p5_version["manifest_member"] is False
+    assert p5_version["eligibility"]["resolution_id"] is not None
+    assert partial_run.report["counts"]["lookup_status_counts"] == {
+        "found": 4,
+        "not_found": 1,
+        "incomplete": 1,
+        "mismatched": 0,
+        "unavailable": 0,
+        "unresolved": 0,
+    }
+    assert partial_run.report["non_candidate_sample"]["denominator_versions"] == 6
+    partial_sample = partial_run.report["non_candidate_sample"]
+    assert partial_sample["observed_non_candidates"] == 1
+    assert partial_sample["sampled"] == 1
+    assert partial_sample["labeled_sampled"] == 0
+    assert partial_sample["shortfall"] == 19
+    assert partial_sample["sample"][0]["sufficient_label"] is False
+    assert partial_sample["recall_estimate_available"] is False
+    small_partial = _run_snapshot(
+        tmp_path,
+        partial_variant,
+        output_name="partial-small-out",
+        non_candidate_sample_size=1,
+    )
+    assert small_partial.report["non_candidate_sample"]["shortfall"] == 0
+    assert (
+        small_partial.report["non_candidate_sample"]["recall_estimate_available"]
+        is False
+    )
+    assert (
+        small_partial.report["non_candidate_sample"]["reason"]
+        == "insufficient_labeled_evidence"
+    )
+
+    # Failed attempt without a response remains visible and provider tokens reconcile.
+    attempt_variant = _copy_variant(
+        tmp_path,
+        snapshot_path,
+        "attempts",
+        """DELETE FROM quality_identity_observations WHERE arxiv_id='2605.50005';
+           INSERT INTO quality_identity_provider_state (
+               provider, health, revision, updated_at
+           ) VALUES ('openalex', 'ok', 0, 1000);
+           INSERT INTO quality_identity_provider_attempts (
+               provider, fetch_token, outcome, error_class, received_at, revision
+           ) VALUES ('openalex', 777, 'timeout', 'timeout', 1200, 777),
+                    ('openalex', 888, 'server_error', 'server_error', 1200, 888);
+           INSERT INTO quality_identity_candidate_attempts (
+               provider, arxiv_id, version, metadata_observation_fingerprint,
+               attempts, last_fetch_token, last_outcome, last_error_class,
+               last_attempt_at, retry_at, terminal, updated_at
+           ) SELECT 'openalex', '2605.50005', 1,
+                    metadata_observation_fingerprint, 1, 777, 'timeout',
+                    'timeout', 1200, 1300, 1, 1200
+             FROM quality_identity_resolutions
+             WHERE arxiv_id='2605.50005';""",
+    )
+    attempt_run = _run_snapshot(tmp_path, attempt_variant, output_name="attempt-out")
+    p5_attempt = next(
+        paper for paper in attempt_run.report["papers"] if paper["arxiv_id"] == "2605.50005"
+    )["versions"][0]
+    assert p5_attempt["lookup"]["status"] == "unresolved"
+    assert p5_attempt["lookup"]["attempted"] is True
+    assert p5_attempt["lookup"]["attempt_records"] == 2
+    sources = [entry["source"] for entry in p5_attempt["attempts"]]
+    assert sources == ["candidate_attempt", "provider_attempt"]
+    assert p5_attempt["attempts"][0]["attribution"] == "unmapped_token"
+    assert p5_attempt["attempts"][0]["last_outcome"] == "timeout"
+    assert p5_attempt["attempts"][1]["fetch_token"] == 777
+    attempts = attempt_run.report["reconciliation"]["attempts"]
+    assert attempts["candidate_attempt_rows"] == 1
+    assert attempts["candidate_attempts_total"] == 1
+    assert attempts["candidate_outcomes"] == {"timeout": 1}
+    assert attempts["failed_attempts_without_observation"] == 1
+    assert attempts["failed_provider_attempts_without_observation"] == 1
+    assert attempts["provider_attempts_total"] == 2
+    assert attempts["provider_attempts_attributed"] == 1
+    assert attempts["provider_attempts_unattributed"] == 1
+    assert attempts["unattributed_provider_tokens"] == [888]
+    assert attempts["unattributed_provider_attempts"] == [
+        {
+            "provider": "openalex",
+            "fetch_token": 888,
+            "outcome": "server_error",
+            "received_at": 1200,
+            "reason": "no_matching_attempt_context",
+        }
+    ]
+    assert attempt_run.report["counts"]["lookup_status_counts"][
+        "unresolved"
+    ] == 1
+    assert [entry["arxiv_id"] for entry in attempt_run.manifest["entries"]] == [
+        "2605.50001",
+        "2605.50002",
+        "2605.50002",
+    ]
+
+    # No-attempt control stays distinct from failed attempts.
+    no_attempt_variant = _copy_variant(
+        tmp_path,
+        snapshot_path,
+        "no_attempt",
+        """DELETE FROM quality_identity_observations WHERE arxiv_id='2605.50005';
+           DELETE FROM quality_identity_resolutions WHERE arxiv_id='2605.50005';""",
+    )
+    no_attempt = _run_snapshot(
+        tmp_path, no_attempt_variant, output_name="no-attempt-out"
+    )
+    p5_none = next(
+        paper for paper in no_attempt.report["papers"] if paper["arxiv_id"] == "2605.50005"
+    )["versions"][0]
+    assert p5_none["lookup"]["attempted"] is False
+    assert p5_none["attempts"] == []
+    assert no_attempt.report["reconciliation"]["attempts"][
+        "candidate_attempt_rows"
+    ] == 0
+
+    # A newer negative observation refresh supersedes the verified resolution.
+    p1_metadata = _paper_metadata(snapshot_path, "2605.50001", 1)
+    p1_refresh_payload = {
+        "payload_version": 1,
+        "provider": "openalex",
+        "metadata_observation_fingerprint": (
+            auth_base.qi.metadata_observation_fingerprint(p1_metadata)
+        ),
+        "metadata_observation_id": p1_metadata.observation_id,
+        "metadata_doi": p1_metadata.doi,
+        "requested_arxiv_id": "2605.50001",
+        "requested_version": 1,
+        "requested_doi": auth_base.canonical_arxiv_doi("2605.50001"),
+        "outcome_status": "not_found",
+        "outcome_reason": "not_found",
+        "observations": [],
+    }
+    refresh_variant = _copy_variant(
+        tmp_path,
+        snapshot_path,
+        "refresh",
+        "INSERT INTO quality_identity_observations ("
+        "arxiv_id, version, provider, fetch_token, observed_at, source, "
+        "source_version, identity_provenance, normalized_payload_json"
+        ") SELECT arxiv_id, version, provider, 50, 1500, source, "
+        "source_version, identity_provenance, '"
+        + dumps_json_strict(p1_refresh_payload).replace("'", "''")
+        + "' FROM quality_identity_observations "
+        "WHERE arxiv_id='2605.50001';",
+    )
+    refresh_run = _run_snapshot(tmp_path, refresh_variant, output_name="refresh-out")
+    refreshed = next(
+        paper for paper in refresh_run.report["papers"] if paper["arxiv_id"] == "2605.50001"
+    )["versions"][0]
+    assert refreshed["lookup"]["status"] == "not_found"
+    assert refreshed["lookup"]["outcome_status"] == "not_found"
+    assert refreshed["lookup"]["works"] == 0
+    assert refreshed["lookup"]["attempted"] is True
+    assert refreshed["eligibility"]["pre_analysis_eligible"] is False
+    assert refreshed["eligibility"]["resolution_id"] is not None
+    assert "resolution_evidence_mismatch" in refreshed["eligibility"]["reasons"]
+    assert [entry["arxiv_id"] for entry in refresh_run.manifest["entries"]] == [
+        "2605.50002",
+        "2605.50002",
+    ]
+
+    # An unavailable observation stays distinct and never contributes evidence.
+    unavailable_payload = dict(partial_payload)
+    unavailable_payload["metadata_observation_fingerprint"] = "sha256:" + "0" * 64
+    unavailable_variant = _copy_variant(
+        tmp_path,
+        snapshot_path,
+        "unavailable_obs",
+        "DROP TRIGGER trg_q_identity_obs_immutable; "
+        "UPDATE quality_identity_observations SET normalized_payload_json='"
+        + dumps_json_strict(unavailable_payload).replace("'", "''")
+        + "' WHERE arxiv_id='2605.50005';",
+    )
+    unavailable_run = _run_snapshot(
+        tmp_path, unavailable_variant, output_name="unavailable-out"
+    )
+    unavailable_version = next(
+        paper
+        for paper in unavailable_run.report["papers"]
+        if paper["arxiv_id"] == "2605.50005"
+    )["versions"][0]
+    assert unavailable_version["lookup"]["status"] == "unavailable"
+    assert (
+        unavailable_version["lookup"]["unavailable_reason"]
+        == "observation_metadata_mismatch"
+    )
+    assert unavailable_version["lookup"]["attempted"] is True
+    assert unavailable_version["manifest_member"] is False
+    assert (
+        unavailable_run.report["evidence_availability"][
+            "versions_with_identity_evidence"
+        ]
+        == 5
+    )
+    assert unavailable_run.report["non_candidate_sample"]["sampled"] == 0
+    assert (
+        unavailable_run.report["non_candidate_sample"]["recall_estimate_available"]
+        is False
+    )
+    assert [entry["arxiv_id"] for entry in unavailable_run.manifest["entries"]] == [
+        "2605.50001",
+        "2605.50002",
+        "2605.50002",
+    ]
+
+    # A contradictory outcome envelope is rejected before any output is created.
+    contradictory_payload = dict(partial_payload)
+    contradictory_payload["outcome_status"] = "found"
+    contradictory_payload["outcome_reason"] = "exact_match"
+    contradictory_variant = _copy_variant(
+        tmp_path,
+        snapshot_path,
+        "contradictory_payload",
+        "DROP TRIGGER trg_q_identity_obs_immutable; "
+        "UPDATE quality_identity_observations SET normalized_payload_json='"
+        + dumps_json_strict(contradictory_payload).replace("'", "''")
+        + "' WHERE arxiv_id='2605.50005';",
+    )
+    with pytest.raises(ScreeningInputError) as exc_info:
+        _run_snapshot(
+            tmp_path,
+            contradictory_variant,
+            output_name="contradictory-payload-out",
+        )
+    assert exc_info.value.code == "malformed_snapshot_identity_observation"
+    assert not (tmp_path / "contradictory-payload-out").exists()
+
+    # Malformed payload is rejected before any output is created.
+    malformed_payload_variant = _copy_variant(
+        tmp_path,
+        snapshot_path,
+        "malformed_payload",
+        "DROP TRIGGER trg_q_identity_obs_immutable; "
+        "UPDATE quality_identity_observations SET normalized_payload_json='{bad' "
+        "WHERE arxiv_id='2605.50005';",
+    )
+    with pytest.raises(ScreeningInputError) as exc_info:
+        _run_snapshot(
+            tmp_path, malformed_payload_variant, output_name="malformed-payload-out"
+        )
+    assert exc_info.value.code == "malformed_snapshot_identity_observation"
+    assert not (tmp_path / "malformed-payload-out").exists()
+
+
+def _paper_metadata(snapshot_path: Path, arxiv_id: str, version: int) -> Any:
+    from quality.authorization import load_current_verified_metadata
+    from storage.db import conn
+
+    c = conn(db_path=snapshot_path)
+    try:
+        metadata = load_current_verified_metadata(c, arxiv_id, version)
+        assert metadata is not None
+        return metadata
+    finally:
+        c.close()
+
+
+def _p5_metadata(snapshot_path: Path) -> Any:
+    return _paper_metadata(snapshot_path, "2605.50005", 1)
+
+
+def _p5_observation_id(snapshot_path: Path) -> int:
+    return _p5_metadata_observation_id(snapshot_path)
+
+
+def _p5_metadata_observation_id(snapshot_path: Path) -> int:
+    return int(_p5_metadata(snapshot_path).observation_id)
+
+
+def base_metadata_fp_for(snapshot_path: Path) -> str:
+    from quality.identity import metadata_observation_fingerprint
+
+    return metadata_observation_fingerprint(_p5_metadata(snapshot_path))
+
+
+def test_snapshot_cutoff_binds_repository_evidence_and_scoring_identity(
+    tmp_path: Path,
+) -> None:
+    snapshot_path, _ = build_snapshot_fixture(tmp_path)
+
+    def curated_by_id(run: Any) -> dict[str, dict[str, Any]]:
+        return {record["arxiv_id"]: record for record in run.curated_records}
+
+    early = _run_snapshot(
+        tmp_path, snapshot_path, output_name="cut1050", cutoff_ms=1050
+    )
+    before = _run_snapshot(
+        tmp_path, snapshot_path, output_name="cut1099", cutoff_ms=1099
+    )
+    at_declare = _run_snapshot(
+        tmp_path, snapshot_path, output_name="cut1100", cutoff_ms=1100
+    )
+    before_link = _run_snapshot(
+        tmp_path, snapshot_path, output_name="cut1199", cutoff_ms=1199
+    )
+    at_link = _run_snapshot(
+        tmp_path, snapshot_path, output_name="cut1200", cutoff_ms=1200
+    )
+    two_thousand = _run_snapshot(
+        tmp_path, snapshot_path, output_name="cut2000", cutoff_ms=2000
+    )
+    three_thousand = _run_snapshot(
+        tmp_path, snapshot_path, output_name="cut3000", cutoff_ms=3000
+    )
+    def p1(run: Any) -> dict[str, Any]:
+        return next(
+            paper for paper in run.report["papers"] if paper["arxiv_id"] == "2605.50001"
+        )["versions"][0]
+
+    assert p1(early)["repository_declarations"] == []
+    assert p1(early)["repository_observations"] == []
+    assert p1(before)["repository_declarations"] == []
+    assert p1(before)["repository_observations"] == []
+    assert len(p1(at_declare)["repository_declarations"]) == 1
+    assert p1(at_declare)["repository_observations"] == []
+    assert len(p1(before_link)["repository_declarations"]) == 1
+    assert p1(before_link)["repository_observations"] == []
+    assert len(p1(at_link)["repository_declarations"]) == 1
+    assert len(p1(at_link)["repository_observations"]) == 1
+
+    for tag, run, cutoff in (
+        ("1050", early, 1050),
+        ("1099", before, 1099),
+        ("1100", at_declare, 1100),
+        ("1199", before_link, 1199),
+        ("1200", at_link, 1200),
+        ("2000", two_thousand, 2000),
+        ("3000", three_thousand, 3000),
+    ):
+        record = curated_by_id(run)["2605.50001"]
+        assert record["evidence_cutoff_ms"] == cutoff, tag
+        assert record["identity"]["evidence_cutoff_ms"] == cutoff, tag
+        assert record["identity"]["resolution_fingerprint"] == p1(run)["eligibility"][
+            "resolution_fingerprint"
+        ], tag
+        assert p1(run)["eligibility"]["persisted_resolution_fingerprint"].startswith(
+            "sha256:"
+        ), tag
+        assert (
+            record["identity"]["resolution_fingerprint"]
+            != p1(run)["eligibility"]["persisted_resolution_fingerprint"]
+        ), tag
+
+    codes = {
+        tag: curated_by_id(run)["2605.50001"]["quality_components"]["code_reproducibility"]
+        for tag, run in (
+            ("1050", early),
+            ("1099", before),
+            ("1100", at_declare),
+            ("1200", at_link),
+            ("2000", two_thousand),
+            ("3000", three_thousand),
+        )
+    }
+    assert codes["1050"]["state"] == "unknown"
+    assert codes["1099"]["state"] == "unknown"
+    assert codes["1100"]["state"] != "unknown"
+    assert codes["1100"]["contribution"] < codes["1200"]["contribution"]
+    assert codes["2000"] == codes["3000"]
+
+    fp_2000 = curated_by_id(two_thousand)["2605.50001"]["input_fingerprint"]
+    fp_3000 = curated_by_id(three_thousand)["2605.50001"]["input_fingerprint"]
+    assert fp_2000 != fp_3000
+    assert p1(two_thousand)["eligibility"]["resolution_fingerprint"] != p1(
+        three_thousand
+    )["eligibility"]["resolution_fingerprint"]
+    assert p1(two_thousand)["eligibility"][
+        "persisted_resolution_fingerprint"
+    ] == p1(three_thousand)["eligibility"]["persisted_resolution_fingerprint"]
+
+    for run, cutoff in ((two_thousand, 2000), (three_thousand, 3000)):
+        copy_path = tmp_path / f"copy_{cutoff}.sqlite3"
+        shutil.copy2(snapshot_path, copy_path)
+        connection = sqlite3.connect(str(copy_path), isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        try:
+            result = apply_authorization_manifest(
+                connection,
+                run.manifest_path,
+                now_ms=cutoff,
+                registry=REGISTRY,
+            )
+            assert result == {"members_inserted": 3, "members_total": 3}
+        finally:
+            connection.close()
