@@ -38,6 +38,7 @@ from quality.scoring import (
     quality_sort_key,
 )
 from quality.scoring_evidence import (
+    load_repository_attempt_rows,
     project_matches_repo as _project_matches_repo,
     repository_evidence_from_observations,
     venue_evidence_from_metadata,
@@ -584,7 +585,7 @@ def load_curated_repository_evidence(
     }
     observation_rows = conn.execute(
         """SELECT DISTINCT a.association_id, o.observation_id, o.repo_key,
-                  o.canonical_url, o.archived, o.observed_at,
+                  o.canonical_url, o.archived, o.observed_at, o.fetch_token,
                   o.fact_provenance,
                   a.declaration_provenance AS association_provenance,
                   mo.identity_provenance AS metadata_identity_provenance,
@@ -608,6 +609,7 @@ def load_curated_repository_evidence(
     projects = list(registry.projects)
     evidence: list[RepositoryEvidence] = []
     seen: set[tuple[str, str]] = set()
+    verified_repo_urls: dict[str, str] = {}
     for row in declaration_rows:
         if (
             row["declaration_provenance"] != "verified_exact"
@@ -620,6 +622,7 @@ def load_curated_repository_evidence(
         if state is not None and state["ended"] and not state["active"]:
             continue
         url = str(row["declared_url"]).strip().lower()
+        verified_repo_urls.setdefault(repo_key, url)
         for project in projects:
             if not _project_matches_repo(project, repo_key, url):
                 continue
@@ -649,6 +652,10 @@ def load_curated_repository_evidence(
         if observation_id in seen_observations:
             continue
         seen_observations.add(observation_id)
+        repo_key = str(row["repo_key"]).strip().lower()
+        verified_repo_urls.setdefault(
+            repo_key, str(row["canonical_url"]).strip().lower()
+        )
         eligible_observations.append(
             {
                 "observation_id": observation_id,
@@ -656,10 +663,22 @@ def load_curated_repository_evidence(
                 "canonical_url": row["canonical_url"],
                 "archived": row["archived"],
                 "observed_at": row["observed_at"],
+                "fetch_token": row["fetch_token"],
             }
         )
+    attempt_rows = load_repository_attempt_rows(
+        conn,
+        verified_repo_urls.keys(),
+        cutoff_ms=cutoff,
+        canonical_urls=verified_repo_urls,
+    )
     evidence.extend(
-        repository_evidence_from_observations(eligible_observations, projects)
+        repository_evidence_from_observations(
+            eligible_observations,
+            projects,
+            attempt_rows=attempt_rows,
+            cutoff_ms=cutoff,
+        )
     )
     return tuple(evidence)
 
@@ -969,6 +988,58 @@ def _manifest_english_dates(manifest_entries: Iterable[str]) -> set[str]:
     return dates
 
 
+def refresh_legacy_fingerprints_for_drain(
+    conn: sqlite3.Connection,
+    selection_context: Any,
+    captured: Any,
+    as_of_ms: int,
+) -> set[str]:
+    """Mark legacy dates dirty when stored fingerprints differ or are stale."""
+    from publisher import publisher as pub
+
+    with pub.read_tx(conn):
+        db_dates = _analysis_db_dates(conn)
+        published_dates = {
+            str(date_str)
+            for date_str, locales in captured.provenance.items()
+            if isinstance(locales, Mapping)
+            and locales.get("English") == "db_published"
+        }
+        candidate_dates = sorted(db_dates | published_dates)
+        current = pub._compute_selection_fingerprints(
+            conn, selection_context, candidate_dates
+        )
+        stored = pub._load_selection_fingerprints(conn)
+    captured.selection_fingerprints = dict(current)
+    changed = {
+        date_str
+        for date_str in candidate_dates
+        if date_str in stored and stored[date_str] != current.get(date_str)
+    }
+    changed.update(date_str for date_str in stored if date_str not in current)
+    captured.selection_changed_dates.update(changed)
+    if changed:
+        with pub.write_tx(conn):
+            pub.mark_dates_dirty(conn, sorted(changed), int(as_of_ms))
+    return changed
+
+
+def refresh_selection_fingerprints_for_drain(
+    conn: sqlite3.Connection,
+    selection_context: Any,
+    captured: Any,
+    context: CuratedPublicationContext | None,
+    as_of_ms: int,
+) -> set[str]:
+    if context is not None:
+        return refresh_curated_fingerprints_for_drain(
+            conn, selection_context, captured, context, as_of_ms
+        )
+    return refresh_legacy_fingerprints_for_drain(
+        conn, selection_context, captured, as_of_ms
+    )
+
+
 def refresh_curated_fingerprints_for_drain(
     conn: sqlite3.Connection,
     selection_context: Any,
@@ -1103,6 +1174,8 @@ __all__ = [
     "curated_historical_dates",
     "curated_historical_en_names",
     "refresh_curated_fingerprints_for_drain",
+    "refresh_legacy_fingerprints_for_drain",
+    "refresh_selection_fingerprints_for_drain",
     "load_curated_context",
     "load_curated_repository_evidence",
     "parse_jsonl_payload",

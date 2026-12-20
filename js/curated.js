@@ -361,8 +361,8 @@
     if (res.identity_provenance !== 'verified_exact') return false;
     if (!Array.isArray(res.conflicts) || res.conflicts.length !== 0) return false;
     if (!isNonEmptyString(res.method) || !isNonEmptyString(res.work_id) ||
-        !isNonEmptyString(res.provider) || !isNonEmptyString(res.title_match) ||
-        !isNonEmptyString(res.confidence)) {
+        !isNonEmptyString(res.provider) ||
+        res.title_match !== 'exact_normalized' || res.confidence !== 'high') {
       return false;
     }
     if (!Array.isArray(res.ambiguous_authors) || !res.ambiguous_authors.every(isNonEmptyString)) {

@@ -252,26 +252,11 @@ def _decode_curated_mark_meta(raw: Any) -> dict[str, Any]:
 
 
 def _write_mark_metadata(
-    c: sqlite3.Connection,
-    user: str,
-    base_id: str,
-    meta_json: str | None,
-    *,
-    preserve_existing: bool = False,
+    c: sqlite3.Connection, user: str, base_id: str, meta_json: str | None
 ) -> None:
     if meta_json is None:
-        if preserve_existing:
-            return
         c.execute(
             "DELETE FROM mark_metadata WHERE user=? AND id=?", (user, base_id)
-        )
-        return
-    if preserve_existing:
-        c.execute(
-            """INSERT INTO mark_metadata (user, id, meta_json)
-               VALUES (?,?,?)
-               ON CONFLICT(user, id) DO NOTHING""",
-            (user, base_id, meta_json),
         )
         return
     c.execute(
@@ -1364,6 +1349,9 @@ def import_marks_json(path: str, user: str) -> int:
             for pid, meta in (data or {}).items():
                 base_id = normalize_arxiv_id(str(pid))
                 cats = meta.get("categories")
+                existed = c.execute(
+                    "SELECT 1 FROM marks WHERE user=? AND id=?", (user, base_id)
+                ).fetchone() is not None
                 c.execute(
                     """INSERT INTO marks (user, id, title, url, date, categories,
                                           relevance_score, topic, marked_at)
@@ -1383,10 +1371,8 @@ def import_marks_json(path: str, user: str) -> int:
                     ),
                 )
                 meta_json = _encode_curated_mark_meta(meta)
-                if meta_json is not None:
-                    _write_mark_metadata(
-                        c, user, base_id, meta_json, preserve_existing=True
-                    )
+                if meta_json is not None and not existed:
+                    _write_mark_metadata(c, user, base_id, meta_json)
                 n += 1
     return n
 

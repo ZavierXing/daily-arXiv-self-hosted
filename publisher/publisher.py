@@ -136,6 +136,7 @@ from publisher.curated import (
     load_curated_context,
     refresh_curated_fingerprints_for_commit,
     refresh_curated_fingerprints_for_drain,
+    refresh_selection_fingerprints_for_drain,
     resolve_curated_config,
     select_curated_records,
     unboosted_relevance,
@@ -1796,10 +1797,9 @@ def drain_dirty_from_db(
                 as_of_ms=as_of_ms,
                 policy=policy,
             )
-            if curated_context is not None:
-                refresh_curated_fingerprints_for_drain(
-                    c, selection_context, captured, curated_context, as_of_ms
-                )
+            refresh_selection_fingerprints_for_drain(
+                c, selection_context, captured, curated_context, as_of_ms
+            )
             with read_tx(c):
                 planned_dirty = _read_dirty_tokens(c)
             if not planned_dirty:

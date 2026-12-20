@@ -60,6 +60,7 @@ from quality.scoring import (
     quality_sort_key,
 )
 from quality.scoring_evidence import (
+    load_repository_attempt_rows,
     project_matches_repo,
     repository_evidence_from_observations,
     venue_evidence_from_metadata,
@@ -872,7 +873,7 @@ def _load_snapshot_papers(
             """SELECT DISTINCT a.arxiv_id, a.version, a.association_id,
                       o.observation_id, o.repo_key, o.canonical_url,
                       o.archived, o.stars, o.forks, o.pushed_at,
-                      o.observed_at, o.source, o.source_version,
+                      o.observed_at, o.fetch_token, o.source, o.source_version,
                       o.fact_provenance,
                       a.declaration_provenance AS association_provenance,
                       mo.identity_provenance AS metadata_identity_provenance,
@@ -924,6 +925,7 @@ def _load_snapshot_papers(
                     "forks": row["forks"],
                     "pushed_at": row["pushed_at"],
                     "observed_at": int(row["observed_at"]),
+                    "fetch_token": int(row["fetch_token"]),
                     "source": str(row["source"]),
                     "source_version": str(row["source_version"]),
                     "fact_provenance": str(row["fact_provenance"]),
@@ -956,6 +958,23 @@ def _load_snapshot_papers(
             association_states[
                 (str(row["arxiv_id"]), int(row["version"]), str(row["repo_key"]).strip().lower())
             ] = {"active": bool(row["active"]), "ended": bool(row["ended"])}
+
+    repo_attempt_urls = {
+        declaration["repo_key"].strip().lower():
+            declaration["declared_url"].strip().lower()
+        for declarations in declarations_by_version.values()
+        for declaration in declarations
+        if declaration["declaration_provenance"] == "verified_exact"
+    }
+    for observations in observations_by_version.values():
+        for observation in observations:
+            repo_attempt_urls[observation["repo_key"].strip().lower()] = (
+                observation["canonical_url"].strip().lower()
+            )
+    repo_attempt_rows = load_repository_attempt_rows(
+        conn, repo_attempt_urls.keys(), cutoff_ms=cutoff_ms,
+        canonical_urls=repo_attempt_urls,
+    )
 
     identity_obs_by_version: dict[tuple[str, int], sqlite3.Row] = {}
     identity_obs_total = 0
@@ -1228,6 +1247,7 @@ def _load_snapshot_papers(
             projects = list(registry.projects)
             declarations = tuple(declarations_by_version.get(key, ()))
             raw_repo_observations = tuple(observations_by_version.get(key, ()))
+            allowed_attempt_keys: set[str] = set()
             seen_repo_project: set[tuple[str, str]] = set()
             for declaration in declarations:
                 repo_key = declaration["repo_key"].strip().lower()
@@ -1247,6 +1267,7 @@ def _load_snapshot_papers(
                 ):
                     continue
                 url = declaration["declared_url"].strip().lower()
+                allowed_attempt_keys.add(repo_key)
                 for project in projects:
                     if not project_matches_repo(project, repo_key, url):
                         continue
@@ -1268,9 +1289,18 @@ def _load_snapshot_papers(
                 and observation["metadata_identity_provenance"] == "verified_exact"
                 and observation["metadata_source"] == "arxiv"
             ]
+            for observation in eligible_repo_observations:
+                allowed_attempt_keys.add(observation["repo_key"].strip().lower())
+            eligible_attempt_rows = [
+                row for row in repo_attempt_rows
+                if str(row.get("repo_key", "")).strip().lower() in allowed_attempt_keys
+            ]
             repositories_evidence.extend(
                 repository_evidence_from_observations(
-                    eligible_repo_observations, projects
+                    eligible_repo_observations,
+                    projects,
+                    attempt_rows=eligible_attempt_rows,
+                    cutoff_ms=cutoff_ms,
                 )
             )
 

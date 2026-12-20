@@ -422,6 +422,12 @@ function negativeParseChecks(scenario, harness) {
     },
     forged_score(record) {
       record.quality_score = 99.0;
+    },
+    forged_title_match(record) {
+      record.identity_resolution.title_match = 'mismatch';
+    },
+    forged_confidence(record) {
+      record.identity_resolution.confidence = 'unverified';
     }
   };
   Object.keys(cases).forEach((name) => {
