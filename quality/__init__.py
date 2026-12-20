@@ -303,6 +303,136 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "parse_openalex_works_payload",
     ),
     "validate_openalex_redirect": ("quality.openalex", "validate_openalex_redirect"),
+    "SEMANTIC_SCHOLAR_API_HOST": (
+        "quality.semantic_scholar",
+        "SEMANTIC_SCHOLAR_API_HOST",
+    ),
+    "SEMANTIC_SCHOLAR_API_PORT": (
+        "quality.semantic_scholar",
+        "SEMANTIC_SCHOLAR_API_PORT",
+    ),
+    "SEMANTIC_SCHOLAR_IDENTITY_FIELDS": (
+        "quality.semantic_scholar",
+        "SEMANTIC_SCHOLAR_IDENTITY_FIELDS",
+    ),
+    "SEMANTIC_SCHOLAR_SOURCE_VERSION": (
+        "quality.semantic_scholar",
+        "SEMANTIC_SCHOLAR_SOURCE_VERSION",
+    ),
+    "S2_STATUS_VERIFIED": ("quality.semantic_scholar", "S2_STATUS_VERIFIED"),
+    "S2_STATUS_AMBIGUOUS": ("quality.semantic_scholar", "S2_STATUS_AMBIGUOUS"),
+    "S2_STATUS_NOT_FOUND": ("quality.semantic_scholar", "S2_STATUS_NOT_FOUND"),
+    "S2_STATUS_MISMATCHED": ("quality.semantic_scholar", "S2_STATUS_MISMATCHED"),
+    "S2_STATUS_PARTIAL": ("quality.semantic_scholar", "S2_STATUS_PARTIAL"),
+    "S2_STATUS_RATE_LIMITED": (
+        "quality.semantic_scholar",
+        "S2_STATUS_RATE_LIMITED",
+    ),
+    "S2_STATUS_AUTH_FAILURE": (
+        "quality.semantic_scholar",
+        "S2_STATUS_AUTH_FAILURE",
+    ),
+    "S2_STATUS_TIMEOUT": ("quality.semantic_scholar", "S2_STATUS_TIMEOUT"),
+    "S2_STATUS_NETWORK_ERROR": (
+        "quality.semantic_scholar",
+        "S2_STATUS_NETWORK_ERROR",
+    ),
+    "S2_STATUS_SERVER_ERROR": (
+        "quality.semantic_scholar",
+        "S2_STATUS_SERVER_ERROR",
+    ),
+    "S2_STATUS_HTTP_ERROR": ("quality.semantic_scholar", "S2_STATUS_HTTP_ERROR"),
+    "S2_STATUS_MALFORMED": ("quality.semantic_scholar", "S2_STATUS_MALFORMED"),
+    "S2_STATUS_OVERSIZED": ("quality.semantic_scholar", "S2_STATUS_OVERSIZED"),
+    "S2_STATUS_REDIRECT": ("quality.semantic_scholar", "S2_STATUS_REDIRECT"),
+    "S2_STATUS_REDIRECT_REJECTED": (
+        "quality.semantic_scholar",
+        "S2_STATUS_REDIRECT_REJECTED",
+    ),
+    "S2_STATUS_INVALID_IDENTIFIER": (
+        "quality.semantic_scholar",
+        "S2_STATUS_INVALID_IDENTIFIER",
+    ),
+    "S2_STATUS_CEILING_EXCEEDED": (
+        "quality.semantic_scholar",
+        "S2_STATUS_CEILING_EXCEEDED",
+    ),
+    "S2_SUPPLEMENTAL_AMBIGUOUS": (
+        "quality.semantic_scholar",
+        "S2_SUPPLEMENTAL_AMBIGUOUS",
+    ),
+    "S2_SUPPLEMENTAL_ERROR": (
+        "quality.semantic_scholar",
+        "S2_SUPPLEMENTAL_ERROR",
+    ),
+    "S2_SUPPLEMENTAL_NOT_FOUND": (
+        "quality.semantic_scholar",
+        "S2_SUPPLEMENTAL_NOT_FOUND",
+    ),
+    "S2_SUPPLEMENTAL_RATE_LIMITED": (
+        "quality.semantic_scholar",
+        "S2_SUPPLEMENTAL_RATE_LIMITED",
+    ),
+    "S2_SUPPLEMENTAL_VERIFIED": (
+        "quality.semantic_scholar",
+        "S2_SUPPLEMENTAL_VERIFIED",
+    ),
+    "SemanticScholarIdentityOutcome": (
+        "quality.semantic_scholar",
+        "SemanticScholarIdentityOutcome",
+    ),
+    "SemanticScholarParseError": (
+        "quality.semantic_scholar",
+        "SemanticScholarParseError",
+    ),
+    "canonical_semantic_scholar_request_identity": (
+        "quality.semantic_scholar",
+        "canonical_semantic_scholar_request_identity",
+    ),
+    "classify_semantic_scholar_identity_response": (
+        "quality.semantic_scholar",
+        "classify_semantic_scholar_identity_response",
+    ),
+    "parse_semantic_scholar_retry_after_ms": (
+        "quality.semantic_scholar",
+        "parse_semantic_scholar_retry_after_ms",
+    ),
+    "parse_semantic_scholar_identity_payload": (
+        "quality.semantic_scholar",
+        "parse_semantic_scholar_identity_payload",
+    ),
+    "semantic_scholar_identity_lookup_path": (
+        "quality.semantic_scholar",
+        "semantic_scholar_identity_lookup_path",
+    ),
+    "validate_semantic_scholar_redirect": (
+        "quality.semantic_scholar",
+        "validate_semantic_scholar_redirect",
+    ),
+    "SemanticScholarWorkerConfig": (
+        "quality.semantic_scholar_worker",
+        "SemanticScholarWorkerConfig",
+    ),
+    "SemanticScholarWorkerError": (
+        "quality.semantic_scholar_worker",
+        "SemanticScholarWorkerError",
+    ),
+    "SemanticScholarWorkerOutcome": (
+        "quality.semantic_scholar_worker",
+        "SemanticScholarWorkerOutcome",
+    ),
+    "SemanticScholarWorkerResult": (
+        "quality.semantic_scholar_worker",
+        "SemanticScholarWorkerResult",
+    ),
+    "disabled_semantic_scholar_report": (
+        "quality.semantic_scholar_worker",
+        "disabled_report",
+    ),
+    "run_semantic_scholar_worker": (
+        "quality.semantic_scholar_worker",
+        "run_semantic_scholar_worker",
+    ),
     "ArxivMetadataAttempt": ("quality.models", "ArxivMetadataAttempt"),
     "ArxivMetadataObservation": ("quality.models", "ArxivMetadataObservation"),
     "CitationAttempt": ("quality.models", "CitationAttempt"),

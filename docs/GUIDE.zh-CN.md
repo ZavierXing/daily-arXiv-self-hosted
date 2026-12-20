@@ -295,6 +295,14 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 后端 `deploy/api/server.py` 的 `LANGS` 白名单里加同名条目。缺词条时 `t()` 回落到英文,
 再缺就显示 key 本身,方便一眼看出漏翻。
 
+## Semantic Scholar 补充身份增强
+
+Semantic Scholar 是可选的补充身份 provider，默认关闭。它只通过独立 worker
+处理显式排队的候选（`python -m quality.semantic_scholar_worker --once --enabled
+--registry <dir> --candidate <id[:vN]>`），不会在 API、consumer、publisher 或请求路径中调用。
+OpenAlex 主证据始终权威：S2 失败、缺失或未验证观测不会降级 OpenAlex 证据；仅当 S2 与依赖实体冲突时，
+派生解析记录 `identity_conflict`。`SEMANTIC_SCHOLAR_API_KEY` 只从环境读取，不写日志、不返回、不持久化。
+
 ## 发布隔离与精选输出
 
 单独停用 `arxiv-publisher.timer` **不能**隔离发布，因为 `consumer/consumer.py` 在成功任务后和退出时都会自动调用 `drain_dirty_from_db`。实现隔离必须同时停止/停用 `arxiv-publisher.timer` 与 `arxiv-consumer.timer`，或设置 `CONSUMER_PUBLISH_DIRTY_DATES=0`（保留 `publisher_dirty_dates` 供显式发布），并使用隔离的 `DATA_DIR`/`ASSETS_DIR`。
@@ -334,6 +342,16 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 | `QUALITY_CURATED_START_DATE` | 空 | 可选 `YYYY-MM-DD` 历史边界，早于该日期的文件保持不变 |
 | `CONSUMER_PUBLISH_DIRTY_DATES` | `1` | 设为 `0` 时禁止 Consumer 自动执行脏日期发布，保留脏标记供显式 Publisher 运行 |
 | `QUALITY_COLLECTOR_TARGET_POLICY` | `displayed` | 采集证据目标策略：`displayed` 已分析展示胜者，或 `pre_gate` 全部保留论文最新版本（`python -m quality.collector --policy displayed\|pre_gate`） |
+| `IDENTITY_ENRICHER_SEMANTIC_SCHOLAR_ENABLED` | `0` | 可选的 Semantic Scholar 补充身份增强开关；默认关闭，仅独立 worker 使用，不进入请求路径 |
+| `IDENTITY_ENRICHER_ENABLED` | 空 | 身份增强总开关；显式设为假值时 S2 补充也保持关闭 |
+| `SEMANTIC_SCHOLAR_API_KEY` | 空 | 可选 S2 API key，仅从环境读取，不写日志、不持久化、不进入输出 |
+| `SEMANTIC_SCHOLAR_MIN_INTERVAL_MS` | `3000` | Semantic Scholar 持久化最小请求间隔 |
+| `SEMANTIC_SCHOLAR_TIMEOUT_MS` / `SEMANTIC_SCHOLAR_TOTAL_TIMEOUT_MS` | `10000` / `30000` | 单次请求与整次抓取超时上限 |
+| `SEMANTIC_SCHOLAR_MAX_RESPONSE_BYTES` | `262144` | Semantic Scholar 响应最大字节数 |
+| `SEMANTIC_SCHOLAR_MAX_ATTEMPTS` | `3` | 单候选失败尝试上限 |
+| `SEMANTIC_SCHOLAR_RUN_BUDGET` / `SEMANTIC_SCHOLAR_MAX_RUN_ATTEMPTS` | `100` / `100` | 单次运行请求预算与逻辑尝试上限 |
+| `IDENTITY_ENRICHER_BATCH_SIZE` | `20` | 身份增强显式候选批大小 |
+| `IDENTITY_ENRICHER_TTL_MS` | `2592000000` | 补充观测缓存 TTL（30 天） |
 | `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `365` / `24` | 保留天数与暂存保护时长 |
 
 ### 队列

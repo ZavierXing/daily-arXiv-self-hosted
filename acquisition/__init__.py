@@ -31,6 +31,42 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "acquisition.openalex",
         "openalex_work_request",
     ),
+    "SemanticScholarAdapter": (
+        "acquisition.semantic_scholar",
+        "SemanticScholarAdapter",
+    ),
+    "SemanticScholarCeilingCallbacks": (
+        "acquisition.semantic_scholar",
+        "SemanticScholarCeilingCallbacks",
+    ),
+    "SemanticScholarCeilingExceeded": (
+        "acquisition.semantic_scholar",
+        "SemanticScholarCeilingExceeded",
+    ),
+    "SemanticScholarConfig": (
+        "acquisition.semantic_scholar",
+        "SemanticScholarConfig",
+    ),
+    "SemanticScholarIdentityAdapter": (
+        "acquisition.semantic_scholar",
+        "SemanticScholarIdentityAdapter",
+    ),
+    "SemanticScholarWorkAdapter": (
+        "acquisition.semantic_scholar",
+        "SemanticScholarWorkAdapter",
+    ),
+    "default_semantic_scholar_https_transport": (
+        "acquisition.semantic_scholar",
+        "default_semantic_scholar_https_transport",
+    ),
+    "fetch_semantic_scholar_identity": (
+        "acquisition.semantic_scholar",
+        "fetch_semantic_scholar_identity",
+    ),
+    "semantic_scholar_identity_request": (
+        "acquisition.semantic_scholar",
+        "semantic_scholar_identity_request",
+    ),
     "GitHubAdapter": ("acquisition.github", "GitHubAdapter"),
     "GitHubConfig": ("acquisition.github", "GitHubConfig"),
     "GitHubFetchResult": ("acquisition.github", "GitHubFetchResult"),

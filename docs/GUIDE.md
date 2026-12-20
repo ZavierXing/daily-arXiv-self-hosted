@@ -214,6 +214,16 @@ Everything lives in `.env.local` (copy from `.env.local.example`).
 | `QUALITY_CURATED_START_DATE` | unset | optional `YYYY-MM-DD` historical boundary; earlier dates remain untouched |
 | `CONSUMER_PUBLISH_DIRTY_DATES` | `1` | set `0` to stop the consumer's automatic dirty-date publication drain while keeping rows dirty for an explicit publisher run |
 | `QUALITY_COLLECTOR_TARGET_POLICY` | `displayed` | collector evidence target policy: `displayed` analyzed winners or `pre_gate` all retained latest versions (`python -m quality.collector --policy displayed\|pre_gate`)|
+| `IDENTITY_ENRICHER_SEMANTIC_SCHOLAR_ENABLED` | `0` | opt-in Semantic Scholar supplemental identity enrichment; disabled by default (standalone worker only, never request paths) |
+| `IDENTITY_ENRICHER_ENABLED` | unset | master identity-enricher switch; when explicitly falsy it keeps the S2 supplement disabled |
+| `SEMANTIC_SCHOLAR_API_KEY` | unset | optional S2 API key read only from environment; never logged, persisted, or included in output |
+| `SEMANTIC_SCHOLAR_MIN_INTERVAL_MS` | `3000` | persistent minimum spacing between Semantic Scholar requests |
+| `SEMANTIC_SCHOLAR_TIMEOUT_MS` / `SEMANTIC_SCHOLAR_TOTAL_TIMEOUT_MS` | `10000` / `30000` | per-request and whole-fetch ceilings for Semantic Scholar |
+| `SEMANTIC_SCHOLAR_MAX_RESPONSE_BYTES` | `262144` | maximum Semantic Scholar response size |
+| `SEMANTIC_SCHOLAR_MAX_ATTEMPTS` | `3` | per-candidate failure attempt ceiling |
+| `SEMANTIC_SCHOLAR_RUN_BUDGET` / `SEMANTIC_SCHOLAR_MAX_RUN_ATTEMPTS` | `100` / `100` | run request budget and logical attempt ceiling |
+| `IDENTITY_ENRICHER_BATCH_SIZE` | `20` | explicit-candidate batch size for identity enrichers |
+| `IDENTITY_ENRICHER_TTL_MS` | `2592000000` | supplemental observation cache TTL (30 days) |
 | `MAX_PAPERS_PER_TRIGGER` | unset | optional cap on papers claimed per Consumer trigger |
 | `LLM_BATCH_SIZE` | `5` | papers per LLM request |
 | `MAX_JOB_ATTEMPTS` | `3` | attempts before a job is marked failed |
@@ -221,6 +231,18 @@ Everything lives in `.env.local` (copy from `.env.local.example`).
 | `REVIEW_PORT` | `8801` | |
 | `ARXIV_STORE_DIR` | `<repo>/var` | sqlite directory, local disk only |
 | `ARXIV_LANGUAGE` | `Chinese` | see the gotcha below |
+
+## Semantic Scholar supplemental identity enrichment
+
+Semantic Scholar is an optional supplemental identity provider and is disabled by
+default. It runs only as an explicit standalone worker over explicitly queued
+candidates (`python -m quality.semantic_scholar_worker --once --enabled
+--registry <dir> --candidate <id[:vN]>`), never in API, consumer, publisher, or
+request paths. Primary OpenAlex evidence remains authoritative: S2 failures,
+missing data, or unverified observations never downgrade OpenAlex evidence, while
+a relied-on S2 contradiction marks the derived resolution `identity_conflict`.
+`SEMANTIC_SCHOLAR_API_KEY` is read only from the environment and is never logged,
+returned, or persisted.
 
 ## Publication isolation and curated output
 

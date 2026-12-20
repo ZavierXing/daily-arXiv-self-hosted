@@ -20,6 +20,7 @@ from acquisition.openalex import (
     OpenAlexConfig,
     OpenAlexWorkAdapter,
 )
+from quality.authorization import _load_latest_verified_semantic_scholar_observations
 from quality.identity import pre_analysis_eligible
 from quality.identity_models import (
     IDENTITY_PROVENANCE_VERIFIED_EXACT,
@@ -601,10 +602,15 @@ def _record_resolution_for_observations(
     observed_at: int,
     evidence_cutoff_ms: int | None,
 ) -> tuple[int, Any]:
+    supplemental = _load_latest_verified_semantic_scholar_observations(
+        conn,
+        candidate.metadata,
+        candidate.fingerprint,
+    )
     eligibility = pre_analysis_eligible(
         candidate.metadata,
         registry,
-        tuple(observations),
+        (*tuple(observations), *tuple(supplemental)),
         evidence_cutoff_ms=evidence_cutoff_ms,
     )
     evidence_fp = _resolution_evidence_fingerprint(

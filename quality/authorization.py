@@ -19,6 +19,7 @@ from quality.identity_models import (
     IDENTITY_RESOLUTION_RULE_VERSION,
     IDENTITY_STATUS_VERIFIED,
     PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+    PROVIDER_SEMANTIC_SCHOLAR,
     QUALIFYING_ENDORSEMENTS,
     AnalysisAuthorization,
     IdentityContractError,
@@ -33,6 +34,7 @@ from quality.identity_storage import (
 )
 from quality.identity_worker_payload import (
     IdentityWorkerError,
+    _deserialize_semantic_scholar_observations,
     _deserialize_work_observations,
 )
 from quality.registry import RegistryBundle, load_registry_bundle
@@ -580,6 +582,54 @@ def load_current_verified_metadata(
         return None
 
 
+def _load_latest_verified_semantic_scholar_observations(
+    conn: sqlite3.Connection,
+    metadata: PaperMetadata,
+    expected_metadata_fingerprint: str,
+    *,
+    as_of_ms: int | None = None,
+) -> tuple[Any, ...]:
+    sql = """SELECT observation_id, fetch_token, observed_at, source_version,
+                  identity_provenance, normalized_payload_json
+           FROM quality_identity_observations
+           WHERE arxiv_id=? AND version=? AND provider=?"""
+    params: list[object] = [
+        metadata.arxiv_id,
+        metadata.version,
+        PROVIDER_SEMANTIC_SCHOLAR,
+    ]
+    if as_of_ms is not None:
+        sql += " AND observed_at <= ?"
+        params.append(int(as_of_ms))
+    sql += " ORDER BY fetch_token DESC, observation_id DESC LIMIT 1"
+    row = conn.execute(sql, tuple(params)).fetchone()
+    if row is None:
+        return ()
+    if row["identity_provenance"] != IDENTITY_PROVENANCE_VERIFIED_EXACT:
+        return ()
+    try:
+        payload = _strict_json_loads(str(row["normalized_payload_json"]))
+    except (TypeError, ValueError, RecursionError):
+        return ()
+    if not isinstance(payload, dict):
+        return ()
+    if payload.get("metadata_observation_fingerprint") != expected_metadata_fingerprint:
+        return ()
+    try:
+        return _deserialize_semantic_scholar_observations(
+            payload,
+            row_id=int(row["observation_id"]),
+            row_observed_at=int(row["observed_at"]),
+            row_fetch_token=int(row["fetch_token"]),
+            row_source_version=str(row["source_version"]),
+            row_provenance=str(row["identity_provenance"]),
+            expected_arxiv_id=metadata.arxiv_id,
+            expected_version=metadata.version,
+        )
+    except (IdentityWorkerError, TypeError, ValueError, RecursionError):
+        return ()
+
+
 def _load_latest_verified_observations(
     conn: sqlite3.Connection,
     metadata: PaperMetadata,
@@ -618,7 +668,7 @@ def _load_latest_verified_observations(
     if payload.get("requested_version") != metadata.version:
         return None
     try:
-        return _deserialize_work_observations(
+        openalex_observations = _deserialize_work_observations(
             payload,
             row_id=int(row["observation_id"]),
             row_observed_at=int(row["observed_at"]),
@@ -630,6 +680,13 @@ def _load_latest_verified_observations(
         )
     except (IdentityWorkerError, TypeError, ValueError):
         return None
+    supplemental = _load_latest_verified_semantic_scholar_observations(
+        conn,
+        metadata,
+        expected_metadata_fingerprint,
+        as_of_ms=as_of_ms,
+    )
+    return (*openalex_observations, *supplemental)
 
 
 def load_current_verified_observations(
