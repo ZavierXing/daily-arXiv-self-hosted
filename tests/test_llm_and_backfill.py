@@ -188,6 +188,18 @@ def test_prompt_canonical_hash_and_strict_marker_parser(
     with pytest.raises(MarkerParseError, match="Unknown marker"):
         parse_analysis_markers(valid_one + "@@EXTRA@@ junk\n", expected_count=1)
 
+    excluded_none = valid_one.replace(
+        "@@DECISION@@ INCLUDE", "@@DECISION@@ EXCLUDE"
+    ).replace("@@CONTENT@@ TRAINING", "@@CONTENT@@ NONE")
+    excluded_parsed = parse_analysis_markers(excluded_none, expected_count=1)
+    assert excluded_parsed[0].decision == "EXCLUDE"
+    assert excluded_parsed[0].content_tags == []
+    with pytest.raises(MarkerParseError, match="exactly one"):
+        parse_analysis_markers(
+            excluded_none.replace("@@DECISION@@ EXCLUDE", "@@DECISION@@ INCLUDE"),
+            expected_count=1,
+        )
+
 
 def test_run_codex_exec_zero_retries_no_rc_nonzero_text_and_structured_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

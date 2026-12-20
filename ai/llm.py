@@ -688,15 +688,12 @@ def parse_analysis_markers(
             raise MarkerParseError(
                 f"Item {i} unknown @@CONTENT@@ tag(s): {', '.join(invalid_content)}"
             )
-        if len(content_tags) != 1:
+        if len(content_tags) > 1 or (
+            dec in ("INCLUDE", "UNCERTAIN") and len(content_tags) != 1
+        ):
             raise MarkerParseError(
                 f"Item {i} @@CONTENT@@ must contain exactly one primary tag, got "
                 f"{fields['CONTENT']!r}"
-            )
-        if dec in ("INCLUDE", "UNCERTAIN") and not content_tags:
-            raise MarkerParseError(
-                f"Item {i} @@CONTENT@@ requires one of "
-                f"{', '.join(CONTENT_TAGS)} for an included paper"
             )
 
         results.append(
