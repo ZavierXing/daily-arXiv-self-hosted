@@ -36,7 +36,6 @@ from quality.models import (
     PROVIDER_TIMEOUT,
 )
 from quality.outcomes import parse_provider_arxiv_id
-from storage.schema import parse_arxiv_id_version
 
 SEMANTIC_SCHOLAR_API_HOST = "api.semanticscholar.org"
 SEMANTIC_SCHOLAR_API_PORT = 443
@@ -114,6 +113,10 @@ class SemanticScholarParseError(ValueError):
     def __init__(self, code: str, message: str):
         self.code = code
         super().__init__(f"{code}: {message}")
+
+
+class _OversizedPayloadError(ValueError):
+    """A response body exceeds the configured provider byte ceiling."""
 
 
 @dataclass(frozen=True)
@@ -409,7 +412,7 @@ def _validate_json_shape(value: Any, *, max_bytes: int) -> None:
         else:
             raise ValueError("JSON value has an unsupported type")
         if lower_bound > max_bytes:
-            raise ValueError("JSON body exceeds the byte limit")
+            raise _OversizedPayloadError("JSON body exceeds the byte limit")
 
 
 def _strict_compact_bytes(value: Any) -> bytes:
@@ -425,25 +428,35 @@ def _strict_compact_bytes(value: Any) -> bytes:
 
 
 def _response_wire_size(response: Any) -> int | None:
+    body = getattr(response, "body", None)
     text = getattr(response, "text", None)
-    if text is not None:
+    if isinstance(body, dict):
+        try:
+            return len(_strict_compact_bytes(body))
+        except ValueError:
+            return None
+    if text is not None and (
+        body is None
+        or (isinstance(body, (str, bytes, bytearray)) and len(body) == 0)
+    ):
         if not isinstance(text, str):
             return None
         try:
             return _strict_utf8_len(text)
         except ValueError:
             return None
-    body = getattr(response, "body", None)
-    if isinstance(body, (bytes, bytearray)):
-        return len(body)
     if isinstance(body, str):
         try:
             return _strict_utf8_len(body)
         except ValueError:
             return None
-    if isinstance(body, (dict, list)):
+    if isinstance(body, (bytes, bytearray)):
+        return len(body)
+    if text is not None:
+        if not isinstance(text, str):
+            return None
         try:
-            return len(_strict_compact_bytes(body))
+            return _strict_utf8_len(text)
         except ValueError:
             return None
     if body is None:
@@ -457,7 +470,7 @@ def _response_json_object(response: Any, *, max_bytes: int) -> dict[str, Any]:
     if isinstance(body, dict):
         _validate_json_shape(body, max_bytes=max_bytes)
         if len(_strict_compact_bytes(body)) > max_bytes:
-            raise ValueError("JSON body exceeds the byte limit")
+            raise _OversizedPayloadError("JSON body exceeds the byte limit")
         return body
     if text is not None and (
         body is None
@@ -466,21 +479,21 @@ def _response_json_object(response: Any, *, max_bytes: int) -> dict[str, Any]:
         if not isinstance(text, str):
             raise ValueError("Response text must be a string")
         if _strict_utf8_len(text) > max_bytes:
-            raise ValueError("JSON body exceeds the byte limit")
+            raise _OversizedPayloadError("JSON body exceeds the byte limit")
         raw = text
     elif isinstance(body, str):
         if _strict_utf8_len(body) > max_bytes:
-            raise ValueError("JSON body exceeds the byte limit")
+            raise _OversizedPayloadError("JSON body exceeds the byte limit")
         raw = body
     elif isinstance(body, (bytes, bytearray)):
         if len(body) > max_bytes:
-            raise ValueError("JSON body exceeds the byte limit")
+            raise _OversizedPayloadError("JSON body exceeds the byte limit")
         raw = bytes(body).decode("utf-8", errors="strict")
     elif text is not None:
         if not isinstance(text, str):
             raise ValueError("Response text must be a string")
         if _strict_utf8_len(text) > max_bytes:
-            raise ValueError("JSON body exceeds the byte limit")
+            raise _OversizedPayloadError("JSON body exceeds the byte limit")
         raw = text
     else:
         raise ValueError("Missing JSON body")
@@ -616,7 +629,17 @@ def parse_semantic_scholar_identity_payload(
             paper_id=paper_id,
             title=title,
         )
-    arxiv_base, arxiv_version, has_explicit = parse_arxiv_id_version(raw_arxiv)
+    parsed_external = parse_provider_arxiv_id(raw_arxiv)
+    if parsed_external is None:
+        return _outcome(
+            S2_STATUS_MISMATCHED,
+            base=base,
+            requested_version=requested_version,
+            reason="external_arxiv_mismatch",
+            paper_id=paper_id,
+            title=title,
+        )
+    arxiv_base, arxiv_version, has_explicit = parsed_external
     if (
         arxiv_base != base
         or (has_explicit and arxiv_version != requested_version)
@@ -663,6 +686,26 @@ def parse_semantic_scholar_identity_payload(
                 paper_id=paper_id,
                 title=title,
             )
+        if normalized_doi.startswith("10.48550/arxiv."):
+            doi_suffix = normalized_doi[len("10.48550/arxiv."):]
+            parsed_doi_arxiv = parse_provider_arxiv_id(doi_suffix)
+            if (
+                parsed_doi_arxiv is None
+                or parsed_doi_arxiv[0] != base
+                or (
+                    parsed_doi_arxiv[2]
+                    and parsed_doi_arxiv[1] != requested_version
+                )
+            ):
+                return _outcome(
+                    S2_STATUS_MISMATCHED,
+                    base=base,
+                    requested_version=requested_version,
+                    reason="external_doi_arxiv_mismatch",
+                    paper_id=paper_id,
+                    title=title,
+                )
+            normalized_doi = canonical_arxiv_doi(base)
     raw_authors = payload.get("authors")
     if raw_authors is None:
         raw_authors = []
@@ -951,6 +994,15 @@ def classify_semantic_scholar_identity_response(
             )
         try:
             payload = _response_json_object(response, max_bytes=max_bytes)
+        except _OversizedPayloadError:
+            return _outcome(
+                S2_STATUS_OVERSIZED,
+                base=base,
+                requested_version=requested_version,
+                reason="response_too_large",
+                http_status=200,
+                received_at_ms=now_ms,
+            )
         except (
             ValueError,
             TypeError,

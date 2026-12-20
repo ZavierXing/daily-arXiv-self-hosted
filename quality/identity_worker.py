@@ -606,6 +606,7 @@ def _record_resolution_for_observations(
         conn,
         candidate.metadata,
         candidate.fingerprint,
+        as_of_ms=evidence_cutoff_ms,
     )
     eligibility = pre_analysis_eligible(
         candidate.metadata,

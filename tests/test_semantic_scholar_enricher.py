@@ -26,7 +26,14 @@ from acquisition.semantic_scholar import (
     semantic_scholar_identity_request,
 )
 from acquisition.transport import HttpRequest, HttpResponse
+from publisher.curated import (
+    CuratedPublicationConfig,
+    load_curated_context,
+    select_curated_records,
+)
+from publisher.selection import resolve_selection_context
 from quality.authorization import (
+    _load_latest_verified_semantic_scholar_observations,
     apply_authorization_manifest,
     load_current_verified_metadata,
     load_current_verified_observations,
@@ -43,6 +50,8 @@ from quality.identity_storage import (
     IdentityProviderAdmission,
     get_identity_candidate_attempt,
     get_identity_provider_state,
+    record_identity_candidate_failure,
+    record_identity_observation,
 )
 from quality.identity_worker_payload import (
     IdentityWorkerError,
@@ -1144,6 +1153,7 @@ def test_worker_pause_state_resumes_after_deadline(tmp_path: Path) -> None:
         assert waiting_transport.calls == []
         assert waiting.wait_until_ms == wait_until
         assert waiting.outcomes[0].outcome == "provider_wait"
+        assert waiting.outcomes[0].supplemental_status == "rate_limited"
 
         clock["now"] = wait_until
         resumed_transport = wb._QueueTransport(_s2_response(_s2_payload()))
@@ -1173,6 +1183,8 @@ def test_worker_pause_state_resumes_after_deadline(tmp_path: Path) -> None:
         assert spaced.requests_sent == 0
         assert spaced_transport.calls == []
         assert spaced.wait_until_ms == wait_until + 3000
+        assert spaced.outcomes[0].outcome == "provider_wait"
+        assert spaced.outcomes[0].supplemental_status is None
     finally:
         c.close()
 
@@ -1659,6 +1671,8 @@ def test_persisted_s2_payload_deserializer_rejects_tampering() -> None:
     empty_status["outcome_status"] = S2_STATUS_NOT_FOUND
     empty_status["semantic_scholar"]["status"] = S2_STATUS_NOT_FOUND
     empty_status["semantic_scholar"]["paper_id"] = None
+    empty_status["semantic_scholar"]["author_ids"] = []
+    empty_status["semantic_scholar"]["affiliations"] = []
     empty_status["observations"] = []
     assert _deserialize_semantic_scholar_observations(empty_status, **kwargs) == ()
 
@@ -1693,5 +1707,267 @@ def test_persisted_s2_payload_deserializer_rejects_tampering() -> None:
     mismatched_error = copy.deepcopy(payload)
     mismatched_error["outcome_status"] = S2_STATUS_MISMATCHED
     mismatched_error["semantic_scholar"]["status"] = "error"
+    mismatched_error["semantic_scholar"]["author_ids"] = []
+    mismatched_error["semantic_scholar"]["affiliations"] = []
     mismatched_error["observations"] = []
     assert _deserialize_semantic_scholar_observations(mismatched_error, **kwargs) == ()
+
+    tampered: list[dict[str, Any]] = []
+    two_obs = copy.deepcopy(payload)
+    two_obs["observations"].append(copy.deepcopy(serialized))
+    tampered.append(two_obs)
+    wrong_work = copy.deepcopy(payload)
+    wrong_work["observations"][0]["work_id"] = "S2OTHER"
+    tampered.append(wrong_work)
+    missing_arxiv_doi = copy.deepcopy(payload)
+    item = missing_arxiv_doi["observations"][0]
+    item["linked_dois"] = [d for d in item["linked_dois"] if not d.startswith("10.48550/arxiv.")]
+    item["doi"] = item["linked_dois"][0]
+    tampered.append(missing_arxiv_doi)
+    extra_institutions = copy.deepcopy(payload)
+    extra_institutions["observations"][0]["authors"][0]["institutions"] = [
+        {"openalex_id": "I1", "name": "Princeton University"}
+    ]
+    tampered.append(extra_institutions)
+    bad_observed_at = copy.deepcopy(payload)
+    bad_observed_at["semantic_scholar"]["observed_at_ms"] = NOW + 1
+    tampered.append(bad_observed_at)
+    verified_empty_authors = copy.deepcopy(payload)
+    verified_empty_authors["observations"][0]["authors"] = []
+    verified_empty_authors["semantic_scholar"]["author_ids"] = []
+    verified_empty_authors["semantic_scholar"]["affiliations"] = []
+    tampered.append(verified_empty_authors)
+    verified_ambiguous_authors = copy.deepcopy(payload)
+    verified_ambiguous_authors["observations"][0]["authors"][0]["author_id"] = None
+    verified_ambiguous_authors["semantic_scholar"]["author_ids"] = []
+    tampered.append(verified_ambiguous_authors)
+    collective_true = copy.deepcopy(payload)
+    collective_true["observations"][0]["authors"][0]["collective"] = True
+    tampered.append(collective_true)
+    truncated_true = copy.deepcopy(payload)
+    truncated_true["observations"][0]["authors_truncated"] = True
+    tampered.append(truncated_true)
+    for bad_payload in tampered:
+        with pytest.raises(IdentityWorkerError):
+            _deserialize_semantic_scholar_observations(bad_payload, **kwargs)
+
+
+def test_post_ttl_not_found_and_mismatch_re_resolve_prior_s2(tmp_path: Path) -> None:
+    conflict = [{"authorId": "S2A1", "name": "Jane Smith", "affiliations": ["Princeton University"]}]
+    for prior in ("consistent", "conflict"):
+        for expiry in ("not_found", "mismatched"):
+            c, _, _ = wb._new_store(tmp_path, f"expiry_{prior}_{expiry}")
+            try:
+                _seed_openalex(c)
+                first_payload = _s2_payload(authors=conflict) if prior == "conflict" else _s2_payload()
+                first = _run_s2(c, wb._QueueTransport(_s2_response(first_payload)), clock=lambda: NOW - 100, ttl_ms=10)
+                assert first.outcomes[0].identity_status == ("identity_conflict" if prior == "conflict" else "identity_verified")
+                response = _s2_response(status=404, body=b"") if expiry == "not_found" else _s2_response(_s2_payload(external_ids={"ArXiv": "2605.99999"}))
+                second = _run_s2(c, wb._QueueTransport(response), clock=lambda: NOW, ttl_ms=10)
+                o = second.outcomes[0]
+                assert (second.status, o.outcome, o.identity_status, o.pre_analysis_eligible, second.resolutions_written) == ("completed", expiry, "identity_verified", True, 1)
+                assert validate_authorization_current(c, _auth_from_latest(c), now_ms=NOW + 20, registry=REGISTRY) == (True, None)
+                assert _curated_allowed(c) is True
+                if prior == "consistent" and expiry == "not_found":
+                    snap = _make_snapshot_copy(tmp_path, c, "snap_expiry")
+                    run = screen_snapshot(snap, REGISTRY_PATH, start_date="2026-12-10", end_date="2026-12-11", profile="current", cutoff_ms=NOW + 100, output_dir=tmp_path / "snap_expiry_out")
+                    assert run.report["counts"]["manifest_entries"] == 1
+                    assert run.report["counts"]["curated_records"] == 1
+            finally:
+                c.close()
+    c, _, _ = wb._new_store(tmp_path, "oa_only_404")
+    try:
+        _seed_openalex(c)
+        before = _latest_resolution(c)
+        res = _run_s2(c, wb._QueueTransport(_s2_response(status=404, body=b"")))
+        after = _latest_resolution(c)
+        o = res.outcomes[0]
+        assert res.resolutions_written == 0
+        assert (after["resolution_id"], after["resolution_json"]) == (before["resolution_id"], before["resolution_json"])
+        assert (o.resolution_id, o.identity_status, o.pre_analysis_eligible) == (None, None, None)
+    finally:
+        c.close()
+
+
+def test_evidence_cutoff_parity_workers_authorization_and_snapshot(tmp_path: Path) -> None:
+    conflict = [{"authorId": "S2A1", "name": "Jane Smith", "affiliations": ["Princeton University"]}]
+    c, _, _ = wb._new_store(tmp_path, "cutoff_s2")
+    try:
+        _seed_openalex(c)
+        auth = _auth_from_latest(c)
+        _run_s2(c, wb._QueueTransport(_s2_response(_s2_payload(authors=conflict))), clock=lambda: 1600, ttl_ms=1)
+        later = _run_s2(c, wb._QueueTransport(_s2_response(_s2_payload())), clock=lambda: 3000, evidence_cutoff_ms=2000, ttl_ms=1)
+        assert later.outcomes[0].identity_status == "identity_conflict"
+        assert later.outcomes[0].pre_analysis_eligible is False
+        metadata = load_current_verified_metadata(c, ARXIV_ID, VERSION)
+        assert metadata is not None
+        fp = metadata_observation_fingerprint(metadata)
+        obs = load_current_verified_observations(c, metadata, fp, as_of_ms=2000)
+        assert obs is not None
+        assert pre_analysis_eligible(metadata, REGISTRY, obs, evidence_cutoff_ms=2000).identity.identity_status == "identity_conflict"
+        assert validate_authorization_current(c, auth, now_ms=NOW + 100, registry=REGISTRY, as_of_ms=2000)[0] is False
+        snap = _make_snapshot_copy(tmp_path, c, "snap_cutoff_conflict")
+        run = screen_snapshot(snap, REGISTRY_PATH, start_date="2026-12-10", end_date="2026-12-11", profile="current", cutoff_ms=2000, output_dir=tmp_path / "snap_cutoff_conflict_out")
+        assert run.report["counts"]["manifest_entries"] == 0
+    finally:
+        c.close()
+    c2, _, _ = wb._new_store(tmp_path, "cutoff_post")
+    try:
+        wb._run_worker(c2, wb._QueueTransport(wb._ok_response()), evidence_cutoff_ms=2000)
+        auth2 = _auth_from_latest(c2)
+        res = _run_s2(c2, wb._QueueTransport(_s2_response(_s2_payload())), clock=lambda: 3000, evidence_cutoff_ms=2000, ttl_ms=1)
+        assert res.resolutions_written == 0
+        assert res.outcomes[0].identity_status == "identity_verified"
+        assert validate_authorization_current(c2, auth2, now_ms=NOW + 100, registry=REGISTRY, as_of_ms=2000) == (True, None)
+        metadata = load_current_verified_metadata(c2, ARXIV_ID, VERSION)
+        assert metadata is not None
+        obs = load_current_verified_observations(c2, metadata, metadata_observation_fingerprint(metadata), as_of_ms=2000)
+        assert [item.provider for item in obs or ()] == ["openalex"]
+        snap2 = _make_snapshot_copy(tmp_path, c2, "snap_cutoff_post")
+        run2 = screen_snapshot(snap2, REGISTRY_PATH, start_date="2026-12-10", end_date="2026-12-11", profile="current", cutoff_ms=2000, output_dir=tmp_path / "snap_cutoff_post_out")
+        assert run2.report["counts"]["manifest_entries"] == 1
+    finally:
+        c2.close()
+    c3, _, _ = wb._new_store(tmp_path, "cutoff_oa_worker")
+    try:
+        _seed_openalex(c3)
+        _run_s2(c3, wb._QueueTransport(_s2_response(_s2_payload(authors=conflict))), clock=lambda: 1600, ttl_ms=1)
+        _run_s2(c3, wb._QueueTransport(_s2_response(_s2_payload())), clock=lambda: 3000, ttl_ms=1)
+        repaired = wb._run_worker(c3, wb._QueueTransport(), clock=lambda: 1600, evidence_cutoff_ms=2000)
+        assert repaired.status == "completed"
+        latest = _latest_resolution(c3)
+        assert latest["identity_status"] == "identity_conflict"
+        assert latest["evidence_cutoff_ms"] == 2000
+    finally:
+        c3.close()
+
+
+def test_worker_outcomes_http400_rejected_commit_and_advancing_clock(tmp_path: Path) -> None:
+    c, _, _ = wb._new_store(tmp_path, "stale_s2")
+    try:
+        def mutate(req: Any) -> None:
+            del req
+            with auth_base.write_tx(c):
+                c.execute("UPDATE paper_versions SET title='Changed' WHERE arxiv_id=? AND version=1", (ARXIV_ID,))
+        transport = wb._QueueTransport(_s2_response(_s2_payload()))
+        transport.before_call = mutate
+        stale = _run_s2(c, transport)
+        o = stale.outcomes[0]
+        assert (o.outcome, o.supplemental_status, stale.observations_written, stale.resolutions_written) == ("stale_metadata", "error", 0, 0)
+    finally:
+        c.close()
+    c, _, _ = wb._new_store(tmp_path, "http400")
+    try:
+        wb._seed_metadata(c, "2605.12346", 1, fetch_token=2, revision=2, observed_at=1000)
+        r1 = _run_s2(c, wb._QueueTransport(_s2_response(status=400, body=b""), _s2_response(_s2_payload("2605.12346"))), candidates=[(ARXIV_ID, 1), ("2605.12346", 1)])
+        assert [o.outcome for o in r1.outcomes] == ["candidate_failed", "verified"]
+        state = get_identity_provider_state(c, "semantic_scholar")
+        assert state is not None and state.health == "ok"
+        for expected in ("candidate_failed", "candidate_terminal"):
+            r = _run_s2(c, wb._QueueTransport(_s2_response(status=400, body=b"")), candidates=[(ARXIV_ID, 1), ("2605.12346", 1)])
+            assert r.outcomes[0].outcome == expected
+            assert r.outcomes[0].error_class == "http_error"
+        metadata = load_current_verified_metadata(c, ARXIV_ID, VERSION)
+        assert metadata is not None
+        attempt = get_identity_candidate_attempt(c, "semantic_scholar", ARXIV_ID, 1, metadata_observation_fingerprint(metadata))
+        assert attempt is not None and attempt.terminal and attempt.attempts == 3
+    finally:
+        c.close()
+    c, _, _ = wb._new_store(tmp_path, "advancing")
+    try:
+        wb._seed_metadata(c, "2605.12346", 1, fetch_token=2, revision=2, observed_at=1000)
+        values = iter([10000, 10000, 10000, 14000, 14000, 14000, 14000])
+        r = _run_s2(c, wb._QueueTransport(_s2_response(_s2_payload(ARXIV_ID)), _s2_response(_s2_payload("2605.12346"))), candidates=[(ARXIV_ID, 1), ("2605.12346", 1)], clock=lambda: next(values), min_interval_ms=3000)
+        assert (r.status, r.claims, r.requests_sent) == ("completed", 2, 2)
+        assert [o.outcome for o in r.outcomes] == ["verified", "verified"]
+    finally:
+        c.close()
+
+
+def test_worker_429_escalation_and_earliest_candidate_backoff(tmp_path: Path) -> None:
+    c, _, _ = wb._new_store(tmp_path, "escalate")
+    try:
+        _seed_openalex(c)
+        transport = wb._QueueTransport(*[_s2_response(status=429, body=b"") for _ in range(3)])
+        waits = []
+        for now in (10000, 70000, 370000):
+            r = _run_s2(c, transport, clock=lambda now=now: now, min_interval_ms=0, rate_limit_backoff_ms=60000, max_backoff_ms=900000)
+            assert r.status == "waiting"
+            waits.append(r.wait_until_ms)
+        assert waits == [70000, 370000, 1270000]
+    finally:
+        c.close()
+    c, _, _ = wb._new_store(tmp_path, "backoff_min", seed=False)
+    try:
+        for i, aid in enumerate((ARXIV_ID, "2605.12346")):
+            wb._seed_metadata(c, aid, 1, title=TITLE, authors=("Tri Dao",), fetch_token=i + 1, revision=i + 1, observed_at=1000)
+            metadata = load_current_verified_metadata(c, aid, 1)
+            assert metadata is not None
+            record_identity_candidate_failure(c, "semantic_scholar", aid, 1, metadata_observation_fingerprint(metadata), fetch_token=None, outcome="timeout", error_class="timeout", now_ms=NOW, terminal=False, retry_at=NOW + (5000 if i == 0 else 9000))
+        r = _run_s2(c, wb._QueueTransport(), candidates=[(ARXIV_ID, 1), ("2605.12346", 1)], clock=lambda: NOW + 1000)
+        assert (r.status, r.claims, r.wait_until_ms) == ("waiting", 0, NOW + 5000)
+        assert [o.outcome for o in r.outcomes] == ["candidate_backoff", "candidate_backoff"]
+    finally:
+        c.close()
+
+
+def test_parser_rejects_conflicting_arxiv_dois_urls_and_oversized_empty_text() -> None:
+    cases = [
+        ({"ArXiv": ARXIV_ID, "DOI": "10.48550/arXiv.2605.99999"}, "external_doi_arxiv_mismatch"),
+        ({"ArXiv": ARXIV_ID, "DOI": f"10.48550/arXiv.{ARXIV_ID}v2"}, "external_doi_arxiv_mismatch"),
+        ({"ArXiv": f"https://evil.example/{ARXIV_ID}"}, "external_arxiv_mismatch"),
+    ]
+    for ext, reason in cases:
+        out = classify_semantic_scholar_identity_response(_s2_response(_s2_payload(external_ids=ext)), ARXIV_ID, VERSION, now_ms=NOW)
+        assert (out.status, out.reason, out.observations) == (S2_STATUS_MISMATCHED, reason, ())
+    matched = classify_semantic_scholar_identity_response(_s2_response(_s2_payload(external_ids={"ArXiv": ARXIV_ID, "DOI": f"10.48550/arXiv.{ARXIV_ID}v1"})), ARXIV_ID, VERSION, now_ms=NOW)
+    assert matched.status == S2_STATUS_VERIFIED
+    assert matched.observations[0].linked_dois == (canonical_arxiv_doi(ARXIV_ID),)
+    oversized = classify_semantic_scholar_identity_response(HttpResponse(status=200, body=b'{"paperId":"x"}' + b" " * 1000, text=""), ARXIV_ID, VERSION, now_ms=NOW, max_response_bytes=64)
+    assert oversized.status == S2_STATUS_OVERSIZED and oversized.observations == ()
+
+
+def test_authorization_loader_ignores_mismatched_metadata_observation_id(tmp_path: Path) -> None:
+    c, _, _ = wb._new_store(tmp_path, "metadata_id_tamper")
+    try:
+        _seed_openalex(c)
+        _run_s2(c, wb._QueueTransport(_s2_response(_s2_payload())))
+        metadata = load_current_verified_metadata(c, ARXIV_ID, VERSION)
+        assert metadata is not None
+        fp = metadata_observation_fingerprint(metadata)
+        assert len(_load_latest_verified_semantic_scholar_observations(c, metadata, fp)) == 1
+        row = c.execute("SELECT fetch_token, normalized_payload_json FROM quality_identity_observations WHERE provider='semantic_scholar'").fetchone()
+        payload = json.loads(row["normalized_payload_json"])
+        payload["metadata_observation_id"] = int(payload["metadata_observation_id"]) + 1
+        record_identity_observation(c, arxiv_id=ARXIV_ID, version=VERSION, provider="semantic_scholar", fetch_token=int(row["fetch_token"]) + 1, observed_at=NOW + 10, source="semantic_scholar", source_version=SEMANTIC_SCHOLAR_SOURCE_VERSION, identity_provenance="verified_exact", normalized_payload=payload)
+        assert _load_latest_verified_semantic_scholar_observations(c, metadata, fp) == ()
+    finally:
+        c.close()
+
+
+def test_plain_candidates_file_cli_and_curated_selection(tmp_path: Path) -> None:
+    c, db_path, store_dir = wb._new_store(tmp_path, "cli_plain", seed=False)
+    c.close()
+    cand_file = tmp_path / "candidates.txt"
+    cand_file.write_text(f"{ARXIV_ID}\n2605.12346:v1\n", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(REPO_ROOT), "ARXIV_STORE_DIR": str(store_dir)}
+    proc = subprocess.run([sys.executable, "-m", "quality.semantic_scholar_worker", "--once", "--enabled", "--registry", str(REGISTRY_PATH), "--db-path", str(db_path), "--store-dir", str(store_dir), "--candidates-file", str(cand_file), "--min-interval-ms", "0"], cwd=tmp_path, env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["enabled"] is True and out["requests_sent"] == 0
+    assert [o["outcome"] for o in out["outcomes"]] == ["metadata_unavailable", "metadata_unavailable"]
+    context = load_curated_context(CuratedPublicationConfig(curated_only=True, registry_path=REGISTRY_PATH, curated_start_date="2026-12-01"))
+    assert context is not None
+    selection = resolve_selection_context(current_profile="current", legacy_profiles=[], decisions=["INCLUDE"], excluded_categories=[])
+    for name, authors, expected in (("consistent", None, 1), ("conflict", [{"authorId": "S2A1", "name": "Jane Smith", "affiliations": ["Princeton University"]}], 0)):
+        cc, _, _ = wb._new_store(tmp_path, f"curated_{name}")
+        try:
+            _seed_openalex(cc)
+            with auth_base.write_tx(cc):
+                cc.execute("INSERT OR IGNORE INTO analysis_results (arxiv_id, version, analysis_profile, input_hash, prompt_version, decision, relevance, payload_json, created_at, updated_at) VALUES (?, 1, 'current', 'ih', 'pv', 'INCLUDE', 8, '{}', 100, 100)", (ARXIV_ID,))
+            payload = _s2_payload() if authors is None else _s2_payload(authors=authors)
+            _run_s2(cc, wb._QueueTransport(_s2_response(payload)))
+            rows = select_curated_records(cc, selection, context=context, as_of_ms=NOW + 100, paper_date="2026-12-10")
+            assert len(rows) == expected
+        finally:
+            cc.close()

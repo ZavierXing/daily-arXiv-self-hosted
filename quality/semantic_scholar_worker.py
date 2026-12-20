@@ -408,6 +408,9 @@ class _S2CommitAbort(Exception):
         self.outcome = outcome
 
 
+_UNSET = object()
+
+
 def _strict_json_loads(raw: str) -> Any:
     def reject_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -426,12 +429,17 @@ def _strict_json_loads(raw: str) -> Any:
 
 
 def _resolution_evidence_fingerprint(
-    eligibility: Any, metadata_fingerprint: str, observed_at: int
+    eligibility: Any,
+    metadata_fingerprint: str,
+    observed_at: int,
+    *,
+    trigger_observation_id: int | str | None = None,
 ) -> str:
     payload = {
         "resolution_fingerprint": eligibility.resolution_fingerprint,
         "metadata_observation_fingerprint": metadata_fingerprint,
         "observed_at": observed_at,
+        "trigger_observation_id": trigger_observation_id,
     }
     raw = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -578,7 +586,7 @@ def _outcome_from_s2(
     identity_status: str | None,
     pre_analysis_eligible: bool | None,
     worker_outcome: str | None = None,
-    supplemental_status: str | None = None,
+    supplemental_status: Any = _UNSET,
     retryable: bool = False,
     retry_after_ms: int | None = None,
     wait_until_ms: int | None = None,
@@ -591,9 +599,11 @@ def _outcome_from_s2(
         provider=PROVIDER_SEMANTIC_SCHOLAR,
         outcome=worker_outcome or _OUTCOME_ALIASES.get(outcome_status, outcome_status),
         supplemental_status=(
-            supplemental_status
-            if supplemental_status is not None
-            else _SUPPLEMENTAL_STATUS_BY_OUTCOME.get(outcome_status, S2_SUPPLEMENTAL_ERROR)
+            _SUPPLEMENTAL_STATUS_BY_OUTCOME.get(
+                outcome_status, S2_SUPPLEMENTAL_ERROR
+            )
+            if supplemental_status is _UNSET
+            else supplemental_status
         ),
         metadata_observation_fingerprint=candidate.fingerprint,
         fetch_token=fetch_token,
@@ -638,6 +648,8 @@ def _load_cached_observation(
     if not isinstance(payload, Mapping):
         return None
     if payload.get("metadata_observation_fingerprint") != candidate.fingerprint:
+        return None
+    if payload.get("metadata_observation_id") != candidate.metadata.observation_id:
         return None
     outcome_status = payload.get("outcome_status")
     if outcome_status not in (
@@ -713,6 +725,7 @@ def _record_resolution_for_combined(
     observations: Sequence[WorkObservation],
     observed_at: int,
     evidence_cutoff_ms: int | None,
+    trigger_observation_id: int | str | None = None,
 ) -> tuple[int, Any, bool]:
     eligibility = pre_analysis_eligible(
         candidate.metadata,
@@ -730,7 +743,10 @@ def _record_resolution_for_combined(
     ):
         return int(existing["resolution_id"]), eligibility, False
     evidence_fp = _resolution_evidence_fingerprint(
-        eligibility, candidate.fingerprint, observed_at
+        eligibility,
+        candidate.fingerprint,
+        observed_at,
+        trigger_observation_id=trigger_observation_id,
     )
     resolution_id = record_identity_resolution(
         conn,
@@ -763,7 +779,13 @@ def _commit_parsed_outcome(
     payload_json = dumps_json_strict(payload)
     status = str(outcome.status)
 
-    def fail(outcome_reason: str, *, worker_outcome: str | None = None, **extra: Any):
+    def fail(
+        outcome_reason: str,
+        *,
+        worker_outcome: str | None = None,
+        rejected: bool = True,
+        **extra: Any,
+    ):
         return _outcome_from_s2(
             candidate,
             outcome_status=status,
@@ -775,6 +797,9 @@ def _commit_parsed_outcome(
             identity_status=extra.get("identity_status"),
             pre_analysis_eligible=extra.get("pre_analysis_eligible"),
             worker_outcome=worker_outcome,
+            supplemental_status=(
+                S2_SUPPLEMENTAL_ERROR if rejected else _UNSET
+            ),
         )
 
     try:
@@ -831,6 +856,7 @@ def _commit_parsed_outcome(
                     fail(
                         "duplicate_replay",
                         worker_outcome="duplicate_replay",
+                        rejected=False,
                         observation_id=existing_obs_id,
                         resolution_id=(
                             None
@@ -909,22 +935,26 @@ def _commit_parsed_outcome(
             )
             resolution_id = None
             eligibility = None
-            if outcome.status in (S2_STATUS_VERIFIED, S2_STATUS_AMBIGUOUS):
-                combined = load_current_verified_observations(
-                    conn, candidate.metadata, candidate.fingerprint
+            wrote = False
+            combined = load_current_verified_observations(
+                conn,
+                candidate.metadata,
+                candidate.fingerprint,
+                as_of_ms=config.evidence_cutoff_ms,
+            )
+            if combined is not None and any(
+                observation.provider == PROVIDER_OPENALEX
+                for observation in combined
+            ):
+                resolution_id, eligibility, wrote = _record_resolution_for_combined(
+                    conn,
+                    candidate=candidate,
+                    registry=registry,
+                    observations=combined,
+                    observed_at=received_at,
+                    evidence_cutoff_ms=config.evidence_cutoff_ms,
+                    trigger_observation_id=obs_id,
                 )
-                if combined is not None and any(
-                    observation.provider == PROVIDER_OPENALEX
-                    for observation in combined
-                ):
-                    resolution_id, eligibility, _wrote = _record_resolution_for_combined(
-                        conn,
-                        candidate=candidate,
-                        registry=registry,
-                        observations=combined,
-                        observed_at=received_at,
-                        evidence_cutoff_ms=config.evidence_cutoff_ms,
-                    )
             commit = commit_identity_provider_result(
                 conn,
                 provider=PROVIDER_SEMANTIC_SCHOLAR,
@@ -950,6 +980,10 @@ def _commit_parsed_outcome(
                         pre_analysis_eligible=eligible,
                     )
                 )
+            omitted_outcome = (
+                status in (S2_STATUS_NOT_FOUND, S2_STATUS_MISMATCHED)
+                and not wrote
+            )
             return (
                 _outcome_from_s2(
                     candidate,
@@ -958,13 +992,13 @@ def _commit_parsed_outcome(
                     http_status=outcome.http_status,
                     fetch_token=fetch_token,
                     observation_id=obs_id,
-                    resolution_id=resolution_id,
-                    identity_status=identity_status,
-                    pre_analysis_eligible=eligible,
+                    resolution_id=None if omitted_outcome else resolution_id,
+                    identity_status=None if omitted_outcome else identity_status,
+                    pre_analysis_eligible=None if omitted_outcome else eligible,
                     paper_id=outcome.paper_id,
                 ),
                 1,
-                1 if resolution_id is not None else 0,
+                1 if wrote else 0,
             )
     except _S2CommitAbort as exc:
         return exc.outcome, 0, 0
@@ -995,6 +1029,7 @@ def _commit_cached_observation(
         outcome_reason: str | None,
         *,
         worker_outcome: str = "cached_observation",
+        rejected: bool = False,
         **extra: Any,
     ) -> SemanticScholarWorkerOutcome:
         return _outcome_from_s2(
@@ -1008,28 +1043,40 @@ def _commit_cached_observation(
             identity_status=extra.get("identity_status"),
             pre_analysis_eligible=extra.get("pre_analysis_eligible"),
             worker_outcome=worker_outcome,
+            supplemental_status=S2_SUPPLEMENTAL_ERROR if rejected else _UNSET,
             paper_id=paper_id,
         )
 
     try:
-        if cached.outcome_status in (S2_STATUS_NOT_FOUND, S2_STATUS_MISMATCHED):
-            return result(cached.outcome_reason), 0
         combined = load_current_verified_observations(
-            conn, candidate.metadata, candidate.fingerprint
+            conn,
+            candidate.metadata,
+            candidate.fingerprint,
+            as_of_ms=config.evidence_cutoff_ms,
         )
-        if combined is None or not any(
+        resolution_id = None
+        eligibility = None
+        wrote = False
+        if combined is not None and any(
             observation.provider == PROVIDER_OPENALEX for observation in combined
         ):
+            with write_tx(conn):
+                resolution_id, eligibility, wrote = _record_resolution_for_combined(
+                    conn,
+                    candidate=candidate,
+                    registry=registry,
+                    observations=combined,
+                    observed_at=cached.observed_at,
+                    evidence_cutoff_ms=config.evidence_cutoff_ms,
+                    trigger_observation_id=cached.observation_id,
+                )
+        if resolution_id is None or eligibility is None:
             return result(cached.outcome_reason), 0
-        with write_tx(conn):
-            resolution_id, eligibility, wrote = _record_resolution_for_combined(
-                conn,
-                candidate=candidate,
-                registry=registry,
-                observations=combined,
-                observed_at=cached.observed_at,
-                evidence_cutoff_ms=config.evidence_cutoff_ms,
-            )
+        if (
+            cached.outcome_status in (S2_STATUS_NOT_FOUND, S2_STATUS_MISMATCHED)
+            and not wrote
+        ):
+            return result(cached.outcome_reason), 0
         return (
             result(
                 cached.outcome_reason,
@@ -1044,6 +1091,7 @@ def _commit_cached_observation(
             result(
                 getattr(exc, "code", "commit_failed"),
                 worker_outcome="commit_conflict",
+                rejected=True,
             ),
             0,
         )
@@ -1075,6 +1123,7 @@ def _is_candidate_specific_failure(outcome: Any) -> bool:
         S2_STATUS_REDIRECT_REJECTED,
         S2_STATUS_INVALID_IDENTIFIER,
         S2_STATUS_PARTIAL,
+        S2_STATUS_HTTP_ERROR,
     )
 
 
@@ -1222,6 +1271,17 @@ def _commit_provider_failure(
 
     try:
         with write_tx(conn):
+            rate_limit_backoff_ms = config.rate_limit_backoff_ms
+            if status == S2_STATUS_RATE_LIMITED and retry_after_ms is None:
+                state = get_identity_provider_state(
+                    conn, PROVIDER_SEMANTIC_SCHOLAR
+                )
+                failures = state.consecutive_failures if state is not None else 0
+                multiplier = 1 if failures == 0 else 5 if failures == 1 else 15
+                rate_limit_backoff_ms = min(
+                    config.max_backoff_ms,
+                    config.rate_limit_backoff_ms * multiplier,
+                )
             commit = commit_identity_provider_result(
                 conn,
                 provider=PROVIDER_SEMANTIC_SCHOLAR,
@@ -1233,7 +1293,7 @@ def _commit_provider_failure(
                 error_class=error_class,
                 base_backoff_ms=config.base_backoff_ms,
                 max_backoff_ms=config.max_backoff_ms,
-                rate_limit_backoff_ms=config.rate_limit_backoff_ms,
+                rate_limit_backoff_ms=rate_limit_backoff_ms,
             )
             if commit.stale or commit.conflict:
                 return (
@@ -1382,13 +1442,18 @@ def run_semantic_scholar_worker(
         if free_bytes_fn is not None
         else (lambda: _default_disk_free_bytes(conn))
     )
-    try:
-        now_ms = current_clock()
-    except Exception as exc:
-        raise SemanticScholarWorkerError("clock failed") from exc
-    if isinstance(now_ms, bool) or not isinstance(now_ms, int):
-        raise SemanticScholarWorkerError("clock must return integer milliseconds")
-    run_clock = lambda: now_ms
+    def sample_clock() -> int:
+        try:
+            sampled = current_clock()
+        except Exception as exc:
+            raise SemanticScholarWorkerError("clock failed") from exc
+        if isinstance(sampled, bool) or not isinstance(sampled, int):
+            raise SemanticScholarWorkerError(
+                "clock must return integer milliseconds"
+            )
+        return sampled
+
+    now_ms = sample_clock()
     deadline = current_monotonic() + cfg.max_elapsed_ms / 1000.0
     outcomes: list[SemanticScholarWorkerOutcome] = []
     claims = 0
@@ -1404,6 +1469,7 @@ def run_semantic_scholar_worker(
     candidate_backoff_until: int | None = None
 
     for arxiv_id, version in normalized_candidates:
+        now_ms = sample_clock()
         candidate = _candidate_metadata(conn, arxiv_id, version)
         if candidate is None:
             outcomes.append(
@@ -1444,7 +1510,7 @@ def run_semantic_scholar_worker(
             if prior.retry_at is not None and prior.retry_at > now_ms:
                 if (
                     candidate_backoff_until is None
-                    or prior.retry_at > candidate_backoff_until
+                    or prior.retry_at < candidate_backoff_until
                 ):
                     candidate_backoff_until = int(prior.retry_at)
                 outcomes.append(
@@ -1503,6 +1569,15 @@ def run_semantic_scholar_worker(
             stopped_reason = "disk_ceiling"
             status = "partial"
             break
+        provider_state = get_identity_provider_state(
+            conn, PROVIDER_SEMANTIC_SCHOLAR
+        )
+        wait_supplemental_status = (
+            S2_SUPPLEMENTAL_RATE_LIMITED
+            if provider_state is not None
+            and provider_state.last_outcome == "rate_limited"
+            else None
+        )
         wait = identity_provider_wait_until(
             conn,
             PROVIDER_SEMANTIC_SCHOLAR,
@@ -1516,7 +1591,8 @@ def run_semantic_scholar_worker(
             outcomes.append(
                 _outcome_from_s2(
                     candidate,
-                    outcome_status=S2_STATUS_VERIFIED,
+                    outcome_status=S2_STATUS_RATE_LIMITED,
+                    supplemental_status=wait_supplemental_status,
                     outcome_reason="provider_wait",
                     http_status=None,
                     fetch_token=None,
@@ -1542,7 +1618,8 @@ def run_semantic_scholar_worker(
             outcomes.append(
                 _outcome_from_s2(
                     candidate,
-                    outcome_status=S2_STATUS_VERIFIED,
+                    outcome_status=S2_STATUS_RATE_LIMITED,
+                    supplemental_status=wait_supplemental_status,
                     outcome_reason="provider_wait",
                     http_status=None,
                     fetch_token=None,
@@ -1561,7 +1638,7 @@ def run_semantic_scholar_worker(
         adapter, _hop_counter = _candidate_adapter(
             transport=transport,
             config=cfg,
-            clock=run_clock,
+            clock=sample_clock,
             monotonic=current_monotonic,
             deadline=deadline,
             requests_remaining=max(0, cfg.max_requests - requests_sent),
@@ -1573,7 +1650,7 @@ def run_semantic_scholar_worker(
                 fetch_token=token,
                 revision=token,
                 deadline_mono=deadline,
-                clock=run_clock,
+                clock=sample_clock,
             )
         except Exception as exc:
             raise SemanticScholarWorkerError(
@@ -1747,6 +1824,9 @@ def _load_candidates_file(path: str | os.PathLike[str]) -> list[Any]:
     for line in text.splitlines():
         item = line.strip()
         if not item:
+            continue
+        if item[0] not in '{["':
+            out.append(item)
             continue
         try:
             parsed = json.loads(item)

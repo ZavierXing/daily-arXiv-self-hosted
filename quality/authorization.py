@@ -615,6 +615,8 @@ def _load_latest_verified_semantic_scholar_observations(
         return ()
     if payload.get("metadata_observation_fingerprint") != expected_metadata_fingerprint:
         return ()
+    if payload.get("metadata_observation_id") != metadata.observation_id:
+        return ()
     try:
         return _deserialize_semantic_scholar_observations(
             payload,

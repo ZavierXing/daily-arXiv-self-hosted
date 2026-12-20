@@ -525,25 +525,14 @@ def _deserialize_semantic_scholar_observations(
                 not isinstance(name, str)
                 or (author_id is not None and not isinstance(author_id, str))
                 or not isinstance(collective, bool)
+                or collective is not False
             ):
                 raise IdentityWorkerError("invalid_observation_author")
+            if isinstance(author_id, str) and not author_id.strip():
+                raise IdentityWorkerError("invalid_observation_author")
             raw_institutions = author.get("institutions")
-            if not isinstance(raw_institutions, list):
+            if not isinstance(raw_institutions, list) or raw_institutions:
                 raise IdentityWorkerError("invalid_observation_institution")
-            institutions: list[WorkInstitution] = []
-            for institution in raw_institutions:
-                if not isinstance(institution, Mapping):
-                    raise IdentityWorkerError("invalid_observation_institution")
-                inst_id = institution.get("openalex_id")
-                inst_name = institution.get("name")
-                if (
-                    (inst_id is not None and not isinstance(inst_id, str))
-                    or not isinstance(inst_name, str)
-                ):
-                    raise IdentityWorkerError("invalid_observation_institution")
-                institutions.append(
-                    WorkInstitution(openalex_id=inst_id, name=inst_name)
-                )
             raw_affiliations = author.get("raw_affiliations")
             if not isinstance(raw_affiliations, list) or any(
                 not isinstance(value, str) for value in raw_affiliations
@@ -553,9 +542,9 @@ def _deserialize_semantic_scholar_observations(
                 WorkAuthor(
                     name=name,
                     author_id=author_id,
-                    institutions=tuple(institutions),
+                    institutions=(),
                     raw_affiliations=tuple(raw_affiliations),
-                    collective=collective,
+                    collective=False,
                 )
             )
         title = item.get("title")
@@ -566,7 +555,7 @@ def _deserialize_semantic_scholar_observations(
             not isinstance(title, str)
             or not isinstance(work_id, str)
             or not work_id.strip()
-            or not isinstance(truncated, bool)
+            or truncated is not False
         ):
             raise IdentityWorkerError("invalid_observation_fields")
         validated_linked, validated_primary = _validate_persisted_doi_fields(
@@ -582,7 +571,7 @@ def _deserialize_semantic_scholar_observations(
                 authors=tuple(authors),
                 linked_dois=validated_linked,
                 doi=validated_primary,
-                authors_truncated=truncated,
+                authors_truncated=False,
                 observed_at=row_observed_at,
                 observation_id=f"{row_id}:{index}",
                 fetch_token=row_fetch_token,
@@ -591,12 +580,55 @@ def _deserialize_semantic_scholar_observations(
                 identity_provenance=IDENTITY_PROVENANCE_VERIFIED_EXACT,
             )
         )
+    if observed_at_ms != row_observed_at:
+        raise IdentityWorkerError("observation_observed_at_mismatch")
     if outcome_status in (S2_STATUS_NOT_FOUND, S2_STATUS_MISMATCHED):
         if result:
             raise IdentityWorkerError("contradictory_not_found_observations")
+        if audit.get("author_ids") != [] or audit.get("affiliations") != []:
+            raise IdentityWorkerError("contradictory_semantic_scholar_audit")
         return ()
-    if not result:
-        raise IdentityWorkerError("contradictory_empty_observations")
+    if len(result) != 1:
+        raise IdentityWorkerError("contradictory_observation_count")
+    observation = result[0]
+    if paper_id is None or observation.work_id != paper_id:
+        raise IdentityWorkerError("contradictory_work_id")
+    canonical_arxiv = canonical_arxiv_doi(expected_arxiv_id)
+    arxiv_dois = {
+        value
+        for value in observation.linked_dois
+        if value.startswith("10.48550/arxiv.")
+    }
+    if (
+        canonical_arxiv not in observation.linked_dois
+        or arxiv_dois != {canonical_arxiv}
+    ):
+        raise IdentityWorkerError("contradictory_arxiv_doi")
+    seen_author_ids: set[str] = set()
+    extracted_author_ids: list[str] = []
+    extracted_affiliations: list[str] = []
+    seen_affiliations: set[str] = set()
+    ambiguous = not observation.authors
+    for author in observation.authors:
+        if not author.name.strip() or author.author_id is None:
+            ambiguous = True
+        if author.author_id is not None:
+            if author.author_id in seen_author_ids:
+                ambiguous = True
+            seen_author_ids.add(author.author_id)
+            extracted_author_ids.append(author.author_id)
+        for affiliation in author.raw_affiliations:
+            if affiliation not in seen_affiliations:
+                seen_affiliations.add(affiliation)
+                extracted_affiliations.append(affiliation)
+    expected_status = S2_STATUS_AMBIGUOUS if ambiguous else S2_STATUS_VERIFIED
+    if outcome_status != expected_status:
+        raise IdentityWorkerError("contradictory_outcome_status")
+    if (
+        audit.get("author_ids") != extracted_author_ids
+        or audit.get("affiliations") != extracted_affiliations
+    ):
+        raise IdentityWorkerError("contradictory_semantic_scholar_audit")
     return tuple(result)
 
 
