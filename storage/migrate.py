@@ -242,6 +242,31 @@ def _table_trigger_sqls(c: sqlite3.Connection, table: str) -> dict[str, str]:
     return {r["name"]: _normalize_sql(r["sql"]) for r in rows}
 
 
+def _managed_trigger_names(ref: sqlite3.Connection) -> set[str]:
+    names: set[str] = set()
+    for spec in TARGET_TABLES:
+        if not spec.triggers_sql:
+            continue
+        for name in _table_trigger_sqls(ref, spec.name):
+            names.add(_sqlite_name_key(name))
+    return names
+
+
+def _table_relevant_trigger_sqls(
+    c: sqlite3.Connection,
+    spec: TableSpec,
+    managed_trigger_names: set[str],
+) -> dict[str, str]:
+    triggers = _table_trigger_sqls(c, spec.name)
+    if spec.triggers_sql:
+        return triggers
+    return {
+        name: sql
+        for name, sql in triggers.items()
+        if _sqlite_name_key(name) in managed_trigger_names
+    }
+
+
 def _table_fks(c: sqlite3.Connection, table: str) -> list[tuple[str, str, str, str, str]]:
     rows = c.execute(f"PRAGMA foreign_key_list({_quote_ident(table)})").fetchall()
     return sorted(
@@ -293,6 +318,7 @@ def _build_reference_db() -> sqlite3.Connection:
 
 def _validate_target_schema(c: sqlite3.Connection, ref: sqlite3.Connection) -> list[str]:
     errors: list[str] = []
+    managed_trigger_names = _managed_trigger_names(ref)
     for spec in TARGET_TABLES:
         name = spec.name
         got_cols = _table_columns(c, name)
@@ -314,8 +340,12 @@ def _validate_target_schema(c: sqlite3.Connection, ref: sqlite3.Connection) -> l
                 f"{name}: index SQL mismatch got={got_idx_sqls} expected={exp_idx_sqls}"
             )
 
-        got_triggers = _table_trigger_sqls(c, name)
-        exp_triggers = _table_trigger_sqls(ref, name)
+        got_triggers = _table_relevant_trigger_sqls(
+            c, spec, managed_trigger_names
+        )
+        exp_triggers = _table_relevant_trigger_sqls(
+            ref, spec, managed_trigger_names
+        )
         if got_triggers != exp_triggers:
             errors.append(
                 f"{name}: trigger mismatch got={got_triggers} expected={exp_triggers}"
@@ -466,11 +496,17 @@ def _needs_reviews_cleanup(c: sqlite3.Connection) -> bool:
 
 
 def _plan_table_action(
-    c: sqlite3.Connection, ref: sqlite3.Connection, spec: TableSpec, existing: set[str]
+    c: sqlite3.Connection,
+    ref: sqlite3.Connection,
+    spec: TableSpec,
+    existing: set[str],
+    managed_trigger_names: set[str] | None = None,
 ) -> str:
     name = spec.name
     if _find_existing_table(existing, name) is None:
         return "CREATE"
+    if managed_trigger_names is None:
+        managed_trigger_names = _managed_trigger_names(ref)
 
     got_cols = _table_columns(c, name)
     exp_cols = _table_columns(ref, name)
@@ -478,8 +514,12 @@ def _plan_table_action(
     exp_idx, exp_uniq = _table_indexes(ref, name)
     got_idx_sqls = _table_index_sqls(c, name)
     exp_idx_sqls = _table_index_sqls(ref, name)
-    got_triggers = _table_trigger_sqls(c, name)
-    exp_triggers = _table_trigger_sqls(ref, name)
+    got_triggers = _table_relevant_trigger_sqls(
+        c, spec, managed_trigger_names
+    )
+    exp_triggers = _table_relevant_trigger_sqls(
+        ref, spec, managed_trigger_names
+    )
     got_fks = _table_fks(c, name)
     exp_fks = _table_fks(ref, name)
     got_sql = _table_sql(c, name)
@@ -1086,7 +1126,11 @@ def _drop_displaced_or_drifted_indexes(
                 or planned.get(exp_tbl) == "REBUILD"
             ):
                 c.execute(f"DROP TRIGGER IF EXISTS {_quote_ident(trigger_name)}")
-        elif tbl_name in TARGET_TABLE_MAP and planned.get(tbl_name) in ("ALTER", "REBUILD"):
+        elif (
+            tbl_name in TARGET_TABLE_MAP
+            and planned.get(tbl_name) in ("ALTER", "REBUILD")
+            and TARGET_TABLE_MAP[tbl_name].triggers_sql
+        ):
             c.execute(f"DROP TRIGGER IF EXISTS {_quote_ident(trigger_name)}")
 
 
@@ -1639,8 +1683,11 @@ def initialize_database(
                 )
                 report.orphan_job_attempts_before = _count_orphan_job_attempts(c, existing)
 
+                managed_trigger_names = _managed_trigger_names(ref)
                 planned = {
-                    spec.name: _plan_table_action(c, ref, spec, existing)
+                    spec.name: _plan_table_action(
+                        c, ref, spec, existing, managed_trigger_names
+                    )
                     for spec in TARGET_TABLES
                 }
                 report.actions = dict(planned)

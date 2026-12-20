@@ -291,3 +291,97 @@ def test_explicit_identical_evidence_fingerprint_resolution_is_idempotent(
         ).fetchone()[0] == 1
     finally:
         c.close()
+
+
+def test_initialize_preserves_unmanaged_triggers_and_repairs_managed_triggers(
+    tmp_path: Path,
+) -> None:
+    c, db_path, store = base._fresh_v6(tmp_path, "custom_trigger_preserve")
+    try:
+        with write_tx(c):
+            c.execute(
+                "INSERT OR IGNORE INTO producer_state (category) VALUES ('cs.AI')"
+            )
+    finally:
+        c.close()
+
+    base._exec_sql(
+        db_path,
+        """
+        CREATE TRIGGER abort_wm_cs_ai
+        BEFORE UPDATE ON producer_state
+        WHEN NEW.category = 'cs.AI'
+        BEGIN
+            SELECT RAISE(ABORT, 'injected tx trigger fault');
+        END;
+        """,
+    )
+
+    clean = initialize_database(db_path=db_path, store_dir=store)
+    assert clean.actions["producer_state"] == "UNCHANGED"
+    c = base.conn(db_path=db_path, store_dir=store)
+    try:
+        assert c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' "
+            "AND name='abort_wm_cs_ai'"
+        ).fetchone() is not None
+        with pytest.raises(sqlite3.IntegrityError, match="injected tx trigger fault"):
+            c.execute(
+                "UPDATE producer_state SET last_run_at=1 WHERE category='cs.AI'"
+            )
+        base._assert_canonical_v6(c)
+    finally:
+        c.close()
+
+    base._exec_sql(
+        db_path,
+        """
+        DROP TRIGGER trg_q_identity_obs_immutable;
+        CREATE TRIGGER trg_q_identity_obs_immutable
+        BEFORE UPDATE ON marks BEGIN SELECT 1; END;
+        CREATE TRIGGER extraneous_obs_trigger
+        AFTER INSERT ON quality_identity_observations BEGIN SELECT 1; END;
+        """,
+    )
+    c = base.conn(db_path=db_path, store_dir=store)
+    ref = base._build_reference_db()
+    try:
+        errors = base._validate_target_schema(c, ref)
+        assert any("quality_identity_observations: trigger mismatch" in e for e in errors)
+        assert any("marks: trigger mismatch" in e for e in errors)
+        assert not any("producer_state: trigger mismatch" in e for e in errors)
+    finally:
+        ref.close()
+        c.close()
+
+    repair = initialize_database(db_path=db_path, store_dir=store)
+    assert repair.actions["quality_identity_observations"] == "ALTER"
+    assert repair.actions["marks"] == "ALTER"
+    assert repair.actions["producer_state"] == "UNCHANGED"
+    c = base.conn(db_path=db_path, store_dir=store)
+    try:
+        base._assert_canonical_v6(c)
+        owners = {
+            row["tbl_name"]
+            for row in c.execute(
+                "SELECT tbl_name FROM sqlite_master WHERE type='trigger' "
+                "AND name='trg_q_identity_obs_immutable'"
+            ).fetchall()
+        }
+        assert owners == {"quality_identity_observations"}
+        assert c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' "
+            "AND name='extraneous_obs_trigger'"
+        ).fetchone() is None
+        assert c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' "
+            "AND name='abort_wm_cs_ai'"
+        ).fetchone() is not None
+        with pytest.raises(sqlite3.IntegrityError, match="injected tx trigger fault"):
+            c.execute(
+                "UPDATE producer_state SET last_run_at=1 WHERE category='cs.AI'"
+            )
+    finally:
+        c.close()
+    rerun = initialize_database(db_path=db_path, store_dir=store)
+    assert all(action == "UNCHANGED" for action in rerun.actions.values())
