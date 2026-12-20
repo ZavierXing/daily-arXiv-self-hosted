@@ -8,8 +8,6 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from typing import Any, Iterator, Mapping, Sequence
 
-from quality.storage_core import allocate_fetch_token
-from storage.db import write_tx
 from storage.schema import dumps_json_strict, parse_json_strict
 
 from quality.identity import (
@@ -64,6 +62,8 @@ def _atomic_write(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
             conn.execute("RELEASE SAVEPOINT identity_storage")
             raise
         return
+    from storage.db import write_tx
+
     with write_tx(conn):
         yield conn
 
@@ -827,6 +827,8 @@ def admit_identity_provider_request(
         wait_until = _provider_wait_until_from_row(row, now, interval)
         if wait_until is not None:
             return IdentityProviderAdmission(fetch_token=None, wait_until_ms=wait_until)
+        from quality.storage_core import allocate_fetch_token
+
         token = allocate_fetch_token(c, now)
         c.execute(
             """UPDATE quality_identity_provider_state

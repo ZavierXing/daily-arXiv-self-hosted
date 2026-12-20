@@ -1852,11 +1852,45 @@ def screen_fixture(
     )
 
 
+def screen_snapshot(
+    snapshot_path: str | Path,
+    registry_path: str | Path,
+    *,
+    start_date: str,
+    end_date: str,
+    profile: str,
+    cutoff_ms: int,
+    output_dir: str | Path,
+    legacy_profiles: Sequence[str] = (),
+    report_id: str | None = None,
+    batch_id: str | None = None,
+    non_candidate_sample_size: int = 20,
+) -> ScreeningRun:
+    """Run the offline read-only v6 snapshot report and manifest writer."""
+    from quality.screening_snapshot import screen_snapshot as _screen_snapshot
+
+    return _screen_snapshot(
+        snapshot_path,
+        registry_path,
+        start_date=start_date,
+        end_date=end_date,
+        profile=profile,
+        cutoff_ms=cutoff_ms,
+        output_dir=output_dir,
+        legacy_profiles=legacy_profiles,
+        report_id=report_id,
+        batch_id=batch_id,
+        non_candidate_sample_size=non_candidate_sample_size,
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run the offline fixture-only quality screening slice"
+        description="Run the offline quality screening report"
     )
-    parser.add_argument("--fixture", required=True)
+    source_group = parser.add_mutually_exclusive_group(required=True)
+    source_group.add_argument("--fixture", default=None)
+    source_group.add_argument("--snapshot", default=None)
     parser.add_argument("--registry", required=True)
     parser.add_argument("--start-date", required=True)
     parser.add_argument("--end-date", required=True)
@@ -1868,6 +1902,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--legacy-profile", action="append", default=[])
     parser.add_argument("--report-id", default=None)
     parser.add_argument("--batch-id", default=None)
+    parser.add_argument("--non-candidate-sample-size", type=int, default=20)
     return parser
 
 
@@ -1875,18 +1910,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     try:
-        screen_fixture(
-            args.fixture,
-            args.registry,
-            start_date=args.start_date,
-            end_date=args.end_date,
-            profile=args.profile,
-            cutoff_ms=args.cutoff_ms,
-            output_dir=args.output_dir,
-            legacy_profiles=args.legacy_profile,
-            report_id=args.report_id,
-            batch_id=args.batch_id,
-        )
+        if args.snapshot:
+            screen_snapshot(
+                args.snapshot,
+                args.registry,
+                start_date=args.start_date,
+                end_date=args.end_date,
+                profile=args.profile,
+                cutoff_ms=args.cutoff_ms,
+                output_dir=args.output_dir,
+                legacy_profiles=args.legacy_profile,
+                report_id=args.report_id,
+                batch_id=args.batch_id,
+                non_candidate_sample_size=args.non_candidate_sample_size,
+            )
+        else:
+            screen_fixture(
+                args.fixture,
+                args.registry,
+                start_date=args.start_date,
+                end_date=args.end_date,
+                profile=args.profile,
+                cutoff_ms=args.cutoff_ms,
+                output_dir=args.output_dir,
+                legacy_profiles=args.legacy_profile,
+                report_id=args.report_id,
+                batch_id=args.batch_id,
+            )
     except ScreeningInputError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

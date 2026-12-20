@@ -331,7 +331,6 @@ import builtins
 import socket
 import sys
 import urllib.request
-import quality.screening as screening
 def forbidden(*args, **kwargs):
     raise AssertionError("external, production, queue or LLM access is forbidden")
 socket.create_connection = forbidden
@@ -349,6 +348,7 @@ def guarded_import(name, *args, **kwargs):
         forbidden()
     return original_import(name, *args, **kwargs)
 builtins.__import__ = guarded_import
+import quality.screening as screening
 raise SystemExit(screening.main(sys.argv[1:]))
 """
     completed = subprocess.run(

@@ -259,6 +259,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "quality.screening",
         "SCREENING_FIXTURE_SCHEMA_VERSION",
     ),
+    "screen_snapshot": (
+        "quality.screening",
+        "screen_snapshot",
+    ),
     "ScreeningFixture": ("quality.screening", "ScreeningFixture"),
     "ScreeningInputError": ("quality.screening", "ScreeningInputError"),
     "ScreeningRun": ("quality.screening", "ScreeningRun"),

@@ -36,7 +36,6 @@ from quality.identity_worker_payload import (
     _deserialize_work_observations,
 )
 from quality.registry import RegistryBundle, load_registry_bundle
-from storage.db import write_tx
 from storage.schema import dumps_json_strict
 
 AUTHORIZATION_MANIFEST_SCHEMA_VERSION = 1
@@ -516,11 +515,14 @@ def _resolve_now(now_ms: int | None) -> int:
 
 
 def load_current_verified_metadata(
-    conn: sqlite3.Connection, arxiv_id: str, version: int
+    conn: sqlite3.Connection,
+    arxiv_id: str,
+    version: int,
+    *,
+    as_of_ms: int | None = None,
 ) -> PaperMetadata | None:
     """Load the latest arXiv metadata observation only when it is verified exact."""
-    row = conn.execute(
-        """SELECT pv.title, pv.summary, pv.authors_json, pv.content_hash,
+    sql = """SELECT pv.title, pv.summary, pv.authors_json, pv.content_hash,
                   mo.observation_id, mo.comments, mo.journal_ref, mo.doi,
                   mo.observed_at, mo.source, mo.source_version, mo.fetch_token,
                   mo.revision, mo.identity_provenance
@@ -533,13 +535,16 @@ def load_current_verified_metadata(
                  SELECT o2.observation_id
                  FROM quality_arxiv_metadata_observations o2
                  WHERE o2.arxiv_id=pv.arxiv_id AND o2.version=pv.version
-                   AND o2.source='arxiv'
-                 ORDER BY o2.fetch_token DESC, o2.observation_id DESC
+                   AND o2.source='arxiv'"""
+    params: list[object] = [arxiv_id, int(version)]
+    if as_of_ms is not None:
+        sql += " AND o2.observed_at <= ?"
+        params.append(int(as_of_ms))
+    sql += """ ORDER BY o2.fetch_token DESC, o2.observation_id DESC
                  LIMIT 1
              )
-           LIMIT 1""",
-        (arxiv_id, int(version)),
-    ).fetchone()
+           LIMIT 1"""
+    row = conn.execute(sql, tuple(params)).fetchone()
     if row is None:
         return None
     if row["identity_provenance"] != IDENTITY_PROVENANCE_VERIFIED_EXACT:
@@ -579,16 +584,19 @@ def _load_latest_verified_observations(
     conn: sqlite3.Connection,
     metadata: PaperMetadata,
     expected_metadata_fingerprint: str,
+    *,
+    as_of_ms: int | None = None,
 ) -> tuple[Any, ...] | None:
-    row = conn.execute(
-        """SELECT observation_id, fetch_token, observed_at, source_version,
+    sql = """SELECT observation_id, fetch_token, observed_at, source_version,
                   identity_provenance, normalized_payload_json
            FROM quality_identity_observations
-           WHERE arxiv_id=? AND version=? AND provider='openalex'
-           ORDER BY fetch_token DESC, observation_id DESC
-           LIMIT 1""",
-        (metadata.arxiv_id, metadata.version),
-    ).fetchone()
+           WHERE arxiv_id=? AND version=? AND provider='openalex'"""
+    params: list[object] = [metadata.arxiv_id, metadata.version]
+    if as_of_ms is not None:
+        sql += " AND observed_at <= ?"
+        params.append(int(as_of_ms))
+    sql += " ORDER BY fetch_token DESC, observation_id DESC LIMIT 1"
+    row = conn.execute(sql, tuple(params)).fetchone()
     if row is None:
         return None
     if row["identity_provenance"] != IDENTITY_PROVENANCE_VERIFIED_EXACT:
@@ -624,16 +632,37 @@ def _load_latest_verified_observations(
         return None
 
 
+def load_current_verified_observations(
+    conn: sqlite3.Connection,
+    metadata: PaperMetadata,
+    expected_metadata_fingerprint: str,
+    *,
+    as_of_ms: int | None = None,
+) -> tuple[Any, ...] | None:
+    """Public wrapper for reconstructing verified provider Work observations."""
+    return _load_latest_verified_observations(
+        conn,
+        metadata,
+        expected_metadata_fingerprint,
+        as_of_ms=as_of_ms,
+    )
+
+
 def _load_latest_resolution(
-    conn: sqlite3.Connection, arxiv_id: str, version: int
+    conn: sqlite3.Connection,
+    arxiv_id: str,
+    version: int,
+    *,
+    as_of_ms: int | None = None,
 ) -> sqlite3.Row | None:
-    return conn.execute(
-        """SELECT * FROM quality_identity_resolutions
-           WHERE arxiv_id=? AND version=?
-           ORDER BY resolution_id DESC
-           LIMIT 1""",
-        (arxiv_id, int(version)),
-    ).fetchone()
+    sql = """SELECT * FROM quality_identity_resolutions
+             WHERE arxiv_id=? AND version=?"""
+    params: list[object] = [arxiv_id, int(version)]
+    if as_of_ms is not None:
+        sql += " AND observed_at <= ?"
+        params.append(int(as_of_ms))
+    sql += " ORDER BY resolution_id DESC LIMIT 1"
+    return conn.execute(sql, tuple(params)).fetchone()
 
 
 def _validate_resolution_row(
@@ -737,6 +766,7 @@ def validate_authorization_current(
     expected_resolution_id: int | None = None,
     registry: RegistryBundle | str | os.PathLike[str] | None = None,
     registry_path: str | os.PathLike[str] | None = None,
+    as_of_ms: int | None = None,
 ) -> tuple[bool, str | None]:
     """Validate one approval against current metadata, evidence, and latest resolution."""
     if not isinstance(authorization, AnalysisAuthorization):
@@ -782,7 +812,9 @@ def validate_authorization_current(
         return False, "invalid_authorization"
     if base != authorization.arxiv_id or version != authorization.version:
         return False, "invalid_authorization"
-    metadata = load_current_verified_metadata(conn, base, version)
+    metadata = load_current_verified_metadata(
+        conn, base, version, as_of_ms=as_of_ms
+    )
     if metadata is None:
         return False, "metadata_unverified_or_missing"
     try:
@@ -791,7 +823,7 @@ def validate_authorization_current(
         return False, "metadata_fingerprint_invalid"
     if current_metadata_fp != authorization.metadata_observation_fingerprint:
         return False, "metadata_fingerprint_mismatch"
-    latest = _load_latest_resolution(conn, base, version)
+    latest = _load_latest_resolution(conn, base, version, as_of_ms=as_of_ms)
     if latest is None:
         return False, "resolution_missing"
     ok, reason = _validate_resolution_row(
@@ -809,7 +841,10 @@ def validate_authorization_current(
     if not ok:
         return False, reason
     observations = _load_latest_verified_observations(
-        conn, metadata, authorization.metadata_observation_fingerprint
+        conn,
+        metadata,
+        authorization.metadata_observation_fingerprint,
+        as_of_ms=as_of_ms,
     )
     if observations is None:
         return False, "resolution_evidence_unavailable"
@@ -871,6 +906,8 @@ def apply_authorization_manifest(
             "trusted active registry is required to apply authorizations",
         )
     first = parsed.entries[0]
+    from storage.db import write_tx
+
     with write_tx(conn):
         for entry in parsed.entries:
             if (
@@ -1009,6 +1046,7 @@ __all__ = [
     "build_authorization_manifest",
     "check_claim_authorization",
     "load_current_verified_metadata",
+    "load_current_verified_observations",
     "parse_authorization_manifest",
     "resolve_active_registry",
     "revoke_authorization_manifest",
