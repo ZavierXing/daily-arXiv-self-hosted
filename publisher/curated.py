@@ -400,6 +400,15 @@ def _curated_evidence_high_ts(
     row = conn.execute(
         """WITH date_papers AS (
                SELECT arxiv_id FROM papers WHERE paper_date = ?
+           ),
+           date_repos AS (
+               SELECT ra.repo_key
+                 FROM quality_repository_associations ra
+                 JOIN date_papers p ON p.arxiv_id = ra.arxiv_id
+               UNION
+               SELECT rd.repo_key
+                 FROM quality_repository_declarations rd
+                 JOIN date_papers p ON p.arxiv_id = rd.arxiv_id
            )
            SELECT MAX(ts) AS high_ts FROM (
                SELECT mo.observed_at AS ts
@@ -440,6 +449,24 @@ def _curated_evidence_high_ts(
                  JOIN quality_repository_associations ra
                    ON ra.association_id = ao.association_id
                  JOIN date_papers p ON p.arxiv_id = ra.arxiv_id
+               UNION ALL
+               SELECT e.attempted_at AS ts
+                 FROM quality_repository_attempt_events e
+                 JOIN date_repos r ON LOWER(r.repo_key) = LOWER(e.repo_key)
+               UNION ALL
+               SELECT e.definitive_attempted_at AS ts
+                 FROM quality_repository_attempt_events e
+                 JOIN date_repos r ON LOWER(r.repo_key) = LOWER(e.repo_key)
+                WHERE e.definitive_attempted_at IS NOT NULL
+               UNION ALL
+               SELECT a.last_attempt_at AS ts
+                 FROM quality_repository_attempts a
+                 JOIN date_repos r ON LOWER(r.repo_key) = LOWER(a.repo_key)
+               UNION ALL
+               SELECT a.definitive_attempted_at AS ts
+                 FROM quality_repository_attempts a
+                 JOIN date_repos r ON LOWER(r.repo_key) = LOWER(a.repo_key)
+                WHERE a.definitive_attempted_at IS NOT NULL
                UNION ALL
                SELECT ar.updated_at AS ts
                  FROM analysis_results ar

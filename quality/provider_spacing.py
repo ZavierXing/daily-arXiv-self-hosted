@@ -61,6 +61,37 @@ def default_disk_free_bytes(conn: sqlite3.Connection) -> int:
     return int(shutil.disk_usage(Path.cwd()).free)
 
 
+def select_cached_observation_row(
+    conn: Any,
+    provider: str,
+    arxiv_id: str,
+    version: int,
+    *,
+    evidence_cutoff_ms: int | None,
+) -> tuple[Any, bool]:
+    """Select the cutoff-bound cached row, falling back to a post-cutoff row."""
+    base_sql = """SELECT observation_id, fetch_token, observed_at, source_version,
+                         identity_provenance, normalized_payload_json
+                  FROM quality_identity_observations
+                  WHERE arxiv_id=? AND version=? AND provider=?"""
+    order_sql = " ORDER BY fetch_token DESC, observation_id DESC LIMIT 1"
+    params = (arxiv_id, int(version), provider)
+    if evidence_cutoff_ms is None:
+        return conn.execute(base_sql + order_sql, params).fetchone(), False
+    cutoff = int(evidence_cutoff_ms)
+    row = conn.execute(
+        base_sql + " AND observed_at <= ?" + order_sql,
+        (*params, cutoff),
+    ).fetchone()
+    if row is not None:
+        return row, False
+    row = conn.execute(
+        base_sql + " AND observed_at > ?" + order_sql,
+        (*params, cutoff),
+    ).fetchone()
+    return row, row is not None
+
+
 @dataclass(frozen=True)
 class PendingRedirect:
     path: str
@@ -298,9 +329,7 @@ def record_redirect_outcome(
     actual_sent: int,
 ) -> None:
     path = getattr(outcome, "redirect_path", None)
-    if getattr(outcome, "reason", None) == "provider_interval" and _safe_path(
-        path
-    ):
+    if _safe_path(path):
         pending = load_pending_redirect(
             conn,
             provider,

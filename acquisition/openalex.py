@@ -399,6 +399,9 @@ class OpenAlexWorkAdapter:
                     redirects_followed=redirects_followed,
                     fetch_token=last_token,
                     received_at_ms=last_received_at,
+                    redirect_path=(
+                        current_path if current_path != initial_path else None
+                    ),
                 )
             hop_limit = effective_limit
             if callbacks is not None:
@@ -421,6 +424,11 @@ class OpenAlexWorkAdapter:
                                 redirects_followed=redirects_followed,
                                 fetch_token=last_token,
                                 received_at_ms=last_received_at,
+                                redirect_path=(
+                                    current_path
+                                    if current_path != initial_path
+                                    else None
+                                ),
                             )
                     if callbacks.remaining_elapsed_ms is not None:
                         remaining_ms = callbacks.remaining_elapsed_ms()
@@ -444,6 +452,11 @@ class OpenAlexWorkAdapter:
                                     redirects_followed=redirects_followed,
                                     fetch_token=last_token,
                                     received_at_ms=last_received_at,
+                                    redirect_path=(
+                                        current_path
+                                        if current_path != initial_path
+                                        else None
+                                    ),
                                 )
                             deadline = min(
                                 deadline,
@@ -461,6 +474,11 @@ class OpenAlexWorkAdapter:
                                     redirects_followed=redirects_followed,
                                     fetch_token=last_token,
                                     received_at_ms=last_received_at,
+                                    redirect_path=(
+                                        current_path
+                                        if current_path != initial_path
+                                        else None
+                                    ),
                                 )
                     if callbacks.response_byte_ceiling is not None:
                         callback_limit = callbacks.response_byte_ceiling()
@@ -484,6 +502,11 @@ class OpenAlexWorkAdapter:
                                     redirects_followed=redirects_followed,
                                     fetch_token=last_token,
                                     received_at_ms=last_received_at,
+                                    redirect_path=(
+                                        current_path
+                                        if current_path != initial_path
+                                        else None
+                                    ),
                                 )
                             hop_limit = min(effective_limit, callback_limit)
                 except OpenAlexCeilingExceeded as exc:
@@ -521,6 +544,11 @@ class OpenAlexWorkAdapter:
                         redirects_followed=redirects_followed,
                         fetch_token=last_token,
                         received_at_ms=last_received_at,
+                        redirect_path=(
+                            current_path
+                            if current_path != initial_path
+                            else None
+                        ),
                     )
                 if (
                     isinstance(admitted, bool)
@@ -546,6 +574,11 @@ class OpenAlexWorkAdapter:
                         redirects_followed=redirects_followed,
                         fetch_token=last_token,
                         received_at_ms=last_received_at,
+                        redirect_path=(
+                            current_path
+                            if current_path != initial_path
+                            else None
+                        ),
                     )
             send_started_mono = self.monotonic()
             remaining_seconds_for_send = deadline - send_started_mono
@@ -567,6 +600,9 @@ class OpenAlexWorkAdapter:
                     redirects_followed=redirects_followed,
                     fetch_token=last_token,
                     received_at_ms=last_received_at,
+                    redirect_path=(
+                        current_path if current_path != initial_path else None
+                    ),
                 )
             request_deadline = (
                 send_started_mono + self.config.timeout_ms / 1000.0

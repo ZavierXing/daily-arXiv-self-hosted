@@ -53,6 +53,7 @@ from quality.provider_spacing import (
     default_disk_free_bytes as _default_disk_free_bytes,
     fetch_with_resume,
     record_redirect_outcome,
+    select_cached_observation_row,
 )
 from quality.openalex import (
     OPENALEX_SOURCE_VERSION,
@@ -551,19 +552,16 @@ def _load_cached_observation(
     ttl_ms: int,
     evidence_cutoff_ms: int | None = None,
 ) -> _CachedObservation | None:
-    sql = """SELECT observation_id, fetch_token, observed_at, source_version,
-                  identity_provenance, normalized_payload_json
-           FROM quality_identity_observations
-           WHERE arxiv_id=? AND version=? AND provider=?"""
-    params: list[object] = [candidate.arxiv_id, candidate.version, PROVIDER_OPENALEX]
-    if evidence_cutoff_ms is not None:
-        sql += " AND observed_at <= ?"
-        params.append(int(evidence_cutoff_ms))
-    sql += " ORDER BY fetch_token DESC, observation_id DESC LIMIT 1"
-    row = conn.execute(sql, tuple(params)).fetchone()
+    row, post_cutoff = select_cached_observation_row(
+        conn,
+        PROVIDER_OPENALEX,
+        candidate.arxiv_id,
+        candidate.version,
+        evidence_cutoff_ms=evidence_cutoff_ms,
+    )
     if row is None:
         return None
-    if now_ms - int(row["observed_at"]) > ttl_ms:
+    if not post_cutoff and now_ms - int(row["observed_at"]) > ttl_ms:
         return None
     if row["identity_provenance"] != IDENTITY_PROVENANCE_VERIFIED_EXACT:
         return None
@@ -1501,7 +1499,13 @@ def run_identity_worker(
             if (
                 resolution is not None
                 and cached_observation is not None
-                and now_ms - int(resolution["observed_at"]) <= cfg.ttl_ms
+                and (
+                    (
+                        cfg.evidence_cutoff_ms is not None
+                        and cached_observation.observed_at > cfg.evidence_cutoff_ms
+                    )
+                    or now_ms - int(resolution["observed_at"]) <= cfg.ttl_ms
+                )
             ):
                 add_skip(
                     _outcome_from_parsed(
@@ -1611,6 +1615,7 @@ def run_identity_worker(
             stopped_reason = "request_ceiling"
             status = "partial"
             break
+        now_ms = sample_clock()
         wait = identity_provider_wait_until(
             conn,
             PROVIDER_OPENALEX,

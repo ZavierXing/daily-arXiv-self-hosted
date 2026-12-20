@@ -418,6 +418,9 @@ class SemanticScholarIdentityAdapter:
                     redirects_followed=redirects_followed,
                     fetch_token=last_token,
                     received_at_ms=last_received_at,
+                    redirect_path=(
+                        current_path if current_path != initial_path else None
+                    ),
                 )
             hop_limit = effective_limit
             if callbacks is not None:
@@ -439,6 +442,11 @@ class SemanticScholarIdentityAdapter:
                                 redirects_followed=redirects_followed,
                                 fetch_token=last_token,
                                 received_at_ms=last_received_at,
+                                redirect_path=(
+                                    current_path
+                                    if current_path != initial_path
+                                    else None
+                                ),
                             )
                     if callbacks.remaining_elapsed_ms is not None:
                         remaining_ms = callbacks.remaining_elapsed_ms()
@@ -461,6 +469,11 @@ class SemanticScholarIdentityAdapter:
                                     redirects_followed=redirects_followed,
                                     fetch_token=last_token,
                                     received_at_ms=last_received_at,
+                                    redirect_path=(
+                                        current_path
+                                        if current_path != initial_path
+                                        else None
+                                    ),
                                 )
                             deadline = min(
                                 deadline,
@@ -477,6 +490,11 @@ class SemanticScholarIdentityAdapter:
                                     redirects_followed=redirects_followed,
                                     fetch_token=last_token,
                                     received_at_ms=last_received_at,
+                                    redirect_path=(
+                                        current_path
+                                        if current_path != initial_path
+                                        else None
+                                    ),
                                 )
                     if callbacks.response_byte_ceiling is not None:
                         callback_limit = callbacks.response_byte_ceiling()
@@ -499,6 +517,11 @@ class SemanticScholarIdentityAdapter:
                                     redirects_followed=redirects_followed,
                                     fetch_token=last_token,
                                     received_at_ms=last_received_at,
+                                    redirect_path=(
+                                        current_path
+                                        if current_path != initial_path
+                                        else None
+                                    ),
                                 )
                             hop_limit = min(effective_limit, callback_limit)
                 except SemanticScholarCeilingExceeded as exc:
@@ -534,6 +557,11 @@ class SemanticScholarIdentityAdapter:
                         redirects_followed=redirects_followed,
                         fetch_token=last_token,
                         received_at_ms=last_received_at,
+                        redirect_path=(
+                            current_path
+                            if current_path != initial_path
+                            else None
+                        ),
                     )
                 if (
                     isinstance(admitted, bool)
@@ -558,6 +586,11 @@ class SemanticScholarIdentityAdapter:
                         redirects_followed=redirects_followed,
                         fetch_token=last_token,
                         received_at_ms=last_received_at,
+                        redirect_path=(
+                            current_path
+                            if current_path != initial_path
+                            else None
+                        ),
                     )
             send_started_mono = self.monotonic()
             remaining_ms = int((deadline - send_started_mono) * 1000)
@@ -577,6 +610,9 @@ class SemanticScholarIdentityAdapter:
                     redirects_followed=redirects_followed,
                     fetch_token=last_token,
                     received_at_ms=last_received_at,
+                    redirect_path=(
+                        current_path if current_path != initial_path else None
+                    ),
                 )
             request_deadline = send_started_mono + self.config.timeout_ms / 1000.0
             send_deadline = min(deadline, request_deadline)
