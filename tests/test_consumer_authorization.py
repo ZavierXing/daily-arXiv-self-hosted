@@ -1280,3 +1280,54 @@ def test_uncapped_held_due_retry_uses_exact_held_delay(
         assert job_snapshot(c, due.arxiv_id) == before
     finally:
         c.close()
+
+@pytest.mark.parametrize("case", ["unnormalized_alias", "empty_linked_kept_primary"])
+def test_doi_representation_contradictions_hold_pre_existing_members(
+    tmp_path: Path, case: str
+) -> None:
+    c, _, _ = base.open_store(tmp_path, f"doi_rep_claim_{case}")
+    try:
+        forged = base.seed_doi_representation_case(
+            c, case, "2605.40001", fetch_token=1
+        )
+        auth = base.authorization_for(
+            forged,
+            batch_id=f"batch-doi-claim-{case}",
+            report_id=f"report-doi-claim-{case}",
+        )
+        persist_authorization_batch(
+            c,
+            batch_id=f"batch-doi-claim-{case}",
+            report_id=f"report-doi-claim-{case}",
+            registry_snapshot_id=base.REGISTRY.snapshot_id,
+            identity_rule_version=IDENTITY_RESOLUTION_RULE_VERSION,
+            eligibility_rule_version=PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+            authorizations=[auth],
+            now_ms=NOW,
+        )
+        add_job(c, forged.arxiv_id, created_at=10, attempt_count=2)
+        before = job_snapshot(c, forged.arxiv_id)
+        assert claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+            registry=base.REGISTRY,
+        ) == []
+        assert job_snapshot(c, forged.arxiv_id) == before
+        held = report_queue_claimability(
+            c,
+            current_profile=PROFILE,
+            now_ms=NOW,
+            registry=base.REGISTRY,
+        )
+        assert held.claimable == 0
+        assert held.held == 1
+        assert held.held_reasons == {"resolution_evidence_unavailable": 1}
+    finally:
+        c.close()

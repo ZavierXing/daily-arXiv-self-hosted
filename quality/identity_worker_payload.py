@@ -11,6 +11,7 @@ from quality.identity_models import (
     WorkInstitution,
     WorkObservation,
     canonical_arxiv_doi,
+    normalize_doi,
 )
 from quality.openalex import (
     OPENALEX_STATUS_FOUND,
@@ -67,6 +68,47 @@ def _serialize_work_observation(
         "authors_truncated": observation.authors_truncated,
     }
 
+
+
+def _validate_persisted_doi_fields(
+    raw_linked: Any, raw_primary: Any
+) -> tuple[tuple[str, ...], str | None]:
+    if not isinstance(raw_linked, list) or any(
+        not isinstance(value, str) for value in raw_linked
+    ):
+        raise IdentityWorkerError("invalid_observation_dois")
+    validated: list[str] = []
+    seen: set[str] = set()
+    for value in raw_linked:
+        normalized = normalize_doi(value)
+        if not normalized or normalized != value:
+            raise IdentityWorkerError("invalid_linked_doi")
+        if value in seen:
+            raise IdentityWorkerError("duplicate_linked_doi")
+        seen.add(value)
+        validated.append(value)
+    if validated != sorted(validated):
+        raise IdentityWorkerError("unsorted_linked_dois")
+    if len(validated) > 2:
+        raise IdentityWorkerError("too_many_linked_dois")
+    if raw_primary is None:
+        if validated:
+            raise IdentityWorkerError("primary_doi_missing")
+        primary = None
+    else:
+        if not isinstance(raw_primary, str):
+            raise IdentityWorkerError("invalid_primary_doi")
+        normalized_primary = normalize_doi(raw_primary)
+        if not normalized_primary or normalized_primary != raw_primary:
+            raise IdentityWorkerError("invalid_primary_doi")
+        if raw_primary not in seen:
+            raise IdentityWorkerError("primary_doi_not_linked")
+        primary = raw_primary
+    if len(validated) == 2 and not any(
+        value.startswith("10.48550/arxiv.") for value in validated
+    ):
+        raise IdentityWorkerError("conflicting_doi")
+    return tuple(validated), primary
 
 
 def _observation_partial_reasons(observation: WorkObservation) -> tuple[str, ...]:
@@ -204,11 +246,6 @@ def _deserialize_work_observations(
                     collective=collective,
                 )
             )
-        linked_dois = item.get("linked_dois")
-        if not isinstance(linked_dois, list) or any(
-            not isinstance(value, str) for value in linked_dois
-        ):
-            raise IdentityWorkerError("invalid_observation_dois")
         title = item.get("title")
         work_id = item.get("work_id")
         doi = item.get("doi")
@@ -217,10 +254,12 @@ def _deserialize_work_observations(
             not isinstance(title, str)
             or not isinstance(work_id, str)
             or not work_id.strip()
-            or (doi is not None and not isinstance(doi, str))
             or not isinstance(truncated, bool)
         ):
             raise IdentityWorkerError("invalid_observation_fields")
+        validated_linked, validated_primary = _validate_persisted_doi_fields(
+            item.get("linked_dois"), doi
+        )
         result.append(
             WorkObservation(
                 provider=PROVIDER_OPENALEX,
@@ -229,8 +268,8 @@ def _deserialize_work_observations(
                 version=expected_version,
                 title=title,
                 authors=tuple(authors),
-                linked_dois=tuple(linked_dois),
-                doi=doi,
+                linked_dois=validated_linked,
+                doi=validated_primary,
                 authors_truncated=truncated,
                 observed_at=row_observed_at,
                 observation_id=f"{row_id}:{index}",
