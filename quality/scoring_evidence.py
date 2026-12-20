@@ -13,7 +13,12 @@ from quality.scoring import (
     VenueTable,
 )
 
-_YEAR_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+_YEAR_AFTER_VENUE_RE = re.compile(
+    r"\A(?:\s*[,:(/\-–—]\s*|\s+)((?:19|20)\d{2})(?!\d)"
+)
+_YEAR_BEFORE_VENUE_RE = re.compile(
+    r"(?<!\d)((?:19|20)\d{2})(?:\s*[:(]\s*|\s+)?\Z"
+)
 _NEGATIVE_VENUE_RE = re.compile(
     r"\b(?:reject(?:ed|ion)?|submi(?:ssion|tted|tting|t)|under\s+review|"
     r"in\s+review|withdrawn|withdraw|declined|not\s+accepted|unpublished|"
@@ -153,12 +158,6 @@ def _field_venue_evidence(
             or _WORKSHOP_RE.search(segment)
         ):
             continue
-        years = [
-            (int(match.group(1)), match.start(), match.end())
-            for match in _YEAR_RE.finditer(segment)
-        ]
-        if not years:
-            continue
         for venue_id in sorted(venue_table.venues):
             pattern = _venue_token_pattern(venue_id)
             for match in pattern.finditer(segment):
@@ -167,21 +166,12 @@ def _field_venue_evidence(
                     segment[:start]
                 ):
                     continue
-                best: tuple[int, int, int] | None = None
-                for year, y_start, y_end in years:
-                    distance = (
-                        y_start - end if y_start >= end else start - y_end
-                    )
-                    distance = max(0, distance)
-                    if (
-                        best is None
-                        or distance < best[0]
-                        or (distance == best[0] and year < best[1])
-                    ):
-                        best = (distance, year, 1)
-                if best is None:
+                after = _YEAR_AFTER_VENUE_RE.match(segment[end:])
+                before = _YEAR_BEFORE_VENUE_RE.search(segment[:start])
+                year_match = after if after is not None else before
+                if year_match is None:
                     continue
-                year = best[1]
+                year = int(year_match.group(1))
                 if year not in venue_table.venues[venue_id]:
                     continue
                 found.append(

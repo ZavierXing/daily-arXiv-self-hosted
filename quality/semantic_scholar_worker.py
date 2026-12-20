@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sqlite3
 import time
 from dataclasses import asdict, dataclass, field, replace
@@ -59,7 +58,12 @@ from quality.identity_worker_payload import (
     _serialize_semantic_scholar_observation,
 )
 from quality.models import MAX_PROVIDER_RESPONSE_BYTES
-from quality.provider_spacing import advance_request_spacing
+from quality.provider_spacing import (
+    advance_request_spacing,
+    default_disk_free_bytes as _default_disk_free_bytes,
+    fetch_with_resume,
+    record_redirect_outcome,
+)
 from quality.registry import RegistryBundle, load_registry_bundle
 from quality.semantic_scholar import (
     S2_STATUS_AMBIGUOUS,
@@ -1259,18 +1263,6 @@ def _commit_provider_failure(
         )
 
 
-def _default_disk_free_bytes(conn: sqlite3.Connection) -> int:
-    try:
-        rows = conn.execute("PRAGMA database_list").fetchall()
-        for row in rows:
-            file_value = row["file"] if isinstance(row, sqlite3.Row) else row[2]
-            if file_value:
-                return int(shutil.disk_usage(Path(str(file_value)).parent).free)
-    except Exception:
-        pass
-    return int(shutil.disk_usage(Path.cwd()).free)
-
-
 def _candidate_adapter(
     *,
     transport: Any,
@@ -1616,13 +1608,17 @@ def run_semantic_scholar_worker(
             fetch_token=token,
         )
         try:
-            fetch_outcome = adapter.fetch(
-                candidate.arxiv_id,
-                candidate.version,
-                fetch_token=token,
-                revision=token,
-                deadline_mono=deadline,
-                clock=sample_clock,
+            fetch_outcome = fetch_with_resume(
+                adapter,
+                conn,
+                provider=PROVIDER_SEMANTIC_SCHOLAR,
+                candidate=candidate,
+                fetch_kwargs={
+                    "fetch_token": token,
+                    "revision": token,
+                    "deadline_mono": deadline,
+                    "clock": sample_clock,
+                },
             )
         except Exception as exc:
             raise SemanticScholarWorkerError(
@@ -1634,6 +1630,13 @@ def run_semantic_scholar_worker(
         requests_sent += actual_sent
         if fetch_outcome.sent_count > 0:
             attempts_used += 1
+        record_redirect_outcome(
+            conn,
+            PROVIDER_SEMANTIC_SCHOLAR,
+            candidate,
+            fetch_outcome,
+            actual_sent=actual_sent,
+        )
         if actual_sent == 0 and fetch_outcome.status == S2_STATUS_TIMEOUT:
             rollback_identity_provider_admission(
                 conn, provider=PROVIDER_SEMANTIC_SCHOLAR, admission=admission

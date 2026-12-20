@@ -10,6 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from publisher.curated import (
+    curated_historical_dates,
+    refresh_curated_fingerprints_for_commit,
+    refresh_curated_fingerprints_for_drain,
+)
 from publisher.delivery import DeliveryError
 from publisher.guarded import (
     commit_digest_manifest,
@@ -76,6 +81,8 @@ def _pin_legacy_plaintext(
     data_dir: Path,
     selection_context: Any,
     active_manifest: Any,
+    curated_context: Any = None,
+    as_of_ms: int | None = None,
 ) -> _PinnedLegacy:
     entries = pub._plaintext_manifest_entries(
         file_list_path, active_manifest.raw
@@ -171,7 +178,11 @@ def _pin_legacy_plaintext(
                 date_str, payloads
             )
         fingerprints = pub._compute_selection_fingerprints(
-            c, selection_context, manifest_dates
+            c,
+            selection_context,
+            manifest_dates,
+            curated_context=curated_context,
+            as_of_ms=as_of_ms,
         )
         stored_fingerprints = pub._load_selection_fingerprints(c)
         changed_dates = {
@@ -180,6 +191,24 @@ def _pin_legacy_plaintext(
             if date_str in stored_fingerprints
             and stored_fingerprints[date_str] != fingerprint
         }
+        historical = curated_historical_dates(
+            provenance,
+            curated_context.config if curated_context is not None else None,
+            conn=c,
+            unregistered_preserved_en_dates=unregistered_dates,
+        )
+        for date_str in historical:
+            for name in preserved_en:
+                if not name.startswith(f"{date_str}_"):
+                    continue
+                if name not in preserved_en_snapshots:
+                    preserved_en_snapshots.append(name)
+                path = temp_dir / Path(name).name
+                if path.is_file():
+                    paths = preserved_paths.setdefault(date_str, [])
+                    if path not in paths:
+                        paths.append(path)
+                    paths.sort(key=lambda p: p.name)
         captured = pub.CapturedManifestState(
             active=active_manifest,
             preserved_zh=preserved_zh,
@@ -191,6 +220,7 @@ def _pin_legacy_plaintext(
             selection_fingerprints=fingerprints,
             selection_changed_dates=changed_dates,
             unregistered_preserved_en_dates=unregistered_dates,
+            curated_historical_dates=historical,
             temp_context=temp_context,
         )
     except BaseException:
@@ -230,6 +260,9 @@ def cutover_to_digest(
     legacy_profiles: list[str] | None = None,
     now_ms: int | None = None,
     policy: Any = None,
+    curated_only: bool | None = None,
+    registry_path: str | os.PathLike[str] | None = None,
+    curated_start_date: str | None = None,
 ) -> Any:
     from publisher import publisher as pub
 
@@ -241,7 +274,7 @@ def cutover_to_digest(
         resolved_current,
         resolved_legacy,
         selection_context,
-        _curated_config,
+        curated_config,
     ) = pub._resolve_publish_context(
         db_path=db_path,
         store_dir=store_dir,
@@ -249,7 +282,11 @@ def cutover_to_digest(
         assets_dir=assets_dir,
         current_profile=current_profile,
         legacy_profiles=legacy_profiles,
+        curated_only=curated_only,
+        registry_path=registry_path,
+        curated_start_date=curated_start_date,
     )
+    curated_context = pub.load_curated_context(curated_config)
 
     def _run_with_lock() -> Any:
         owns_conn = conn is None
@@ -290,6 +327,8 @@ def cutover_to_digest(
                 data_dir=resolved_data_dir,
                 selection_context=selection_context,
                 active_manifest=active_manifest,
+                curated_context=curated_context,
+                as_of_ms=as_of_ms,
             )
             captured = pinned.captured
             effective_policy = pub._bootstrap_publication_state(
@@ -304,6 +343,10 @@ def cutover_to_digest(
                 policy=policy,
             )
             full_rebuild = _pending_rebuild(c)
+            if curated_context is not None:
+                refresh_curated_fingerprints_for_drain(
+                    c, selection_context, captured, curated_context, as_of_ms
+                )
             if full_rebuild:
                 prepared = prepare_guarded_publication(
                     c,
@@ -312,6 +355,7 @@ def cutover_to_digest(
                     effective_policy=effective_policy,
                     as_of_ms=as_of_ms,
                     mode="full",
+                    curated_context=curated_context,
                 )
             else:
                 with read_tx(c):
@@ -328,6 +372,7 @@ def cutover_to_digest(
                     initial_dirty_dates=initial_dirty_dates,
                     carry_dates=pinned.manifest_dates,
                     carry_memberships=pinned.carry_memberships,
+                    curated_context=curated_context,
                 )
 
             new_dates: dict[str, Any] = {}
@@ -424,15 +469,28 @@ def cutover_to_digest(
                     date_str: membership.get(date_str, {"papers": {}})
                     for date_str in sorted(new_dates)
                 }
-            final_fingerprints = dict(captured.selection_fingerprints)
-            if full_rebuild:
-                for date_str in prepared.snapshot_dates:
-                    final_fingerprints[date_str] = selection_fingerprint(
-                        prepared.snapshot_rows_by_date.get(date_str, [])
-                    )
+            if curated_context is not None:
+                final_fingerprints = refresh_curated_fingerprints_for_commit(
+                    c,
+                    selection_context,
+                    captured,
+                    curated_context,
+                    as_of_ms,
+                    manifest_entries=[
+                        f"{date_str}_AI_enhanced_English.jsonl"
+                        for date_str in sorted(new_dates)
+                    ],
+                )
             else:
-                for date_str, rows in prepared.snapshot_rows_by_date.items():
-                    final_fingerprints[date_str] = selection_fingerprint(rows)
+                final_fingerprints = dict(captured.selection_fingerprints)
+                if full_rebuild:
+                    for date_str in prepared.snapshot_dates:
+                        final_fingerprints[date_str] = selection_fingerprint(
+                            prepared.snapshot_rows_by_date.get(date_str, [])
+                        )
+                else:
+                    for date_str, rows in prepared.snapshot_rows_by_date.items():
+                        final_fingerprints[date_str] = selection_fingerprint(rows)
             try:
                 new_manifest = validate_digest_manifest(
                     {"schema_version": 1, "dates": new_dates}

@@ -34,6 +34,7 @@ from quality.openalex import (
     classify_openalex_response,
     normalize_openalex_metadata_doi,
     openalex_work_lookup_path,
+    validate_openalex_redirect,
 )
 from quality.outcomes import ProviderResponse
 
@@ -234,6 +235,7 @@ class OpenAlexWorkAdapter:
         fetch_token: int | None = None,
         received_at_ms: int | None = None,
         http_status: int | None = None,
+        redirect_path: str | None = None,
     ) -> OpenAlexWorkOutcome:
         return OpenAlexWorkOutcome(
             status=status,
@@ -249,6 +251,7 @@ class OpenAlexWorkAdapter:
             fetch_token=fetch_token if sent_count > 0 else None,
             redirects_followed=redirects_followed,
             received_at_ms=received_at_ms,
+            redirect_path=redirect_path,
         )
 
     def fetch(
@@ -266,6 +269,9 @@ class OpenAlexWorkAdapter:
         refund: Callable[[int], Any] | None = None,
         ceiling_callbacks: OpenAlexCeilingCallbacks | None = None,
         clock: Callable[[], int] | None = None,
+        start_path: Any = None,
+        start_redirects: int = 0,
+        start_visited: Any = (),
     ) -> OpenAlexWorkOutcome:
         if admission is not None and not callable(admission):
             raise ValueError("admission must be callable or None")
@@ -306,6 +312,22 @@ class OpenAlexWorkAdapter:
                 raise ValueError("deadline_mono must be a finite float or None") from exc
             if not math.isfinite(deadline_mono):
                 raise ValueError("deadline_mono must be a finite float or None")
+        if start_path is not None and not isinstance(start_path, str):
+            raise ValueError("start_path must be a string or None")
+        if (
+            isinstance(start_redirects, bool)
+            or not isinstance(start_redirects, int)
+            or start_redirects < 0
+        ):
+            raise ValueError("start_redirects must be a non-negative integer")
+        if isinstance(start_visited, (str, bytes, Mapping)):
+            raise ValueError("start_visited must be an iterable of paths")
+        try:
+            start_visited_paths = list(start_visited)
+        except TypeError as exc:
+            raise ValueError("start_visited must be an iterable of paths") from exc
+        if any(not isinstance(item, str) for item in start_visited_paths):
+            raise ValueError("start_visited must contain strings")
 
         try:
             base, requested_version = canonical_openalex_request_identity(
@@ -337,7 +359,25 @@ class OpenAlexWorkAdapter:
         )
         current_path = initial_path
         visited = {initial_path}
-        redirects_followed = 0
+        if start_path is not None:
+            validated_start = validate_openalex_redirect(start_path, initial_path)
+            if validated_start is None:
+                raise ValueError(
+                    "start_path must be a safe equivalent request path"
+                )
+            current_path = validated_start
+            visited.add(validated_start)
+        for prior_path in start_visited_paths:
+            validated_prior = validate_openalex_redirect(
+                prior_path, initial_path
+            )
+            if validated_prior is None:
+                raise ValueError(
+                    "start_visited must contain safe equivalent request paths"
+                )
+            visited.add(validated_prior)
+        redirects_followed = start_redirects
+        callback_hop_base = start_redirects
         sent_count = 0
         last_token = fetch_token
         last_received_at: int | None = None
@@ -364,7 +404,9 @@ class OpenAlexWorkAdapter:
             if callbacks is not None:
                 try:
                     if callbacks.before_request is not None:
-                        allowed = callbacks.before_request(redirects_followed)
+                        allowed = callbacks.before_request(
+                            redirects_followed - callback_hop_base
+                        )
                         if allowed is False or (
                             allowed is not None and not bool(allowed)
                         ):
@@ -456,6 +498,11 @@ class OpenAlexWorkAdapter:
                         redirects_followed=redirects_followed,
                         fetch_token=last_token,
                         received_at_ms=last_received_at,
+                        redirect_path=(
+                            current_path
+                            if current_path != initial_path
+                            else None
+                        ),
                     )
             token = fetch_token
             if admission is not None:
