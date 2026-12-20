@@ -147,6 +147,20 @@ def _canonical_identity(arxiv_id: Any, version: Any) -> tuple[str, int]:
         raise IdentityStorageError("invalid_identity", str(exc)) from exc
 
 
+def get_latest_identity_resolution_id(
+    conn: sqlite3.Connection, arxiv_id: str, version: int
+) -> int | None:
+    """Return the newest resolution row id across all registries for a paper version."""
+    base, canonical_version = _canonical_identity(arxiv_id, version)
+    row = conn.execute(
+        """SELECT resolution_id FROM quality_identity_resolutions
+           WHERE arxiv_id=? AND version=?
+           ORDER BY resolution_id DESC LIMIT 1""",
+        (base, canonical_version),
+    ).fetchone()
+    return int(row["resolution_id"]) if row is not None else None
+
+
 def record_identity_observation(
     conn: sqlite3.Connection,
     *,

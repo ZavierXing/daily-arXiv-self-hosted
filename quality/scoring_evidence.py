@@ -14,6 +14,19 @@ from quality.scoring import (
 )
 
 _YEAR_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})(?!\d)")
+_NEGATIVE_VENUE_RE = re.compile(
+    r"\b(?:reject(?:ed|ion)?|submi(?:ssion|tted|tting|t)|under\s+review|"
+    r"in\s+review|withdrawn|withdraw|declined|not\s+accepted|unpublished|"
+    r"preprint|resubmit(?:ted)?|resubmission|awaiting\s+(?:decision|review)|"
+    r"decision\s+pending|major\s+revision|minor\s+revision|revise[dn]?)\b",
+    re.IGNORECASE,
+)
+_POSITIVE_VENUE_RE = re.compile(
+    r"\b(?:accepted|acceptance|to\s+appear|appears?\s+in|appearing|"
+    r"published|publication|proceedings|presented\s+at|oral|spotlight|"
+    r"poster|camera[-\s]?ready|in\s+press)\b",
+    re.IGNORECASE,
+)
 
 
 def project_matches_repo(project: Any, repo_key: str, url: str) -> bool:
@@ -123,44 +136,49 @@ def _field_venue_evidence(
 ) -> list[VenueEvidence]:
     if not isinstance(text, str) or not text.strip():
         return []
-    years = [
-        (int(match.group(1)), match.start(), match.end())
-        for match in _YEAR_RE.finditer(text)
-    ]
-    if not years:
-        return []
     found: list[VenueEvidence] = []
-    for venue_id in sorted(venue_table.venues):
-        pattern = _venue_token_pattern(venue_id)
-        for match in pattern.finditer(text):
-            start, end = match.start(), match.end()
-            best: tuple[int, int, int] | None = None
-            for year, y_start, y_end in years:
-                distance = (
-                    y_start - end if y_start >= end else start - y_end
+    for segment in re.split(r"[.;\n]+", text):
+        if not segment.strip() or _NEGATIVE_VENUE_RE.search(segment):
+            continue
+        if basis == "comments" and not _POSITIVE_VENUE_RE.search(segment):
+            continue
+        years = [
+            (int(match.group(1)), match.start(), match.end())
+            for match in _YEAR_RE.finditer(segment)
+        ]
+        if not years:
+            continue
+        for venue_id in sorted(venue_table.venues):
+            pattern = _venue_token_pattern(venue_id)
+            for match in pattern.finditer(segment):
+                start, end = match.start(), match.end()
+                best: tuple[int, int, int] | None = None
+                for year, y_start, y_end in years:
+                    distance = (
+                        y_start - end if y_start >= end else start - y_end
+                    )
+                    distance = max(0, distance)
+                    if (
+                        best is None
+                        or distance < best[0]
+                        or (distance == best[0] and year < best[1])
+                    ):
+                        best = (distance, year, 1)
+                if best is None:
+                    continue
+                year = best[1]
+                if year not in venue_table.venues[venue_id]:
+                    continue
+                found.append(
+                    VenueEvidence(
+                        venue_id=venue_id,
+                        year=year,
+                        basis=basis,
+                        controlled=True,
+                        verified=True,
+                        observed_at=observed_at,
+                    )
                 )
-                distance = max(0, distance)
-                if (
-                    best is None
-                    or distance < best[0]
-                    or (distance == best[0] and year < best[1])
-                ):
-                    best = (distance, year, 1)
-            if best is None:
-                continue
-            year = best[1]
-            if year not in venue_table.venues[venue_id]:
-                continue
-            found.append(
-                VenueEvidence(
-                    venue_id=venue_id,
-                    year=year,
-                    basis=basis,
-                    controlled=True,
-                    verified=True,
-                    observed_at=observed_at,
-                )
-            )
     return found
 
 

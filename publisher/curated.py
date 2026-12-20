@@ -465,7 +465,7 @@ def curated_effective_cutoff_ms(
     stored = stored_map.get(paper_date)
     base = current if stored is None else int(stored)
     high = _curated_evidence_high_ts(conn, paper_date, current)
-    return max(base, high)
+    return min(current, max(base, high))
 
 
 def _normalized_curated_cutoffs(

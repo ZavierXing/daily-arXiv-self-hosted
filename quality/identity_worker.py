@@ -39,6 +39,7 @@ from quality.identity_storage import (
     commit_identity_provider_result,
     get_identity_candidate_attempt,
     get_identity_provider_state,
+    get_latest_identity_resolution_id,
     identity_provider_wait_until,
     record_identity_candidate_failure,
     record_identity_observation,
@@ -482,6 +483,11 @@ def _current_resolution(
              AND eligibility_rule_version=? AND registry_snapshot_id=?
              AND metadata_observation_fingerprint=?
              AND evidence_cutoff_ms IS ?
+             AND resolution_id = (
+                 SELECT resolution_id FROM quality_identity_resolutions
+                 WHERE arxiv_id=? AND version=?
+                 ORDER BY resolution_id DESC LIMIT 1
+             )
            ORDER BY resolution_id DESC
            LIMIT 1""",
         (
@@ -492,6 +498,8 @@ def _current_resolution(
             registry.snapshot_id,
             candidate.fingerprint,
             evidence_cutoff_ms,
+            candidate.arxiv_id,
+            candidate.version,
         ),
     ).fetchone()
 
@@ -587,7 +595,11 @@ def _load_cached_observation(
 
 
 def _resolution_evidence_fingerprint(
-    eligibility: Any, metadata_fingerprint: str, observed_at: int
+    eligibility: Any,
+    metadata_fingerprint: str,
+    observed_at: int,
+    *,
+    latest_resolution_id: int | None = None,
 ) -> str:
     import hashlib
 
@@ -596,6 +608,8 @@ def _resolution_evidence_fingerprint(
         "metadata_observation_fingerprint": metadata_fingerprint,
         "observed_at": observed_at,
     }
+    if latest_resolution_id is not None:
+        payload["latest_resolution_id"] = int(latest_resolution_id)
     raw = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
@@ -629,7 +643,12 @@ def _record_resolution_for_observations(
         else evidence_cutoff_ms
     )
     evidence_fp = _resolution_evidence_fingerprint(
-        eligibility, candidate.fingerprint, resolution_observed_at
+        eligibility,
+        candidate.fingerprint,
+        resolution_observed_at,
+        latest_resolution_id=get_latest_identity_resolution_id(
+            conn, candidate.arxiv_id, candidate.version
+        ),
     )
     resolution_id = record_identity_resolution(
         conn,
@@ -782,24 +801,12 @@ def _commit_parsed_outcome(
                         0,
                         0,
                     )
-                existing_resolution = conn.execute(
-                    """SELECT resolution_id, identity_status, pre_analysis_eligible
-                       FROM quality_identity_resolutions
-                       WHERE arxiv_id=? AND version=? AND identity_rule_version=?
-                         AND eligibility_rule_version=? AND registry_snapshot_id=?
-                         AND metadata_observation_fingerprint=?
-                         AND evidence_cutoff_ms IS ?
-                       ORDER BY resolution_id DESC LIMIT 1""",
-                    (
-                        candidate.arxiv_id,
-                        candidate.version,
-                        IDENTITY_RESOLUTION_RULE_VERSION,
-                        PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
-                        registry.snapshot_id,
-                        candidate.fingerprint,
-                        config.evidence_cutoff_ms,
-                    ),
-                ).fetchone()
+                existing_resolution = _current_resolution(
+                    conn,
+                    candidate,
+                    registry,
+                    evidence_cutoff_ms=config.evidence_cutoff_ms,
+                )
                 return (
                     _outcome_from_parsed(
                         candidate,
@@ -1417,6 +1424,7 @@ def run_identity_worker(
     selected: list[tuple[str, _CandidateMetadata, _CachedObservation | None]] = []
     claims = 0
     candidate_backoff_until: int | None = None
+    scan_stopped_reason: str | None = None
 
     def add_skip(item: IdentityWorkerOutcome) -> None:
         if len(cached_skip_outcomes) < cfg.batch_size:
@@ -1425,6 +1433,16 @@ def run_identity_worker(
     try:
         for arxiv_id, version in _candidate_keys(conn):
             if len(selected) >= cfg.batch_size:
+                break
+            if current_monotonic() >= deadline:
+                scan_stopped_reason = "elapsed_ceiling"
+                break
+            try:
+                scan_free = int(free_bytes_fn())
+            except Exception:
+                scan_free = 0
+            if scan_free < cfg.min_free_bytes:
+                scan_stopped_reason = "disk_ceiling"
                 break
             try:
                 candidate = _load_verified_metadata(
@@ -1519,15 +1537,31 @@ def run_identity_worker(
     observations_written = 0
     resolutions_written = 0
     candidates_failed_terminal = 0
-    stopped_reason: str | None = None
+    stopped_reason: str | None = scan_stopped_reason
     wait_until_ms: int | None = None
-    status = "completed"
-    if not selected and candidate_backoff_until is not None:
+    status = "partial" if scan_stopped_reason else "completed"
+    if (
+        not selected
+        and candidate_backoff_until is not None
+        and scan_stopped_reason is None
+    ):
         stopped_reason = "candidate_backoff"
         wait_until_ms = candidate_backoff_until
         status = "waiting"
 
     for _arxiv_id, candidate, cached_observation in selected:
+        if current_monotonic() >= deadline:
+            stopped_reason = "elapsed_ceiling"
+            status = "partial"
+            break
+        try:
+            free_bytes = int(free_bytes_fn())
+        except Exception:
+            free_bytes = 0
+        if free_bytes < cfg.min_free_bytes:
+            stopped_reason = "disk_ceiling"
+            status = "partial"
+            break
         if cached_observation is not None:
             outcome, written = _commit_cached_observation_resolution(
                 conn,
@@ -1575,24 +1609,12 @@ def run_identity_worker(
                 status = "partial"
                 break
             continue
-        if current_monotonic() >= deadline:
-            stopped_reason = "elapsed_ceiling"
-            status = "partial"
-            break
         if attempts_used >= cfg.max_attempts:
             stopped_reason = "attempt_ceiling"
             status = "partial"
             break
         if requests_sent >= cfg.max_requests:
             stopped_reason = "request_ceiling"
-            status = "partial"
-            break
-        try:
-            free_bytes = int(free_bytes_fn())
-        except Exception:
-            free_bytes = 0
-        if free_bytes < cfg.min_free_bytes:
-            stopped_reason = "disk_ceiling"
             status = "partial"
             break
         wait = identity_provider_wait_until(

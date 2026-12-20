@@ -18,6 +18,7 @@ from acquisition.semantic_scholar import (
     DEFAULT_TIMEOUT_MS,
     DEFAULT_TOTAL_TIMEOUT_MS,
     SemanticScholarCeilingCallbacks,
+    SemanticScholarCeilingExceeded,
     SemanticScholarConfig,
     SemanticScholarIdentityAdapter,
 )
@@ -44,6 +45,7 @@ from quality.identity_storage import (
     commit_identity_provider_result,
     get_identity_candidate_attempt,
     get_identity_provider_state,
+    get_latest_identity_resolution_id,
     identity_provider_wait_until,
     record_identity_candidate_failure,
     record_identity_observation,
@@ -121,6 +123,7 @@ from quality.semantic_scholar_worker_support import (
     _is_transient_failure,
     _outcome_from_s2,
     _received_at_or_fallback,
+    _resolution_evidence_fingerprint,
 )
 
 
@@ -219,17 +222,15 @@ class SemanticScholarWorkerConfig:
                 raise SemanticScholarWorkerError(f"{name} must be a non-negative integer")
             return int(str(raw).strip())
 
+        semantic_enabled = parse_bool(SEMANTIC_SCHOLAR_ENRICHER_ENABLED_ENV, False)
+        master_raw = env.get(IDENTITY_ENRICHER_ENABLED_ENV)
+        master_enabled = True
+        if master_raw is not None and str(master_raw).strip():
+            master_enabled = parse_bool(IDENTITY_ENRICHER_ENABLED_ENV, True)
         if enabled is not None:
-            resolved_enabled = bool(enabled)
+            resolved_enabled = bool(enabled) and master_enabled
         else:
-            semantic_enabled = parse_bool(
-                SEMANTIC_SCHOLAR_ENRICHER_ENABLED_ENV, False
-            )
-            master_raw = env.get(IDENTITY_ENRICHER_ENABLED_ENV)
-            master_not_falsy = True
-            if master_raw is not None and str(master_raw).strip():
-                master_not_falsy = parse_bool(IDENTITY_ENRICHER_ENABLED_ENV, True)
-            resolved_enabled = semantic_enabled and master_not_falsy
+            resolved_enabled = semantic_enabled and master_enabled
         cutoff_raw = env.get("IDENTITY_ENRICHER_EVIDENCE_CUTOFF_MS")
         if cutoff_raw is None or not str(cutoff_raw).strip():
             cutoff: int | None = None
@@ -378,25 +379,6 @@ def _strict_json_loads(raw: str) -> Any:
     )
 
 
-def _resolution_evidence_fingerprint(
-    eligibility: Any,
-    metadata_fingerprint: str,
-    observed_at: int,
-    *,
-    trigger_observation_id: int | str | None = None,
-) -> str:
-    payload = {
-        "resolution_fingerprint": eligibility.resolution_fingerprint,
-        "metadata_observation_fingerprint": metadata_fingerprint,
-        "observed_at": observed_at,
-        "trigger_observation_id": trigger_observation_id,
-    }
-    raw = json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
-    return "sha256:" + hashlib.sha256(raw).hexdigest()
-
-
 def _candidate_metadata(
     conn: sqlite3.Connection,
     arxiv_id: str,
@@ -479,6 +461,7 @@ def _normalize_candidates(
         iterator = iter(candidates)
     except TypeError as exc:
         raise SemanticScholarWorkerError("candidates must be iterable") from exc
+    del batch_size
     seen: set[tuple[str, int]] = set()
     result: list[tuple[str, int]] = []
     for item in iterator:
@@ -487,8 +470,6 @@ def _normalize_candidates(
             continue
         seen.add(key)
         result.append(key)
-        if len(result) >= batch_size:
-            break
     return result
 
 
@@ -619,6 +600,11 @@ def _current_resolution(
              AND eligibility_rule_version=? AND registry_snapshot_id=?
              AND metadata_observation_fingerprint=?
              AND evidence_cutoff_ms IS ?
+             AND resolution_id = (
+                 SELECT resolution_id FROM quality_identity_resolutions
+                 WHERE arxiv_id=? AND version=?
+                 ORDER BY resolution_id DESC LIMIT 1
+             )
            ORDER BY resolution_id DESC LIMIT 1""",
         (
             candidate.arxiv_id,
@@ -628,6 +614,8 @@ def _current_resolution(
             registry.snapshot_id,
             candidate.fingerprint,
             evidence_cutoff_ms,
+            candidate.arxiv_id,
+            candidate.version,
         ),
     ).fetchone()
 
@@ -667,6 +655,9 @@ def _record_resolution_for_combined(
         candidate.fingerprint,
         resolution_observed_at,
         trigger_observation_id=trigger_observation_id,
+        latest_resolution_id=get_latest_identity_resolution_id(
+            conn, candidate.arxiv_id, candidate.version
+        ),
     )
     resolution_id = record_identity_resolution(
         conn,
@@ -1286,13 +1277,30 @@ def _candidate_adapter(
     monotonic: Callable[[], float],
     deadline: float,
     requests_remaining: int,
+    min_interval_ms: int = 0,
+    start_ms: int | None = None,
 ) -> tuple[SemanticScholarIdentityAdapter, dict[str, int]]:
     hop_counter = {"count": 0}
+    spacing = {"last_ms": int(start_ms) if start_ms is not None else None}
 
     def before_request(hop: int) -> bool:
-        del hop
         if hop_counter["count"] >= requests_remaining:
             return False
+        if hop > 0 and min_interval_ms > 0:
+            try:
+                current = clock()
+            except Exception:
+                current = spacing["last_ms"]
+            if (
+                isinstance(current, bool)
+                or not isinstance(current, int)
+                or spacing["last_ms"] is None
+                or current - int(spacing["last_ms"]) < min_interval_ms
+            ):
+                raise SemanticScholarCeilingExceeded(
+                    "provider_interval", retryable=True
+                )
+            spacing["last_ms"] = int(current)
         hop_counter["count"] += 1
         return True
 
@@ -1399,8 +1407,24 @@ def run_semantic_scholar_worker(
     had_failure = False
     candidate_backoff_until: int | None = None
 
+    def ceiling_stop() -> str | None:
+        if current_monotonic() >= deadline:
+            return "elapsed_ceiling"
+        try:
+            free = int(free_bytes())
+        except Exception:
+            free = 0
+        if free < cfg.min_free_bytes:
+            return "disk_ceiling"
+        return None
+
     for arxiv_id, version in normalized_candidates:
         now_ms = sample_clock()
+        ceiling = ceiling_stop()
+        if ceiling is not None:
+            stopped_reason = ceiling
+            status = "partial"
+            break
         candidate = _candidate_metadata(
             conn, arxiv_id, version, as_of_ms=cfg.evidence_cutoff_ms
         )
@@ -1471,6 +1495,11 @@ def run_semantic_scholar_worker(
             evidence_cutoff_ms=cfg.evidence_cutoff_ms,
         )
         if cached is not None:
+            ceiling = ceiling_stop()
+            if ceiling is not None:
+                stopped_reason = ceiling
+                status = "partial"
+                break
             cached_outcome, wrote_resolution = _commit_cached_observation(
                 conn,
                 candidate=candidate,
@@ -1485,26 +1514,16 @@ def run_semantic_scholar_worker(
                 status = "partial"
                 break
             continue
+        if claims >= cfg.batch_size:
+            break
         claims += 1
         prior_attempts = int(prior.attempts) if prior is not None else 0
-        if current_monotonic() >= deadline:
-            stopped_reason = "elapsed_ceiling"
-            status = "partial"
-            break
         if attempts_used >= cfg.max_attempts:
             stopped_reason = "attempt_ceiling"
             status = "partial"
             break
         if requests_sent >= cfg.max_requests:
             stopped_reason = "request_ceiling"
-            status = "partial"
-            break
-        try:
-            free = int(free_bytes())
-        except Exception:
-            free = 0
-        if free < cfg.min_free_bytes:
-            stopped_reason = "disk_ceiling"
             status = "partial"
             break
         provider_state = get_identity_provider_state(
@@ -1587,6 +1606,8 @@ def run_semantic_scholar_worker(
             monotonic=current_monotonic,
             deadline=deadline,
             requests_remaining=max(0, cfg.max_requests - requests_sent),
+            min_interval_ms=cfg.min_interval_ms,
+            start_ms=now_ms,
         )
         try:
             fetch_outcome = adapter.fetch(

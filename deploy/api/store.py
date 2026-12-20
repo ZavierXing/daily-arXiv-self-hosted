@@ -1400,9 +1400,32 @@ def import_reviews_json(path: str, user: str, lang: str | None = None) -> int:
 def rekey_user(src: str, dst: str) -> tuple[int, int]:
     with _open_conn() as c:
         with write_tx(c):
-            n1 = c.execute("UPDATE OR IGNORE marks SET user=? WHERE user=?", (dst, src)).rowcount
-            n2 = c.execute("UPDATE OR IGNORE reviews SET user=? WHERE user=?", (dst, src)).rowcount
-            c.execute("UPDATE OR IGNORE mark_metadata SET user=? WHERE user=?", (dst, src))
+            src_mark_ids = [
+                str(row["id"])
+                for row in c.execute(
+                    "SELECT id FROM marks WHERE user=?", (src,)
+                ).fetchall()
+            ]
+            dst_mark_ids = {
+                str(row["id"])
+                for row in c.execute(
+                    "SELECT id FROM marks WHERE user=?", (dst,)
+                ).fetchall()
+            }
+            moved_mark_ids = [
+                mark_id for mark_id in src_mark_ids if mark_id not in dst_mark_ids
+            ]
+            n1 = c.execute(
+                "UPDATE OR IGNORE marks SET user=? WHERE user=?", (dst, src)
+            ).rowcount
+            n2 = c.execute(
+                "UPDATE OR IGNORE reviews SET user=? WHERE user=?", (dst, src)
+            ).rowcount
+            for mark_id in moved_mark_ids:
+                c.execute(
+                    "UPDATE OR IGNORE mark_metadata SET user=? WHERE user=? AND id=?",
+                    (dst, src, mark_id),
+                )
             c.execute("DELETE FROM marks WHERE user=?", (src,))
             c.execute("DELETE FROM mark_metadata WHERE user=?", (src,))
             c.execute("DELETE FROM reviews WHERE user=?", (src,))

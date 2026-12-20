@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -155,6 +157,28 @@ def _failure_mapping(outcome: Any) -> tuple[str, bool, str, int | None]:
     ):
         return mapped, True, mapped, outcome.retry_after_ms
     return mapped, bool(outcome.retryable), mapped, outcome.retry_after_ms
+
+
+def _resolution_evidence_fingerprint(
+    eligibility: Any,
+    metadata_fingerprint: str,
+    observed_at: int,
+    *,
+    trigger_observation_id: int | str | None = None,
+    latest_resolution_id: int | None = None,
+) -> str:
+    payload = {
+        "resolution_fingerprint": eligibility.resolution_fingerprint,
+        "metadata_observation_fingerprint": metadata_fingerprint,
+        "observed_at": observed_at,
+        "trigger_observation_id": trigger_observation_id,
+    }
+    if latest_resolution_id is not None:
+        payload["latest_resolution_id"] = int(latest_resolution_id)
+    raw = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
 def _received_at_or_fallback(outcome: Any, now_ms: int) -> int:
