@@ -641,7 +641,8 @@ function createHarness(options) {
   doc.body = doc.documentElement.children.find(n => n.tagName === 'BODY') || new Element('body', doc);
   doc.activeElement = doc.body;
 
-  // Execute every local script from index.html in order; skip CDN scripts.
+  // Execute every local application script from index.html in order; skip
+  // third-party CDN/vendored libraries that the harness provides as stubs.
   const scripts = [];
   const scriptRe = /<script([^>]*)>([\s\S]*?)<\/script>/gi;
   let m;
@@ -650,6 +651,7 @@ function createHarness(options) {
     if (attrs.src) {
       if (/^https?:\/\//i.test(attrs.src)) { scripts.push({ src: attrs.src, external: true }); continue; }
       const rel = attrs.src.split('?')[0];
+      if (/(^|\/)vendor\//.test(rel)) { scripts.push({ src: rel, external: true, vendor: true }); continue; }
       const code = fs.readFileSync(path.join(REPO, rel), 'utf8');
       vm.runInContext(code, sandbox, { filename: rel });
       scripts.push({ src: rel, external: false });

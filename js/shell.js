@@ -111,6 +111,51 @@
   function openDatePicker() { $('datePickerModal').hidden = false; }
   function closeDatePicker() { $('datePickerModal').hidden = true; }
 
+  function bindDateModalDismiss() {
+    $('dateChip').addEventListener('click', openDatePicker);
+    $('dpClose').addEventListener('click', closeDatePicker);
+    $('datePickerModal').addEventListener('click', function (e) {
+      if (e.target.id === 'datePickerModal') closeDatePicker();
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && !$('datePickerModal').hidden) closeDatePicker();
+    });
+    document.querySelectorAll('#datePresets .chip, #statsPresets .chip').forEach(function (b) {
+      b.addEventListener('click', function () {
+        var days = parseInt(b.dataset.days, 10);
+        var r = Store.presetRange(days === 1 ? 1 : days);
+        if (!r) return;
+        Store.setRange(r.start, r.end);
+        syncPickerTo(r);
+        closeDatePicker();
+      });
+    });
+  }
+
+  function initDatePickerFallback() {
+    var input = $('datepicker');
+    var host = input && input.parentNode;
+    if (input) input.hidden = true;
+    if (host) {
+      var select = document.createElement('select');
+      select.id = 'datepickerFallback';
+      select.setAttribute('aria-label', t('date.title'));
+      Store.state.availableDates.slice().reverse().forEach(function (date) {
+        var opt = document.createElement('option');
+        opt.value = date;
+        opt.textContent = date;
+        opt.selected = date === Store.state.end;
+        select.appendChild(opt);
+      });
+      select.addEventListener('change', function () {
+        Store.setRange(select.value, select.value);
+        closeDatePicker();
+      });
+      host.insertBefore(select, input);
+    }
+    bindDateModalDismiss();
+  }
+
   function initDatePicker() {
     var dates = Store.state.availableDates;
     var input = $('datepicker');
@@ -142,26 +187,7 @@
       fp.clear();
     });
 
-    $('dateChip').addEventListener('click', openDatePicker);
-    $('dpClose').addEventListener('click', closeDatePicker);
-    $('datePickerModal').addEventListener('click', function (e) {
-      if (e.target.id === 'datePickerModal') closeDatePicker();
-    });
-    document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape' && !$('datePickerModal').hidden) closeDatePicker();
-    });
-
-    // 预设:弹层里和统计页工具行里是同一套行为
-    document.querySelectorAll('#datePresets .chip, #statsPresets .chip').forEach(function (b) {
-      b.addEventListener('click', function () {
-        var days = parseInt(b.dataset.days, 10);
-        var r = Store.presetRange(days === 1 ? 1 : days);
-        if (!r) return;
-        Store.setRange(r.start, r.end);
-        syncPickerTo(r);
-        closeDatePicker();
-      });
-    });
+    bindDateModalDismiss();
   }
 
   function syncPickerTo(r) {
@@ -246,8 +272,15 @@
     }
 
     // 默认打开最新一天;数据多的时候一上来就拉 30 天会很慢
-    initDatePicker();
     paintDate();
+    try {
+      initDatePicker();
+    } catch (e) {
+      // A broken/blocked date-picker asset must never leave the date chip stuck
+      // on "Loading…" or prevent the paper list from booting.
+      console.error('[shell] date picker init failed', e);
+      initDatePickerFallback();
+    }
     Store.on('manifest', function () { refreshPickerForManifest(); });
 
     Router.register('papers',   { el: document.getElementById('view-papers'),   init: PapersView.init,   show: PapersView.show,   rerender: PapersView.rerender });
