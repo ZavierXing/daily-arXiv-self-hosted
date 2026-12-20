@@ -1160,3 +1160,123 @@ def test_held_backoff_overdue_and_future_retry_permutations_and_external_schedul
             assert job_snapshot(c, due.arxiv_id) == before
         finally:
             c.close()
+
+@pytest.mark.parametrize("overrides", base.CONTRADICTORY_ENVELOPE_OVERRIDES)
+def test_parameterized_contradictory_envelopes_hold_pre_existing_members(
+    tmp_path: Path, overrides: dict
+) -> None:
+    c, _, _ = base.open_store(tmp_path, "param_envelope_claim")
+    try:
+        seeded = base.seed_paper(
+            c,
+            "2605.36001",
+            payload_overrides=overrides,
+        )
+        auth = base.authorization_for(
+            seeded,
+            batch_id="batch-param-claim",
+            report_id="report-param-claim",
+        )
+        persist_authorization_batch(
+            c,
+            batch_id="batch-param-claim",
+            report_id="report-param-claim",
+            registry_snapshot_id=base.REGISTRY.snapshot_id,
+            identity_rule_version=IDENTITY_RESOLUTION_RULE_VERSION,
+            eligibility_rule_version=PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+            authorizations=[auth],
+            now_ms=NOW,
+        )
+        add_job(c, seeded.arxiv_id, created_at=10)
+        before = job_snapshot(c, seeded.arxiv_id)
+        assert claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+            registry=base.REGISTRY,
+        ) == []
+        assert job_snapshot(c, seeded.arxiv_id) == before
+        held = report_queue_claimability(
+            c,
+            current_profile=PROFILE,
+            now_ms=NOW,
+            registry=base.REGISTRY,
+        )
+        assert held.claimable == 0
+        assert held.held == 1
+        assert held.held_reasons == {"resolution_evidence_unavailable": 1}
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("status", ["RETRY_WAIT", "DEFERRED_QUOTA"])
+@pytest.mark.parametrize(
+    "cooldown_s,held_s,expected_s",
+    [
+        (None, None, 3600),
+        (3600, 1800, 1800),
+        (1800, 3600, 3600),
+        (7200, 900, 900),
+        (900, 7200, 7200),
+    ],
+)
+def test_uncapped_held_due_retry_uses_exact_held_delay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    cooldown_s: int | None,
+    held_s: int | None,
+    expected_s: int,
+) -> None:
+    if cooldown_s is None:
+        monkeypatch.delenv("QUOTA_COOLDOWN", raising=False)
+    else:
+        monkeypatch.setenv("QUOTA_COOLDOWN", str(cooldown_s))
+    if held_s is None:
+        monkeypatch.delenv("AUTHORIZATION_HELD_BACKOFF_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("AUTHORIZATION_HELD_BACKOFF_SECONDS", str(held_s))
+    c, _, _ = base.open_store(
+        tmp_path, f"held_exact_{status}_{cooldown_s}_{held_s}"
+    )
+    try:
+        due = base.seed_paper(c, "2605.37001", fetch_token=1)
+        add_job(
+            c,
+            due.arxiv_id,
+            status=status,
+            next_retry_at=NOW - 1,
+            attempt_count=1,
+            created_at=10,
+        )
+        before = job_snapshot(c, due.arxiv_id)
+        visibility = report_queue_claimability(
+            c,
+            current_profile=PROFILE,
+            now_ms=NOW,
+            registry=base.REGISTRY,
+        )
+        assert visibility.claimable == 0
+        assert visibility.held == 1
+        next_run = finalize_consumer_run_exit(
+            c,
+            current_profile=PROFILE,
+            baseline_ext_seq=0,
+            finish_ms=NOW,
+            queue_status="held",
+            capped=False,
+        )
+        assert next_run == NOW + expected_s * 1000
+        persisted = c.execute(
+            "SELECT next_run_at FROM consumer_state WHERE id=1"
+        ).fetchone()[0]
+        assert int(persisted) == next_run
+        assert job_snapshot(c, due.arxiv_id) == before
+    finally:
+        c.close()

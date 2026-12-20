@@ -235,6 +235,19 @@ def seed_paper(
     }
     from storage.schema import dumps_json_strict
 
+    if eligible:
+        from quality.openalex import classify_openalex_record_set
+
+        classification = classify_openalex_record_set(
+            [(tuple(work_linked_dois), ())],
+            requested_arxiv_id=arxiv_id,
+            metadata_doi=doi,
+        )
+        outcome_status = classification.status
+        outcome_reason = classification.reason
+    else:
+        outcome_status = "not_found"
+        outcome_reason = "not_found"
     payload = {
         "payload_version": 1,
         "provider": "openalex",
@@ -246,8 +259,8 @@ def seed_paper(
         "requested_arxiv_id": arxiv_id,
         "requested_version": version,
         "requested_doi": canonical_arxiv_doi(arxiv_id),
-        "outcome_status": "found" if eligible else "not_found",
-        "outcome_reason": "found" if eligible else "not_found",
+        "outcome_status": outcome_status,
+        "outcome_reason": outcome_reason,
         "observations": [work_payload] if eligible else [],
     }
     if payload_overrides:
@@ -1313,6 +1326,7 @@ def test_persisted_envelope_contradictions_rejected_and_journal_alias_positive(
         "requested_arxiv_id": "2605.20001",
         "requested_version": 1,
         "requested_doi": canonical_arxiv_doi("2605.20001"),
+        "metadata_doi": "10.1234/journal",
         "outcome_status": "found",
         "outcome_reason": "linked_journal_doi_alias",
         "observations": [
@@ -1599,3 +1613,219 @@ def test_manifest_expiry_field_presence_round_trips_all_formats_and_revokes(
         ) == []
     finally:
         c.close()
+
+CONTRADICTORY_ENVELOPE_OVERRIDES = [
+    {"requested_doi": canonical_arxiv_doi("2605.99999")},
+    {"outcome_status": "not_found", "outcome_reason": "no_matching_work"},
+    {
+        "requested_doi": canonical_arxiv_doi("2605.99999"),
+        "outcome_status": "not_found",
+        "outcome_reason": "no_matching_work",
+    },
+    {
+        "outcome_status": "mismatched",
+        "outcome_reason": "requested_doi_not_linked",
+    },
+    {
+        "outcome_status": "partial",
+        "outcome_reason": "incomplete_results",
+    },
+    {"outcome_status": "found", "outcome_reason": "not_found"},
+    {"outcome_status": "unknown_outcome"},
+    {"requested_version": True},
+]
+
+
+@pytest.mark.parametrize("overrides", CONTRADICTORY_ENVELOPE_OVERRIDES)
+def test_parameterized_contradictory_envelopes_fail_apply_atomically(
+    tmp_path: Path, overrides: dict[str, Any]
+) -> None:
+    c, _, _ = open_store(tmp_path, "param_envelope_apply")
+    try:
+        valid = seed_paper(c, "2605.34001", fetch_token=1)
+        forged = seed_paper(
+            c,
+            "2605.34002",
+            fetch_token=2,
+            payload_overrides=overrides,
+        )
+        mixed = manifest_for(
+            [
+                authorization_for(
+                    valid,
+                    batch_id="batch-param-env",
+                    report_id="report-param-env",
+                ),
+                authorization_for(
+                    forged,
+                    batch_id="batch-param-env",
+                    report_id="report-param-env",
+                ),
+            ],
+            batch_id="batch-param-env",
+            report_id="report-param-env",
+        )
+        with pytest.raises(AuthorizationManifestError):
+            apply_authorization_manifest(
+                c, mixed, now_ms=NOW, registry=REGISTRY
+            )
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_authorization_batches "
+            "WHERE batch_id='batch-param-env'"
+        ).fetchone()[0] == 0
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_authorization_members "
+            "WHERE batch_id='batch-param-env'"
+        ).fetchone()[0] == 0
+    finally:
+        c.close()
+
+
+def test_adapter_produced_outcomes_round_trip_through_worker_serialization(
+    tmp_path: Path,
+) -> None:
+    import test_identity_worker as wb
+    from quality.identity_worker_payload import (
+        IdentityWorkerError,
+        _deserialize_work_observations,
+        _serialize_work_observation,
+    )
+    from quality.openalex import (
+        classify_openalex_response,
+        parse_openalex_works_payload,
+    )
+    from acquisition.transport import HttpResponse
+
+    arxiv_id = "2605.35001"
+    adoi = canonical_arxiv_doi(arxiv_id)
+    work_ok = wb._work_payload(arxiv_id)
+    work_journal = wb._work_payload(
+        arxiv_id,
+        doi="https://doi.org/10.1234/journal",
+        ids_doi="https://doi.org/10.1234/journal",
+    )
+    work_truncated = wb._work_payload(arxiv_id, authors_count=2)
+    work_partial_missing = wb._work_payload(arxiv_id, title="")
+    work_unmatched = wb._work_payload(
+        arxiv_id,
+        doi="https://doi.org/10.5000/unmatched",
+        ids_doi="https://doi.org/10.5000/unmatched",
+    )
+    work_other_arxiv = wb._work_payload(
+        arxiv_id,
+        doi="https://doi.org/10.48550/arxiv.2605.99999",
+        ids_doi="https://doi.org/10.48550/arxiv.2605.99999",
+    )
+
+    adapter_outcomes = [
+        parse_openalex_works_payload(
+            wb._envelope(work_ok), arxiv_id, 1
+        ),
+        parse_openalex_works_payload(
+            wb._envelope(work_journal),
+            arxiv_id,
+            1,
+            metadata_doi="10.1234/journal",
+        ),
+        parse_openalex_works_payload(wb._envelope(), arxiv_id, 1),
+        classify_openalex_response(HttpResponse(status=404, body=b""), arxiv_id, 1),
+        parse_openalex_works_payload(
+            wb._envelope(work_ok, count=2), arxiv_id, 1
+        ),
+        parse_openalex_works_payload(
+            wb._envelope(work_truncated), arxiv_id, 1
+        ),
+        parse_openalex_works_payload(
+            wb._envelope(work_partial_missing), arxiv_id, 1
+        ),
+        parse_openalex_works_payload(
+            wb._envelope(work_unmatched), arxiv_id, 1
+        ),
+        parse_openalex_works_payload(
+            wb._envelope(work_other_arxiv),
+            arxiv_id,
+            1,
+            metadata_doi="10.1234/journal",
+        ),
+        parse_openalex_works_payload(
+            wb._envelope(work_ok, wb._work_payload(arxiv_id, work_id="W10002")),
+            arxiv_id,
+            1,
+        ),
+    ]
+    assert adapter_outcomes[0].status == "found" and adapter_outcomes[0].reason is None
+    assert adapter_outcomes[1].reason == "linked_journal_doi_alias"
+    assert adapter_outcomes[2].status == "not_found"
+    assert adapter_outcomes[3].status == "not_found"
+    assert adapter_outcomes[4].reason == "incomplete_results"
+    assert adapter_outcomes[5].status == "partial"
+    assert adapter_outcomes[6].status == "partial"
+    assert adapter_outcomes[7].status == "mismatched"
+    assert adapter_outcomes[8].status == "mismatched"
+    assert adapter_outcomes[9].status == "multiple"
+    for idx, outcome in enumerate(adapter_outcomes):
+        payload = {
+            "payload_version": 1,
+            "provider": "openalex",
+            "metadata_observation_fingerprint": "sha256:" + "a" * 64,
+            "metadata_observation_id": 1,
+            "metadata_doi": (
+                "10.1234/journal" if idx in (1, 8) else None
+            ),
+            "requested_arxiv_id": arxiv_id,
+            "requested_version": 1,
+            "requested_doi": outcome.requested_doi,
+            "outcome_status": outcome.status,
+            "outcome_reason": outcome.reason,
+            "observations": [
+                _serialize_work_observation(
+                    obs,
+                    expected_arxiv_id=arxiv_id,
+                    expected_version=1,
+                )
+                for obs in outcome.observations
+            ],
+        }
+        replay = _deserialize_work_observations(
+            payload,
+            row_id=10 + idx,
+            row_observed_at=1000,
+            row_fetch_token=10 + idx,
+            row_source_version="openalex_work_v1",
+            row_provenance="verified_exact",
+            expected_arxiv_id=arxiv_id,
+            expected_version=1,
+        )
+        assert len(replay) == len(outcome.observations)
+        if replay:
+            assert replay[0].linked_dois == outcome.observations[0].linked_dois
+            assert replay[0].authors_truncated == outcome.observations[0].authors_truncated
+    # A legitimate partial reason with an observation is preserved; incompatible reasons reject.
+    partial_payload = {
+        "payload_version": 1,
+        "provider": "openalex",
+        "metadata_doi": None,
+        "requested_arxiv_id": arxiv_id,
+        "requested_version": 1,
+        "requested_doi": adoi,
+        "outcome_status": "found",
+        "outcome_reason": None,
+        "observations": [
+            _serialize_work_observation(
+                adapter_outcomes[5].observations[0],
+                expected_arxiv_id=arxiv_id,
+                expected_version=1,
+            )
+        ],
+    }
+    with pytest.raises(IdentityWorkerError):
+        _deserialize_work_observations(
+            partial_payload,
+            row_id=99,
+            row_observed_at=1000,
+            row_fetch_token=99,
+            row_source_version="openalex_work_v1",
+            row_provenance="verified_exact",
+            expected_arxiv_id=arxiv_id,
+            expected_version=1,
+        )

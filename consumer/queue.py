@@ -3664,9 +3664,15 @@ def finalize_consumer_run_exit(
                 os.environ.get("AUTHORIZATION_HELD_BACKOFF_SECONDS"),
                 DEFAULT_AUTHORIZATION_HELD_BACKOFF_SECONDS,
             )
-            eff_next = max(
-                int(eff_next), int(finish_ms) + held_backoff_s * 1000
+            held_target = int(finish_ms) + held_backoff_s * 1000
+            due_held_retry = (
+                earliest_retry is not None
+                and int(earliest_retry) <= int(finish_ms)
             )
+            if not capped and due_held_retry:
+                eff_next = held_target
+            else:
+                eff_next = max(int(eff_next), held_target)
 
         c.execute(
             """UPDATE consumer_state

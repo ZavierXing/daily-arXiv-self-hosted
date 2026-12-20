@@ -147,6 +147,136 @@ class OpenAlexWorkOutcome:
         return tuple(record.work_id for record in self.records)
 
 
+@dataclass(frozen=True)
+class OpenAlexRecordSetClassification:
+    status: str
+    reason: str | None
+    include_observations: bool
+
+
+def classify_openalex_record_set(
+    records: Sequence[tuple[Sequence[str], Sequence[str]]],
+    *,
+    requested_arxiv_id: str,
+    metadata_doi: Any = None,
+) -> OpenAlexRecordSetClassification:
+    """Classify normalized (linked_dois, partial_reasons) record summaries identically to parsing."""
+    base, _ = canonical_arxiv_identity(requested_arxiv_id, 1)
+    requested_doi = canonical_arxiv_doi(base)
+    pinned_doi = normalize_openalex_metadata_doi(metadata_doi)
+    summaries = [
+        (tuple(linked), tuple(partial)) for linked, partial in records
+    ]
+    if not summaries:
+        return OpenAlexRecordSetClassification(
+            status=OPENALEX_STATUS_NOT_FOUND,
+            reason="no_matching_work",
+            include_observations=False,
+        )
+
+    def valid_journal_alias(linked_dois: tuple[str, ...]) -> bool:
+        if (
+            pinned_doi is None
+            or pinned_doi.startswith("10.48550/arxiv.")
+            or pinned_doi not in linked_dois
+        ):
+            return False
+        return not any(
+            doi.startswith("10.48550/arxiv.") for doi in linked_dois
+        )
+
+    matched: list[int] = []
+    aliased: list[int] = []
+    mismatched: list[int] = []
+    no_doi: list[int] = []
+    for index, (linked_dois, _partial) in enumerate(summaries):
+        if requested_doi in linked_dois:
+            matched.append(index)
+        elif valid_journal_alias(linked_dois):
+            aliased.append(index)
+        elif linked_dois:
+            mismatched.append(index)
+        else:
+            no_doi.append(index)
+
+    def has_competing_arxiv_doi(linked_dois: tuple[str, ...]) -> bool:
+        return any(doi.startswith("10.48550/arxiv.") for doi in linked_dois)
+
+    unvalidated_mismatch = [
+        index
+        for index in mismatched
+        if pinned_doi is None
+        and not has_competing_arxiv_doi(summaries[index][0])
+    ]
+    if unvalidated_mismatch:
+        return OpenAlexRecordSetClassification(
+            status=OPENALEX_STATUS_MISMATCHED,
+            reason="requested_doi_not_linked",
+            include_observations=False,
+        )
+    if len(summaries) > 1:
+        if not matched and not aliased:
+            if mismatched:
+                return OpenAlexRecordSetClassification(
+                    status=OPENALEX_STATUS_MISMATCHED,
+                    reason="requested_doi_not_linked",
+                    include_observations=True,
+                )
+            reasons = sorted(
+                {
+                    item
+                    for _linked, partial in summaries
+                    for item in partial
+                }
+            )
+            return OpenAlexRecordSetClassification(
+                status=OPENALEX_STATUS_PARTIAL,
+                reason=reasons[0] if reasons else "incomplete_work_fields",
+                include_observations=True,
+            )
+        return OpenAlexRecordSetClassification(
+            status=OPENALEX_STATUS_MULTIPLE,
+            reason="multiple_works",
+            include_observations=True,
+        )
+    partial = summaries[0][1]
+    if 0 in matched:
+        if partial:
+            return OpenAlexRecordSetClassification(
+                status=OPENALEX_STATUS_PARTIAL,
+                reason=partial[0],
+                include_observations=True,
+            )
+        return OpenAlexRecordSetClassification(
+            status=OPENALEX_STATUS_FOUND,
+            reason=None,
+            include_observations=True,
+        )
+    if 0 in aliased:
+        if partial:
+            return OpenAlexRecordSetClassification(
+                status=OPENALEX_STATUS_PARTIAL,
+                reason=partial[0],
+                include_observations=True,
+            )
+        return OpenAlexRecordSetClassification(
+            status=OPENALEX_STATUS_FOUND,
+            reason="linked_journal_doi_alias",
+            include_observations=True,
+        )
+    if 0 in mismatched:
+        return OpenAlexRecordSetClassification(
+            status=OPENALEX_STATUS_MISMATCHED,
+            reason="requested_doi_not_linked",
+            include_observations=True,
+        )
+    return OpenAlexRecordSetClassification(
+        status=OPENALEX_STATUS_PARTIAL,
+        reason=partial[0] if partial else "incomplete_work_fields",
+        include_observations=True,
+    )
+
+
 def _canonical_request_identity(
     arxiv_id: Any, version: Any = None
 ) -> tuple[str, int]:
@@ -953,102 +1083,22 @@ def parse_openalex_works_payload(
             identity_provenance=identity_provenance,
         )
 
-    def valid_journal_alias(record: OpenAlexWorkRecord) -> bool:
-        if (
-            pinned_doi is None
-            or pinned_doi.startswith("10.48550/arxiv.")
-            or pinned_doi not in record.linked_dois
-        ):
-            return False
-        return not any(
-            doi.startswith("10.48550/arxiv.") for doi in record.linked_dois
-        )
-
-    matched: list[OpenAlexWorkRecord] = []
-    aliased: list[OpenAlexWorkRecord] = []
-    mismatched: list[OpenAlexWorkRecord] = []
-    no_doi: list[OpenAlexWorkRecord] = []
-    for record in records:
-        if requested_doi in record.linked_dois:
-            matched.append(record)
-        elif valid_journal_alias(record):
-            aliased.append(record)
-        elif record.linked_dois:
-            mismatched.append(record)
-        else:
-            no_doi.append(record)
-
-    def has_competing_arxiv_doi(record: OpenAlexWorkRecord) -> bool:
-        return any(
-            doi.startswith("10.48550/arxiv.") for doi in record.linked_dois
-        )
-
-    unvalidated_mismatch = [
-        record
-        for record in mismatched
-        if pinned_doi is None and not has_competing_arxiv_doi(record)
-    ]
-    if unvalidated_mismatch:
-        return OpenAlexWorkOutcome(
-            status=OPENALEX_STATUS_MISMATCHED,
-            reason="requested_doi_not_linked",
-            requested_arxiv_id=base,
-            requested_version=requested_version,
-            requested_doi=requested_doi,
-            http_status=200,
-            records=tuple(records),
-            observations=(),
-        )
-    observations = tuple(observation_for(record) for record in records)
-    if len(records) > 1:
-        if not matched and not aliased:
-            if mismatched:
-                status = OPENALEX_STATUS_MISMATCHED
-                reason = "requested_doi_not_linked"
-            else:
-                status = OPENALEX_STATUS_PARTIAL
-                reasons = sorted(
-                    {item for record in records for item in record.partial_reasons}
-                )
-                reason = reasons[0] if reasons else "incomplete_work_fields"
-        else:
-            status = OPENALEX_STATUS_MULTIPLE
-            reason = "multiple_works"
-        return OpenAlexWorkOutcome(
-            status=status,
-            reason=reason,
-            requested_arxiv_id=base,
-            requested_version=requested_version,
-            requested_doi=requested_doi,
-            http_status=200,
-            records=tuple(records),
-            observations=observations,
-        )
-    record = records[0]
-    if record in matched:
-        if record.partial_reasons:
-            status = OPENALEX_STATUS_PARTIAL
-            reason = record.partial_reasons[0]
-        else:
-            status = OPENALEX_STATUS_FOUND
-            reason = None
-    elif record in aliased:
-        if record.partial_reasons:
-            status = OPENALEX_STATUS_PARTIAL
-            reason = record.partial_reasons[0]
-        else:
-            status = OPENALEX_STATUS_FOUND
-            reason = "linked_journal_doi_alias"
-    elif record in mismatched:
-        status = OPENALEX_STATUS_MISMATCHED
-        reason = "requested_doi_not_linked"
-    else:
-        status = OPENALEX_STATUS_PARTIAL
-        reasons = record.partial_reasons
-        reason = reasons[0] if reasons else "incomplete_work_fields"
+    classification = classify_openalex_record_set(
+        [
+            (record.linked_dois, record.partial_reasons)
+            for record in records
+        ],
+        requested_arxiv_id=base,
+        metadata_doi=metadata_doi,
+    )
+    observations = (
+        tuple(observation_for(record) for record in records)
+        if classification.include_observations
+        else ()
+    )
     return OpenAlexWorkOutcome(
-        status=status,
-        reason=reason,
+        status=classification.status,
+        reason=classification.reason,
         requested_arxiv_id=base,
         requested_version=requested_version,
         requested_doi=requested_doi,
@@ -1399,8 +1449,10 @@ __all__ = [
     "OPENALEX_STATUS_TIMEOUT",
     "OpenAlexParseError",
     "OpenAlexWorkOutcome",
+    "OpenAlexRecordSetClassification",
     "OpenAlexWorkRecord",
     "canonical_openalex_request_identity",
+    "classify_openalex_record_set",
     "classify_openalex_response",
     "normalize_openalex_metadata_doi",
     "openalex_work_lookup_path",

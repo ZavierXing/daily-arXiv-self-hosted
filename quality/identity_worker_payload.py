@@ -18,6 +18,8 @@ from quality.openalex import (
     OPENALEX_STATUS_MULTIPLE,
     OPENALEX_STATUS_NOT_FOUND,
     OPENALEX_STATUS_PARTIAL,
+    classify_openalex_record_set,
+    normalize_openalex_metadata_doi,
 )
 
 
@@ -65,6 +67,21 @@ def _serialize_work_observation(
         "authors_truncated": observation.authors_truncated,
     }
 
+
+
+def _observation_partial_reasons(observation: WorkObservation) -> tuple[str, ...]:
+    reasons: set[str] = set()
+    if not observation.title.strip():
+        reasons.add("work_title_missing")
+    if not observation.authors:
+        reasons.add("work_authors_missing")
+    if any(not author.name.strip() for author in observation.authors):
+        reasons.add("work_author_name_missing")
+    if observation.authors_truncated:
+        reasons.add("work_authors_truncated")
+    if not observation.linked_dois:
+        reasons.add("work_doi_missing")
+    return tuple(sorted(reasons))
 
 
 def _deserialize_work_observations(
@@ -116,6 +133,11 @@ def _deserialize_work_observations(
         not isinstance(outcome_reason, str) or not outcome_reason.strip()
     ):
         raise IdentityWorkerError("invalid_payload_outcome_reason")
+    metadata_doi = payload.get("metadata_doi")
+    try:
+        normalize_openalex_metadata_doi(metadata_doi)
+    except ValueError as exc:
+        raise IdentityWorkerError("invalid_payload_metadata_doi") from exc
     raw_observations = payload.get("observations")
     if not isinstance(raw_observations, list):
         raise IdentityWorkerError("invalid_payload_observations")
@@ -218,12 +240,39 @@ def _deserialize_work_observations(
                 identity_provenance=IDENTITY_PROVENANCE_VERIFIED_EXACT,
             )
         )
-    if outcome_status == OPENALEX_STATUS_NOT_FOUND and result:
-        raise IdentityWorkerError("contradictory_not_found_observations")
-    if outcome_status == OPENALEX_STATUS_FOUND and len(result) != 1:
-        raise IdentityWorkerError("contradictory_found_observations")
-    if outcome_status == OPENALEX_STATUS_MULTIPLE and len(result) < 2:
-        raise IdentityWorkerError("contradictory_multiple_observations")
+    if outcome_status == OPENALEX_STATUS_NOT_FOUND:
+        if result:
+            raise IdentityWorkerError("contradictory_not_found_observations")
+        if outcome_reason not in ("not_found", "no_matching_work"):
+            raise IdentityWorkerError("contradictory_outcome_reason")
+        return ()
+    if outcome_status == OPENALEX_STATUS_PARTIAL and outcome_reason == "incomplete_results":
+        if result:
+            raise IdentityWorkerError("contradictory_partial_observations")
+        return ()
+    if outcome_status == OPENALEX_STATUS_MISMATCHED and not result:
+        if outcome_reason != "requested_doi_not_linked":
+            raise IdentityWorkerError("contradictory_outcome_reason")
+        return ()
+    if not result:
+        raise IdentityWorkerError("contradictory_empty_observations")
+    try:
+        classification = classify_openalex_record_set(
+            [
+                (observation.linked_dois, _observation_partial_reasons(observation))
+                for observation in result
+            ],
+            requested_arxiv_id=expected_arxiv_id,
+            metadata_doi=metadata_doi,
+        )
+    except ValueError as exc:
+        raise IdentityWorkerError("invalid_payload_metadata_doi") from exc
+    if (
+        not classification.include_observations
+        or classification.status != outcome_status
+        or classification.reason != outcome_reason
+    ):
+        raise IdentityWorkerError("contradictory_payload_outcome")
     return tuple(result)
 
 
