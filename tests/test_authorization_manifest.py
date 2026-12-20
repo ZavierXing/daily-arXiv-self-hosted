@@ -154,6 +154,8 @@ def seed_paper(
     evidence_fingerprint: str | None = None,
     registry: Any = REGISTRY,
     record_resolution: bool = True,
+    linked_dois: tuple[str, ...] | None = None,
+    payload_overrides: dict[str, Any] | None = None,
 ) -> SeededPaper:
     authors = (author,)
     content_hash = compute_content_hash(title, summary, authors)
@@ -205,6 +207,11 @@ def seed_paper(
         observed_at=observed_at,
         identity_provenance=provenance,
     )
+    work_linked_dois = (
+        list(linked_dois)
+        if linked_dois is not None
+        else [canonical_arxiv_doi(arxiv_id)]
+    )
     work_payload = {
         "provider": "openalex",
         "work_id": "W1",
@@ -222,7 +229,7 @@ def seed_paper(
                 "raw_affiliations": ["Princeton University"],
             }
         ],
-        "linked_dois": [canonical_arxiv_doi(arxiv_id)],
+        "linked_dois": work_linked_dois,
         "doi": None,
         "authors_truncated": False,
     }
@@ -243,6 +250,8 @@ def seed_paper(
         "outcome_reason": "found" if eligible else "not_found",
         "observations": [work_payload] if eligible else [],
     }
+    if payload_overrides:
+        payload.update(payload_overrides)
     with write_tx(c):
         cur_obs = c.execute(
             """INSERT INTO quality_identity_observations (
@@ -270,7 +279,7 @@ def seed_paper(
                 author_id=author_id,
             ),
         ),
-        linked_dois=(canonical_arxiv_doi(arxiv_id),),
+        linked_dois=tuple(work_linked_dois),
         observed_at=observed_at,
         observation_id=f"{identity_observation_id}:0",
         fetch_token=fetch_token,
@@ -1287,5 +1296,306 @@ def test_parsed_manifest_objects_and_mapping_size_revalidated_before_mutation(
         with pytest.raises(AuthorizationManifestError) as exc_info:
             parse_authorization_manifest(huge)
         assert exc_info.value.code == "manifest_too_large"
+    finally:
+        c.close()
+
+def test_persisted_envelope_contradictions_rejected_and_journal_alias_positive(
+    tmp_path: Path,
+) -> None:
+    from quality.identity_worker_payload import (
+        IdentityWorkerError,
+        _deserialize_work_observations,
+    )
+
+    base_payload = {
+        "payload_version": 1,
+        "provider": "openalex",
+        "requested_arxiv_id": "2605.20001",
+        "requested_version": 1,
+        "requested_doi": canonical_arxiv_doi("2605.20001"),
+        "outcome_status": "found",
+        "outcome_reason": "linked_journal_doi_alias",
+        "observations": [
+            {
+                "provider": "openalex",
+                "work_id": "W20001",
+                "arxiv_id": "2605.20001",
+                "version": 1,
+                "title": DEFAULT_TITLE,
+                "authors": [
+                    {
+                        "name": DEFAULT_AUTHOR,
+                        "author_id": DEFAULT_AUTHOR_ID,
+                        "collective": False,
+                        "institutions": [
+                            {"openalex_id": "I1003", "name": "Princeton University"}
+                        ],
+                        "raw_affiliations": ["Princeton University"],
+                    }
+                ],
+                "linked_dois": ["10.1234/journal"],
+                "doi": None,
+                "authors_truncated": False,
+            }
+        ],
+    }
+    kwargs = dict(
+        row_id=1,
+        row_observed_at=1000,
+        row_fetch_token=1,
+        row_source_version="openalex_work_v1",
+        row_provenance="verified_exact",
+        expected_arxiv_id="2605.20001",
+        expected_version=1,
+    )
+    alias_works = _deserialize_work_observations(base_payload, **kwargs)
+    assert len(alias_works) == 1
+    assert alias_works[0].linked_dois == ("10.1234/journal",)
+    negative = copy.deepcopy(base_payload)
+    negative["outcome_status"] = "not_found"
+    negative["outcome_reason"] = "no_matching_work"
+    negative["observations"] = []
+    assert _deserialize_work_observations(negative, **kwargs) == ()
+    for mutate in (
+        lambda p: p.update({"requested_doi": canonical_arxiv_doi("2605.99999")}),
+        lambda p: p.update(
+            {"outcome_status": "not_found", "outcome_reason": "no_matching_work"}
+        ),
+        lambda p: p.update(
+            {
+                "requested_doi": canonical_arxiv_doi("2605.99999"),
+                "outcome_status": "not_found",
+                "outcome_reason": "no_matching_work",
+            }
+        ),
+        lambda p: p.update({"outcome_status": "unknown_outcome"}),
+        lambda p: p.update({"requested_version": True}),
+        lambda p: p["observations"][0].update({"version": True}),
+    ):
+        bad = copy.deepcopy(base_payload)
+        mutate(bad)
+        with pytest.raises(IdentityWorkerError):
+            _deserialize_work_observations(bad, **kwargs)
+
+    c, _, _ = open_store(tmp_path, "envelope_contradictions")
+    try:
+        # Wrong request DOI alone, not_found with Work alone, and both together.
+        bad_cases = [
+            ({"requested_doi": canonical_arxiv_doi("2605.99999")}),
+            ({"outcome_status": "not_found", "outcome_reason": "no_matching_work"}),
+            (
+                {
+                    "requested_doi": canonical_arxiv_doi("2605.99999"),
+                    "outcome_status": "not_found",
+                    "outcome_reason": "no_matching_work",
+                }
+            ),
+        ]
+        for idx, overrides in enumerate(bad_cases, start=1):
+            seeded = seed_paper(
+                c,
+                f"2605.3100{idx}",
+                fetch_token=idx,
+                payload_overrides=overrides,
+            )
+            auth = authorization_for(
+                seeded,
+                batch_id=f"batch-badenv-{idx}",
+                report_id=f"report-badenv-{idx}",
+            )
+            with pytest.raises(AuthorizationManifestError) as exc_info:
+                apply_authorization_manifest(
+                    c,
+                    manifest_for(
+                        [auth],
+                        batch_id=f"batch-badenv-{idx}",
+                        report_id=f"report-badenv-{idx}",
+                    ),
+                    now_ms=NOW,
+                    registry=REGISTRY,
+                )
+            assert exc_info.value.code == "authorization_not_current"
+            assert c.execute(
+                "SELECT COUNT(*) FROM quality_authorization_batches WHERE batch_id=?",
+                (f"batch-badenv-{idx}",),
+            ).fetchone()[0] == 0
+
+        # Mixed valid + contradictory apply rolls back atomically.
+        valid = seed_paper(c, "2605.31010", fetch_token=10)
+        forged = seed_paper(
+            c,
+            "2605.31011",
+            fetch_token=11,
+            payload_overrides={
+                "requested_doi": canonical_arxiv_doi("2605.99999")
+            },
+        )
+        mixed_manifest = manifest_for(
+            [
+                authorization_for(
+                    valid, batch_id="batch-badenv-mix", report_id="report-badenv-mix"
+                ),
+                authorization_for(
+                    forged, batch_id="batch-badenv-mix", report_id="report-badenv-mix"
+                ),
+            ],
+            batch_id="batch-badenv-mix",
+            report_id="report-badenv-mix",
+        )
+        with pytest.raises(AuthorizationManifestError):
+            apply_authorization_manifest(
+                c, mixed_manifest, now_ms=NOW, registry=REGISTRY
+            )
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_authorization_members WHERE batch_id='batch-badenv-mix'"
+        ).fetchone()[0] == 0
+
+        # Genuine journal-alias evidence remains valid with canonical request DOI.
+        journal = seed_paper(
+            c,
+            "2605.31012",
+            fetch_token=12,
+            doi="10.1234/journal",
+            linked_dois=("10.1234/journal",),
+        )
+        assert journal.eligibility.eligible is True
+        journal_auth = authorization_for(
+            journal, batch_id="batch-journal", report_id="report-journal"
+        )
+        assert apply_authorization_manifest(
+            c,
+            manifest_for(
+                [journal_auth], batch_id="batch-journal", report_id="report-journal"
+            ),
+            now_ms=NOW,
+            registry=REGISTRY,
+        ) == {"members_inserted": 1, "members_total": 1}
+    finally:
+        c.close()
+
+
+def test_manifest_expiry_field_presence_round_trips_all_formats_and_revokes(
+    tmp_path: Path,
+) -> None:
+    c, _, _ = open_store(tmp_path, "expiry_presence")
+    try:
+        seeds = [
+            seed_paper(c, f"2605.3200{idx}", fetch_token=idx)
+            for idx in (1, 2, 3)
+        ]
+
+        def make_manifest(tag: str) -> dict[str, Any]:
+            auths = [
+                authorization_for(
+                    seeds[0],
+                    batch_id=f"batch-exp-{tag}",
+                    report_id=f"report-exp-{tag}",
+                    expires_at_ms=None,
+                ),
+                authorization_for(
+                    seeds[1],
+                    batch_id=f"batch-exp-{tag}",
+                    report_id=f"report-exp-{tag}",
+                    expires_at_ms=None,
+                ),
+                authorization_for(
+                    seeds[2],
+                    batch_id=f"batch-exp-{tag}",
+                    report_id=f"report-exp-{tag}",
+                    expires_at_ms=NOW + 600_000,
+                ),
+            ]
+            manifest = manifest_for(
+                auths,
+                batch_id=f"batch-exp-{tag}",
+                report_id=f"report-exp-{tag}",
+            )
+            del manifest["entries"][0]["expires_at_ms"]
+            return reseal_manifest(manifest)
+
+        for fmt in ("mapping", "bytes", "json_string", "path", "parsed"):
+            manifest = make_manifest(fmt)
+            if fmt == "mapping":
+                target: Any = manifest
+            elif fmt == "bytes":
+                target = json.dumps(manifest).encode("utf-8")
+            elif fmt == "json_string":
+                target = json.dumps(manifest)
+            elif fmt == "path":
+                target = tmp_path / f"{fmt}.json"
+                target.write_text(json.dumps(manifest), encoding="utf-8")
+            else:
+                target = parse_authorization_manifest(manifest)
+            parsed = parse_authorization_manifest(target)
+            assert parsed.entry_expiry_present == (False, True, True)
+            assert parsed.entries[0].expires_at_ms is None
+            assert parsed.entries[1].expires_at_ms is None
+            assert parsed.entries[2].expires_at_ms == NOW + 600_000
+            assert parse_authorization_manifest(parsed) == parsed
+            assert apply_authorization_manifest(
+                c, target, now_ms=NOW, registry=REGISTRY
+            ) == {"members_inserted": 3, "members_total": 3}
+            if fmt == "mapping":
+                # Apply mapping, revoke the original JSON string representation.
+                revoked = revoke_authorization_manifest(
+                    c, json.dumps(manifest), now_ms=NOW + 1
+                )
+            elif fmt == "json_string":
+                revoked = revoke_authorization_manifest(
+                    c, manifest, now_ms=NOW + 1
+                )
+            elif fmt == "parsed":
+                revoked = revoke_authorization_manifest(
+                    c, parsed, now_ms=NOW + 1
+                )
+            else:
+                revoked = revoke_authorization_manifest(
+                    c, target, now_ms=NOW + 1
+                )
+            assert revoked == 3
+            assert c.execute(
+                "SELECT state FROM quality_authorization_batches WHERE batch_id=?",
+                (f"batch-exp-{fmt}",),
+            ).fetchone()[0] == "revoked"
+            assert c.execute(
+                "SELECT COUNT(*) FROM quality_authorization_members "
+                "WHERE batch_id=? AND state='active'",
+                (f"batch-exp-{fmt}",),
+            ).fetchone()[0] == 0
+
+        # Omitted expiry presence cannot hide a non-null value on a parsed object.
+        parsed_mixed = parse_authorization_manifest(make_manifest("badobj"))
+        bad_obj = replace(
+            parsed_mixed,
+            entries=(
+                replace(parsed_mixed.entries[0], expires_at_ms=123),
+                *parsed_mixed.entries[1:],
+            ),
+        )
+        with pytest.raises(AuthorizationManifestError):
+            parse_authorization_manifest(bad_obj)
+
+        # Revocation leaves no subsequent enforced claim.
+        from consumer.queue import claim_jobs
+
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO analysis_jobs (
+                       arxiv_id, version, analysis_profile, status, created_at
+                   ) VALUES (?, 1, ?, 'PENDING', 10)""",
+                (seeds[0].arxiv_id, PROFILE),
+            )
+        assert claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW + 2,
+            limit=5,
+            authorization_enforcement=True,
+            registry=REGISTRY,
+        ) == []
     finally:
         c.close()

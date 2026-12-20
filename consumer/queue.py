@@ -3560,10 +3560,29 @@ def finalize_consumer_run_exit(
         if retry_row is not None and retry_row["min_retry"] is not None:
             earliest_retry = max(int(finish_ms), int(retry_row["min_retry"]))
 
+        held_future_retry: int | None = None
+        if queue_status == "held":
+            future_row = c.execute(
+                """SELECT MIN(aj.next_retry_at) AS min_retry
+                   FROM analysis_jobs aj
+                   JOIN papers p ON p.arxiv_id = aj.arxiv_id
+                   WHERE aj.status IN ('RETRY_WAIT', 'DEFERRED_QUOTA')
+                     AND aj.analysis_profile = ?
+                     AND aj.version = p.latest_version
+                     AND aj.next_retry_at IS NOT NULL
+                     AND aj.next_retry_at > ?""",
+                (current_profile, int(finish_ms)),
+            ).fetchone()
+            if future_row is not None and future_row["min_retry"] is not None:
+                held_future_retry = int(future_row["min_retry"])
+
         short_candidates: list[int] = []
         if queue_status == "codex_busy":
             busy_target = int(finish_ms) + DEFAULT_SHORT_ACCOUNT_BACKOFF_SECONDS * 1000
             short_candidates.append(busy_target)
+        elif queue_status == "held":
+            if held_future_retry is not None:
+                short_candidates.append(held_future_retry)
         elif earliest_retry is not None:
             short_candidates.append(earliest_retry)
 
@@ -3629,9 +3648,6 @@ def finalize_consumer_run_exit(
             else:
                 eff_next = baseline_next
 
-        held_future_retry = (
-            earliest_retry is not None and int(earliest_retry) > int(finish_ms)
-        )
         has_account_constraint = (
             confirmed_quota_active is not None
             or r_active is not None
@@ -3640,7 +3656,7 @@ def finalize_consumer_run_exit(
         external_override = cur_ext_seq != int(baseline_ext_seq) and cur_next is not None
         if (
             queue_status == "held"
-            and not held_future_retry
+            and held_future_retry is None
             and not has_account_constraint
             and not external_override
         ):

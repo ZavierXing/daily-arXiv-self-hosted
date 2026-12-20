@@ -10,6 +10,14 @@ from quality.identity_models import (
     WorkAuthor,
     WorkInstitution,
     WorkObservation,
+    canonical_arxiv_doi,
+)
+from quality.openalex import (
+    OPENALEX_STATUS_FOUND,
+    OPENALEX_STATUS_MISMATCHED,
+    OPENALEX_STATUS_MULTIPLE,
+    OPENALEX_STATUS_NOT_FOUND,
+    OPENALEX_STATUS_PARTIAL,
 )
 
 
@@ -72,14 +80,42 @@ def _deserialize_work_observations(
 ) -> tuple[WorkObservation, ...]:
     if row_provenance != IDENTITY_PROVENANCE_VERIFIED_EXACT:
         raise IdentityWorkerError("observation_not_verified_exact")
-    if payload.get("payload_version") != 1:
+    payload_version = payload.get("payload_version")
+    if (
+        isinstance(payload_version, bool)
+        or not isinstance(payload_version, int)
+        or payload_version != 1
+    ):
         raise IdentityWorkerError("unsupported_payload_version")
     if payload.get("provider") != PROVIDER_OPENALEX:
         raise IdentityWorkerError("invalid_payload_provider")
-    if payload.get("requested_arxiv_id") != expected_arxiv_id:
+    requested_arxiv = payload.get("requested_arxiv_id")
+    if not isinstance(requested_arxiv, str) or requested_arxiv != expected_arxiv_id:
         raise IdentityWorkerError("payload_arxiv_mismatch")
-    if payload.get("requested_version") != expected_version:
+    requested_version = payload.get("requested_version")
+    if (
+        isinstance(requested_version, bool)
+        or not isinstance(requested_version, int)
+        or requested_version != expected_version
+    ):
         raise IdentityWorkerError("payload_version_mismatch")
+    expected_requested_doi = canonical_arxiv_doi(expected_arxiv_id)
+    if payload.get("requested_doi") != expected_requested_doi:
+        raise IdentityWorkerError("payload_request_doi_mismatch")
+    outcome_status = payload.get("outcome_status")
+    if not isinstance(outcome_status, str) or outcome_status not in (
+        OPENALEX_STATUS_FOUND,
+        OPENALEX_STATUS_PARTIAL,
+        OPENALEX_STATUS_MISMATCHED,
+        OPENALEX_STATUS_MULTIPLE,
+        OPENALEX_STATUS_NOT_FOUND,
+    ):
+        raise IdentityWorkerError("invalid_payload_outcome_status")
+    outcome_reason = payload.get("outcome_reason")
+    if outcome_reason is not None and (
+        not isinstance(outcome_reason, str) or not outcome_reason.strip()
+    ):
+        raise IdentityWorkerError("invalid_payload_outcome_reason")
     raw_observations = payload.get("observations")
     if not isinstance(raw_observations, list):
         raise IdentityWorkerError("invalid_payload_observations")
@@ -89,9 +125,14 @@ def _deserialize_work_observations(
             raise IdentityWorkerError("invalid_observation_entry")
         if item.get("provider") != PROVIDER_OPENALEX:
             raise IdentityWorkerError("invalid_observation_provider")
+        item_arxiv = item.get("arxiv_id")
+        item_version = item.get("version")
         if (
-            item.get("arxiv_id") != expected_arxiv_id
-            or item.get("version") != expected_version
+            not isinstance(item_arxiv, str)
+            or item_arxiv != expected_arxiv_id
+            or isinstance(item_version, bool)
+            or not isinstance(item_version, int)
+            or item_version != expected_version
         ):
             raise IdentityWorkerError("invalid_observation_envelope")
         raw_authors = item.get("authors")
@@ -177,6 +218,12 @@ def _deserialize_work_observations(
                 identity_provenance=IDENTITY_PROVENANCE_VERIFIED_EXACT,
             )
         )
+    if outcome_status == OPENALEX_STATUS_NOT_FOUND and result:
+        raise IdentityWorkerError("contradictory_not_found_observations")
+    if outcome_status == OPENALEX_STATUS_FOUND and len(result) != 1:
+        raise IdentityWorkerError("contradictory_found_observations")
+    if outcome_status == OPENALEX_STATUS_MULTIPLE and len(result) < 2:
+        raise IdentityWorkerError("contradictory_multiple_observations")
     return tuple(result)
 
 

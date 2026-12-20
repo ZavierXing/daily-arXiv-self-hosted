@@ -903,7 +903,7 @@ def test_held_backoff_preserves_approved_retry_and_cooldown_constraints(
             registry=base.REGISTRY,
         ) == []
         assert job_snapshot(c, due.arxiv_id) == before
-        monkeypatch.setenv("QUOTA_COOLDOWN", "3600")
+        monkeypatch.setenv("QUOTA_COOLDOWN", "900")
         monkeypatch.setenv("AUTHORIZATION_HELD_BACKOFF_SECONDS", "1800")
         next_run = finalize_consumer_run_exit(
             c,
@@ -944,3 +944,219 @@ def test_held_backoff_preserves_approved_retry_and_cooldown_constraints(
         assert job_snapshot(c, unapproved.arxiv_id) == before
     finally:
         c.close()
+
+def test_claim_rejects_contradictory_envelope_pre_existing_member(
+    tmp_path: Path,
+) -> None:
+    c, _, _ = base.open_store(tmp_path, "contradictory_member_claim")
+    try:
+        seeded = base.seed_paper(
+            c,
+            "2605.33001",
+            payload_overrides={
+                "requested_doi": base.canonical_arxiv_doi("2605.99999")
+            },
+        )
+        auth = base.authorization_for(
+            seeded,
+            batch_id="batch-contradict",
+            report_id="report-contradict",
+        )
+        persist_authorization_batch(
+            c,
+            batch_id="batch-contradict",
+            report_id="report-contradict",
+            registry_snapshot_id=base.REGISTRY.snapshot_id,
+            identity_rule_version=IDENTITY_RESOLUTION_RULE_VERSION,
+            eligibility_rule_version=PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+            authorizations=[auth],
+            now_ms=NOW,
+        )
+        add_job(c, seeded.arxiv_id, created_at=10)
+        before = job_snapshot(c, seeded.arxiv_id)
+        assert claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+            registry=base.REGISTRY,
+        ) == []
+        assert job_snapshot(c, seeded.arxiv_id) == before
+        held = report_queue_claimability(
+            c,
+            current_profile=PROFILE,
+            now_ms=NOW,
+            registry=base.REGISTRY,
+        )
+        assert held.claimable == 0
+        assert held.held == 1
+        assert held.held_reasons == {"resolution_evidence_unavailable": 1}
+    finally:
+        c.close()
+
+
+def test_held_backoff_overdue_and_future_retry_permutations_and_external_schedule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QUOTA_COOLDOWN", "3600")
+    monkeypatch.setenv("AUTHORIZATION_HELD_BACKOFF_SECONDS", "3600")
+
+    for idx, (overdue_status, future_status) in enumerate(
+        (("RETRY_WAIT", "DEFERRED_QUOTA"), ("DEFERRED_QUOTA", "RETRY_WAIT")),
+        start=1,
+    ):
+        c, _, _ = base.open_store(tmp_path, f"mixed_retry_{idx}")
+        try:
+            overdue = base.seed_paper(
+                c, f"2611.1000{idx}", fetch_token=1
+            )
+            add_job(
+                c,
+                overdue.arxiv_id,
+                status=overdue_status,
+                next_retry_at=NOW - 1,
+                attempt_count=1,
+                created_at=10,
+            )
+            future = base.seed_paper(
+                c, f"2611.2000{idx}", fetch_token=2
+            )
+            auth = base.authorization_for(
+                future,
+                batch_id=f"batch-future-{idx}",
+                report_id=f"report-future-{idx}",
+            )
+            apply_authorization_manifest(
+                c,
+                base.manifest_for(
+                    [auth],
+                    batch_id=f"batch-future-{idx}",
+                    report_id=f"report-future-{idx}",
+                ),
+                now_ms=NOW,
+                registry=base.REGISTRY,
+            )
+            add_job(
+                c,
+                future.arxiv_id,
+                status=future_status,
+                next_retry_at=NOW + 60_000,
+                attempt_count=1,
+                created_at=20,
+            )
+            before_overdue = job_snapshot(c, overdue.arxiv_id)
+            before_future = job_snapshot(c, future.arxiv_id)
+            visibility = report_queue_claimability(
+                c,
+                current_profile=PROFILE,
+                now_ms=NOW,
+                registry=base.REGISTRY,
+            )
+            assert visibility.claimable == 0
+            assert visibility.held == 1
+            assert claim_jobs(
+                c,
+                current_profile=PROFILE,
+                worker_id="w",
+                run_id=f"r-{idx}",
+                run_max_job_id=100,
+                lease_seconds=30,
+                now_ms=NOW,
+                limit=5,
+                authorization_enforcement=True,
+                registry=base.REGISTRY,
+            ) == []
+            next_run = finalize_consumer_run_exit(
+                c,
+                current_profile=PROFILE,
+                baseline_ext_seq=0,
+                finish_ms=NOW,
+                queue_status="held",
+                capped=False,
+            )
+            assert next_run == NOW + 60_000
+            state = c.execute(
+                "SELECT next_run_at FROM consumer_state WHERE id=1"
+            ).fetchone()
+            assert int(state["next_run_at"]) == next_run
+            assert job_snapshot(c, overdue.arxiv_id) == before_overdue
+            assert job_snapshot(c, future.arxiv_id) == before_future
+
+            # At the future approved retry time the job becomes claimable.
+            later = report_queue_claimability(
+                c,
+                current_profile=PROFILE,
+                now_ms=NOW + 60_000,
+                registry=base.REGISTRY,
+            )
+            assert later.claimable == 1
+
+            # External schedule changed: preserve the earlier external deadline.
+            with write_tx(c):
+                c.execute(
+                    "UPDATE consumer_state SET external_schedule_seq=7, "
+                    "next_run_at=?, updated_at=? WHERE id=1",
+                    (NOW + 30_000, NOW + 1),
+                )
+            external_next = finalize_consumer_run_exit(
+                c,
+                current_profile=PROFILE,
+                baseline_ext_seq=0,
+                finish_ms=NOW,
+                queue_status="held",
+                capped=False,
+            )
+            assert external_next == NOW + 30_000
+            assert job_snapshot(c, overdue.arxiv_id) == before_overdue
+            assert job_snapshot(c, future.arxiv_id) == before_future
+
+            # Active cooldown still wins over held retry handling.
+            with write_tx(c):
+                c.execute(
+                    "UPDATE consumer_state SET external_schedule_seq=0, "
+                    "next_run_at=NULL, rate_limit_until=?, updated_at=? WHERE id=1",
+                    (NOW + 300_000, NOW + 2),
+                )
+            cooldown_next = finalize_consumer_run_exit(
+                c,
+                current_profile=PROFILE,
+                baseline_ext_seq=0,
+                finish_ms=NOW,
+                queue_status="held",
+                capped=False,
+            )
+            assert cooldown_next == NOW + 300_000
+        finally:
+            c.close()
+
+    # Held-only overdue rows of either status get the configured held delay.
+    for idx, status in enumerate(("RETRY_WAIT", "DEFERRED_QUOTA"), start=1):
+        c, _, _ = base.open_store(tmp_path, f"overdue_only_{idx}")
+        try:
+            due = base.seed_paper(c, f"2611.3000{idx}", fetch_token=1)
+            add_job(
+                c,
+                due.arxiv_id,
+                status=status,
+                next_retry_at=NOW - 1,
+                attempt_count=1,
+                created_at=10,
+            )
+            before = job_snapshot(c, due.arxiv_id)
+            next_run = finalize_consumer_run_exit(
+                c,
+                current_profile=PROFILE,
+                baseline_ext_seq=0,
+                finish_ms=NOW,
+                queue_status="held",
+                capped=False,
+            )
+            assert next_run == NOW + 3_600_000
+            assert job_snapshot(c, due.arxiv_id) == before
+        finally:
+            c.close()

@@ -79,6 +79,7 @@ class AuthorizationManifest:
     source: Mapping[str, Any]
     entries: tuple[AnalysisAuthorization, ...]
     manifest_id: str
+    entry_expiry_present: tuple[bool, ...] = ()
 
 
 def _strict_json_loads(raw: str) -> Any:
@@ -323,14 +324,33 @@ def _parse_entry(
 def parse_authorization_manifest(source: Any) -> AuthorizationManifest:
     """Validate and normalize an immutable manifest v1 document."""
     if isinstance(source, AuthorizationManifest):
+        if source.entry_expiry_present and len(source.entry_expiry_present) != len(
+            source.entries
+        ):
+            raise AuthorizationManifestError(
+                "invalid_manifest_entry", "entry expiry presence does not match entries"
+            )
+        presence = (
+            source.entry_expiry_present
+            if source.entry_expiry_present
+            else tuple(True for _ in source.entries)
+        )
+        reconstructed_entries = []
+        for entry, has_expiry in zip(source.entries, presence):
+            if not has_expiry and entry.expires_at_ms is not None:
+                raise AuthorizationManifestError(
+                    "invalid_manifest_entry",
+                    "omitted expires_at_ms must still have no value",
+                )
+            reconstructed_entries.append(
+                _authorization_to_dict(entry, include_expires=has_expiry)
+            )
         source = {
             "schema_version": source.schema_version,
             "batch_id": source.batch_id,
             "report_id": source.report_id,
             "source": source.source,
-            "entries": [
-                _authorization_to_dict(entry) for entry in source.entries
-            ],
+            "entries": reconstructed_entries,
             "manifest_id": source.manifest_id,
         }
     payload = _coerce_manifest_payload(source)
@@ -375,6 +395,7 @@ def parse_authorization_manifest(source: Any) -> AuthorizationManifest:
             "manifest_digest_mismatch", "manifest id does not match canonical contents"
         )
     entries_list: list[AnalysisAuthorization] = []
+    expiry_presence: list[bool] = []
     seen: set[tuple[str, int, str]] = set()
     for raw_entry in entries_raw:
         entry = _parse_entry(raw_entry, batch_id=batch_id, report_id=report_id)
@@ -385,6 +406,7 @@ def parse_authorization_manifest(source: Any) -> AuthorizationManifest:
             )
         seen.add(key)
         entries_list.append(entry)
+        expiry_presence.append("expires_at_ms" in raw_entry)
     source_dict = dict(source_label)
     snap_marker = source_dict.get("registry_snapshot_id")
     if snap_marker is not None:
@@ -422,11 +444,14 @@ def parse_authorization_manifest(source: Any) -> AuthorizationManifest:
         source=source_dict,
         entries=tuple(entries_list),
         manifest_id=manifest_id,
+        entry_expiry_present=tuple(expiry_presence),
     )
 
 
-def _authorization_to_dict(authorization: AnalysisAuthorization) -> dict[str, Any]:
-    return {
+def _authorization_to_dict(
+    authorization: AnalysisAuthorization, *, include_expires: bool = True
+) -> dict[str, Any]:
+    result = {
         "batch_id": authorization.batch_id,
         "report_id": authorization.report_id,
         "arxiv_id": authorization.arxiv_id,
@@ -440,8 +465,10 @@ def _authorization_to_dict(authorization: AnalysisAuthorization) -> dict[str, An
         "identity_rule_version": authorization.identity_rule_version,
         "eligibility_rule_version": authorization.eligibility_rule_version,
         "state": authorization.state,
-        "expires_at_ms": authorization.expires_at_ms,
     }
+    if include_expires:
+        result["expires_at_ms"] = authorization.expires_at_ms
+    return result
 
 
 def build_authorization_manifest(
@@ -898,10 +925,8 @@ def revoke_authorization_manifest(
             batch_id = _require_text(target, "invalid_batch", "batch_id")
             return revoke_authorization_batch(conn, batch_id, now_ms=now)
         target = target_path
-    if isinstance(target, str):
-        target = parse_authorization_manifest(target)
-    batch_id = parse_authorization_manifest(target).batch_id
-    return revoke_authorization_batch(conn, batch_id, now_ms=now)
+    parsed = parse_authorization_manifest(target)
+    return revoke_authorization_batch(conn, parsed.batch_id, now_ms=now)
 
 
 def check_claim_authorization(
