@@ -28,8 +28,6 @@ from quality.identity_models import (
     PROVIDER_OPENALEX,
     IdentityContractError,
     PaperMetadata,
-    WorkAuthor,
-    WorkInstitution,
     WorkObservation,
     canonical_arxiv_identity,
     metadata_observation_fingerprint,
@@ -38,14 +36,17 @@ from quality.identity_storage import (
     IdentityStorageError,
     admit_identity_provider_request,
     commit_identity_provider_result,
+    get_identity_candidate_attempt,
     get_identity_provider_state,
     identity_provider_wait_until,
+    record_identity_candidate_failure,
     record_identity_observation,
     record_identity_resolution,
 )
 from quality.models import MAX_PROVIDER_RESPONSE_BYTES
 from quality.openalex import (
     OPENALEX_SOURCE_VERSION,
+    OpenAlexWorkOutcome,
     normalize_openalex_metadata_doi,
     OPENALEX_STATUS_CEILING_EXCEEDED,
     OPENALEX_STATUS_FOUND,
@@ -63,6 +64,11 @@ from quality.openalex import (
     OPENALEX_STATUS_SERVER_ERROR,
     OPENALEX_STATUS_TIMEOUT,
 )
+from quality.identity_worker_payload import (
+    IdentityWorkerError,
+    _deserialize_work_observations,
+    _serialize_work_observation,
+)
 from quality.registry import RegistryBundle, load_registry_bundle
 from storage.config import get_db_path, get_store_dir
 from storage.db import conn as open_db_conn, write_tx
@@ -78,6 +84,9 @@ DEFAULT_MIN_INTERVAL_MS = 0
 DEFAULT_BASE_BACKOFF_MS = 60_000
 DEFAULT_MAX_BACKOFF_MS = 900_000
 DEFAULT_RATE_LIMIT_BACKOFF_MS = 60_000
+DEFAULT_MAX_CANDIDATE_ATTEMPTS = 3
+DEFAULT_TTL_MS = 2_592_000_000
+MAX_TTL_MS = 10**12
 MAX_WORKER_BATCH_SIZE = 1000
 MAX_WORKER_ELAPSED_MS = 24 * 60 * 60 * 1000
 _PARSED_OUTCOMES = frozenset(
@@ -106,10 +115,6 @@ _WORKER_OUTCOME_ALIASES = {
 }
 
 
-class IdentityWorkerError(ValueError):
-    """Raised for invalid identity worker configuration or inputs."""
-
-
 @dataclass(frozen=True)
 class IdentityWorkerConfig:
     enabled: bool = False
@@ -128,6 +133,8 @@ class IdentityWorkerConfig:
     base_backoff_ms: int = DEFAULT_BASE_BACKOFF_MS
     max_backoff_ms: int = DEFAULT_MAX_BACKOFF_MS
     rate_limit_backoff_ms: int = DEFAULT_RATE_LIMIT_BACKOFF_MS
+    max_candidate_attempts: int = DEFAULT_MAX_CANDIDATE_ATTEMPTS
+    ttl_ms: int = DEFAULT_TTL_MS
     evidence_cutoff_ms: int | None = None
 
     def __post_init__(self) -> None:
@@ -151,6 +158,8 @@ class IdentityWorkerConfig:
             ("base_backoff_ms", 0, MAX_WORKER_ELAPSED_MS),
             ("max_backoff_ms", 0, MAX_WORKER_ELAPSED_MS),
             ("rate_limit_backoff_ms", 0, MAX_WORKER_ELAPSED_MS),
+            ("max_candidate_attempts", 1, 1000),
+            ("ttl_ms", 1, MAX_TTL_MS),
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int):
@@ -245,6 +254,11 @@ class IdentityWorkerConfig:
                 "IDENTITY_ENRICHER_RATE_LIMIT_BACKOFF_MS",
                 DEFAULT_RATE_LIMIT_BACKOFF_MS,
             ),
+            max_candidate_attempts=parse_int(
+                "IDENTITY_ENRICHER_MAX_CANDIDATE_ATTEMPTS",
+                DEFAULT_MAX_CANDIDATE_ATTEMPTS,
+            ),
+            ttl_ms=parse_int("IDENTITY_ENRICHER_TTL_MS", DEFAULT_TTL_MS),
             evidence_cutoff_ms=cutoff,
         )
 
@@ -281,6 +295,7 @@ class IdentityWorkerResult:
     attempts_used: int = 0
     observations_written: int = 0
     resolutions_written: int = 0
+    candidates_failed_terminal: int = 0
     stopped_reason: str | None = None
     wait_until_ms: int | None = None
 
@@ -296,6 +311,7 @@ class IdentityWorkerResult:
             "attempts_used": self.attempts_used,
             "observations_written": self.observations_written,
             "resolutions_written": self.resolutions_written,
+            "candidates_failed_terminal": self.candidates_failed_terminal,
             "stopped_reason": self.stopped_reason,
             "wait_until_ms": self.wait_until_ms,
         }
@@ -452,7 +468,7 @@ def _current_resolution(
     evidence_cutoff_ms: int | None,
 ) -> sqlite3.Row | None:
     return conn.execute(
-        """SELECT resolution_id, identity_status, pre_analysis_eligible
+        """SELECT resolution_id, identity_status, pre_analysis_eligible, observed_at
            FROM quality_identity_resolutions
            WHERE arxiv_id=? AND version=? AND identity_rule_version=?
              AND eligibility_rule_version=? AND registry_snapshot_id=?
@@ -470,47 +486,6 @@ def _current_resolution(
             evidence_cutoff_ms,
         ),
     ).fetchone()
-
-
-def _serialize_work_observation(
-    observation: WorkObservation, *, expected_arxiv_id: str, expected_version: int
-) -> dict[str, Any]:
-    if not isinstance(observation, WorkObservation):
-        raise IdentityWorkerError("invalid_observation")
-    if observation.provider != PROVIDER_OPENALEX:
-        raise IdentityWorkerError("invalid_observation_provider")
-    if observation.arxiv_id != expected_arxiv_id or observation.version != expected_version:
-        raise IdentityWorkerError("invalid_observation_envelope")
-    authors = []
-    for author in observation.authors:
-        if not isinstance(author, WorkAuthor):
-            raise IdentityWorkerError("invalid_observation_author")
-        authors.append(
-            {
-                "name": author.name,
-                "author_id": author.author_id,
-                "collective": author.collective,
-                "institutions": [
-                    {
-                        "openalex_id": institution.openalex_id,
-                        "name": institution.name,
-                    }
-                    for institution in author.institutions
-                ],
-                "raw_affiliations": list(author.raw_affiliations),
-            }
-        )
-    return {
-        "provider": observation.provider,
-        "work_id": observation.work_id,
-        "arxiv_id": observation.arxiv_id,
-        "version": observation.version,
-        "title": observation.title,
-        "authors": authors,
-        "linked_dois": list(observation.linked_dois),
-        "doi": observation.doi,
-        "authors_truncated": observation.authors_truncated,
-    }
 
 
 def _observation_payload(
@@ -544,129 +519,12 @@ def _observation_payload(
     }
 
 
-def _deserialize_work_observations(
-    payload: Mapping[str, Any],
-    *,
-    row_id: int,
-    row_observed_at: int,
-    row_fetch_token: int,
-    row_source_version: str,
-    row_provenance: str,
-    expected_arxiv_id: str,
-    expected_version: int,
-) -> tuple[WorkObservation, ...]:
-    if row_provenance != IDENTITY_PROVENANCE_VERIFIED_EXACT:
-        raise IdentityWorkerError("observation_not_verified_exact")
-    if payload.get("payload_version") != 1:
-        raise IdentityWorkerError("unsupported_payload_version")
-    if payload.get("provider") != PROVIDER_OPENALEX:
-        raise IdentityWorkerError("invalid_payload_provider")
-    if payload.get("requested_arxiv_id") != expected_arxiv_id:
-        raise IdentityWorkerError("payload_arxiv_mismatch")
-    if payload.get("requested_version") != expected_version:
-        raise IdentityWorkerError("payload_version_mismatch")
-    raw_observations = payload.get("observations")
-    if not isinstance(raw_observations, list):
-        raise IdentityWorkerError("invalid_payload_observations")
-    result: list[WorkObservation] = []
-    for index, item in enumerate(raw_observations):
-        if not isinstance(item, Mapping):
-            raise IdentityWorkerError("invalid_observation_entry")
-        if item.get("provider") != PROVIDER_OPENALEX:
-            raise IdentityWorkerError("invalid_observation_provider")
-        if (
-            item.get("arxiv_id") != expected_arxiv_id
-            or item.get("version") != expected_version
-        ):
-            raise IdentityWorkerError("invalid_observation_envelope")
-        raw_authors = item.get("authors")
-        if not isinstance(raw_authors, list):
-            raise IdentityWorkerError("invalid_observation_authors")
-        authors: list[WorkAuthor] = []
-        for author in raw_authors:
-            if not isinstance(author, Mapping):
-                raise IdentityWorkerError("invalid_observation_author")
-            name = author.get("name")
-            author_id = author.get("author_id")
-            collective = author.get("collective")
-            if (
-                not isinstance(name, str)
-                or (author_id is not None and not isinstance(author_id, str))
-                or not isinstance(collective, bool)
-            ):
-                raise IdentityWorkerError("invalid_observation_author")
-            raw_institutions = author.get("institutions")
-            if not isinstance(raw_institutions, list):
-                raise IdentityWorkerError("invalid_observation_institution")
-            institutions: list[WorkInstitution] = []
-            for institution in raw_institutions:
-                if not isinstance(institution, Mapping):
-                    raise IdentityWorkerError("invalid_observation_institution")
-                inst_id = institution.get("openalex_id")
-                inst_name = institution.get("name")
-                if (
-                    (inst_id is not None and not isinstance(inst_id, str))
-                    or not isinstance(inst_name, str)
-                ):
-                    raise IdentityWorkerError("invalid_observation_institution")
-                institutions.append(
-                    WorkInstitution(openalex_id=inst_id, name=inst_name)
-                )
-            raw_affiliations = author.get("raw_affiliations")
-            if not isinstance(raw_affiliations, list) or any(
-                not isinstance(value, str) for value in raw_affiliations
-            ):
-                raise IdentityWorkerError("invalid_observation_affiliations")
-            authors.append(
-                WorkAuthor(
-                    name=name,
-                    author_id=author_id,
-                    institutions=tuple(institutions),
-                    raw_affiliations=tuple(raw_affiliations),
-                    collective=collective,
-                )
-            )
-        linked_dois = item.get("linked_dois")
-        if not isinstance(linked_dois, list) or any(
-            not isinstance(value, str) for value in linked_dois
-        ):
-            raise IdentityWorkerError("invalid_observation_dois")
-        title = item.get("title")
-        work_id = item.get("work_id")
-        doi = item.get("doi")
-        truncated = item.get("authors_truncated")
-        if (
-            not isinstance(title, str)
-            or not isinstance(work_id, str)
-            or not work_id.strip()
-            or (doi is not None and not isinstance(doi, str))
-            or not isinstance(truncated, bool)
-        ):
-            raise IdentityWorkerError("invalid_observation_fields")
-        result.append(
-            WorkObservation(
-                provider=PROVIDER_OPENALEX,
-                work_id=work_id,
-                arxiv_id=expected_arxiv_id,
-                version=expected_version,
-                title=title,
-                authors=tuple(authors),
-                linked_dois=tuple(linked_dois),
-                doi=doi,
-                authors_truncated=truncated,
-                observed_at=row_observed_at,
-                observation_id=f"{row_id}:{index}",
-                fetch_token=row_fetch_token,
-                revision=row_fetch_token,
-                source_version=row_source_version,
-                identity_provenance=IDENTITY_PROVENANCE_VERIFIED_EXACT,
-            )
-        )
-    return tuple(result)
-
-
 def _load_cached_observation(
-    conn: sqlite3.Connection, candidate: _CandidateMetadata
+    conn: sqlite3.Connection,
+    candidate: _CandidateMetadata,
+    *,
+    now_ms: int,
+    ttl_ms: int,
 ) -> _CachedObservation | None:
     row = conn.execute(
         """SELECT observation_id, fetch_token, observed_at, source_version,
@@ -678,6 +536,8 @@ def _load_cached_observation(
         (candidate.arxiv_id, candidate.version, PROVIDER_OPENALEX),
     ).fetchone()
     if row is None:
+        return None
+    if now_ms - int(row["observed_at"]) > ttl_ms:
         return None
     if row["identity_provenance"] != IDENTITY_PROVENANCE_VERIFIED_EXACT:
         return None
@@ -717,13 +577,14 @@ def _load_cached_observation(
 
 
 def _resolution_evidence_fingerprint(
-    eligibility: Any, metadata_fingerprint: str
+    eligibility: Any, metadata_fingerprint: str, observed_at: int
 ) -> str:
     import hashlib
 
     payload = {
         "resolution_fingerprint": eligibility.resolution_fingerprint,
         "metadata_observation_fingerprint": metadata_fingerprint,
+        "observed_at": observed_at,
     }
     raw = json.dumps(
         payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -746,7 +607,9 @@ def _record_resolution_for_observations(
         tuple(observations),
         evidence_cutoff_ms=evidence_cutoff_ms,
     )
-    evidence_fp = _resolution_evidence_fingerprint(eligibility, candidate.fingerprint)
+    evidence_fp = _resolution_evidence_fingerprint(
+        eligibility, candidate.fingerprint, observed_at
+    )
     resolution_id = record_identity_resolution(
         conn,
         eligibility,
@@ -1180,6 +1043,138 @@ def _failure_mapping(outcome: Any) -> tuple[str, bool, str, int | None]:
     return mapped, outcome.retryable, mapped, outcome.retry_after_ms
 
 
+def _received_at_or_fallback(outcome: Any, now_ms: int) -> int:
+    received_at = outcome.received_at_ms
+    if isinstance(received_at, bool) or not isinstance(received_at, int):
+        return int(time.time() * 1000) if now_ms is None else now_ms
+    return received_at
+
+
+def _is_candidate_specific_failure(outcome: Any) -> bool:
+    status = str(outcome.status)
+    if status in (
+        OPENALEX_STATUS_MALFORMED,
+        OPENALEX_STATUS_OVERSIZED,
+        OPENALEX_STATUS_REDIRECT_REJECTED,
+        OPENALEX_STATUS_INVALID_IDENTIFIER,
+    ):
+        return True
+    return status == OPENALEX_STATUS_HTTP_ERROR and outcome.http_status not in (401, 403)
+
+
+def _is_transient_failure(outcome: Any) -> bool:
+    return str(outcome.status) in (
+        OPENALEX_STATUS_TIMEOUT,
+        OPENALEX_STATUS_NETWORK_ERROR,
+        OPENALEX_STATUS_SERVER_ERROR,
+    )
+
+
+def _commit_candidate_specific_failure(
+    conn: sqlite3.Connection,
+    *,
+    candidate: _CandidateMetadata,
+    outcome: Any,
+    fetch_token: int | None,
+    config: IdentityWorkerConfig,
+    now_ms: int,
+    immediate_terminal: bool,
+) -> tuple[IdentityWorkerOutcome, bool]:
+    mapped, retryable, error_class, retry_after_ms = _failure_mapping(outcome)
+    received_at = _received_at_or_fallback(outcome, now_ms)
+    status = str(outcome.status)
+    stale_outcome = _outcome_from_parsed(
+        candidate,
+        outcome_status=status,
+        outcome_reason="stale_fenced",
+        http_status=outcome.http_status,
+        fetch_token=fetch_token or 0,
+        observation_id=None,
+        resolution_id=None,
+        identity_status=None,
+        pre_analysis_eligible=None,
+        worker_outcome="stale_fenced",
+    )
+    try:
+        with write_tx(conn):
+            prior = get_identity_candidate_attempt(
+                conn,
+                PROVIDER_OPENALEX,
+                candidate.arxiv_id,
+                candidate.version,
+                candidate.fingerprint,
+            )
+            prior_terminal = bool(prior.terminal) if prior is not None else False
+            attempts_before = int(prior.attempts) if prior is not None else 0
+            terminal = bool(
+                immediate_terminal
+                or attempts_before + 1 >= config.max_candidate_attempts
+            )
+            attempt = record_identity_candidate_failure(
+                conn,
+                PROVIDER_OPENALEX,
+                candidate.arxiv_id,
+                candidate.version,
+                candidate.fingerprint,
+                fetch_token=fetch_token,
+                outcome=mapped,
+                error_class=error_class,
+                now_ms=now_ms,
+                terminal=terminal,
+                retry_at=None,
+            )
+            if fetch_token is not None:
+                commit = commit_identity_provider_result(
+                    conn,
+                    provider=PROVIDER_OPENALEX,
+                    fetch_token=fetch_token,
+                    outcome=mapped,
+                    received_at_ms=received_at,
+                    success=True,
+                )
+                if commit.stale or commit.conflict:
+                    raise _CommitAbort(stale_outcome)
+            newly_terminal = bool(attempt.terminal) and not prior_terminal
+            return (
+                IdentityWorkerOutcome(
+                    arxiv_id=candidate.arxiv_id,
+                    version=candidate.version,
+                    provider=PROVIDER_OPENALEX,
+                    outcome=(
+                        "candidate_terminal"
+                        if attempt.terminal
+                        else "candidate_failed"
+                    ),
+                    metadata_observation_fingerprint=candidate.fingerprint,
+                    fetch_token=fetch_token,
+                    http_status=outcome.http_status,
+                    retryable=retryable,
+                    retry_after_ms=retry_after_ms,
+                    error_class=error_class,
+                    reason=mapped,
+                ),
+                newly_terminal,
+            )
+    except _CommitAbort as exc:
+        return exc.outcome, False
+    except IdentityStorageError as exc:
+        return (
+            _outcome_from_parsed(
+                candidate,
+                outcome_status=status,
+                outcome_reason=exc.code,
+                http_status=outcome.http_status,
+                fetch_token=fetch_token or 0,
+                observation_id=None,
+                resolution_id=None,
+                identity_status=None,
+                pre_analysis_eligible=None,
+                worker_outcome="commit_conflict",
+            ),
+            False,
+        )
+
+
 def _commit_failure_outcome(
     conn: sqlite3.Connection,
     *,
@@ -1187,66 +1182,100 @@ def _commit_failure_outcome(
     outcome: Any,
     fetch_token: int,
     config: IdentityWorkerConfig,
-) -> IdentityWorkerOutcome:
+    now_ms: int,
+    record_candidate: bool,
+) -> tuple[IdentityWorkerOutcome, bool]:
     mapped, retryable, error_class, retry_after_ms = _failure_mapping(outcome)
-    received_at = outcome.received_at_ms
-    if isinstance(received_at, bool) or not isinstance(received_at, int):
-        received_at = int(time.time() * 1000)
+    received_at = _received_at_or_fallback(outcome, now_ms)
     try:
-        commit = commit_identity_provider_result(
-            conn,
-            provider=PROVIDER_OPENALEX,
-            fetch_token=fetch_token,
-            outcome=mapped,
-            received_at_ms=received_at,
-            success=False,
-            retry_after_ms=retry_after_ms,
-            error_class=error_class,
-            base_backoff_ms=config.base_backoff_ms,
-            max_backoff_ms=config.max_backoff_ms,
-            rate_limit_backoff_ms=config.rate_limit_backoff_ms,
-        )
+        with write_tx(conn):
+            commit = commit_identity_provider_result(
+                conn,
+                provider=PROVIDER_OPENALEX,
+                fetch_token=fetch_token,
+                outcome=mapped,
+                received_at_ms=received_at,
+                success=False,
+                retry_after_ms=retry_after_ms,
+                error_class=error_class,
+                base_backoff_ms=config.base_backoff_ms,
+                max_backoff_ms=config.max_backoff_ms,
+                rate_limit_backoff_ms=config.rate_limit_backoff_ms,
+            )
+            if commit.stale or commit.conflict:
+                return (
+                    _outcome_from_parsed(
+                        candidate,
+                        outcome_status=str(outcome.status),
+                        outcome_reason="stale_fenced",
+                        http_status=outcome.http_status,
+                        fetch_token=fetch_token,
+                        observation_id=None,
+                        resolution_id=None,
+                        identity_status=None,
+                        pre_analysis_eligible=None,
+                        worker_outcome="stale_fenced",
+                    ),
+                    False,
+                )
+            newly_terminal = False
+            if record_candidate:
+                prior = get_identity_candidate_attempt(
+                    conn,
+                    PROVIDER_OPENALEX,
+                    candidate.arxiv_id,
+                    candidate.version,
+                    candidate.fingerprint,
+                )
+                prior_terminal = bool(prior.terminal) if prior is not None else False
+                attempts_before = int(prior.attempts) if prior is not None else 0
+                attempt = record_identity_candidate_failure(
+                    conn,
+                    PROVIDER_OPENALEX,
+                    candidate.arxiv_id,
+                    candidate.version,
+                    candidate.fingerprint,
+                    fetch_token=fetch_token,
+                    outcome=mapped,
+                    error_class=commit.error_class or error_class,
+                    now_ms=now_ms,
+                    terminal=attempts_before + 1 >= config.max_candidate_attempts,
+                    retry_at=commit.wait_until_ms,
+                )
+                newly_terminal = bool(attempt.terminal) and not prior_terminal
+            return (
+                IdentityWorkerOutcome(
+                    arxiv_id=candidate.arxiv_id,
+                    version=candidate.version,
+                    provider=PROVIDER_OPENALEX,
+                    outcome=mapped,
+                    metadata_observation_fingerprint=candidate.fingerprint,
+                    fetch_token=fetch_token,
+                    http_status=outcome.http_status,
+                    retryable=retryable,
+                    retry_after_ms=retry_after_ms,
+                    wait_until_ms=commit.wait_until_ms,
+                    error_class=commit.error_class,
+                    reason=outcome.reason,
+                ),
+                newly_terminal,
+            )
     except IdentityStorageError as exc:
-        return _outcome_from_parsed(
-            candidate,
-            outcome_status=str(outcome.status),
-            outcome_reason=exc.code,
-            http_status=outcome.http_status,
-            fetch_token=fetch_token,
-            observation_id=None,
-            resolution_id=None,
-            identity_status=None,
-            pre_analysis_eligible=None,
-            worker_outcome="commit_conflict",
+        return (
+            _outcome_from_parsed(
+                candidate,
+                outcome_status=str(outcome.status),
+                outcome_reason=exc.code,
+                http_status=outcome.http_status,
+                fetch_token=fetch_token,
+                observation_id=None,
+                resolution_id=None,
+                identity_status=None,
+                pre_analysis_eligible=None,
+                worker_outcome="commit_conflict",
+            ),
+            False,
         )
-    if commit.stale or commit.conflict:
-        return _outcome_from_parsed(
-            candidate,
-            outcome_status=str(outcome.status),
-            outcome_reason="stale_fenced",
-            http_status=outcome.http_status,
-            fetch_token=fetch_token,
-            observation_id=None,
-            resolution_id=None,
-            identity_status=None,
-            pre_analysis_eligible=None,
-            worker_outcome="stale_fenced",
-        )
-    return IdentityWorkerOutcome(
-        arxiv_id=candidate.arxiv_id,
-        version=candidate.version,
-        provider=PROVIDER_OPENALEX,
-        outcome=mapped,
-        metadata_observation_fingerprint=candidate.fingerprint,
-        fetch_token=fetch_token,
-        http_status=outcome.http_status,
-        retryable=retryable,
-        retry_after_ms=retry_after_ms,
-        wait_until_ms=commit.wait_until_ms,
-        error_class=commit.error_class,
-        reason=outcome.reason,
-    )
-
 
 def _default_disk_free_bytes(conn: sqlite3.Connection) -> int:
     try:
@@ -1345,10 +1374,23 @@ def run_identity_worker(
         if disk_free_bytes is not None
         else (lambda: _default_disk_free_bytes(conn))
     )
+    try:
+        now_ms = current_clock()
+    except Exception as exc:
+        raise IdentityWorkerError("clock failed") from exc
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int):
+        raise IdentityWorkerError("clock must return integer milliseconds")
+    run_clock = lambda: now_ms
     deadline = current_monotonic() + cfg.max_elapsed_ms / 1000.0
     cached_skip_outcomes: list[IdentityWorkerOutcome] = []
     selected: list[tuple[str, _CandidateMetadata, _CachedObservation | None]] = []
     claims = 0
+    candidate_backoff_until: int | None = None
+
+    def add_skip(item: IdentityWorkerOutcome) -> None:
+        if len(cached_skip_outcomes) < cfg.batch_size:
+            cached_skip_outcomes.append(item)
+
     try:
         for arxiv_id, version in _candidate_keys(conn):
             if len(selected) >= cfg.batch_size:
@@ -1356,16 +1398,48 @@ def run_identity_worker(
             try:
                 candidate = _load_verified_metadata(conn, arxiv_id, version)
             except IdentityWorkerError as exc:
-                if len(cached_skip_outcomes) < cfg.batch_size:
-                    cached_skip_outcomes.append(
-                        IdentityWorkerOutcome(
-                            arxiv_id=arxiv_id,
-                            version=version,
-                            provider=PROVIDER_OPENALEX,
-                            outcome=str(exc),
-                            reason=str(exc),
-                        )
+                add_skip(
+                    IdentityWorkerOutcome(
+                        arxiv_id=arxiv_id,
+                        version=version,
+                        provider=PROVIDER_OPENALEX,
+                        outcome=str(exc),
+                        reason=str(exc),
                     )
+                )
+                continue
+            attempt = get_identity_candidate_attempt(
+                conn, PROVIDER_OPENALEX, arxiv_id, version, candidate.fingerprint
+            )
+            attempt_skip = None
+            if attempt is not None:
+                if attempt.terminal:
+                    attempt_skip = "candidate_terminal"
+                elif attempt.retry_at is not None and attempt.retry_at > now_ms:
+                    attempt_skip = "candidate_backoff"
+            if attempt_skip is not None:
+                if attempt_skip == "candidate_backoff" and attempt.retry_at is not None:
+                    if (
+                        candidate_backoff_until is None
+                        or attempt.retry_at > candidate_backoff_until
+                    ):
+                        candidate_backoff_until = int(attempt.retry_at)
+                add_skip(
+                    IdentityWorkerOutcome(
+                        arxiv_id=candidate.arxiv_id,
+                        version=candidate.version,
+                        provider=PROVIDER_OPENALEX,
+                        outcome=attempt_skip,
+                        metadata_observation_fingerprint=candidate.fingerprint,
+                        fetch_token=attempt.last_fetch_token or 0,
+                        wait_until_ms=(
+                            attempt.retry_at
+                            if attempt_skip == "candidate_backoff"
+                            else None
+                        ),
+                        reason=attempt_skip,
+                    )
+                )
                 continue
             resolution = _current_resolution(
                 conn,
@@ -1373,26 +1447,30 @@ def run_identity_worker(
                 registry_bundle,
                 evidence_cutoff_ms=cfg.evidence_cutoff_ms,
             )
-            if resolution is not None:
-                if len(cached_skip_outcomes) < cfg.batch_size:
-                    cached_skip_outcomes.append(
-                        _outcome_from_parsed(
-                            candidate,
-                            outcome_status=OPENALEX_STATUS_FOUND,
-                            outcome_reason="cached_resolution",
-                            http_status=None,
-                            fetch_token=0,
-                            observation_id=None,
-                            resolution_id=int(resolution["resolution_id"]),
-                            identity_status=str(resolution["identity_status"]),
-                            pre_analysis_eligible=bool(
-                                resolution["pre_analysis_eligible"]
-                            ),
-                            worker_outcome="cached_resolution",
-                        )
+            if (
+                resolution is not None
+                and now_ms - int(resolution["observed_at"]) <= cfg.ttl_ms
+            ):
+                add_skip(
+                    _outcome_from_parsed(
+                        candidate,
+                        outcome_status=OPENALEX_STATUS_FOUND,
+                        outcome_reason="cached_resolution",
+                        http_status=None,
+                        fetch_token=0,
+                        observation_id=None,
+                        resolution_id=int(resolution["resolution_id"]),
+                        identity_status=str(resolution["identity_status"]),
+                        pre_analysis_eligible=bool(
+                            resolution["pre_analysis_eligible"]
+                        ),
+                        worker_outcome="cached_resolution",
                     )
+                )
                 continue
-            cached_observation = _load_cached_observation(conn, candidate)
+            cached_observation = _load_cached_observation(
+                conn, candidate, now_ms=now_ms, ttl_ms=cfg.ttl_ms
+            )
             selected.append((arxiv_id, candidate, cached_observation))
             claims += 1
     except sqlite3.Error as exc:
@@ -1403,9 +1481,14 @@ def run_identity_worker(
     attempts_used = 0
     observations_written = 0
     resolutions_written = 0
+    candidates_failed_terminal = 0
     stopped_reason: str | None = None
     wait_until_ms: int | None = None
     status = "completed"
+    if not selected and candidate_backoff_until is not None:
+        stopped_reason = "candidate_backoff"
+        wait_until_ms = candidate_backoff_until
+        status = "waiting"
 
     for _arxiv_id, candidate, cached_observation in selected:
         if cached_observation is not None:
@@ -1419,6 +1502,38 @@ def run_identity_worker(
             outcomes.append(outcome)
             resolutions_written += written
             if outcome.outcome == "stale_metadata":
+                stopped_reason = outcome.outcome
+                status = "partial"
+                break
+            continue
+        try:
+            canonical_base, canonical_version = _canonical_identity(
+                candidate.arxiv_id, candidate.version
+            )
+            if (
+                canonical_base != candidate.arxiv_id
+                or canonical_version != candidate.version
+            ):
+                raise IdentityWorkerError("invalid_identifier")
+            normalize_openalex_metadata_doi(candidate.metadata.doi)
+        except (IdentityWorkerError, ValueError):
+            invalid = OpenAlexWorkOutcome(
+                status=OPENALEX_STATUS_INVALID_IDENTIFIER,
+                reason="invalid_identifier",
+                received_at_ms=now_ms,
+            )
+            outcome, newly_terminal = _commit_candidate_specific_failure(
+                conn,
+                candidate=candidate,
+                outcome=invalid,
+                fetch_token=None,
+                config=cfg,
+                now_ms=now_ms,
+                immediate_terminal=True,
+            )
+            outcomes.append(outcome)
+            candidates_failed_terminal += int(newly_terminal)
+            if outcome.outcome in ("stale_fenced", "commit_conflict"):
                 stopped_reason = outcome.outcome
                 status = "partial"
                 break
@@ -1443,38 +1558,6 @@ def run_identity_worker(
             stopped_reason = "disk_ceiling"
             status = "partial"
             break
-        try:
-            canonical_base, canonical_version = _canonical_identity(
-                candidate.arxiv_id, candidate.version
-            )
-            if (
-                canonical_base != candidate.arxiv_id
-                or canonical_version != candidate.version
-            ):
-                raise IdentityWorkerError("invalid_identifier")
-            normalize_openalex_metadata_doi(candidate.metadata.doi)
-        except (IdentityWorkerError, ValueError):
-            outcomes.append(
-                _outcome_from_parsed(
-                    candidate,
-                    outcome_status=OPENALEX_STATUS_INVALID_IDENTIFIER,
-                    outcome_reason="invalid_identifier",
-                    http_status=None,
-                    fetch_token=0,
-                    observation_id=None,
-                    resolution_id=None,
-                    identity_status=None,
-                    pre_analysis_eligible=None,
-                    worker_outcome="invalid_identifier",
-                )
-            )
-            continue
-        try:
-            now_ms = current_clock()
-        except Exception as exc:
-            raise IdentityWorkerError("clock failed") from exc
-        if isinstance(now_ms, bool) or not isinstance(now_ms, int):
-            raise IdentityWorkerError("clock must return integer milliseconds")
         wait = identity_provider_wait_until(
             conn,
             PROVIDER_OPENALEX,
@@ -1531,7 +1614,7 @@ def run_identity_worker(
         adapter, hop_counter = _candidate_adapter(
             transport=transport,
             config=cfg,
-            clock=current_clock,
+            clock=run_clock,
             monotonic=current_monotonic,
             deadline=deadline,
             requests_remaining=max(0, cfg.max_requests - requests_sent),
@@ -1544,7 +1627,7 @@ def run_identity_worker(
                 revision=token,
                 metadata_doi=candidate.metadata.doi,
                 deadline_mono=deadline,
-                clock=current_clock,
+                clock=run_clock,
             )
         except Exception as exc:
             fetch_outcome = None
@@ -1557,20 +1640,21 @@ def run_identity_worker(
         if fetch_outcome.sent_count > 0:
             attempts_used += 1
         if fetch_outcome.status == OPENALEX_STATUS_INVALID_IDENTIFIER and actual_sent == 0:
-            outcomes.append(
-                _outcome_from_parsed(
-                    candidate,
-                    outcome_status=fetch_outcome.status,
-                    outcome_reason=fetch_outcome.reason,
-                    http_status=fetch_outcome.http_status,
-                    fetch_token=token,
-                    observation_id=None,
-                    resolution_id=None,
-                    identity_status=None,
-                    pre_analysis_eligible=None,
-                    worker_outcome="invalid_identifier",
-                )
+            outcome, newly_terminal = _commit_candidate_specific_failure(
+                conn,
+                candidate=candidate,
+                outcome=fetch_outcome,
+                fetch_token=token,
+                config=cfg,
+                now_ms=now_ms,
+                immediate_terminal=True,
             )
+            outcomes.append(outcome)
+            candidates_failed_terminal += int(newly_terminal)
+            if outcome.outcome in ("stale_fenced", "commit_conflict"):
+                stopped_reason = outcome.outcome
+                status = "partial"
+                break
             continue
         if fetch_outcome.status == OPENALEX_STATUS_CEILING_EXCEEDED:
             if actual_sent == 0:
@@ -1591,12 +1675,14 @@ def run_identity_worker(
                     )
                 )
                 break
-            outcome = _commit_failure_outcome(
+            outcome, _ = _commit_failure_outcome(
                 conn,
                 candidate=candidate,
                 outcome=fetch_outcome,
                 fetch_token=token,
                 config=cfg,
+                now_ms=now_ms,
+                record_candidate=False,
             )
             outcomes.append(outcome)
             wait_until_ms = outcome.wait_until_ms
@@ -1622,14 +1708,35 @@ def run_identity_worker(
                 status = "partial"
                 break
             continue
-        failure_outcome = _commit_failure_outcome(
+        if _is_candidate_specific_failure(fetch_outcome):
+            outcome, newly_terminal = _commit_candidate_specific_failure(
+                conn,
+                candidate=candidate,
+                outcome=fetch_outcome,
+                fetch_token=token,
+                config=cfg,
+                now_ms=now_ms,
+                immediate_terminal=str(fetch_outcome.status)
+                in (OPENALEX_STATUS_OVERSIZED, OPENALEX_STATUS_INVALID_IDENTIFIER),
+            )
+            outcomes.append(outcome)
+            candidates_failed_terminal += int(newly_terminal)
+            if outcome.outcome in ("stale_fenced", "commit_conflict"):
+                stopped_reason = outcome.outcome
+                status = "partial"
+                break
+            continue
+        failure_outcome, newly_terminal = _commit_failure_outcome(
             conn,
             candidate=candidate,
             outcome=fetch_outcome,
             fetch_token=token,
             config=cfg,
+            now_ms=now_ms,
+            record_candidate=_is_transient_failure(fetch_outcome),
         )
         outcomes.append(failure_outcome)
+        candidates_failed_terminal += int(newly_terminal)
         wait_until_ms = failure_outcome.wait_until_ms
         if failure_outcome.outcome in ("stale_fenced", "commit_conflict"):
             stopped_reason = failure_outcome.outcome
@@ -1654,6 +1761,7 @@ def run_identity_worker(
         attempts_used=attempts_used,
         observations_written=observations_written,
         resolutions_written=resolutions_written,
+        candidates_failed_terminal=candidates_failed_terminal,
         stopped_reason=stopped_reason,
         wait_until_ms=wait_until_ms,
     )
@@ -1680,6 +1788,8 @@ def build_arg_parser() -> Any:
     parser.add_argument("--max-requests", type=int, default=None)
     parser.add_argument("--max-attempts", type=int, default=None)
     parser.add_argument("--max-elapsed-ms", type=int, default=None)
+    parser.add_argument("--max-candidate-attempts", type=int, default=None)
+    parser.add_argument("--ttl-ms", type=int, default=None)
     parser.add_argument("--now-ms", type=int, default=None)
     return parser
 
@@ -1696,6 +1806,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "max_requests",
             "max_attempts",
             "max_elapsed_ms",
+            "max_candidate_attempts",
+            "ttl_ms",
         ):
             value = getattr(args, arg_name)
             if value is not None:
@@ -1741,8 +1853,10 @@ __all__ = [
     "DEFAULT_MAX_ELAPSED_MS",
     "DEFAULT_MAX_REQUESTS",
     "DEFAULT_MIN_FREE_BYTES",
+    "DEFAULT_MAX_CANDIDATE_ATTEMPTS",
     "DEFAULT_MIN_INTERVAL_MS",
     "DEFAULT_RATE_LIMIT_BACKOFF_MS",
+    "DEFAULT_TTL_MS",
     "IDENTITY_ENRICHER_ENABLED_ENV",
     "IdentityWorkerConfig",
     "IdentityWorkerError",

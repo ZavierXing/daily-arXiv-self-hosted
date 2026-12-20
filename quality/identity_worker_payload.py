@@ -1,0 +1,189 @@
+"""Payload serialization helpers for the OpenAlex identity worker."""
+
+from __future__ import annotations
+
+from typing import Any, Mapping
+
+from quality.identity_models import (
+    IDENTITY_PROVENANCE_VERIFIED_EXACT,
+    PROVIDER_OPENALEX,
+    WorkAuthor,
+    WorkInstitution,
+    WorkObservation,
+)
+
+
+class IdentityWorkerError(ValueError):
+    """Raised for invalid identity worker configuration or inputs."""
+
+
+def _serialize_work_observation(
+    observation: WorkObservation, *, expected_arxiv_id: str, expected_version: int
+) -> dict[str, Any]:
+    if not isinstance(observation, WorkObservation):
+        raise IdentityWorkerError("invalid_observation")
+    if observation.provider != PROVIDER_OPENALEX:
+        raise IdentityWorkerError("invalid_observation_provider")
+    if observation.arxiv_id != expected_arxiv_id or observation.version != expected_version:
+        raise IdentityWorkerError("invalid_observation_envelope")
+    authors = []
+    for author in observation.authors:
+        if not isinstance(author, WorkAuthor):
+            raise IdentityWorkerError("invalid_observation_author")
+        authors.append(
+            {
+                "name": author.name,
+                "author_id": author.author_id,
+                "collective": author.collective,
+                "institutions": [
+                    {
+                        "openalex_id": institution.openalex_id,
+                        "name": institution.name,
+                    }
+                    for institution in author.institutions
+                ],
+                "raw_affiliations": list(author.raw_affiliations),
+            }
+        )
+    return {
+        "provider": observation.provider,
+        "work_id": observation.work_id,
+        "arxiv_id": observation.arxiv_id,
+        "version": observation.version,
+        "title": observation.title,
+        "authors": authors,
+        "linked_dois": list(observation.linked_dois),
+        "doi": observation.doi,
+        "authors_truncated": observation.authors_truncated,
+    }
+
+
+
+def _deserialize_work_observations(
+    payload: Mapping[str, Any],
+    *,
+    row_id: int,
+    row_observed_at: int,
+    row_fetch_token: int,
+    row_source_version: str,
+    row_provenance: str,
+    expected_arxiv_id: str,
+    expected_version: int,
+) -> tuple[WorkObservation, ...]:
+    if row_provenance != IDENTITY_PROVENANCE_VERIFIED_EXACT:
+        raise IdentityWorkerError("observation_not_verified_exact")
+    if payload.get("payload_version") != 1:
+        raise IdentityWorkerError("unsupported_payload_version")
+    if payload.get("provider") != PROVIDER_OPENALEX:
+        raise IdentityWorkerError("invalid_payload_provider")
+    if payload.get("requested_arxiv_id") != expected_arxiv_id:
+        raise IdentityWorkerError("payload_arxiv_mismatch")
+    if payload.get("requested_version") != expected_version:
+        raise IdentityWorkerError("payload_version_mismatch")
+    raw_observations = payload.get("observations")
+    if not isinstance(raw_observations, list):
+        raise IdentityWorkerError("invalid_payload_observations")
+    result: list[WorkObservation] = []
+    for index, item in enumerate(raw_observations):
+        if not isinstance(item, Mapping):
+            raise IdentityWorkerError("invalid_observation_entry")
+        if item.get("provider") != PROVIDER_OPENALEX:
+            raise IdentityWorkerError("invalid_observation_provider")
+        if (
+            item.get("arxiv_id") != expected_arxiv_id
+            or item.get("version") != expected_version
+        ):
+            raise IdentityWorkerError("invalid_observation_envelope")
+        raw_authors = item.get("authors")
+        if not isinstance(raw_authors, list):
+            raise IdentityWorkerError("invalid_observation_authors")
+        authors: list[WorkAuthor] = []
+        for author in raw_authors:
+            if not isinstance(author, Mapping):
+                raise IdentityWorkerError("invalid_observation_author")
+            name = author.get("name")
+            author_id = author.get("author_id")
+            collective = author.get("collective")
+            if (
+                not isinstance(name, str)
+                or (author_id is not None and not isinstance(author_id, str))
+                or not isinstance(collective, bool)
+            ):
+                raise IdentityWorkerError("invalid_observation_author")
+            raw_institutions = author.get("institutions")
+            if not isinstance(raw_institutions, list):
+                raise IdentityWorkerError("invalid_observation_institution")
+            institutions: list[WorkInstitution] = []
+            for institution in raw_institutions:
+                if not isinstance(institution, Mapping):
+                    raise IdentityWorkerError("invalid_observation_institution")
+                inst_id = institution.get("openalex_id")
+                inst_name = institution.get("name")
+                if (
+                    (inst_id is not None and not isinstance(inst_id, str))
+                    or not isinstance(inst_name, str)
+                ):
+                    raise IdentityWorkerError("invalid_observation_institution")
+                institutions.append(
+                    WorkInstitution(openalex_id=inst_id, name=inst_name)
+                )
+            raw_affiliations = author.get("raw_affiliations")
+            if not isinstance(raw_affiliations, list) or any(
+                not isinstance(value, str) for value in raw_affiliations
+            ):
+                raise IdentityWorkerError("invalid_observation_affiliations")
+            authors.append(
+                WorkAuthor(
+                    name=name,
+                    author_id=author_id,
+                    institutions=tuple(institutions),
+                    raw_affiliations=tuple(raw_affiliations),
+                    collective=collective,
+                )
+            )
+        linked_dois = item.get("linked_dois")
+        if not isinstance(linked_dois, list) or any(
+            not isinstance(value, str) for value in linked_dois
+        ):
+            raise IdentityWorkerError("invalid_observation_dois")
+        title = item.get("title")
+        work_id = item.get("work_id")
+        doi = item.get("doi")
+        truncated = item.get("authors_truncated")
+        if (
+            not isinstance(title, str)
+            or not isinstance(work_id, str)
+            or not work_id.strip()
+            or (doi is not None and not isinstance(doi, str))
+            or not isinstance(truncated, bool)
+        ):
+            raise IdentityWorkerError("invalid_observation_fields")
+        result.append(
+            WorkObservation(
+                provider=PROVIDER_OPENALEX,
+                work_id=work_id,
+                arxiv_id=expected_arxiv_id,
+                version=expected_version,
+                title=title,
+                authors=tuple(authors),
+                linked_dois=tuple(linked_dois),
+                doi=doi,
+                authors_truncated=truncated,
+                observed_at=row_observed_at,
+                observation_id=f"{row_id}:{index}",
+                fetch_token=row_fetch_token,
+                revision=row_fetch_token,
+                source_version=row_source_version,
+                identity_provenance=IDENTITY_PROVENANCE_VERIFIED_EXACT,
+            )
+        )
+    return tuple(result)
+
+
+
+
+__all__ = [
+    "IdentityWorkerError",
+    "_deserialize_work_observations",
+    "_serialize_work_observation",
+]

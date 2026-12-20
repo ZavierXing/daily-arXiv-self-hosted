@@ -681,6 +681,22 @@ class IdentityProviderCommitResult:
     error_class: str | None = None
 
 
+@dataclass(frozen=True)
+class IdentityCandidateAttempt:
+    provider: str
+    arxiv_id: str
+    version: int
+    metadata_observation_fingerprint: str
+    attempts: int
+    last_fetch_token: int | None
+    last_outcome: str | None
+    last_error_class: str | None
+    last_attempt_at: int | None
+    retry_at: int | None
+    terminal: bool
+    updated_at: int
+
+
 _SAFE_ERROR_CLASS_RE = re.compile(r"\A[a-z][a-z0-9_]{0,63}\Z")
 
 
@@ -1016,17 +1032,174 @@ def commit_identity_provider_result(
         )
 
 
+def _candidate_row_to_attempt(row: sqlite3.Row) -> IdentityCandidateAttempt:
+    return IdentityCandidateAttempt(
+        provider=str(row["provider"]),
+        arxiv_id=str(row["arxiv_id"]),
+        version=int(row["version"]),
+        metadata_observation_fingerprint=str(row["metadata_observation_fingerprint"]),
+        attempts=int(row["attempts"]),
+        last_fetch_token=row["last_fetch_token"],
+        last_outcome=row["last_outcome"],
+        last_error_class=row["last_error_class"],
+        last_attempt_at=row["last_attempt_at"],
+        retry_at=row["retry_at"],
+        terminal=bool(row["terminal"]),
+        updated_at=int(row["updated_at"]),
+    )
+
+
+def get_identity_candidate_attempt(
+    conn: sqlite3.Connection,
+    provider: str,
+    arxiv_id: str,
+    version: int,
+    metadata_observation_fingerprint: str,
+) -> IdentityCandidateAttempt | None:
+    provider = _require_identity_provider(provider)
+    base, canonical_version = _canonical_identity(arxiv_id, version)
+    fingerprint = _require_fingerprint(
+        metadata_observation_fingerprint, "metadata_observation_fingerprint"
+    )
+    row = conn.execute(
+        """SELECT * FROM quality_identity_candidate_attempts
+           WHERE provider=? AND arxiv_id=? AND version=?
+             AND metadata_observation_fingerprint=?""",
+        (provider, base, canonical_version, fingerprint),
+    ).fetchone()
+    return _candidate_row_to_attempt(row) if row is not None else None
+
+
+def record_identity_candidate_failure(
+    conn: sqlite3.Connection,
+    provider: str,
+    arxiv_id: str,
+    version: int,
+    metadata_observation_fingerprint: str,
+    *,
+    fetch_token: int | None,
+    outcome: str,
+    error_class: str | None,
+    now_ms: int,
+    terminal: bool,
+    retry_at: int | None,
+) -> IdentityCandidateAttempt:
+    """Increment one candidate's attempt ledger in a single transaction."""
+    provider = _require_identity_provider(provider)
+    base, canonical_version = _canonical_identity(arxiv_id, version)
+    fingerprint = _require_fingerprint(
+        metadata_observation_fingerprint, "metadata_observation_fingerprint"
+    )
+    if fetch_token is None:
+        token = None
+    else:
+        token = _require_int(fetch_token, "fetch_token", minimum=1)
+    outcome_text = _require_text(outcome, "outcome")
+    safe_error = (
+        None if error_class is None else _safe_provider_error_class(error_class)
+    )
+    now = _require_int(now_ms, "now_ms")
+    retry = _require_optional_int(retry_at, "retry_at")
+    if not isinstance(terminal, bool):
+        raise IdentityStorageError("invalid_input", "terminal must be boolean")
+    with _atomic_write(conn) as c:
+        row = c.execute(
+            """SELECT * FROM quality_identity_candidate_attempts
+               WHERE provider=? AND arxiv_id=? AND version=?
+                 AND metadata_observation_fingerprint=?""",
+            (provider, base, canonical_version, fingerprint),
+        ).fetchone()
+        if row is not None:
+            same_payload = (
+                row["last_outcome"] == outcome_text
+                and row["last_error_class"] == safe_error
+            )
+            if row["last_fetch_token"] == token and same_payload:
+                return _candidate_row_to_attempt(row)
+            if row["last_fetch_token"] == token:
+                raise IdentityStorageError(
+                    "conflicting_candidate_attempt",
+                    "candidate attempt token replay disagrees with stored outcome",
+                )
+            if (
+                token is not None
+                and row["last_fetch_token"] is not None
+                and token < int(row["last_fetch_token"])
+            ):
+                return _candidate_row_to_attempt(row)
+            attempts = int(row["attempts"]) + 1
+            terminal_value = 1 if (bool(row["terminal"]) or terminal) else 0
+            c.execute(
+                """UPDATE quality_identity_candidate_attempts
+                   SET attempts=?, last_fetch_token=?, last_outcome=?,
+                       last_error_class=?, last_attempt_at=?, retry_at=?,
+                       terminal=?, updated_at=?
+                   WHERE provider=? AND arxiv_id=? AND version=?
+                     AND metadata_observation_fingerprint=?""",
+                (
+                    attempts,
+                    token,
+                    outcome_text,
+                    safe_error,
+                    now,
+                    retry,
+                    terminal_value,
+                    now,
+                    provider,
+                    base,
+                    canonical_version,
+                    fingerprint,
+                ),
+            )
+        else:
+            attempts = 1
+            terminal_value = 1 if terminal else 0
+            c.execute(
+                """INSERT INTO quality_identity_candidate_attempts (
+                       provider, arxiv_id, version,
+                       metadata_observation_fingerprint, attempts,
+                       last_fetch_token, last_outcome, last_error_class,
+                       last_attempt_at, retry_at, terminal, updated_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    provider,
+                    base,
+                    canonical_version,
+                    fingerprint,
+                    attempts,
+                    token,
+                    outcome_text,
+                    safe_error,
+                    now,
+                    retry,
+                    terminal_value,
+                    now,
+                ),
+            )
+        stored = c.execute(
+            """SELECT * FROM quality_identity_candidate_attempts
+               WHERE provider=? AND arxiv_id=? AND version=?
+                 AND metadata_observation_fingerprint=?""",
+            (provider, base, canonical_version, fingerprint),
+        ).fetchone()
+        assert stored is not None
+        return _candidate_row_to_attempt(stored)
+
+
 __all__ = [
     "IDENTITY_PROVIDERS",
+    "IdentityCandidateAttempt",
     "IdentityProviderAdmission",
     "IdentityProviderCommitResult",
     "IdentityProviderState",
     "IdentityStorageError",
     "admit_identity_provider_request",
     "commit_identity_provider_result",
+    "get_identity_candidate_attempt",
     "get_identity_provider_state",
     "identity_provider_wait_until",
     "persist_authorization_batch",
+    "record_identity_candidate_failure",
     "record_identity_observation",
     "record_identity_resolution",
     "revoke_authorization_batch",

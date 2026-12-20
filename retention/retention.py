@@ -976,6 +976,7 @@ def run_retention(
                             ("quality_citation_attempts", "arxiv_id"),
                             ("quality_identity_observations", "arxiv_id"),
                             ("quality_identity_resolutions", "arxiv_id"),
+                            ("quality_identity_candidate_attempts", "arxiv_id"),
                             ("quality_authorization_members", "arxiv_id"),
                         ):
                             rem = int(

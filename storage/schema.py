@@ -714,6 +714,27 @@ CREATE TABLE quality_identity_provider_attempts (
         ),
     ),
     TableSpec(
+        name="quality_identity_candidate_attempts",
+        create_sql="""
+CREATE TABLE quality_identity_candidate_attempts (
+    provider       TEXT NOT NULL CHECK (provider IN ('openalex','semantic_scholar')),
+    arxiv_id       TEXT NOT NULL CHECK (length(trim(arxiv_id)) > 0),
+    version        INTEGER NOT NULL CHECK (version >= 1),
+    metadata_observation_fingerprint TEXT NOT NULL CHECK (length(trim(metadata_observation_fingerprint)) > 0),
+    attempts       INTEGER NOT NULL CHECK (attempts >= 0),
+    last_fetch_token INTEGER CHECK (last_fetch_token IS NULL OR last_fetch_token > 0),
+    last_outcome   TEXT,
+    last_error_class TEXT,
+    last_attempt_at INTEGER,
+    retry_at       INTEGER,
+    terminal       INTEGER NOT NULL CHECK (terminal IN (0,1)),
+    updated_at     INTEGER NOT NULL,
+    PRIMARY KEY (provider, arxiv_id, version, metadata_observation_fingerprint),
+    FOREIGN KEY (arxiv_id, version)
+        REFERENCES paper_versions(arxiv_id, version) ON DELETE CASCADE
+)""".strip(),
+    ),
+    TableSpec(
         name="quality_authorization_batches",
         create_sql="""
 CREATE TABLE quality_authorization_batches (

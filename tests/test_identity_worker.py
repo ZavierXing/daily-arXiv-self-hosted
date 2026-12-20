@@ -512,16 +512,29 @@ def test_identity_worker_failure_matrix_and_persistent_restart_pause(
             transport = _QueueTransport(response)
             overrides = {"max_response_bytes": 128} if name == "oversized" else {}
             result = _run_worker(c, transport, **overrides)
-            assert result.status in ("waiting", "partial"), name
-            assert result.stopped_reason == "provider_wait", name
             outcome = result.outcomes[0]
-            assert outcome.outcome == expected_outcome, (name, outcome)
-            assert outcome.retryable is retryable, (name, outcome)
-            assert outcome.wait_until_ms == NOW + expected_wait, (name, outcome)
             state = get_identity_provider_state(c, "openalex")
             assert state is not None
-            assert state.health == expected_health, (name, state)
-            assert identity_provider_wait_until(c, "openalex", NOW) == NOW + expected_wait
+            if name in ("malformed", "oversized"):
+                assert result.status == "completed", name
+                assert result.stopped_reason is None, name
+                expected_name = (
+                    "candidate_terminal" if name == "oversized" else "candidate_failed"
+                )
+                assert outcome.outcome == expected_name, (name, outcome)
+                assert outcome.reason == expected_outcome, (name, outcome)
+                assert outcome.retryable is False, (name, outcome)
+                assert outcome.wait_until_ms is None, (name, outcome)
+                assert state.health == "ok", (name, state)
+                assert identity_provider_wait_until(c, "openalex", NOW) is None
+            else:
+                assert result.status in ("waiting", "partial"), name
+                assert result.stopped_reason == "provider_wait", name
+                assert outcome.outcome == expected_outcome, (name, outcome)
+                assert outcome.retryable is retryable, (name, outcome)
+                assert outcome.wait_until_ms == NOW + expected_wait, (name, outcome)
+                assert state.health == expected_health, (name, state)
+                assert identity_provider_wait_until(c, "openalex", NOW) == NOW + expected_wait
             assert c.execute(
                 "SELECT COUNT(*) FROM quality_identity_observations WHERE arxiv_id=?",
                 (ARXIV_ID,),

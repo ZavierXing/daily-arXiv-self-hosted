@@ -33,6 +33,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "rank_quality_projections",
     ),
     "score_components": ("quality.scoring", "score_components"),
+    "IdentityCandidateAttempt": (
+        "quality.identity_storage",
+        "IdentityCandidateAttempt",
+    ),
     "IdentityProviderAdmission": (
         "quality.identity_storage",
         "IdentityProviderAdmission",
@@ -52,6 +56,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "commit_identity_provider_result": (
         "quality.identity_storage",
         "commit_identity_provider_result",
+    ),
+    "get_identity_candidate_attempt": (
+        "quality.identity_storage",
+        "get_identity_candidate_attempt",
+    ),
+    "record_identity_candidate_failure": (
+        "quality.identity_storage",
+        "record_identity_candidate_failure",
     ),
     "get_identity_provider_state": (
         "quality.identity_storage",
