@@ -37,6 +37,9 @@ from quality.storage import get_provider_state, provider_wait_until
 from quality.targets import (
     MAX_TARGET_SET_SIZE,
     TARGET_JOB_VERSION,
+    TARGET_POLICIES,
+    TARGET_POLICY_DISPLAYED,
+    TARGET_POLICY_PRE_GATE,
     TargetSetError,
     create_target_set,
     load_target_set,
@@ -78,8 +81,10 @@ from quality.collector_schedule import (
     build_family_selection,
     explicit_target_set_from_selector,
     family_unfinished_runs,
+    load_family_state,
     next_available_run_id,
     page_displayed_targets,
+    page_pre_gate_targets,
     record_run_family,
     save_selection_progress,
 )
@@ -175,8 +180,13 @@ class CollectorConfig:
     github_config: GitHubConfig = field(default_factory=GitHubConfig)
     arxiv_config: ArxivAttemptConfig = field(default_factory=ArxivAttemptConfig)
     _secrets: tuple[str, ...] = field(default=(), repr=False, compare=False)
+    target_policy: str = TARGET_POLICY_DISPLAYED
 
     def __post_init__(self) -> None:
+        if self.target_policy not in TARGET_POLICIES:
+            raise CollectorError(
+                "target_policy must be 'displayed' or 'pre_gate'"
+            )
         secrets = list(self._secrets)
         for value in (
             self.github_config.token,
@@ -227,6 +237,12 @@ class CollectorConfig:
         config_enabled = _parse_bool(
             env.get("QUALITY_COLLECTOR_ENABLED"), False
         )
+        raw_policy = str(env.get("QUALITY_COLLECTOR_TARGET_POLICY", "")).strip()
+        target_policy = raw_policy or TARGET_POLICY_DISPLAYED
+        if target_policy not in TARGET_POLICIES:
+            raise CollectorError(
+                "QUALITY_COLLECTOR_TARGET_POLICY must be 'displayed' or 'pre_gate'"
+            )
         return cls(
             enabled=config_enabled if enabled is None else bool(enabled),
             run_id=run_id,
@@ -307,6 +323,7 @@ class CollectorConfig:
                 minimum=1,
                 maximum=10000,
             ),
+            target_policy=target_policy,
             github_config=github_config,
             arxiv_config=arxiv_config,
             _secrets=secret_values,
@@ -1041,7 +1058,7 @@ def _create_selection_target_set(
             targets=requests,
             max_targets=MAX_TARGET_SET_SIZE,
         )
-    raise CollectorError("displayed selection requires paging")
+    raise CollectorError("non-explicit selection requires paging")
 
 
 def _select_for_collection(
@@ -1052,6 +1069,7 @@ def _select_for_collection(
     targets: Sequence[Any] | None,
     paper_date: str | None,
     now_ms: int,
+    target_policy: str | None = None,
 ) -> tuple[
     dict[str, Any],
     str,
@@ -1068,6 +1086,7 @@ def _select_for_collection(
             targets=targets,
             paper_date=paper_date,
             now_ms=now_ms,
+            target_policy=target_policy,
         )
 
 
@@ -1079,6 +1098,7 @@ def _select_for_collection_locked(
     targets: Sequence[Any] | None,
     paper_date: str | None,
     now_ms: int,
+    target_policy: str | None = None,
 ) -> tuple[
     dict[str, Any],
     str,
@@ -1088,12 +1108,40 @@ def _select_for_collection_locked(
     dict[str, Any] | None,
 ]:
     family = config.run_id
+    effective_policy = (
+        target_policy
+        if target_policy is not None
+        else (
+            config.target_policy
+            if targets is None
+            else TARGET_POLICY_DISPLAYED
+        )
+    )
+    if effective_policy not in TARGET_POLICIES:
+        raise CollectorError("target_policy must be 'displayed' or 'pre_gate'")
+    if targets is not None and effective_policy != TARGET_POLICY_DISPLAYED:
+        raise CollectorError(
+            "target_policy is only valid when explicit targets are not supplied"
+        )
+    existing_state = load_family_state(conn, family)
+    if target_policy is not None or paper_date is not None or targets is not None:
+        build_policy: str | None = effective_policy
+    elif existing_state is None:
+        build_policy = effective_policy
+    elif (
+        config.target_policy != TARGET_POLICY_DISPLAYED
+        and existing_state["selector"]["mode"] != config.target_policy
+    ):
+        build_policy = effective_policy
+    else:
+        build_policy = None
     selection = build_family_selection(
         conn,
         family,
         targets=targets,
         paper_date=paper_date,
         now_ms=now_ms,
+        policy=build_policy,
     )
     selector = dict(selection.selector)
     selector_id = selection.selector_id
@@ -1115,7 +1163,7 @@ def _select_for_collection_locked(
             conn,
             family,
             now_ms=now_ms,
-            force_displayed=True,
+            force_policy=effective_policy,
         )
         selector = dict(selection.selector)
         selector_id = selection.selector_id
@@ -1148,7 +1196,8 @@ def _select_for_collection_locked(
         if state is not None and state.get("selector_id") == selector_id
         else False
     )
-    if selector.get("mode") == "explicit":
+    selector_mode = selector.get("mode")
+    if selector_mode == "explicit":
         if not resumed_ids:
             fresh_target_set = _create_selection_target_set(
                 conn, context, selector
@@ -1168,13 +1217,24 @@ def _select_for_collection_locked(
                 and has_more
                 else None
             )
-            page_targets, new_cursor, new_has_more = page_displayed_targets(
-                conn,
-                context,
-                cursor=cursor_page,
-                limit=MAX_TARGET_SET_SIZE,
-                paper_date=selector.get("paper_date"),
-            )
+            if selector_mode == "pre_gate":
+                page_targets, new_cursor, new_has_more = page_pre_gate_targets(
+                    conn,
+                    context,
+                    cursor=cursor_page,
+                    limit=MAX_TARGET_SET_SIZE,
+                    paper_date=selector.get("paper_date"),
+                )
+            elif selector_mode == "displayed":
+                page_targets, new_cursor, new_has_more = page_displayed_targets(
+                    conn,
+                    context,
+                    cursor=cursor_page,
+                    limit=MAX_TARGET_SET_SIZE,
+                    paper_date=selector.get("paper_date"),
+                )
+            else:
+                raise CollectorError("unsupported collector selector mode")
             cursor = new_cursor
             has_more = new_has_more
             fresh_target_set = page_targets
@@ -1230,12 +1290,28 @@ def run_quality_collection(
     context: SelectionContext | None = None,
     targets: Sequence[Any] | None = None,
     paper_date: str | None = None,
+    target_policy: str | None = None,
     transports: Mapping[str, Any] | None = None,
     arxiv_client: Any = None,
     now_ms: int | None = None,
     clock_ms: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
     effective = config if config is not None else CollectorConfig.from_env()
+    effective_policy = (
+        target_policy
+        if target_policy is not None
+        else (
+            effective.target_policy
+            if targets is None
+            else TARGET_POLICY_DISPLAYED
+        )
+    )
+    if effective_policy not in TARGET_POLICIES:
+        raise CollectorError("target_policy must be 'displayed' or 'pre_gate'")
+    if targets is not None and effective_policy != TARGET_POLICY_DISPLAYED:
+        raise CollectorError(
+            "target_policy is only valid when explicit targets are not supplied"
+        )
     if now_ms is not None and clock_ms is not None:
         raise CollectorError("provide now_ms or clock_ms, not both")
     if clock_ms is not None and not callable(clock_ms):
@@ -1290,6 +1366,7 @@ def run_quality_collection(
         targets=targets,
         paper_date=paper_date,
         now_ms=start_ms,
+        target_policy=target_policy,
     )
     handlers = build_collector_handlers(
         effective,
@@ -1427,7 +1504,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--once", action="store_true", help="Run one bounded collection pass")
     parser.add_argument("--enabled", action="store_true", help="Explicitly enable collection")
     parser.add_argument("--targets", nargs="+", default=None, help="Explicit bounded ID[@version] targets")
-    parser.add_argument("--date", default=None, help="Displayed-record date selector")
+    parser.add_argument("--date", default=None, help="Displayed/pre-gate date selector")
+    parser.add_argument(
+        "--policy",
+        default=None,
+        help="Collector target policy: displayed or pre_gate",
+    )
     parser.add_argument("--run-id", default=None, help="Worker run ID or persisted target resume key")
     parser.add_argument("--max-claims", type=int, default=None, help="Bound work items claimed this pass")
     parser.add_argument("--store-dir", default=None, help="Store directory override")
@@ -1475,6 +1557,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     store_dir=store_dir,
                     targets=args.targets,
                     paper_date=args.date,
+                    target_policy=args.policy,
                 )
             finally:
                 database.close()

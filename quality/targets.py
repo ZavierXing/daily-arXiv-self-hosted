@@ -10,6 +10,7 @@ from typing import Any, Iterator, Mapping, Sequence
 from publisher.selection import (
     SelectionContext,
     iter_displayed_records,
+    iter_pre_gate_evidence_records,
     resolve_target,
 )
 from quality.models import MAX_ARXIV_ID_LENGTH, MAX_ARXIV_VERSION_DIGITS
@@ -30,17 +31,24 @@ MAX_TARGET_SET_SIZE = 200
 TARGET_SOURCE_DISPLAYED = "displayed"
 TARGET_SOURCE_EXPLICIT_PAPER = "explicit_paper"
 TARGET_SOURCE_EXPLICIT_VERSION = "explicit_version"
+TARGET_SOURCE_PRE_GATE = "pre_gate"
+TARGET_POLICY_DISPLAYED = "displayed"
+TARGET_POLICY_PRE_GATE = "pre_gate"
+TARGET_POLICIES = frozenset({TARGET_POLICY_DISPLAYED, TARGET_POLICY_PRE_GATE})
+TARGET_MODES = frozenset({"displayed", "explicit", "pre_gate"})
 TARGET_SOURCES = frozenset(
     {
         TARGET_SOURCE_DISPLAYED,
         TARGET_SOURCE_EXPLICIT_PAPER,
         TARGET_SOURCE_EXPLICIT_VERSION,
+        TARGET_SOURCE_PRE_GATE,
     }
 )
 
 TARGET_OUTCOMES = frozenset(
     {
         "displayed",
+        "pre_gate",
         "no_display_record",
         "stored_not_displayed",
         "missing_paper",
@@ -302,6 +310,34 @@ def _displayed_target(position: int, record: Mapping[str, Any]) -> TargetRecord:
     )
 
 
+def _pre_gate_target(position: int, record: Mapping[str, Any]) -> TargetRecord:
+    version = _validate_version_value(
+        int(record["version"]), field_name="version", minimum=0
+    )
+    arxiv_version = version if version > 0 else None
+    arxiv_outcome = "resolved" if arxiv_version is not None else "no_arxiv_version"
+    return TargetRecord(
+        position=position,
+        source=TARGET_SOURCE_PRE_GATE,
+        arxiv_id=str(record["arxiv_id"]),
+        requested_version=None,
+        paper_date=record.get("paper_date"),
+        displayed_version=None,
+        arxiv_version=arxiv_version,
+        outcome="pre_gate",
+        reason=_reason_for("pre_gate", arxiv_outcome),
+        arxiv_outcome=arxiv_outcome,
+        paper_exists=True,
+        version_exists=True,
+        paper_scoped=True,
+        version_scoped=arxiv_version is not None,
+        job_kinds=_job_kinds(
+            paper_scoped=True,
+            version_scoped=arxiv_version is not None,
+        ),
+    )
+
+
 def _explicit_target(
     position: int, request: TargetRequest, resolution: Any
 ) -> TargetRecord:
@@ -369,6 +405,24 @@ def build_displayed_target_set(
     )
 
 
+def build_pre_gate_target_set(
+    records: Sequence[Mapping[str, Any]],
+) -> TargetSet:
+    """Build a pre-gate target set from ordered retained-record mappings."""
+    records_list = list(records)
+    if len(records_list) > MAX_TARGET_SET_SIZE:
+        raise TargetSetLimitError(
+            f"pre_gate selection exceeds {MAX_TARGET_SET_SIZE} targets"
+        )
+    return TargetSet(
+        mode="pre_gate",
+        targets=tuple(
+            _pre_gate_target(position, record)
+            for position, record in enumerate(records_list)
+        ),
+    )
+
+
 def build_target_set(
     conn: sqlite3.Connection,
     context: SelectionContext,
@@ -376,9 +430,12 @@ def build_target_set(
     targets: Sequence[Any] | None = None,
     paper_date: str | None = None,
     max_targets: int = MAX_TARGET_SET_SIZE,
+    policy: str = TARGET_POLICY_DISPLAYED,
 ) -> TargetSet:
     """Resolve one ordered bounded target set from the shared publisher contract."""
     limit = _validate_max_targets(max_targets)
+    if policy not in TARGET_POLICIES:
+        raise TargetSetError(f"invalid target policy: {policy!r}")
     if not isinstance(context, SelectionContext):
         raise TargetSetError("context must be a SelectionContext")
     if paper_date is not None:
@@ -386,9 +443,27 @@ def build_target_set(
             raise TargetSetError(f"invalid paper_date: {paper_date!r}")
         if targets is not None:
             raise TargetSetError("paper_date is only valid for the displayed selector")
+    if targets is not None and policy != TARGET_POLICY_DISPLAYED:
+        raise TargetSetError(
+            "policy is only valid when explicit targets are not supplied"
+        )
 
     if targets is None:
-        records: list[TargetRecord] = []
+        if policy == TARGET_POLICY_PRE_GATE:
+            records = []
+            with _read_snapshot(conn):
+                for record in iter_pre_gate_evidence_records(
+                    conn, context, paper_date=paper_date
+                ):
+                    if len(records) >= limit:
+                        raise TargetSetLimitError(
+                            f"pre_gate selection exceeds {limit} targets"
+                        )
+                    records.append(_pre_gate_target(len(records), record))
+            if not records:
+                return TargetSet(mode="pre_gate", targets=())
+            return TargetSet(mode="pre_gate", targets=tuple(records))
+        records = []
         with _read_snapshot(conn):
             for record in iter_displayed_records(
                 conn, context, paper_date=paper_date
@@ -442,8 +517,14 @@ def _validate_record_semantics(record: TargetRecord, *, mode: str) -> None:
     if mode == "displayed":
         if source != TARGET_SOURCE_DISPLAYED:
             raise TargetSetError("displayed target set contains non-displayed target")
-    elif source == TARGET_SOURCE_DISPLAYED:
-        raise TargetSetError("explicit target set contains displayed target")
+    elif mode == "pre_gate":
+        if source != TARGET_SOURCE_PRE_GATE:
+            raise TargetSetError("pre_gate target set contains non-pre_gate target")
+    else:
+        if source == TARGET_SOURCE_DISPLAYED:
+            raise TargetSetError("explicit target set contains displayed target")
+        if source == TARGET_SOURCE_PRE_GATE:
+            raise TargetSetError("explicit target set contains pre_gate target")
     if source != TARGET_SOURCE_EXPLICIT_VERSION and record.requested_version is not None:
         raise TargetSetError("corrupt persisted target version request")
     if source == TARGET_SOURCE_EXPLICIT_VERSION and record.requested_version is None:
@@ -463,6 +544,21 @@ def _validate_record_semantics(record: TargetRecord, *, mode: str) -> None:
         expected_version = (
             record.displayed_version if record.displayed_version > 0 else None
         )
+    elif source == TARGET_SOURCE_PRE_GATE:
+        if outcome != "pre_gate":
+            raise TargetSetError("pre_gate target must have pre_gate outcome")
+        if record.outcome == "pre_gate" and mode != "pre_gate":
+            raise TargetSetError("pre_gate target outside pre_gate mode")
+        if record.requested_version is not None or record.displayed_version is not None:
+            raise TargetSetError("pre_gate target cannot request or display a version")
+        if (
+            not record.paper_exists
+            or not record.version_exists
+            or not record.paper_scoped
+            or record.paper_date is None
+        ):
+            raise TargetSetError("invalid pre_gate target identity/date")
+        expected_version = record.arxiv_version
     elif source == TARGET_SOURCE_EXPLICIT_PAPER:
         if outcome not in ("displayed", "no_display_record", "missing_paper"):
             raise TargetSetError("invalid explicit-paper target outcome")
@@ -571,7 +667,7 @@ def _validate_record_semantics(record: TargetRecord, *, mode: str) -> None:
         if expected_version is not None
         else (
             "no_arxiv_version"
-            if outcome in ("displayed", "stored_not_displayed")
+            if outcome in ("displayed", "stored_not_displayed", "pre_gate")
             else None
         )
     )
@@ -584,7 +680,9 @@ def _validate_record_semantics(record: TargetRecord, *, mode: str) -> None:
         raise TargetSetError("target reason contradicts outcome")
     if record.version_scoped != (expected_version is not None):
         raise TargetSetError("target version scope contradicts resolved identity")
-    if record.paper_scoped != (outcome in ("displayed", "no_display_record", "stored_not_displayed")):
+    if record.paper_scoped != (
+        outcome in ("displayed", "pre_gate", "no_display_record", "stored_not_displayed")
+    ):
         raise TargetSetError("target paper scope contradicts outcome")
     if record.version_scoped and not record.paper_scoped:
         raise TargetSetError("version-scoped target must be paper-scoped")
@@ -599,9 +697,17 @@ def _validate_record_semantics(record: TargetRecord, *, mode: str) -> None:
     )
     if record.job_kinds != expected_jobs and record.job_kinds != legacy_jobs:
         raise TargetSetError("target job_kinds contradict scope")
-    if not record.version_exists and outcome in ("displayed", "stored_not_displayed"):
+    if not record.version_exists and outcome in (
+        "displayed",
+        "pre_gate",
+        "stored_not_displayed",
+    ):
         raise TargetSetError("target version existence contradicts outcome")
-    if record.version_exists and outcome not in ("displayed", "stored_not_displayed"):
+    if record.version_exists and outcome not in (
+        "displayed",
+        "pre_gate",
+        "stored_not_displayed",
+    ):
         raise TargetSetError("target version existence contradicts outcome")
     if record.paper_exists and outcome == "missing_paper":
         raise TargetSetError("target paper existence contradicts outcome")
@@ -714,8 +820,8 @@ def _validated_target_set(
 ) -> TargetSet:
     if not isinstance(target_set, TargetSet):
         raise TargetSetError("target_set must be a TargetSet")
-    if target_set.mode not in ("displayed", "explicit"):
-        raise TargetSetError("target set mode must be 'displayed' or 'explicit'")
+    if target_set.mode not in TARGET_MODES:
+        raise TargetSetError("target set mode is unsupported")
     if not isinstance(target_set.targets, tuple):
         raise TargetSetError("target set targets must be a tuple")
     if len(target_set.targets) > max_targets:
@@ -786,6 +892,7 @@ def create_target_set(
     targets: Sequence[Any] | None = None,
     paper_date: str | None = None,
     max_targets: int = MAX_TARGET_SET_SIZE,
+    policy: str = TARGET_POLICY_DISPLAYED,
 ) -> TargetSet:
     """Build and atomically persist one ordered target set without core writes."""
     targets_built = build_target_set(
@@ -794,6 +901,7 @@ def create_target_set(
         targets=targets,
         paper_date=paper_date,
         max_targets=max_targets,
+        policy=policy,
     )
     return persist_target_set(conn, targets_built, max_targets=max_targets)
 
@@ -829,7 +937,7 @@ def load_target_set(conn: sqlite3.Connection) -> TargetSet | None:
         if meta["version"] != TARGET_SET_FORMAT_VERSION:
             raise TargetSetError("unsupported persisted target set version")
         mode = meta["mode"]
-        if mode not in ("displayed", "explicit"):
+        if mode not in TARGET_MODES:
             raise TargetSetError("corrupt persisted target mode")
         count = meta["count"]
         if (
@@ -906,7 +1014,7 @@ def deserialize_target_set(
     ):
         raise TargetSetError("unsupported target set snapshot version")
     mode = raw["mode"]
-    if mode not in ("displayed", "explicit"):
+    if mode not in TARGET_MODES:
         raise TargetSetError("corrupt target set snapshot mode")
     raw_targets = raw["targets"]
     if not isinstance(raw_targets, list):

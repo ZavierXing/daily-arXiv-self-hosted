@@ -12,14 +12,23 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any, Iterator, Mapping, Sequence
 
-from publisher.selection import SelectionContext, iter_displayed_records
+from publisher.selection import (
+    SelectionContext,
+    iter_displayed_records,
+    iter_pre_gate_evidence_records,
+)
 from quality.targets import (
     MAX_TARGET_SET_SIZE,
+    TARGET_MODES,
+    TARGET_POLICIES,
+    TARGET_POLICY_DISPLAYED,
+    TARGET_POLICY_PRE_GATE,
     TargetRequest,
     TargetSet,
     TargetSetError,
     _normalize_explicit_targets,
     build_displayed_target_set,
+    build_pre_gate_target_set,
     persist_target_set,
 )
 from quality.worker_state import WORKER_NAMESPACE, WORK_STATUS_TERMINAL
@@ -71,13 +80,20 @@ def _selector_from(
     *,
     targets: Sequence[Any] | None,
     paper_date: str | None,
+    policy: str = TARGET_POLICY_DISPLAYED,
 ) -> dict[str, Any]:
+    if policy not in TARGET_POLICIES:
+        raise TargetSetError(f"invalid target policy: {policy!r}")
     if paper_date is not None:
         if not isinstance(paper_date, str) or not is_valid_date_str(paper_date):
             raise TargetSetError(f"invalid paper_date: {paper_date!r}")
         if targets is not None:
             raise TargetSetError("paper_date is only valid for the displayed selector")
     if targets is not None:
+        if policy != TARGET_POLICY_DISPLAYED:
+            raise TargetSetError(
+                "policy is only valid when explicit targets are not supplied"
+            )
         requests = _normalize_explicit_targets(
             targets, max_targets=MAX_TARGET_SET_SIZE
         )
@@ -89,7 +105,7 @@ def _selector_from(
             ],
         }
     return {
-        "mode": "displayed",
+        "mode": policy,
         "paper_date": paper_date,
         "targets": None,
     }
@@ -124,17 +140,17 @@ def _validate_family_state(raw: Any, family: str) -> dict[str, Any]:
     if set(selector.keys()) != {"mode", "paper_date", "targets"}:
         raise CollectorScheduleError("corrupt collector selector")
     mode = selector.get("mode")
-    if mode not in ("displayed", "explicit"):
+    if mode not in TARGET_MODES:
         raise CollectorScheduleError("corrupt collector selector mode")
     paper_date = selector.get("paper_date")
     targets = selector.get("targets")
-    if mode == "displayed":
+    if mode in ("displayed", "pre_gate"):
         if targets is not None:
-            raise CollectorScheduleError("corrupt displayed selector")
+            raise CollectorScheduleError(f"corrupt {mode} selector")
         if paper_date is not None and (
             not isinstance(paper_date, str) or not is_valid_date_str(paper_date)
         ):
-            raise CollectorScheduleError("corrupt displayed selector date")
+            raise CollectorScheduleError(f"corrupt {mode} selector date")
     else:
         if paper_date is not None or not isinstance(targets, list) or not targets:
             raise CollectorScheduleError("corrupt explicit selector")
@@ -242,19 +258,35 @@ def build_family_selection(
     paper_date: str | None = None,
     now_ms: int,
     force_displayed: bool = False,
+    policy: str | None = None,
+    force_policy: str | None = None,
 ) -> FamilySelection:
     family = _validate_family(family)
     state = load_family_state(conn, family)
     if force_displayed:
         selector = _selector_from(
-            targets=None, paper_date=None if paper_date is None else paper_date
+            targets=None,
+            paper_date=None if paper_date is None else paper_date,
+            policy=TARGET_POLICY_DISPLAYED,
         )
-    elif targets is not None or paper_date is not None:
-        selector = _selector_from(targets=targets, paper_date=paper_date)
+    elif force_policy is not None:
+        if force_policy not in TARGET_POLICIES:
+            raise TargetSetError(f"invalid target policy: {force_policy!r}")
+        selector = _selector_from(
+            targets=None, paper_date=paper_date, policy=force_policy
+        )
+    elif targets is not None or paper_date is not None or policy is not None:
+        selector = _selector_from(
+            targets=targets,
+            paper_date=paper_date,
+            policy=policy or TARGET_POLICY_DISPLAYED,
+        )
     elif state is not None:
         selector = dict(state["selector"])
     else:
-        selector = _selector_from(targets=None, paper_date=None)
+        selector = _selector_from(
+            targets=None, paper_date=None, policy=TARGET_POLICY_DISPLAYED
+        )
     selector_id = _selector_id(selector)
     return FamilySelection(
         family=family,
@@ -476,6 +508,50 @@ def page_displayed_targets(
     return persisted, new_cursor, has_more
 
 
+def page_pre_gate_targets(
+    conn: sqlite3.Connection,
+    context: SelectionContext,
+    *,
+    cursor: list[Any] | None,
+    limit: int,
+    paper_date: str | None,
+) -> tuple[TargetSet, list[Any] | None, bool]:
+    """Page the pre-gate retained-paper iterator in stable date/id order."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise CollectorScheduleError("pre_gate page limit must be positive")
+    if limit > MAX_TARGET_SET_SIZE:
+        limit = MAX_TARGET_SET_SIZE
+    before = _cursor_key(cursor)
+    selected: list[dict[str, Any]] = []
+    has_more = False
+    read_ctx = nullcontext() if conn.in_transaction else read_tx(conn)
+    with read_ctx:
+        for row in iter_pre_gate_evidence_records(
+            conn, context, paper_date=paper_date
+        ):
+            key = _relation_key(row)
+            if before is not None and key <= before:
+                continue
+            if len(selected) >= limit:
+                has_more = True
+                break
+            selected.append(dict(row))
+    built = build_pre_gate_target_set(selected)
+    persisted = persist_target_set(
+        conn, built, max_targets=MAX_TARGET_SET_SIZE
+    )
+    if selected:
+        last = selected[-1]
+        new_cursor = [
+            str(last.get("paper_date") or ""),
+            None,
+            str(last.get("arxiv_id") or ""),
+        ]
+    else:
+        new_cursor = list(cursor) if cursor is not None else None
+    return persisted, new_cursor, has_more
+
+
 def explicit_target_set_from_selector(
     conn: sqlite3.Connection, selector: Mapping[str, Any]
 ) -> list[Any]:
@@ -499,6 +575,7 @@ __all__ = [
     "load_family_state",
     "next_available_run_id",
     "page_displayed_targets",
+    "page_pre_gate_targets",
     "record_run_family",
     "run_family_info",
     "save_family_state",

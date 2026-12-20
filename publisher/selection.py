@@ -280,6 +280,68 @@ def select_displayed_records(
     return list(iter_displayed_records(conn, context, paper_date=paper_date))
 
 
+def iter_pre_gate_evidence_records(
+    conn: sqlite3.Connection,
+    context: SelectionContext,
+    *,
+    paper_date: str | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Yield latest retained paper versions for pre-gate evidence collection."""
+    if not isinstance(context, SelectionContext):
+        raise ValueError("context must be a SelectionContext")
+    if paper_date is not None and not isinstance(paper_date, str):
+        raise ValueError("paper_date must be a string or None")
+    params: dict[str, Any] = {}
+    where: list[str] = []
+    if paper_date is not None:
+        where.append("p.paper_date = :paper_date")
+        params["paper_date"] = paper_date
+    if context.excluded_categories:
+        placeholders: list[str] = []
+        for index, category in enumerate(context.excluded_categories):
+            key = f"excluded_{index}"
+            placeholders.append(f":{key}")
+            params[key] = category
+        where.append(
+            "p.primary_category NOT IN (" + ",".join(placeholders) + ")"
+        )
+    where_sql = ("WHERE " + " AND ".join(where) + "\n") if where else ""
+    sql = f"""
+SELECT
+    p.arxiv_id,
+    p.paper_date,
+    pv.version,
+    pv.title,
+    pv.summary,
+    pv.authors_json,
+    p.categories_json,
+    p.primary_category,
+    p.abs_url AS abs,
+    p.pdf_url AS pdf
+FROM papers p
+JOIN paper_versions pv
+  ON pv.arxiv_id = p.arxiv_id
+ AND pv.version = p.latest_version
+{where_sql}ORDER BY p.paper_date ASC, p.arxiv_id ASC
+"""
+    cursor = conn.execute(sql, params)
+    for row in cursor:
+        yield dict(row)
+
+
+def select_pre_gate_evidence_records(
+    conn: sqlite3.Connection,
+    context: SelectionContext,
+    *,
+    paper_date: str | None = None,
+) -> list[dict[str, Any]]:
+    return list(
+        iter_pre_gate_evidence_records(
+            conn, context, paper_date=paper_date
+        )
+    )
+
+
 @dataclass(frozen=True)
 class TargetResolution:
     outcome: str

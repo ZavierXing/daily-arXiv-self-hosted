@@ -40,6 +40,7 @@ from quality.worker_sender import defer_sigalrm as _defer_sigalrm
 from quality.targets import (
     MAX_TARGET_SET_SIZE,
     TARGET_JOB_CITATION,
+    TARGET_MODES,
     TARGET_JOB_VERSION,
     TARGET_OUTCOMES,
     TARGET_REASONS,
@@ -1530,7 +1531,7 @@ def _load_run_state_inner(conn: sqlite3.Connection, run_id: str) -> WorkerRunSta
     except TargetSetError as exc:
         raise WorkerStateError("corrupt frozen worker target snapshot") from exc
     mode = meta_raw["target_mode"]
-    if mode not in ("displayed", "explicit"):
+    if mode not in TARGET_MODES:
         raise WorkerStateError("corrupt worker target_mode")
     target_count = _validate_int(
         meta_raw["target_count"],

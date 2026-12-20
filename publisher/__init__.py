@@ -17,6 +17,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "TargetResolution": ("publisher.selection", "TargetResolution"),
     "build_appendix_c_sql": ("publisher.selection", "build_appendix_c_sql"),
     "iter_displayed_records": ("publisher.selection", "iter_displayed_records"),
+    "iter_pre_gate_evidence_records": (
+        "publisher.selection",
+        "iter_pre_gate_evidence_records",
+    ),
+    "select_pre_gate_evidence_records": (
+        "publisher.selection",
+        "select_pre_gate_evidence_records",
+    ),
     "resolve_paper_target": ("publisher.selection", "resolve_paper_target"),
     "resolve_selection_context": ("publisher.selection", "resolve_selection_context"),
     "resolve_target": ("publisher.selection", "resolve_target"),

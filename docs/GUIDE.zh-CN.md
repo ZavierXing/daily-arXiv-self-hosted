@@ -328,11 +328,12 @@ JS 源码。各模块在 IIFE 顶部写 `var t = I18n.t;`,并且注意别用 `t`
 | `CLEANUP_DRY_RUN` | `true` | 采样确认后设为 `false` 再启用 `arxiv-retention.timer` |
 | `PUBLISH_DECISIONS` | `INCLUDE,UNCERTAIN` | 发布到站点的决策，逗号分隔；设为 `INCLUDE` 只展示模型明确判为相关的论文 |
 | `PUBLISH_EXCLUDED_CATEGORIES` | 空 | 永不发布的 primary arXiv 类别，逗号分隔，如 `cs.CR,cs.NE` |
-| `QUALITY_CURATED_ONLY` | `0` | 可选精选发布门禁；DEC-4 前默认关闭 |
+| `QUALITY_CURATED_ONLY` | `0` | 可选精选发布门禁；默认关闭 |
 | `QUALITY_RANKING_REGISTRY_DIR` | 空 | 启用 `QUALITY_CURATED_ONLY=1` 时必需的已校验注册表目录 |
 | `QUALITY_RANKING_RULE_VERSION` | `v1` | 精选模式只接受冻结的 `v1` 质量规则 |
 | `QUALITY_CURATED_START_DATE` | 空 | 可选 `YYYY-MM-DD` 历史边界，早于该日期的文件保持不变 |
 | `CONSUMER_PUBLISH_DIRTY_DATES` | `1` | 设为 `0` 时禁止 Consumer 自动执行脏日期发布，保留脏标记供显式 Publisher 运行 |
+| `QUALITY_COLLECTOR_TARGET_POLICY` | `displayed` | 采集证据目标策略：`displayed` 已分析展示胜者，或 `pre_gate` 全部保留论文最新版本（`python -m quality.collector --policy displayed\|pre_gate`） |
 | `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `365` / `24` | 保留天数与暂存保护时长 |
 
 ### 队列

@@ -208,11 +208,12 @@ Everything lives in `.env.local` (copy from `.env.local.example`).
 | `RETENTION_DAYS` / `STAGING_TTL_HOURS` | `365` / `24` | retention window and staging protection TTL |
 | `PUBLISH_DECISIONS` | `INCLUDE,UNCERTAIN` | comma-separated decisions written to the site; `INCLUDE` shows only model-approved papers |
 | `PUBLISH_EXCLUDED_CATEGORIES` | unset | comma-separated primary arXiv categories never published, e.g. `cs.CR,cs.NE` |
-| `QUALITY_CURATED_ONLY` | `0` | opt-in curated publication gate; disabled by default before DEC-4 |
+| `QUALITY_CURATED_ONLY` | `0` | opt-in curated publication gate; disabled by default |
 | `QUALITY_RANKING_REGISTRY_DIR` | unset | required validated registry bundle directory when `QUALITY_CURATED_ONLY=1` |
 | `QUALITY_RANKING_RULE_VERSION` | `v1` | must match frozen quality rule `v1` when curated mode is enabled |
 | `QUALITY_CURATED_START_DATE` | unset | optional `YYYY-MM-DD` historical boundary; earlier dates remain untouched |
 | `CONSUMER_PUBLISH_DIRTY_DATES` | `1` | set `0` to stop the consumer's automatic dirty-date publication drain while keeping rows dirty for an explicit publisher run |
+| `QUALITY_COLLECTOR_TARGET_POLICY` | `displayed` | collector evidence target policy: `displayed` analyzed winners or `pre_gate` all retained latest versions (`python -m quality.collector --policy displayed|pre_gate`)|
 | `MAX_PAPERS_PER_TRIGGER` | unset | optional cap on papers claimed per Consumer trigger |
 | `LLM_BATCH_SIZE` | `5` | papers per LLM request |
 | `MAX_JOB_ATTEMPTS` | `3` | attempts before a job is marked failed |
