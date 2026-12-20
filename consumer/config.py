@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 
 from storage.config import (
@@ -47,6 +48,20 @@ def _parse_float_env(name: str, default: float) -> float:
         return float(raw.strip())
     except ValueError as exc:
         raise ConsumerConfigError(f"Invalid float for {name}={raw!r}") from exc
+
+
+def _parse_bool_env(names: tuple[str, ...], default: bool) -> bool:
+    for name in names:
+        raw = os.environ.get(name)
+        if raw is None or not raw.strip():
+            continue
+        text = raw.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+        raise ConsumerConfigError(f"Invalid boolean for {name}={raw!r}")
+    return default
 
 
 def _parse_optional_positive_int(name: str) -> int | None:
@@ -99,6 +114,8 @@ class ConsumerConfig:
     max_runtime_seconds: int | None = None
     retry_base_seconds: int = DEFAULT_RETRY_BASE_SECONDS
     retry_max_seconds: int = DEFAULT_RETRY_MAX_SECONDS
+    authorization_enforcement: bool = False
+    authorization_registry_snapshot_id: str | None = None
 
 
 def load_consumer_config(
@@ -112,6 +129,8 @@ def load_consumer_config(
     max_job_attempts: int | None = None,
     max_papers_per_trigger: int | None = None,
     max_runtime_seconds: int | None = None,
+    authorization_enforcement: bool | None = None,
+    authorization_registry_snapshot_id: str | None = None,
 ) -> ConsumerConfig:
     """Load and strictly validate consumer configuration via storage.config helpers."""
     try:
@@ -180,6 +199,34 @@ def load_consumer_config(
             f"Invalid retry bounds: RETRY_BASE_SECONDS={retry_base}, RETRY_MAX_SECONDS={retry_max}"
         )
 
+    if authorization_enforcement is None:
+        auth_enabled = _parse_bool_env(
+            (
+                "QUALITY_AUTHORIZATION_ENFORCEMENT",
+                "QUALITY_AUTHORIZATION_ENFORCED",
+                "CONSUMER_AUTHORIZATION_ENFORCEMENT",
+            ),
+            False,
+        )
+    elif isinstance(authorization_enforcement, bool):
+        auth_enabled = authorization_enforcement
+    else:
+        raise ConsumerConfigError("authorization_enforcement must be boolean")
+
+    if authorization_registry_snapshot_id is None:
+        raw_snapshot = os.environ.get(
+            "QUALITY_AUTHORIZATION_REGISTRY_SNAPSHOT_ID", ""
+        ).strip()
+        auth_snapshot = raw_snapshot or None
+    else:
+        auth_snapshot = str(authorization_registry_snapshot_id).strip() or None
+    if auth_snapshot is not None and not re.fullmatch(
+        r"sha256:[0-9a-f]{64}", auth_snapshot
+    ):
+        raise ConsumerConfigError(
+            "authorization_registry_snapshot_id must be a sha256 fingerprint"
+        )
+
     return ConsumerConfig(
         analysis_profile=snap.analysis_profile,
         focus_text=snap.focus_text,
@@ -195,4 +242,6 @@ def load_consumer_config(
         max_runtime_seconds=max_runtime,
         retry_base_seconds=retry_base,
         retry_max_seconds=retry_max,
+        authorization_enforcement=auth_enabled,
+        authorization_registry_snapshot_id=auth_snapshot,
     )

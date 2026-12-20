@@ -52,6 +52,7 @@ from consumer.queue import (
     record_consumer_attempts,
     recover_pending_account_outcomes,
     release_unstarted_sibling_jobs,
+    report_queue_claimability,
 )
 from consumer.scheduler import schedule_consumer_from_state
 from publisher.publisher import drain_dirty_from_db
@@ -118,6 +119,9 @@ class ConsumerReport:
     jobs_failed: int = 0
     jobs_superseded: int = 0
     jobs_fenced: int = 0
+    held: int = 0
+    claimable: int = 0
+    held_reasons: dict[str, int] = field(default_factory=dict)
     cooldown_resume_at: int | None = None
     errors: list[str] = field(default_factory=list)
 
@@ -133,6 +137,8 @@ def claim_jobs_in_session(
     lease_seconds: int,
     now_ms: int,
     limit: int,
+    authorization_enforcement: bool = False,
+    active_registry_snapshot_id: str | None = None,
 ) -> list[ClaimedJob]:
     """Enforce that claim_jobs() only executes inside a verified active account session."""
     if not getattr(session, "is_active", False):
@@ -148,6 +154,8 @@ def claim_jobs_in_session(
         lease_seconds=lease_seconds,
         now_ms=now_ms,
         limit=limit,
+        authorization_enforcement=authorization_enforcement,
+        active_registry_snapshot_id=active_registry_snapshot_id,
     )
 
 
@@ -1020,9 +1028,34 @@ def run_consumer_once(
                                 lease_seconds=cfg.job_lease_seconds,
                                 now_ms=int(now_ms_fn()),
                                 limit=limit,
+                                authorization_enforcement=cfg.authorization_enforcement,
+                                active_registry_snapshot_id=(
+                                    cfg.authorization_registry_snapshot_id
+                                ),
                             )
                             if not batch_jobs:
-                                if report.batches_run == 0 and report.status == "completed":
+                                if cfg.authorization_enforcement:
+                                    visibility = report_queue_claimability(
+                                        c,
+                                        current_profile=snap_profile,
+                                        now_ms=int(now_ms_fn()),
+                                        active_registry_snapshot_id=(
+                                            cfg.authorization_registry_snapshot_id
+                                        ),
+                                        run_max_job_id=startup.run_max_job_id,
+                                        run_id=startup.run_id,
+                                    )
+                                    report.claimable = visibility.claimable
+                                    report.held = visibility.held
+                                    report.held_reasons = dict(visibility.held_reasons)
+                                    if (
+                                        report.batches_run == 0
+                                        and report.status == "completed"
+                                    ):
+                                        report.status = (
+                                            "held" if visibility.held > 0 else "idle"
+                                        )
+                                elif report.batches_run == 0 and report.status == "completed":
                                     report.status = "idle"
                                 break
 

@@ -1,0 +1,602 @@
+"""Consumer authorization enforcement, held reporting, and backoff tests."""
+
+from __future__ import annotations
+
+import contextlib
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import test_authorization_manifest as base
+from consumer.config import ConsumerConfigError, load_consumer_config
+import consumer.consumer as consumer_module
+from consumer.config import ConsumerConfig
+from consumer.consumer import claim_jobs_in_session, run_consumer_once
+from consumer.queue import (
+    QueueClaimabilityReport,
+    claim_jobs,
+    finalize_consumer_run_exit,
+    report_queue_claimability,
+)
+from quality.authorization import (
+    apply_authorization_manifest,
+    build_authorization_manifest,
+    revoke_authorization_manifest,
+)
+from quality.identity_storage import record_identity_resolution
+from storage.db import write_tx
+
+PROFILE = base.PROFILE
+NOW = base.NOW
+JOB_FIELDS = (
+    "status",
+    "attempt_count",
+    "lease_token",
+    "lease_until",
+    "worker_id",
+    "next_retry_at",
+    "last_attempt_run_id",
+    "run_id",
+)
+
+
+def add_job(
+    c: sqlite3.Connection,
+    arxiv_id: str,
+    *,
+    version: int = 1,
+    profile: str = PROFILE,
+    status: str = "PENDING",
+    created_at: int = 10,
+    attempt_count: int = 0,
+    max_attempts: int = 3,
+    next_retry_at: int | None = None,
+    lease_token: int = 0,
+    worker_id: str | None = None,
+    lease_until: int | None = None,
+) -> int:
+    with write_tx(c):
+        cur = c.execute(
+            """INSERT INTO analysis_jobs (
+                   arxiv_id, version, analysis_profile, status, attempt_count,
+                   max_attempts, lease_token, next_retry_at, worker_id,
+                   lease_until, created_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                arxiv_id,
+                version,
+                profile,
+                status,
+                attempt_count,
+                max_attempts,
+                lease_token,
+                next_retry_at,
+                worker_id,
+                lease_until,
+                created_at,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def job_snapshot(c: sqlite3.Connection, arxiv_id: str) -> tuple:
+    row = c.execute(
+        f"SELECT {', '.join(JOB_FIELDS)} FROM analysis_jobs WHERE arxiv_id=?",
+        (arxiv_id,),
+    ).fetchone()
+    assert row is not None
+    return tuple(row)
+
+
+def test_policy_disabled_default_and_config_environment(monkeypatch) -> None:
+    default = load_consumer_config()
+    assert default.authorization_enforcement is False
+    assert default.authorization_registry_snapshot_id is None
+    monkeypatch.setenv("QUALITY_AUTHORIZATION_ENFORCEMENT", "1")
+    monkeypatch.setenv(
+        "QUALITY_AUTHORIZATION_REGISTRY_SNAPSHOT_ID", "sha256:" + "a" * 64
+    )
+    enabled = load_consumer_config()
+    assert enabled.authorization_enforcement is True
+    assert enabled.authorization_registry_snapshot_id == "sha256:" + "a" * 64
+    monkeypatch.setenv("QUALITY_AUTHORIZATION_ENFORCEMENT", "maybe")
+    with pytest.raises(ConsumerConfigError):
+        load_consumer_config()
+    monkeypatch.setenv("QUALITY_AUTHORIZATION_ENFORCEMENT", "0")
+    monkeypatch.setenv("QUALITY_AUTHORIZATION_REGISTRY_SNAPSHOT_ID", "bad")
+    with pytest.raises(ConsumerConfigError):
+        load_consumer_config()
+
+
+def test_enforcement_disabled_claims_without_approval_and_enabled_fails_closed(
+    tmp_path: Path,
+) -> None:
+    c, _, _ = base.open_store(tmp_path, "disabled_vs_enabled")
+    try:
+        seeded = base.seed_paper(c, "2605.10001")
+        add_job(c, seeded.arxiv_id, created_at=10)
+        # Default/disabled behavior is unchanged.
+        disabled_report = report_queue_claimability(
+            c, current_profile=PROFILE, now_ms=NOW
+        )
+        assert disabled_report.held == 1
+        claimed = claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r0",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+        )
+        assert [job.arxiv_id for job in claimed] == [seeded.arxiv_id]
+
+        # Reset job and verify enforcement with no approval yields no claim.
+        with write_tx(c):
+            c.execute(
+                """UPDATE analysis_jobs
+                   SET status='PENDING', attempt_count=0, lease_token=0,
+                       lease_until=NULL, worker_id=NULL, run_id=NULL,
+                       last_attempt_run_id=NULL, next_retry_at=NULL,
+                       started_at=NULL
+                   WHERE arxiv_id=?""",
+                (seeded.arxiv_id,),
+            )
+        fake_session = SimpleNamespace(is_active=True)
+        assert claim_jobs_in_session(
+            c,
+            session=fake_session,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r1",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+        ) == []
+        assert job_snapshot(c, seeded.arxiv_id) == (
+            "PENDING",
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        held = report_queue_claimability(c, current_profile=PROFILE, now_ms=NOW)
+        assert held == QueueClaimabilityReport(
+            claimable=0,
+            held=1,
+            held_reasons={"no_active_approval": 1},
+        )
+        assert held.to_dict() == {
+            "claimable": 0,
+            "held": 1,
+            "held_reasons": {"no_active_approval": 1},
+        }
+
+        # Empty manifest grants nothing and never widens consumption.
+        empty = build_authorization_manifest(
+            batch_id="empty-batch",
+            report_id="empty-report",
+            source={},
+            entries=[],
+        )
+        assert apply_authorization_manifest(c, empty, now_ms=NOW) == {
+            "members_inserted": 0,
+            "members_total": 0,
+        }
+        assert claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r2",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+        ) == []
+    finally:
+        c.close()
+
+
+def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
+    tmp_path: Path,
+) -> None:
+    c, _, _ = base.open_store(tmp_path, "mixed_matrix")
+    try:
+        # Two valid authorized jobs.
+        auth_one = base.seed_paper(c, "2605.10001", fetch_token=1)
+        auth_two = base.seed_paper(c, "2605.10002", fetch_token=2)
+        a1 = base.authorization_for(
+            auth_one, batch_id="batch-one", report_id="report-one"
+        )
+        a2 = base.authorization_for(
+            auth_two, batch_id="batch-two", report_id="report-two"
+        )
+        apply_authorization_manifest(
+            c,
+            base.manifest_for([a1], batch_id="batch-one", report_id="report-one"),
+            now_ms=NOW,
+        )
+        apply_authorization_manifest(
+            c,
+            base.manifest_for([a2], batch_id="batch-two", report_id="report-two"),
+            now_ms=NOW,
+        )
+        add_job(c, auth_one.arxiv_id, created_at=10)
+        add_job(c, auth_two.arxiv_id, created_at=20)
+
+        # Different profile with a valid approval for current profile.
+        diff = base.seed_paper(c, "2605.10003", fetch_token=3)
+        a_diff = base.authorization_for(
+            diff, batch_id="batch-diff", report_id="report-diff"
+        )
+        apply_authorization_manifest(
+            c,
+            base.manifest_for([a_diff], batch_id="batch-diff", report_id="report-diff"),
+            now_ms=NOW,
+        )
+        add_job(c, diff.arxiv_id, profile="other", created_at=30)
+
+        # No approval.
+        no_approval = base.seed_paper(c, "2605.10004", fetch_token=4)
+        add_job(c, no_approval.arxiv_id, created_at=40)
+
+        # Approved, then metadata comments change (content_hash unchanged).
+        stale_meta = base.seed_paper(c, "2605.10005", fetch_token=5)
+        a_stale = base.authorization_for(
+            stale_meta, batch_id="batch-stale", report_id="report-stale"
+        )
+        apply_authorization_manifest(
+            c,
+            base.manifest_for(
+                [a_stale], batch_id="batch-stale", report_id="report-stale"
+            ),
+            now_ms=NOW,
+        )
+        base.add_metadata_observation(
+            c, stale_meta, fetch_token=50, comments="changed"
+        )
+        add_job(c, stale_meta.arxiv_id, created_at=50)
+
+        # Approved but member expires before claim.
+        expired = base.seed_paper(c, "2605.10006", fetch_token=6)
+        a_expired = base.authorization_for(
+            expired,
+            batch_id="batch-expired",
+            report_id="report-expired",
+            expires_at_ms=NOW + 50,
+        )
+        apply_authorization_manifest(
+            c,
+            base.manifest_for(
+                [a_expired], batch_id="batch-expired", report_id="report-expired"
+            ),
+            now_ms=NOW,
+        )
+        add_job(c, expired.arxiv_id, created_at=60)
+
+        # Approved then batch revoked.
+        revoked = base.seed_paper(c, "2605.10007", fetch_token=7)
+        a_revoked = base.authorization_for(
+            revoked, batch_id="batch-revoked", report_id="report-revoked"
+        )
+        revoked_manifest = base.manifest_for(
+            [a_revoked], batch_id="batch-revoked", report_id="report-revoked"
+        )
+        apply_authorization_manifest(c, revoked_manifest, now_ms=NOW)
+        revoke_authorization_manifest(c, revoked_manifest, now_ms=NOW)
+        add_job(c, revoked.arxiv_id, created_at=70)
+
+        # Authorized but RETRY_WAIT next_retry_at future.
+        retry_wait = base.seed_paper(c, "2605.10008", fetch_token=8)
+        a_retry = base.authorization_for(
+            retry_wait, batch_id="batch-retry", report_id="report-retry"
+        )
+        apply_authorization_manifest(
+            c,
+            base.manifest_for(
+                [a_retry], batch_id="batch-retry", report_id="report-retry"
+            ),
+            now_ms=NOW,
+        )
+        add_job(
+            c,
+            retry_wait.arxiv_id,
+            status="RETRY_WAIT",
+            next_retry_at=NOW + 1000,
+            attempt_count=1,
+            created_at=80,
+        )
+
+        # Authorized but DEFERRED_QUOTA future / attempt-exhausted retry due.
+        deferred = base.seed_paper(c, "2605.10009", fetch_token=9)
+        a_deferred = base.authorization_for(
+            deferred, batch_id="batch-deferred", report_id="report-deferred"
+        )
+        apply_authorization_manifest(
+            c,
+            base.manifest_for(
+                [a_deferred], batch_id="batch-deferred", report_id="report-deferred"
+            ),
+            now_ms=NOW,
+        )
+        add_job(
+            c,
+            deferred.arxiv_id,
+            status="DEFERRED_QUOTA",
+            next_retry_at=NOW + 1000,
+            attempt_count=1,
+            created_at=90,
+        )
+        exhausted = base.seed_paper(c, "2605.10010", fetch_token=10)
+        a_exhausted = base.authorization_for(
+            exhausted, batch_id="batch-exhausted", report_id="report-exhausted"
+        )
+        apply_authorization_manifest(
+            c,
+            base.manifest_for(
+                [a_exhausted], batch_id="batch-exhausted", report_id="report-exhausted"
+            ),
+            now_ms=NOW,
+        )
+        add_job(
+            c,
+            exhausted.arxiv_id,
+            status="RETRY_WAIT",
+            next_retry_at=NOW - 1,
+            attempt_count=3,
+            max_attempts=3,
+            created_at=100,
+        )
+
+        # Authorized obsolete version job (latest version is 2).
+        obsolete = base.seed_paper(
+            c, "2605.10011", version=1, latest_version=2, fetch_token=11
+        )
+        a_obsolete = base.authorization_for(
+            obsolete, batch_id="batch-obsolete", report_id="report-obsolete"
+        )
+        apply_authorization_manifest(
+            c,
+            base.manifest_for(
+                [a_obsolete], batch_id="batch-obsolete", report_id="report-obsolete"
+            ),
+            now_ms=NOW,
+        )
+        add_job(c, obsolete.arxiv_id, version=1, created_at=110)
+
+        # Approved metadata becomes non-verified_exact.
+        legacy = base.seed_paper(c, "2605.10012", fetch_token=12)
+        a_legacy = base.authorization_for(
+            legacy, batch_id="batch-legacy", report_id="report-legacy"
+        )
+        apply_authorization_manifest(
+            c,
+            base.manifest_for(
+                [a_legacy], batch_id="batch-legacy", report_id="report-legacy"
+            ),
+            now_ms=NOW,
+        )
+        base.add_metadata_observation(
+            c, legacy, fetch_token=120, provenance="legacy_unverified"
+        )
+        add_job(c, legacy.arxiv_id, created_at=120)
+
+        held_ids = [
+            diff.arxiv_id,
+            no_approval.arxiv_id,
+            stale_meta.arxiv_id,
+            expired.arxiv_id,
+            revoked.arxiv_id,
+            retry_wait.arxiv_id,
+            deferred.arxiv_id,
+            exhausted.arxiv_id,
+            obsolete.arxiv_id,
+            legacy.arxiv_id,
+        ]
+        before = {aid: job_snapshot(c, aid) for aid in held_ids}
+        visibility = report_queue_claimability(
+            c, current_profile=PROFILE, now_ms=NOW + 100
+        )
+        assert visibility.claimable == 2
+        assert visibility.held == 5
+        assert visibility.held_reasons == {
+            "authorization_expired": 1,
+            "metadata_fingerprint_mismatch": 1,
+            "metadata_unverified_or_missing": 1,
+            "no_active_approval": 2,
+        }
+
+        claimed = claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="worker",
+            run_id="run-1",
+            run_max_job_id=1000,
+            lease_seconds=30,
+            now_ms=NOW + 100,
+            limit=10,
+            supersede_obsolete_first=False,
+            authorization_enforcement=True,
+        )
+        assert [job.arxiv_id for job in claimed] == [
+            auth_one.arxiv_id,
+            auth_two.arxiv_id,
+        ]
+        for job in claimed:
+            row = c.execute(
+                "SELECT status, attempt_count, worker_id, run_id, lease_token "
+                "FROM analysis_jobs WHERE job_id=?",
+                (job.job_id,),
+            ).fetchone()
+            assert tuple(row) == ("PROCESSING", 1, "worker", "run-1", 1)
+        for aid in held_ids:
+            assert job_snapshot(c, aid) == before[aid], aid
+        statuses = {
+            row["status"]
+            for row in c.execute("SELECT DISTINCT status FROM analysis_jobs").fetchall()
+        }
+        assert "AUTHORIZED" not in statuses
+        # Reclaim in the same run claims nothing further; held rows stay untouched.
+        again = claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="worker",
+            run_id="run-1",
+            run_max_job_id=1000,
+            lease_seconds=30,
+            now_ms=NOW + 100,
+            limit=10,
+            supersede_obsolete_first=False,
+            authorization_enforcement=True,
+        )
+        assert again == []
+        for aid in held_ids:
+            assert job_snapshot(c, aid) == before[aid]
+    finally:
+        c.close()
+
+
+def test_newer_resolution_supersedes_claimable_approval(
+    tmp_path: Path,
+) -> None:
+    c, _, _ = base.open_store(tmp_path, "stale_resolution_claim")
+    try:
+        seeded = base.seed_paper(c, "2605.10001")
+        auth = base.authorization_for(seeded)
+        apply_authorization_manifest(c, base.manifest_for([auth]), now_ms=NOW)
+        add_job(c, seeded.arxiv_id, created_at=10)
+        before = job_snapshot(c, seeded.arxiv_id)
+        newer = base.pre_analysis_eligible(seeded.metadata, base.REGISTRY, [])
+        record_identity_resolution(
+            c,
+            newer,
+            observed_at=2000,
+            evidence_fingerprint="sha256:" + "a" * 64,
+        )
+        assert claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+        ) == []
+        assert job_snapshot(c, seeded.arxiv_id) == before
+        held = report_queue_claimability(c, current_profile=PROFILE, now_ms=NOW)
+        assert held.held == 1
+        assert held.held_reasons == {"stale_resolution": 1}
+    finally:
+        c.close()
+
+
+def test_held_only_exit_sets_scheduler_backoff_without_mutating_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c, _, _ = base.open_store(tmp_path, "held_backoff")
+    try:
+        seeded = base.seed_paper(c, "2605.10001")
+        add_job(c, seeded.arxiv_id, created_at=10)
+        before = job_snapshot(c, seeded.arxiv_id)
+        assert claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+        ) == []
+        assert job_snapshot(c, seeded.arxiv_id) == before
+        report = report_queue_claimability(c, current_profile=PROFILE, now_ms=NOW)
+        assert report.held == 1 and report.claimable == 0
+        monkeypatch.setenv("QUOTA_COOLDOWN", "1")
+        monkeypatch.setenv("AUTHORIZATION_HELD_BACKOFF_SECONDS", "1800")
+        next_run = finalize_consumer_run_exit(
+            c,
+            current_profile=PROFILE,
+            baseline_ext_seq=0,
+            finish_ms=NOW,
+            queue_status="held",
+            capped=False,
+        )
+        assert next_run >= NOW + 1_800_000
+        state = c.execute(
+            "SELECT next_run_at FROM consumer_state WHERE id=1"
+        ).fetchone()
+        assert int(state["next_run_at"]) == next_run
+        assert int(state["next_run_at"]) > NOW
+        assert job_snapshot(c, seeded.arxiv_id) == before
+        assert c.execute("SELECT COUNT(*) FROM llm_attempts").fetchone()[0] == 0
+    finally:
+        c.close()
+
+
+def test_run_consumer_once_reports_held_only_and_persists_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "consumer_held_store"
+    store.mkdir()
+    db_path = store / "store.sqlite3"
+    from storage.migrate import initialize_database
+    from storage.db import conn
+
+    initialize_database(db_path=db_path, store_dir=store)
+    c = conn(db_path=db_path, store_dir=store)
+    try:
+        seeded = base.seed_paper(c, "2605.10001")
+        add_job(c, seeded.arxiv_id, created_at=10)
+        before = job_snapshot(c, seeded.arxiv_id)
+    finally:
+        c.close()
+
+    @contextlib.contextmanager
+    def fake_session(*_args, **_kwargs):
+        yield SimpleNamespace(is_active=True)
+
+    monkeypatch.setattr(consumer_module, "codex_session", fake_session)
+    monkeypatch.setenv("AUTHORIZATION_HELD_BACKOFF_SECONDS", "600")
+    cfg = ConsumerConfig(
+        analysis_profile=PROFILE,
+        focus_text="focus",
+        focus_hash="f" * 32,
+        prompt_version="p1",
+        authorization_enforcement=True,
+    )
+    report = run_consumer_once(
+        db_path=db_path,
+        store_dir=store,
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        config=cfg,
+        runner=lambda *_args, **_kwargs: [],
+        now_ms_fn=lambda: NOW,
+        now_mono_fn=lambda: 0.0,
+    )
+    assert report.status == "held"
+    assert report.held == 1
+    assert report.claimable == 0
+    assert report.held_reasons == {"no_active_approval": 1}
+    c = conn(db_path=db_path, store_dir=store)
+    try:
+        assert job_snapshot(c, seeded.arxiv_id) == before
+        assert c.execute("SELECT COUNT(*) FROM llm_attempts").fetchone()[0] == 0
+        next_run = c.execute(
+            "SELECT next_run_at FROM consumer_state WHERE id=1"
+        ).fetchone()[0]
+        assert int(next_run) >= NOW + 600_000
+    finally:
+        c.close()

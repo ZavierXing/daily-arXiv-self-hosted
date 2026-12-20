@@ -18,6 +18,11 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from quality.authorization import check_claim_authorization
+from quality.identity_models import (
+    IDENTITY_RESOLUTION_RULE_VERSION,
+    PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+)
 from storage.config import get_store_dir
 from storage.db import apply_busy_timeout, remaining_budget_ms, write_tx
 from storage.locks import (
@@ -47,6 +52,7 @@ DEFAULT_RATE_LIMIT_MAX_BACKOFF_SECONDS = 21600
 DEFAULT_SHORT_ACCOUNT_BACKOFF_SECONDS = 60
 DEFAULT_RETRY_BASE_SECONDS = 60
 DEFAULT_RETRY_MAX_SECONDS = 900
+DEFAULT_AUTHORIZATION_HELD_BACKOFF_SECONDS = 3600
 _DURATION_TOKEN_RE = re.compile(r"(\d+)\s*([hms]?)", re.IGNORECASE)
 
 CONNECTIVITY_PROVING_OUTCOMES = frozenset(
@@ -129,6 +135,20 @@ def _resolve_now_ms(
     if now_ms is not None:
         return int(now_ms)
     return _default_now_ms()
+
+
+@dataclass(frozen=True)
+class QueueClaimabilityReport:
+    claimable: int
+    held: int
+    held_reasons: dict[str, int]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "claimable": self.claimable,
+            "held": self.held,
+            "held_reasons": dict(sorted(self.held_reasons.items())),
+        }
 
 
 @dataclass(frozen=True)
@@ -3606,6 +3626,15 @@ def finalize_consumer_run_exit(
             else:
                 eff_next = baseline_next
 
+        if queue_status == "held":
+            held_backoff_s = _parse_duration_seconds(
+                os.environ.get("AUTHORIZATION_HELD_BACKOFF_SECONDS"),
+                DEFAULT_AUTHORIZATION_HELD_BACKOFF_SECONDS,
+            )
+            eff_next = max(
+                int(eff_next), int(finish_ms) + held_backoff_s * 1000
+            )
+
         c.execute(
             """UPDATE consumer_state
                SET last_run_finished_at = ?,
@@ -3694,6 +3723,8 @@ def claim_jobs(
     now_ms: int,
     limit: int,
     supersede_obsolete_first: bool = True,
+    authorization_enforcement: bool = False,
+    active_registry_snapshot_id: str | None = None,
 ) -> list[ClaimedJob]:
     """Atomically claim up to limit eligible current-profile latest-version jobs."""
     if limit <= 0:
@@ -3718,49 +3749,137 @@ def claim_jobs(
                      )"""
             )
 
-        rows = c.execute(
-            """UPDATE analysis_jobs
-               SET status = 'PROCESSING',
-                   worker_id = ?,
-                   run_id = ?,
-                   last_attempt_run_id = ?,
-                   attempt_count = attempt_count + 1,
-                   started_at = ?,
-                   lease_until = ?,
-                   lease_token = lease_token + 1,
-                   next_retry_at = NULL
-               WHERE job_id IN (
-                   SELECT job_id
-                   FROM analysis_jobs
-                   WHERE status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')
-                     AND analysis_profile = ?
-                     AND version = (
-                         SELECT p.latest_version
-                         FROM papers p
-                         WHERE p.arxiv_id = analysis_jobs.arxiv_id
+        if not authorization_enforcement:
+            rows = c.execute(
+                """UPDATE analysis_jobs
+                   SET status = 'PROCESSING',
+                       worker_id = ?,
+                       run_id = ?,
+                       last_attempt_run_id = ?,
+                       attempt_count = attempt_count + 1,
+                       started_at = ?,
+                       lease_until = ?,
+                       lease_token = lease_token + 1,
+                       next_retry_at = NULL
+                   WHERE job_id IN (
+                       SELECT job_id
+                       FROM analysis_jobs
+                       WHERE status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')
+                         AND analysis_profile = ?
+                         AND version = (
+                             SELECT p.latest_version
+                             FROM papers p
+                             WHERE p.arxiv_id = analysis_jobs.arxiv_id
+                         )
+                         AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                         AND attempt_count < max_attempts
+                         AND job_id <= ?
+                         AND (last_attempt_run_id IS NULL OR last_attempt_run_id <> ?)
+                       ORDER BY created_at, job_id
+                       LIMIT ?
+                   )
+                   RETURNING job_id, arxiv_id, version, analysis_profile, attempt_count,
+                             max_attempts, lease_token, lease_until, worker_id, run_id, created_at""",
+                (
+                    worker_id,
+                    run_id,
+                    run_id,
+                    now_ms,
+                    lease_until_ms,
+                    current_profile,
+                    now_ms,
+                    run_max_job_id,
+                    run_id,
+                    limit,
+                ),
+            ).fetchall()
+        else:
+            candidate_rows = c.execute(
+                """SELECT aj.*
+                   FROM analysis_jobs aj
+                   WHERE aj.status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')
+                     AND aj.analysis_profile = ?
+                     AND aj.version = (
+                         SELECT p.latest_version FROM papers p
+                         WHERE p.arxiv_id = aj.arxiv_id
                      )
-                     AND (next_retry_at IS NULL OR next_retry_at <= ?)
-                     AND attempt_count < max_attempts
-                     AND job_id <= ?
-                     AND (last_attempt_run_id IS NULL OR last_attempt_run_id <> ?)
-                   ORDER BY created_at, job_id
-                   LIMIT ?
-               )
-               RETURNING job_id, arxiv_id, version, analysis_profile, attempt_count,
-                         max_attempts, lease_token, lease_until, worker_id, run_id, created_at""",
-            (
-                worker_id,
-                run_id,
-                run_id,
-                now_ms,
-                lease_until_ms,
-                current_profile,
-                now_ms,
-                run_max_job_id,
-                run_id,
-                limit,
-            ),
-        ).fetchall()
+                     AND (aj.next_retry_at IS NULL OR aj.next_retry_at <= ?)
+                     AND aj.attempt_count < aj.max_attempts
+                     AND aj.job_id <= ?
+                     AND (aj.last_attempt_run_id IS NULL OR aj.last_attempt_run_id <> ?)
+                     AND EXISTS (
+                         SELECT 1
+                         FROM quality_authorization_members m
+                         JOIN quality_authorization_batches b
+                           ON b.batch_id = m.batch_id
+                          AND b.report_id = m.report_id
+                          AND b.registry_snapshot_id = m.registry_snapshot_id
+                          AND b.identity_rule_version = m.identity_rule_version
+                          AND b.eligibility_rule_version = m.eligibility_rule_version
+                         WHERE m.arxiv_id = aj.arxiv_id
+                           AND m.version = aj.version
+                           AND m.analysis_profile = aj.analysis_profile
+                           AND m.state = 'active'
+                           AND b.state = 'active'
+                           AND (m.expires_at_ms IS NULL OR m.expires_at_ms > ?)
+                           AND m.identity_rule_version = ?
+                           AND m.eligibility_rule_version = ?
+                           AND (? IS NULL OR m.registry_snapshot_id = ?)
+                     )
+                   ORDER BY aj.created_at, aj.job_id""",
+                (
+                    current_profile,
+                    now_ms,
+                    run_max_job_id,
+                    run_id,
+                    now_ms,
+                    IDENTITY_RESOLUTION_RULE_VERSION,
+                    PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+                    active_registry_snapshot_id,
+                    active_registry_snapshot_id,
+                ),
+            ).fetchall()
+            selected_ids: list[int] = []
+            for candidate in candidate_rows:
+                ok, _reason = check_claim_authorization(
+                    c,
+                    arxiv_id=str(candidate["arxiv_id"]),
+                    version=int(candidate["version"]),
+                    analysis_profile=str(candidate["analysis_profile"]),
+                    now_ms=int(now_ms),
+                    active_registry_snapshot_id=active_registry_snapshot_id,
+                )
+                if ok:
+                    selected_ids.append(int(candidate["job_id"]))
+                    if len(selected_ids) >= limit:
+                        break
+            if not selected_ids:
+                rows = []
+            else:
+                placeholders = ",".join("?" for _ in selected_ids)
+                rows = c.execute(
+                    f"""UPDATE analysis_jobs
+                        SET status = 'PROCESSING',
+                            worker_id = ?,
+                            run_id = ?,
+                            last_attempt_run_id = ?,
+                            attempt_count = attempt_count + 1,
+                            started_at = ?,
+                            lease_until = ?,
+                            lease_token = lease_token + 1,
+                            next_retry_at = NULL
+                        WHERE job_id IN ({placeholders})
+                        RETURNING job_id, arxiv_id, version, analysis_profile, attempt_count,
+                                  max_attempts, lease_token, lease_until, worker_id, run_id, created_at""",
+                    (
+                        worker_id,
+                        run_id,
+                        run_id,
+                        now_ms,
+                        lease_until_ms,
+                        *selected_ids,
+                    ),
+                ).fetchall()
 
     claimed = [
         ClaimedJob(
@@ -3780,6 +3899,62 @@ def claim_jobs(
     ]
     claimed.sort(key=lambda j: (j.created_at, j.job_id))
     return claimed
+
+
+def report_queue_claimability(
+    c: sqlite3.Connection,
+    *,
+    current_profile: str,
+    now_ms: int,
+    active_registry_snapshot_id: str | None = None,
+    run_max_job_id: int | None = None,
+    run_id: str | None = None,
+) -> QueueClaimabilityReport:
+    """Report due current-profile jobs split into authorization-claimable vs held."""
+    sql = """SELECT aj.*
+             FROM analysis_jobs aj
+             WHERE aj.status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')
+               AND aj.analysis_profile = ?
+               AND aj.version = (
+                   SELECT p.latest_version FROM papers p
+                   WHERE p.arxiv_id = aj.arxiv_id
+               )
+               AND (aj.next_retry_at IS NULL OR aj.next_retry_at <= ?)
+               AND aj.attempt_count < aj.max_attempts"""
+    params: list[object] = [current_profile, int(now_ms)]
+    if run_max_job_id is not None:
+        sql += " AND aj.job_id <= ?"
+        params.append(int(run_max_job_id))
+    if run_id is not None:
+        sql += " AND (aj.last_attempt_run_id IS NULL OR aj.last_attempt_run_id <> ?)"
+        params.append(run_id)
+    sql += " ORDER BY aj.created_at, aj.job_id"
+    claimable = 0
+    held = 0
+    held_reasons: dict[str, int] = {}
+    for row in c.execute(sql, tuple(params)).fetchall():
+        ok, reason = check_claim_authorization(
+            c,
+            arxiv_id=str(row["arxiv_id"]),
+            version=int(row["version"]),
+            analysis_profile=str(row["analysis_profile"]),
+            now_ms=int(now_ms),
+            active_registry_snapshot_id=active_registry_snapshot_id,
+        )
+        if ok:
+            claimable += 1
+        else:
+            held += 1
+            key = reason or "authorization_invalid"
+            held_reasons[key] = held_reasons.get(key, 0) + 1
+    return QueueClaimabilityReport(
+        claimable=claimable,
+        held=held,
+        held_reasons=held_reasons,
+    )
+
+
+queue_claimability_report = report_queue_claimability
 
 
 def _insert_consumer_attempt_rows_in_tx(

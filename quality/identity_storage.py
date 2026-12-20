@@ -502,6 +502,19 @@ def persist_authorization_batch(
                 raise IdentityStorageError(
                     "batch_revoked", "batch is not active"
                 )
+            existing_members = {
+                (str(row["arxiv_id"]), int(row["version"]), str(row["analysis_profile"]))
+                for row in c.execute(
+                    """SELECT arxiv_id, version, analysis_profile
+                       FROM quality_authorization_members WHERE batch_id=?""",
+                    (batch_id,),
+                ).fetchall()
+            }
+            if existing_members != seen_keys:
+                raise IdentityStorageError(
+                    "batch_member_mismatch",
+                    "authorization batch replay must contain the exact existing member set",
+                )
         resolved_members: list[tuple[AnalysisAuthorization, str, int, int]] = []
         for authorization, base, version, _ in prepared:
             rows = c.execute(

@@ -11,6 +11,7 @@ from consumer.heartbeat import LeaseHeartbeat, renew_job_leases, spawn_session_p
 from consumer.queue import (
     ClaimedJob,
     CompleteResult,
+    QueueClaimabilityReport,
     StartupState,
     claim_jobs,
     complete_job,
@@ -25,6 +26,7 @@ from consumer.queue import (
     recover_expired_leases,
     recover_pending_account_outcomes,
     replay_pre_launch_aborts,
+    report_queue_claimability,
     supersede_obsolete_versions,
     supersede_stale_profiles,
 )
@@ -35,6 +37,7 @@ __all__ = [
     "ConsumerConfig",
     "ConsumerConfigError",
     "LeaseHeartbeat",
+    "QueueClaimabilityReport",
     "StartupState",
     "claim_jobs",
     "complete_job",
@@ -50,6 +53,7 @@ __all__ = [
     "recover_expired_leases",
     "recover_pending_account_outcomes",
     "replay_pre_launch_aborts",
+    "report_queue_claimability",
     "renew_job_leases",
     "spawn_session_process",
     "supersede_obsolete_versions",

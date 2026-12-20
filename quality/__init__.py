@@ -33,6 +33,42 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "rank_quality_projections",
     ),
     "score_components": ("quality.scoring", "score_components"),
+    "AUTHORIZATION_MANIFEST_SCHEMA_VERSION": (
+        "quality.authorization",
+        "AUTHORIZATION_MANIFEST_SCHEMA_VERSION",
+    ),
+    "AuthorizationManifest": (
+        "quality.authorization",
+        "AuthorizationManifest",
+    ),
+    "AuthorizationManifestError": (
+        "quality.authorization",
+        "AuthorizationManifestError",
+    ),
+    "apply_authorization_manifest": (
+        "quality.authorization",
+        "apply_authorization_manifest",
+    ),
+    "build_authorization_manifest": (
+        "quality.authorization",
+        "build_authorization_manifest",
+    ),
+    "check_claim_authorization": (
+        "quality.authorization",
+        "check_claim_authorization",
+    ),
+    "parse_authorization_manifest": (
+        "quality.authorization",
+        "parse_authorization_manifest",
+    ),
+    "revoke_authorization_manifest": (
+        "quality.authorization",
+        "revoke_authorization_manifest",
+    ),
+    "validate_authorization_current": (
+        "quality.authorization",
+        "validate_authorization_current",
+    ),
     "IdentityCandidateAttempt": (
         "quality.identity_storage",
         "IdentityCandidateAttempt",
