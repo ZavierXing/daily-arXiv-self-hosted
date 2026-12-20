@@ -66,7 +66,7 @@
     return out;
   }
 
-  function fmtDate(d) { return d || ''; }
+  function fmtDate(d) { return esc(d || ''); }
 
   function haystack(p) {
     var names = global.Curated && Curated.verifiedNames ? Curated.verifiedNames(p) : [];
@@ -1412,7 +1412,11 @@
 
     el.sortToggle.addEventListener('click', function () {
       var modes = sortModes();
-      var idx = modes.indexOf(state.sort);
+      var effective = state.sort;
+      if (modes.indexOf(effective) === -1) {
+        effective = hasCuratedPapers() ? 'relevance' : 'quality';
+      }
+      var idx = modes.indexOf(effective);
       state.sort = modes[(idx + 1) % modes.length];
       paintSortToggle();
       render();

@@ -48,6 +48,7 @@ from quality.identity_storage import (
     record_identity_candidate_failure,
     record_identity_observation,
     record_identity_resolution,
+    rollback_identity_provider_admission,
 )
 from quality.identity_worker_payload import (
     IdentityWorkerError,
@@ -111,42 +112,16 @@ _PARSED_OUTCOMES = frozenset(
         S2_STATUS_MISMATCHED,
     }
 )
-_OUTCOME_ALIASES = {
-    S2_STATUS_VERIFIED: "verified",
-    S2_STATUS_AMBIGUOUS: "ambiguous",
-    S2_STATUS_NOT_FOUND: "not_found",
-    S2_STATUS_MISMATCHED: "mismatched",
-    S2_STATUS_RATE_LIMITED: "rate_limited",
-    S2_STATUS_AUTH_FAILURE: "authorization_failure",
-    S2_STATUS_TIMEOUT: "timeout",
-    S2_STATUS_NETWORK_ERROR: "network_error",
-    S2_STATUS_SERVER_ERROR: "server_error",
-    S2_STATUS_HTTP_ERROR: "http_error",
-    S2_STATUS_MALFORMED: "malformed",
-    S2_STATUS_OVERSIZED: "oversized",
-    S2_STATUS_REDIRECT_REJECTED: "redirect_rejected",
-    S2_STATUS_INVALID_IDENTIFIER: "invalid_identifier",
-    S2_STATUS_PARTIAL: "partial",
-    S2_STATUS_CEILING_EXCEEDED: "ceiling_exceeded",
-}
-_SUPPLEMENTAL_STATUS_BY_OUTCOME = {
-    S2_STATUS_VERIFIED: S2_SUPPLEMENTAL_VERIFIED,
-    S2_STATUS_AMBIGUOUS: S2_SUPPLEMENTAL_AMBIGUOUS,
-    S2_STATUS_NOT_FOUND: S2_SUPPLEMENTAL_NOT_FOUND,
-    S2_STATUS_MISMATCHED: S2_SUPPLEMENTAL_ERROR,
-    S2_STATUS_RATE_LIMITED: S2_SUPPLEMENTAL_RATE_LIMITED,
-    S2_STATUS_AUTH_FAILURE: S2_SUPPLEMENTAL_ERROR,
-    S2_STATUS_TIMEOUT: S2_SUPPLEMENTAL_ERROR,
-    S2_STATUS_NETWORK_ERROR: S2_SUPPLEMENTAL_ERROR,
-    S2_STATUS_SERVER_ERROR: S2_SUPPLEMENTAL_ERROR,
-    S2_STATUS_HTTP_ERROR: S2_SUPPLEMENTAL_ERROR,
-    S2_STATUS_MALFORMED: S2_SUPPLEMENTAL_ERROR,
-    S2_STATUS_OVERSIZED: S2_SUPPLEMENTAL_ERROR,
-    S2_STATUS_REDIRECT_REJECTED: S2_SUPPLEMENTAL_ERROR,
-    S2_STATUS_INVALID_IDENTIFIER: S2_SUPPLEMENTAL_ERROR,
-    S2_STATUS_CEILING_EXCEEDED: S2_SUPPLEMENTAL_ERROR,
-    S2_STATUS_PARTIAL: S2_SUPPLEMENTAL_ERROR,
-}
+from quality.semantic_scholar_worker_support import (
+    _OUTCOME_ALIASES,
+    _UNSET,
+    SemanticScholarWorkerOutcome,
+    _failure_mapping,
+    _is_candidate_specific_failure,
+    _is_transient_failure,
+    _outcome_from_s2,
+    _received_at_or_fallback,
+)
 
 
 class SemanticScholarWorkerError(ValueError):
@@ -314,28 +289,6 @@ class SemanticScholarWorkerConfig:
 
 
 @dataclass(frozen=True)
-class SemanticScholarWorkerOutcome:
-    arxiv_id: str
-    version: int
-    provider: str
-    outcome: str
-    supplemental_status: str | None = None
-    metadata_observation_fingerprint: str | None = None
-    fetch_token: int | None = None
-    observation_id: int | None = None
-    resolution_id: int | None = None
-    identity_status: str | None = None
-    pre_analysis_eligible: bool | None = None
-    http_status: int | None = None
-    retryable: bool = False
-    retry_after_ms: int | None = None
-    wait_until_ms: int | None = None
-    error_class: str | None = None
-    reason: str | None = None
-    paper_id: str | None = None
-
-
-@dataclass(frozen=True)
 class SemanticScholarWorkerResult:
     ok: bool
     enabled: bool
@@ -408,9 +361,6 @@ class _S2CommitAbort(Exception):
         self.outcome = outcome
 
 
-_UNSET = object()
-
-
 def _strict_json_loads(raw: str) -> Any:
     def reject_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -448,10 +398,16 @@ def _resolution_evidence_fingerprint(
 
 
 def _candidate_metadata(
-    conn: sqlite3.Connection, arxiv_id: str, version: int
+    conn: sqlite3.Connection,
+    arxiv_id: str,
+    version: int,
+    *,
+    as_of_ms: int | None = None,
 ) -> _CandidateMetadata | None:
     try:
-        metadata = load_current_verified_metadata(conn, arxiv_id, version)
+        metadata = load_current_verified_metadata(
+            conn, arxiv_id, version, as_of_ms=as_of_ms
+        )
     except (IdentityContractError, TypeError, ValueError):
         return None
     if metadata is None:
@@ -574,69 +530,28 @@ def _payload_for_outcome(
     }
 
 
-def _outcome_from_s2(
-    candidate: _CandidateMetadata,
-    *,
-    outcome_status: str,
-    outcome_reason: str | None,
-    http_status: int | None,
-    fetch_token: int | None,
-    observation_id: int | None,
-    resolution_id: int | None,
-    identity_status: str | None,
-    pre_analysis_eligible: bool | None,
-    worker_outcome: str | None = None,
-    supplemental_status: Any = _UNSET,
-    retryable: bool = False,
-    retry_after_ms: int | None = None,
-    wait_until_ms: int | None = None,
-    error_class: str | None = None,
-    paper_id: str | None = None,
-) -> SemanticScholarWorkerOutcome:
-    return SemanticScholarWorkerOutcome(
-        arxiv_id=candidate.arxiv_id,
-        version=candidate.version,
-        provider=PROVIDER_SEMANTIC_SCHOLAR,
-        outcome=worker_outcome or _OUTCOME_ALIASES.get(outcome_status, outcome_status),
-        supplemental_status=(
-            _SUPPLEMENTAL_STATUS_BY_OUTCOME.get(
-                outcome_status, S2_SUPPLEMENTAL_ERROR
-            )
-            if supplemental_status is _UNSET
-            else supplemental_status
-        ),
-        metadata_observation_fingerprint=candidate.fingerprint,
-        fetch_token=fetch_token,
-        observation_id=observation_id,
-        resolution_id=resolution_id,
-        identity_status=identity_status,
-        pre_analysis_eligible=pre_analysis_eligible,
-        http_status=http_status,
-        retryable=retryable,
-        retry_after_ms=retry_after_ms,
-        wait_until_ms=wait_until_ms,
-        error_class=error_class,
-        reason=outcome_reason,
-        paper_id=paper_id,
-    )
-
-
 def _load_cached_observation(
     conn: sqlite3.Connection,
     candidate: _CandidateMetadata,
     *,
     now_ms: int,
     ttl_ms: int,
+    evidence_cutoff_ms: int | None = None,
 ) -> _CachedSemanticScholar | None:
-    row = conn.execute(
-        """SELECT observation_id, fetch_token, observed_at, source_version,
+    sql = """SELECT observation_id, fetch_token, observed_at, source_version,
                   identity_provenance, normalized_payload_json
            FROM quality_identity_observations
-           WHERE arxiv_id=? AND version=? AND provider=?
-           ORDER BY fetch_token DESC, observation_id DESC
-           LIMIT 1""",
-        (candidate.arxiv_id, candidate.version, PROVIDER_SEMANTIC_SCHOLAR),
-    ).fetchone()
+           WHERE arxiv_id=? AND version=? AND provider=?"""
+    params: list[object] = [
+        candidate.arxiv_id,
+        candidate.version,
+        PROVIDER_SEMANTIC_SCHOLAR,
+    ]
+    if evidence_cutoff_ms is not None:
+        sql += " AND observed_at <= ?"
+        params.append(int(evidence_cutoff_ms))
+    sql += " ORDER BY fetch_token DESC, observation_id DESC LIMIT 1"
+    row = conn.execute(sql, tuple(params)).fetchone()
     if row is None or now_ms - int(row["observed_at"]) > ttl_ms:
         return None
     if row["identity_provenance"] != IDENTITY_PROVENANCE_VERIFIED_EXACT:
@@ -742,16 +657,21 @@ def _record_resolution_for_combined(
         and int(existing["pre_analysis_eligible"]) == int(eligibility.eligible)
     ):
         return int(existing["resolution_id"]), eligibility, False
+    resolution_observed_at = (
+        observed_at
+        if evidence_cutoff_ms is None or observed_at <= evidence_cutoff_ms
+        else evidence_cutoff_ms
+    )
     evidence_fp = _resolution_evidence_fingerprint(
         eligibility,
         candidate.fingerprint,
-        observed_at,
+        resolution_observed_at,
         trigger_observation_id=trigger_observation_id,
     )
     resolution_id = record_identity_resolution(
         conn,
         eligibility,
-        observed_at=observed_at,
+        observed_at=resolution_observed_at,
         evidence_fingerprint=evidence_fp,
     )
     return resolution_id, eligibility, True
@@ -878,7 +798,10 @@ def _commit_parsed_outcome(
                     0,
                 )
             current_metadata = _candidate_metadata(
-                conn, candidate.arxiv_id, candidate.version
+                conn,
+                candidate.arxiv_id,
+                candidate.version,
+                as_of_ms=config.evidence_cutoff_ms,
             )
             if (
                 current_metadata is None
@@ -1048,19 +971,37 @@ def _commit_cached_observation(
         )
 
     try:
-        combined = load_current_verified_observations(
-            conn,
-            candidate.metadata,
-            candidate.fingerprint,
-            as_of_ms=config.evidence_cutoff_ms,
-        )
-        resolution_id = None
-        eligibility = None
-        wrote = False
-        if combined is not None and any(
-            observation.provider == PROVIDER_OPENALEX for observation in combined
-        ):
-            with write_tx(conn):
+        with write_tx(conn):
+            current_metadata = _candidate_metadata(
+                conn,
+                candidate.arxiv_id,
+                candidate.version,
+                as_of_ms=config.evidence_cutoff_ms,
+            )
+            if (
+                current_metadata is None
+                or current_metadata.fingerprint != candidate.fingerprint
+            ):
+                return (
+                    result(
+                        "metadata_changed_before_reuse",
+                        worker_outcome="stale_metadata",
+                        rejected=True,
+                    ),
+                    0,
+                )
+            combined = load_current_verified_observations(
+                conn,
+                candidate.metadata,
+                candidate.fingerprint,
+                as_of_ms=config.evidence_cutoff_ms,
+            )
+            resolution_id = None
+            eligibility = None
+            wrote = False
+            if combined is not None and any(
+                observation.provider == PROVIDER_OPENALEX for observation in combined
+            ):
                 resolution_id, eligibility, wrote = _record_resolution_for_combined(
                     conn,
                     candidate=candidate,
@@ -1070,22 +1011,22 @@ def _commit_cached_observation(
                     evidence_cutoff_ms=config.evidence_cutoff_ms,
                     trigger_observation_id=cached.observation_id,
                 )
-        if resolution_id is None or eligibility is None:
-            return result(cached.outcome_reason), 0
-        if (
-            cached.outcome_status in (S2_STATUS_NOT_FOUND, S2_STATUS_MISMATCHED)
-            and not wrote
-        ):
-            return result(cached.outcome_reason), 0
-        return (
-            result(
-                cached.outcome_reason,
-                resolution_id=resolution_id,
-                identity_status=eligibility.identity.identity_status,
-                pre_analysis_eligible=eligibility.eligible,
-            ),
-            1 if wrote else 0,
-        )
+            if resolution_id is None or eligibility is None:
+                return result(cached.outcome_reason), 0
+            if (
+                cached.outcome_status in (S2_STATUS_NOT_FOUND, S2_STATUS_MISMATCHED)
+                and not wrote
+            ):
+                return result(cached.outcome_reason), 0
+            return (
+                result(
+                    cached.outcome_reason,
+                    resolution_id=resolution_id,
+                    identity_status=eligibility.identity.identity_status,
+                    pre_analysis_eligible=eligibility.eligible,
+                ),
+                1 if wrote else 0,
+            )
     except (IdentityStorageError, IdentityContractError, IdentityWorkerError) as exc:
         return (
             result(
@@ -1095,44 +1036,6 @@ def _commit_cached_observation(
             ),
             0,
         )
-
-
-def _failure_mapping(outcome: Any) -> tuple[str, bool, str, int | None]:
-    status = str(outcome.status)
-    mapped = _OUTCOME_ALIASES.get(status, status)
-    if status in (S2_STATUS_RATE_LIMITED,):
-        return mapped, True, mapped, outcome.retry_after_ms
-    if status in (S2_STATUS_AUTH_FAILURE,):
-        return "authorization_failure", False, "authorization_failure", None
-    if status in (S2_STATUS_TIMEOUT, S2_STATUS_NETWORK_ERROR, S2_STATUS_SERVER_ERROR):
-        return mapped, True, mapped, outcome.retry_after_ms
-    return mapped, bool(outcome.retryable), mapped, outcome.retry_after_ms
-
-
-def _received_at_or_fallback(outcome: Any, now_ms: int) -> int:
-    received_at = outcome.received_at_ms
-    if isinstance(received_at, bool) or not isinstance(received_at, int):
-        return int(time.time() * 1000) if now_ms is None else now_ms
-    return received_at
-
-
-def _is_candidate_specific_failure(outcome: Any) -> bool:
-    return str(outcome.status) in (
-        S2_STATUS_MALFORMED,
-        S2_STATUS_OVERSIZED,
-        S2_STATUS_REDIRECT_REJECTED,
-        S2_STATUS_INVALID_IDENTIFIER,
-        S2_STATUS_PARTIAL,
-        S2_STATUS_HTTP_ERROR,
-    )
-
-
-def _is_transient_failure(outcome: Any) -> bool:
-    return str(outcome.status) in (
-        S2_STATUS_TIMEOUT,
-        S2_STATUS_NETWORK_ERROR,
-        S2_STATUS_SERVER_ERROR,
-    )
 
 
 def _commit_candidate_specific_failure(
@@ -1174,23 +1077,40 @@ def _commit_candidate_specific_failure(
 
     try:
         with write_tx(conn):
-            terminal = bool(
-                immediate_terminal
-                or prior_attempts + 1 >= config.max_candidate_attempts
-            )
-            attempt = record_identity_candidate_failure(
+            prior = get_identity_candidate_attempt(
                 conn,
                 PROVIDER_SEMANTIC_SCHOLAR,
                 candidate.arxiv_id,
                 candidate.version,
                 candidate.fingerprint,
-                fetch_token=fetch_token,
-                outcome=mapped,
-                error_class=error_class,
-                now_ms=now_ms,
-                terminal=terminal,
-                retry_at=None,
             )
+            prior_terminal = bool(prior.terminal) if prior is not None else False
+            attempts_before = int(prior.attempts) if prior is not None else 0
+            newly_terminal = False
+            if prior_terminal:
+                worker_outcome = "candidate_terminal"
+            else:
+                terminal = bool(
+                    immediate_terminal
+                    or attempts_before + 1 >= config.max_candidate_attempts
+                )
+                attempt = record_identity_candidate_failure(
+                    conn,
+                    PROVIDER_SEMANTIC_SCHOLAR,
+                    candidate.arxiv_id,
+                    candidate.version,
+                    candidate.fingerprint,
+                    fetch_token=fetch_token,
+                    outcome=mapped,
+                    error_class=error_class,
+                    now_ms=now_ms,
+                    terminal=terminal,
+                    retry_at=None,
+                )
+                newly_terminal = bool(attempt.terminal) and not prior_terminal
+                worker_outcome = (
+                    "candidate_terminal" if attempt.terminal else "candidate_failed"
+                )
             if fetch_token is not None:
                 commit = commit_identity_provider_result(
                     conn,
@@ -1207,12 +1127,10 @@ def _commit_candidate_specific_failure(
             return (
                 fail(
                     mapped,
-                    worker_outcome=(
-                        "candidate_terminal" if attempt.terminal else "candidate_failed"
-                    ),
+                    worker_outcome=worker_outcome,
                     include_failure_fields=True,
                 ),
-                bool(attempt.terminal),
+                newly_terminal,
             )
     except _S2CommitAbort as exc:
         return exc.outcome, False
@@ -1272,7 +1190,9 @@ def _commit_provider_failure(
     try:
         with write_tx(conn):
             rate_limit_backoff_ms = config.rate_limit_backoff_ms
-            if status == S2_STATUS_RATE_LIMITED and retry_after_ms is None:
+            if status == S2_STATUS_RATE_LIMITED and (
+                retry_after_ms is None or retry_after_ms <= 0
+            ):
                 state = get_identity_provider_state(
                     conn, PROVIDER_SEMANTIC_SCHOLAR
                 )
@@ -1302,20 +1222,31 @@ def _commit_provider_failure(
                 )
             newly_terminal = False
             if record_candidate:
-                attempt = record_identity_candidate_failure(
+                prior = get_identity_candidate_attempt(
                     conn,
                     PROVIDER_SEMANTIC_SCHOLAR,
                     candidate.arxiv_id,
                     candidate.version,
                     candidate.fingerprint,
-                    fetch_token=fetch_token,
-                    outcome=mapped,
-                    error_class=commit.error_class or error_class,
-                    now_ms=now_ms,
-                    terminal=prior_attempts + 1 >= config.max_candidate_attempts,
-                    retry_at=commit.wait_until_ms,
                 )
-                newly_terminal = bool(attempt.terminal)
+                prior_terminal = bool(prior.terminal) if prior is not None else False
+                attempts_before = int(prior.attempts) if prior is not None else 0
+                if not prior_terminal:
+                    attempt = record_identity_candidate_failure(
+                        conn,
+                        PROVIDER_SEMANTIC_SCHOLAR,
+                        candidate.arxiv_id,
+                        candidate.version,
+                        candidate.fingerprint,
+                        fetch_token=fetch_token,
+                        outcome=mapped,
+                        error_class=commit.error_class or error_class,
+                        now_ms=now_ms,
+                        terminal=attempts_before + 1
+                        >= config.max_candidate_attempts,
+                        retry_at=commit.wait_until_ms,
+                    )
+                    newly_terminal = bool(attempt.terminal) and not prior_terminal
             return (
                 fail(
                     outcome.reason,
@@ -1470,7 +1401,9 @@ def run_semantic_scholar_worker(
 
     for arxiv_id, version in normalized_candidates:
         now_ms = sample_clock()
-        candidate = _candidate_metadata(conn, arxiv_id, version)
+        candidate = _candidate_metadata(
+            conn, arxiv_id, version, as_of_ms=cfg.evidence_cutoff_ms
+        )
         if candidate is None:
             outcomes.append(
                 SemanticScholarWorkerOutcome(
@@ -1535,6 +1468,7 @@ def run_semantic_scholar_worker(
             candidate,
             now_ms=now_ms,
             ttl_ms=cfg.ttl_ms,
+            evidence_cutoff_ms=cfg.evidence_cutoff_ms,
         )
         if cached is not None:
             cached_outcome, wrote_resolution = _commit_cached_observation(
@@ -1546,6 +1480,10 @@ def run_semantic_scholar_worker(
             )
             outcomes.append(cached_outcome)
             resolutions_written += wrote_resolution
+            if cached_outcome.outcome == "stale_metadata":
+                stopped_reason = "stale_metadata"
+                status = "partial"
+                break
             continue
         claims += 1
         prior_attempts = int(prior.attempts) if prior is not None else 0
@@ -1633,6 +1571,13 @@ def run_semantic_scholar_worker(
             )
             break
         token = admission.fetch_token
+        if current_monotonic() >= deadline:
+            rollback_identity_provider_admission(
+                conn, provider=PROVIDER_SEMANTIC_SCHOLAR, admission=admission
+            )
+            stopped_reason = "elapsed_ceiling"
+            status = "partial"
+            break
         if conn.in_transaction:
             raise SemanticScholarWorkerError("active_transaction")
         adapter, _hop_counter = _candidate_adapter(
@@ -1662,8 +1607,32 @@ def run_semantic_scholar_worker(
         requests_sent += actual_sent
         if fetch_outcome.sent_count > 0:
             attempts_used += 1
+        if actual_sent == 0 and fetch_outcome.status == S2_STATUS_TIMEOUT:
+            rollback_identity_provider_admission(
+                conn, provider=PROVIDER_SEMANTIC_SCHOLAR, admission=admission
+            )
+            stopped_reason = fetch_outcome.reason or "elapsed_ceiling"
+            status = "partial"
+            outcomes.append(
+                _outcome_from_s2(
+                    candidate,
+                    outcome_status=fetch_outcome.status,
+                    outcome_reason=stopped_reason,
+                    http_status=fetch_outcome.http_status,
+                    fetch_token=token,
+                    observation_id=None,
+                    resolution_id=None,
+                    identity_status=None,
+                    pre_analysis_eligible=None,
+                    worker_outcome="timeout",
+                )
+            )
+            break
         if fetch_outcome.status == S2_STATUS_CEILING_EXCEEDED:
             if actual_sent == 0:
+                rollback_identity_provider_admission(
+                    conn, provider=PROVIDER_SEMANTIC_SCHOLAR, admission=admission
+                )
                 stopped_reason = fetch_outcome.reason or "ceiling_exceeded"
                 status = "partial"
                 outcomes.append(
@@ -1681,19 +1650,30 @@ def run_semantic_scholar_worker(
                     )
                 )
                 break
-            failure_outcome, newly_terminal = _commit_provider_failure(
-                conn,
-                candidate=candidate,
-                outcome=fetch_outcome,
-                fetch_token=token,
-                config=cfg,
-                now_ms=now_ms,
-                record_candidate=False,
-                prior_attempts=prior_attempts,
+            received_at = _received_at_or_fallback(fetch_outcome, now_ms)
+            with write_tx(conn):
+                commit_identity_provider_result(
+                    conn,
+                    provider=PROVIDER_SEMANTIC_SCHOLAR,
+                    fetch_token=token,
+                    outcome="ceiling_exceeded",
+                    received_at_ms=received_at,
+                    success=True,
+                )
+            outcomes.append(
+                _outcome_from_s2(
+                    candidate,
+                    outcome_status=fetch_outcome.status,
+                    outcome_reason=fetch_outcome.reason or "ceiling_exceeded",
+                    http_status=fetch_outcome.http_status,
+                    fetch_token=token,
+                    observation_id=None,
+                    resolution_id=None,
+                    identity_status=None,
+                    pre_analysis_eligible=None,
+                    worker_outcome="ceiling_exceeded",
+                )
             )
-            outcomes.append(failure_outcome)
-            candidates_failed_terminal += int(newly_terminal)
-            wait_until_ms = failure_outcome.wait_until_ms
             stopped_reason = "ceiling_exceeded"
             status = "partial"
             break

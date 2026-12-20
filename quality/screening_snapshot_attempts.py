@@ -30,26 +30,16 @@ def reconcile_snapshot_attempts(
 
     for row in scoped_identity_rows:
         add_observation(row)
-    if scoped_paper_ids:
-        placeholders = ",".join("?" for _ in scoped_paper_ids)
-        out_rows = conn.execute(
-            f"""SELECT observation_id, arxiv_id, version, provider, fetch_token
-                FROM quality_identity_observations
-                WHERE observed_at <= ?
-                  AND arxiv_id NOT IN ({placeholders})
-                ORDER BY observation_id""",
-            (cutoff, *sorted(scoped_paper_ids)),
-        ).fetchall()
-    else:
-        out_rows = conn.execute(
-            """SELECT observation_id, arxiv_id, version, provider, fetch_token
-               FROM quality_identity_observations
-               WHERE observed_at <= ?
-               ORDER BY observation_id""",
-            (cutoff,),
-        ).fetchall()
+    out_rows = conn.execute(
+        """SELECT observation_id, arxiv_id, version, provider, fetch_token
+           FROM quality_identity_observations
+           WHERE observed_at <= ?
+           ORDER BY observation_id""",
+        (cutoff,),
+    ).fetchall()
     for row in out_rows:
-        add_observation(row)
+        if str(row["arxiv_id"]) not in scoped_paper_ids:
+            add_observation(row)
 
     candidate_attempts_by_version: dict[tuple[str, int], list[dict[str, Any]]] = {}
     candidate_token_versions: dict[tuple[str, int], set[tuple[str, int]]] = {}

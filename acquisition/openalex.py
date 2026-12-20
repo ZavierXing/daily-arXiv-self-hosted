@@ -648,25 +648,19 @@ class OpenAlexWorkAdapter:
     def _normalize_transport_response(self, raw: Any) -> ProviderResponse | None:
         if isinstance(raw, ProviderResponse):
             source = raw
-        elif isinstance(raw, HttpResponse):
-            source = ProviderResponse(
-                status=raw.status,
-                body=raw.body if raw.text is None else None,
-                text=raw.text,
-                headers=bounded_response_headers(raw.headers),
-                error_class=raw.error_class,
-            )
-        elif all(
+        elif isinstance(raw, HttpResponse) or all(
             hasattr(raw, attribute)
             for attribute in ("status", "body", "text", "headers", "error_class")
         ):
-            raw_text = getattr(raw, "text")
+            raw_body = raw.body if isinstance(raw, HttpResponse) else getattr(raw, "body")
+            raw_text = raw.text if isinstance(raw, HttpResponse) else getattr(raw, "text")
+            use_text = raw_text is not None and (raw_text != "" or raw_body is None)
             source = ProviderResponse(
-                status=getattr(raw, "status"),
-                body=getattr(raw, "body") if raw_text is None else None,
-                text=raw_text,
-                headers=bounded_response_headers(getattr(raw, "headers")),
-                error_class=getattr(raw, "error_class"),
+                status=raw.status if isinstance(raw, HttpResponse) else getattr(raw, "status"),
+                body=None if use_text else raw_body,
+                text=raw_text if use_text else (None if raw_text == "" else raw_text),
+                headers=bounded_response_headers(raw.headers if isinstance(raw, HttpResponse) else getattr(raw, "headers")),
+                error_class=raw.error_class if isinstance(raw, HttpResponse) else getattr(raw, "error_class"),
             )
         else:
             return None

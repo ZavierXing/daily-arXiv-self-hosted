@@ -74,9 +74,11 @@ GITHUB_REPOSITORY_HOSTS = frozenset({"github.com", "www.github.com"})
 
 _OWNER_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\Z")
 _REPO_RE = re.compile(r"\A[A-Za-z0-9._-]{1,100}\Z")
-_NEW_ARXIV_BASE_RE = re.compile(r"\A\d{4}\.\d{4,5}\Z")
-_LEGACY_ARXIV_BASE_RE = re.compile(r"\A[a-z-]+(?:\.[A-Z]{2})?/\d{7}\Z")
-_ARXIV_VERSION_SUFFIX_RE = re.compile(r"\A(?P<base>.+?)v(?P<version>\d+)\Z")
+_NEW_ARXIV_BASE_RE = re.compile(r"\A[0-9]{4}\.[0-9]{4,5}\Z")
+_LEGACY_ARXIV_BASE_RE = re.compile(r"\A[a-z-]+(?:\.[A-Z]{2})?/[0-9]{7}\Z")
+_ARXIV_VERSION_SUFFIX_RE = re.compile(
+    r"\A(?P<base>.+?)v(?P<version>[1-9][0-9]*)\Z"
+)
 _GITHUB_FULL_URL_RE = re.compile(r"(?i)https?://[^\s<>'\"`]+")
 _GITHUB_BARE_URL_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9@._/=-])(?:www\.)?github\.com/[^\s<>'\"`]+"

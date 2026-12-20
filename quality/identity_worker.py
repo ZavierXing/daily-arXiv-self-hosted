@@ -43,6 +43,7 @@ from quality.identity_storage import (
     record_identity_candidate_failure,
     record_identity_observation,
     record_identity_resolution,
+    rollback_identity_provider_admission,
 )
 from quality.models import MAX_PROVIDER_RESPONSE_BYTES
 from quality.openalex import (
@@ -379,10 +380,13 @@ def _strict_json_loads(raw: str) -> Any:
 
 
 def _load_verified_metadata(
-    conn: sqlite3.Connection, arxiv_id: str, version: int
+    conn: sqlite3.Connection,
+    arxiv_id: str,
+    version: int,
+    *,
+    as_of_ms: int | None = None,
 ) -> _CandidateMetadata:
-    row = conn.execute(
-        """SELECT pv.title, pv.summary, pv.authors_json, pv.content_hash,
+    metadata_sql = """SELECT pv.title, pv.summary, pv.authors_json, pv.content_hash,
                   mo.observation_id, mo.comments, mo.journal_ref, mo.doi,
                   mo.observed_at, mo.source, mo.source_version,
                   mo.fetch_token, mo.revision, mo.identity_provenance
@@ -396,13 +400,16 @@ def _load_verified_metadata(
                  FROM quality_arxiv_metadata_observations o2
                  WHERE o2.arxiv_id=pv.arxiv_id
                    AND o2.version=pv.version
-                   AND o2.source='arxiv'
-                 ORDER BY o2.fetch_token DESC, o2.observation_id DESC
+                   AND o2.source='arxiv'"""
+    params: list[object] = [arxiv_id, int(version)]
+    if as_of_ms is not None:
+        metadata_sql += " AND o2.observed_at <= ?"
+        params.append(int(as_of_ms))
+    metadata_sql += """ ORDER BY o2.fetch_token DESC, o2.observation_id DESC
                  LIMIT 1
              )
-           LIMIT 1""",
-        (arxiv_id, int(version)),
-    ).fetchone()
+           LIMIT 1"""
+    row = conn.execute(metadata_sql, tuple(params)).fetchone()
     if row is None:
         raise IdentityWorkerError("metadata_unavailable")
     if row["identity_provenance"] != IDENTITY_PROVENANCE_VERIFIED_EXACT:
@@ -526,16 +533,18 @@ def _load_cached_observation(
     *,
     now_ms: int,
     ttl_ms: int,
+    evidence_cutoff_ms: int | None = None,
 ) -> _CachedObservation | None:
-    row = conn.execute(
-        """SELECT observation_id, fetch_token, observed_at, source_version,
+    sql = """SELECT observation_id, fetch_token, observed_at, source_version,
                   identity_provenance, normalized_payload_json
            FROM quality_identity_observations
-           WHERE arxiv_id=? AND version=? AND provider=?
-           ORDER BY fetch_token DESC, observation_id DESC
-           LIMIT 1""",
-        (candidate.arxiv_id, candidate.version, PROVIDER_OPENALEX),
-    ).fetchone()
+           WHERE arxiv_id=? AND version=? AND provider=?"""
+    params: list[object] = [candidate.arxiv_id, candidate.version, PROVIDER_OPENALEX]
+    if evidence_cutoff_ms is not None:
+        sql += " AND observed_at <= ?"
+        params.append(int(evidence_cutoff_ms))
+    sql += " ORDER BY fetch_token DESC, observation_id DESC LIMIT 1"
+    row = conn.execute(sql, tuple(params)).fetchone()
     if row is None:
         return None
     if now_ms - int(row["observed_at"]) > ttl_ms:
@@ -614,13 +623,18 @@ def _record_resolution_for_observations(
         (*tuple(observations), *tuple(supplemental)),
         evidence_cutoff_ms=evidence_cutoff_ms,
     )
+    resolution_observed_at = (
+        observed_at
+        if evidence_cutoff_ms is None or observed_at <= evidence_cutoff_ms
+        else evidence_cutoff_ms
+    )
     evidence_fp = _resolution_evidence_fingerprint(
-        eligibility, candidate.fingerprint, observed_at
+        eligibility, candidate.fingerprint, resolution_observed_at
     )
     resolution_id = record_identity_resolution(
         conn,
         eligibility,
-        observed_at=observed_at,
+        observed_at=resolution_observed_at,
         evidence_fingerprint=evidence_fp,
     )
     return resolution_id, eligibility
@@ -817,7 +831,10 @@ def _commit_parsed_outcome(
                 )
             try:
                 current_metadata = _load_verified_metadata(
-                    conn, candidate.arxiv_id, candidate.version
+                    conn,
+                    candidate.arxiv_id,
+                    candidate.version,
+                    as_of_ms=config.evidence_cutoff_ms,
                 )
             except IdentityWorkerError:
                 current_metadata = None
@@ -964,7 +981,10 @@ def _commit_cached_observation_resolution(
         with write_tx(conn):
             try:
                 current_metadata = _load_verified_metadata(
-                    conn, candidate.arxiv_id, candidate.version
+                    conn,
+                    candidate.arxiv_id,
+                    candidate.version,
+                    as_of_ms=config.evidence_cutoff_ms,
                 )
             except IdentityWorkerError:
                 current_metadata = None
@@ -1403,7 +1423,9 @@ def run_identity_worker(
             if len(selected) >= cfg.batch_size:
                 break
             try:
-                candidate = _load_verified_metadata(conn, arxiv_id, version)
+                candidate = _load_verified_metadata(
+                    conn, arxiv_id, version, as_of_ms=cfg.evidence_cutoff_ms
+                )
             except IdentityWorkerError as exc:
                 add_skip(
                     IdentityWorkerOutcome(
@@ -1476,7 +1498,11 @@ def run_identity_worker(
                 )
                 continue
             cached_observation = _load_cached_observation(
-                conn, candidate, now_ms=now_ms, ttl_ms=cfg.ttl_ms
+                conn,
+                candidate,
+                now_ms=now_ms,
+                ttl_ms=cfg.ttl_ms,
+                evidence_cutoff_ms=cfg.evidence_cutoff_ms,
             )
             selected.append((arxiv_id, candidate, cached_observation))
             claims += 1
@@ -1616,6 +1642,13 @@ def run_identity_worker(
             )
             break
         token = admission.fetch_token
+        if current_monotonic() >= deadline:
+            rollback_identity_provider_admission(
+                conn, provider=PROVIDER_OPENALEX, admission=admission
+            )
+            stopped_reason = "elapsed_ceiling"
+            status = "partial"
+            break
         if conn.in_transaction:
             raise IdentityWorkerError("active_transaction")
         adapter, hop_counter = _candidate_adapter(
@@ -1646,6 +1679,30 @@ def run_identity_worker(
         requests_sent += actual_sent
         if fetch_outcome.sent_count > 0:
             attempts_used += 1
+        if (
+            actual_sent == 0
+            and fetch_outcome.status == OPENALEX_STATUS_TIMEOUT
+        ):
+            rollback_identity_provider_admission(
+                conn, provider=PROVIDER_OPENALEX, admission=admission
+            )
+            stopped_reason = fetch_outcome.reason or "elapsed_ceiling"
+            status = "partial"
+            outcomes.append(
+                _outcome_from_parsed(
+                    candidate,
+                    outcome_status=OPENALEX_STATUS_TIMEOUT,
+                    outcome_reason=stopped_reason,
+                    http_status=fetch_outcome.http_status,
+                    fetch_token=token,
+                    observation_id=None,
+                    resolution_id=None,
+                    identity_status=None,
+                    pre_analysis_eligible=None,
+                    worker_outcome="timeout",
+                )
+            )
+            break
         if fetch_outcome.status == OPENALEX_STATUS_INVALID_IDENTIFIER and actual_sent == 0:
             outcome, newly_terminal = _commit_candidate_specific_failure(
                 conn,
@@ -1665,6 +1722,9 @@ def run_identity_worker(
             continue
         if fetch_outcome.status == OPENALEX_STATUS_CEILING_EXCEEDED:
             if actual_sent == 0:
+                rollback_identity_provider_admission(
+                    conn, provider=PROVIDER_OPENALEX, admission=admission
+                )
                 stopped_reason = fetch_outcome.reason or "ceiling_exceeded"
                 status = "partial"
                 outcomes.append(
@@ -1682,17 +1742,30 @@ def run_identity_worker(
                     )
                 )
                 break
-            outcome, _ = _commit_failure_outcome(
-                conn,
-                candidate=candidate,
-                outcome=fetch_outcome,
-                fetch_token=token,
-                config=cfg,
-                now_ms=now_ms,
-                record_candidate=False,
+            received_at = _received_at_or_fallback(fetch_outcome, now_ms)
+            with write_tx(conn):
+                commit_identity_provider_result(
+                    conn,
+                    provider=PROVIDER_OPENALEX,
+                    fetch_token=token,
+                    outcome="ceiling_exceeded",
+                    received_at_ms=received_at,
+                    success=True,
+                )
+            outcomes.append(
+                _outcome_from_parsed(
+                    candidate,
+                    outcome_status=fetch_outcome.status,
+                    outcome_reason=fetch_outcome.reason or "ceiling_exceeded",
+                    http_status=fetch_outcome.http_status,
+                    fetch_token=token,
+                    observation_id=None,
+                    resolution_id=None,
+                    identity_status=None,
+                    pre_analysis_eligible=None,
+                    worker_outcome="ceiling_exceeded",
+                )
             )
-            outcomes.append(outcome)
-            wait_until_ms = outcome.wait_until_ms
             stopped_reason = "ceiling_exceeded"
             status = "partial"
             break

@@ -18,7 +18,8 @@ from quality.registry import (
     ALIAS_STATUS_AMBIGUOUS, ALIAS_STATUS_RESOLVED, KIND_AUTHORS, KIND_LABS,
     KIND_ORGANIZATIONS, RegistryBundle, normalize_registry_alias,
 )
-from storage.schema import compute_content_hash, is_valid_arxiv_id, parse_arxiv_id_version
+from quality.outcomes import parse_provider_arxiv_id
+from storage.schema import compute_content_hash
 
 IDENTITY_RESOLUTION_RULE_VERSION = "v1"
 PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION = "v1"
@@ -334,12 +335,12 @@ def canonical_arxiv_identity(arxiv_id: Any, version: Any) -> tuple[str, int]:
         raise IdentityContractError(
             "invalid_arxiv_identity", "arxiv_id must be a non-empty string"
         )
-    base, parsed_version, has_explicit = parse_arxiv_id_version(arxiv_id)
-    _, _, base_has_explicit = parse_arxiv_id_version(base)
-    if base_has_explicit or not is_valid_arxiv_id(base):
+    parsed = parse_provider_arxiv_id(arxiv_id)
+    if parsed is None:
         raise IdentityContractError(
             "invalid_arxiv_identity", f"invalid arXiv identifier {arxiv_id!r}"
         )
+    base, parsed_version, has_explicit = parsed
     if (
         isinstance(version, bool)
         or not isinstance(version, int)

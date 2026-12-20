@@ -248,10 +248,15 @@ returned, or persisted.
 
 Disabling `arxiv-publisher.timer` alone does **not** isolate publication:
 `consumer/consumer.py` automatically calls `drain_dirty_from_db` after successful
-jobs and on consumer exit. Publication isolation requires stopping/disabling both
-`arxiv-publisher.timer` and `arxiv-consumer.timer`, or setting
-`CONSUMER_PUBLISH_DIRTY_DATES=0` (which leaves `publisher_dirty_dates` durable for
-an explicit publisher run) together with isolated `DATA_DIR`/`ASSETS_DIR` paths.
+jobs and on consumer exit. Publication isolation requires stopping/disabling
+`arxiv-publisher.timer`, `arxiv-consumer.timer`,
+`arxiv-consumer-scheduler.timer`, `arxiv-consumer-boot.timer` (which arm
+`arxiv-consumer-resume.timer` and start `arxiv-consumer.service`), and
+`arxiv-retention.timer` (retention calls `rebuild_all_from_db` directly, which
+`CONSUMER_PUBLISH_DIRTY_DATES=0` does not block), or setting
+`CONSUMER_PUBLISH_DIRTY_DATES=0` while still disabling those timers (leaving
+`publisher_dirty_dates` durable for an explicit publisher run), together with
+isolated `DATA_DIR`/`ASSETS_DIR` paths.
 
 Opt-in curated mode (`QUALITY_CURATED_ONLY=1` plus a valid
 `QUALITY_RANKING_REGISTRY_DIR`) applies the frozen single-winner rule before

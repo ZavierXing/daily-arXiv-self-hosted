@@ -21,6 +21,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from quality.authorization import build_authorization_manifest
 from quality.identity import (
     IDENTITY_RESOLUTION_RULE_VERSION,
     PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
@@ -1147,8 +1148,14 @@ def _validate_run_arguments(
         )
     if not isinstance(profile, str) or not profile.strip():
         raise ScreeningInputError("invalid_profile", "profile must be non-empty")
-    if isinstance(cutoff_ms, bool) or not isinstance(cutoff_ms, int):
-        raise ScreeningInputError("invalid_cutoff", "cutoff_ms must be an integer")
+    if (
+        isinstance(cutoff_ms, bool)
+        or not isinstance(cutoff_ms, int)
+        or cutoff_ms < 0
+    ):
+        raise ScreeningInputError(
+            "invalid_cutoff", "cutoff_ms must be a non-negative integer"
+        )
     if isinstance(legacy_profiles, (str, bytes, bytearray)):
         raise ScreeningInputError(
             "invalid_profile", "legacy_profiles must be a sequence"
@@ -1165,10 +1172,19 @@ def _validate_run_arguments(
             )
         if item not in legacy:
             legacy.append(item)
-    if report_id is not None and (not isinstance(report_id, str) or not report_id.strip()):
-        raise ScreeningInputError("invalid_report_id", "report_id must be non-empty")
-    if batch_id is not None and (not isinstance(batch_id, str) or not batch_id.strip()):
-        raise ScreeningInputError("invalid_batch_id", "batch_id must be non-empty")
+    for field, value, code in (
+        ("report_id", report_id, "invalid_report_id"),
+        ("batch_id", batch_id, "invalid_batch_id"),
+    ):
+        if value is not None and (
+            not isinstance(value, str)
+            or not value.strip()
+            or len(value) > 512
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+        ):
+            raise ScreeningInputError(
+                code, f"{field} must be a bounded non-empty string"
+            )
     if not isinstance(output_dir, (str, Path)) or not str(output_dir).strip():
         raise ScreeningInputError("invalid_output_dir", "output_dir is required")
     return cutoff_ms, tuple(legacy)
@@ -1501,7 +1517,7 @@ def screen_fixture(
         if start_date <= paper.paper_date < end_date
     ]
     paper_reports: list[dict[str, Any]] = []
-    manifest_entries: list[dict[str, Any]] = []
+    manifest_entries: list[Any] = []
     curated_pending: list[
         tuple[
             Any,
@@ -1599,7 +1615,7 @@ def screen_fixture(
                         "authorization_failed",
                         f"{paper.arxiv_id} v{version.version}: {exc}",
                     ) from exc
-                manifest_entries.append(_authorization_dict(authorization))
+                manifest_entries.append(authorization)
 
         if any(version.analysis_results for version in paper.versions):
             counts_analyzed_papers += 1
@@ -1750,21 +1766,15 @@ def screen_fixture(
         }
         curated_records.append(record)
 
-    manifest_base: dict[str, Any] = {
-        "schema_version": MANIFEST_SCHEMA_VERSION,
-        "batch_id": resolved_batch_id,
-        "report_id": resolved_report_id,
-        "source": source,
-        "entries": sorted(
+    manifest = build_authorization_manifest(
+        batch_id=resolved_batch_id,
+        report_id=resolved_report_id,
+        source=source,
+        entries=sorted(
             manifest_entries,
-            key=lambda entry: (entry["arxiv_id"], entry["version"]),
+            key=lambda entry: (entry.arxiv_id, entry.version),
         ),
-    }
-    manifest_digest = _hash_canonical(manifest_base)
-    manifest = {
-        "manifest_id": "manifest-v1-" + manifest_digest.split(":", 1)[1][:16],
-        **manifest_base,
-    }
+    )
     report = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "report_id": resolved_report_id,

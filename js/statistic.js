@@ -143,7 +143,7 @@
     var out = [];
     parsedLines.forEach(function (p) {
       var cats = Array.isArray(p.categories) ? p.categories : (p.categories ? [p.categories] : []);
-      if (!cats.length && !(typeof p.id === 'string' && (p.title || p.summary || p.AI))) return;
+      if (!cats.length && !(typeof p.id === 'string' && (p.title || p.summary || (p.AI && p.AI.tldr)))) return;
       out.push({
         date: date,
         primary: cats[0] || 'unknown',
@@ -175,8 +175,10 @@
       date: paper.date,
       primary: cats[0] || paper.primary || 'unknown',
       tags: Array.isArray(paper.trend_tags) ? paper.trend_tags
-        : (Array.isArray(paper.trendTags) ? paper.trendTags : []),
-      score: typeof paper.relevance_score === 'number' ? paper.relevance_score : null,
+        : (Array.isArray(paper.trendTags) ? paper.trendTags
+          : (Array.isArray(paper.tags) ? paper.tags : [])),
+      score: typeof paper.relevance_score === 'number' ? paper.relevance_score
+        : (typeof paper.score === 'number' ? paper.score : null),
       deep: paper.deep === true,
       title: paper.title || '',
       summary: paper.summary || '',

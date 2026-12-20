@@ -29,6 +29,7 @@ from quality.identity_models import (
     normalize_identity_text,
 )
 from quality.models import (
+    MAX_OPERATIONAL_RETRY_AFTER_MS,
     MAX_PROVIDER_JSON_ABS_NUMBER,
     MAX_PROVIDER_JSON_COLLECTION_SIZE,
     MAX_PROVIDER_JSON_DEPTH,
@@ -101,6 +102,10 @@ class OpenAlexParseError(ValueError):
     def __init__(self, code: str, message: str):
         self.code = code
         super().__init__(f"{code}: {message}")
+
+
+class _OversizedPayloadError(ValueError):
+    """A response body exceeds the configured provider byte ceiling."""
 
 
 @dataclass(frozen=True)
@@ -328,7 +333,7 @@ def _bounded_wait_ms(seconds: float | None) -> int | None:
     milliseconds = seconds * 1000.0
     if not math.isfinite(milliseconds) or milliseconds > _MAX_WAIT_MS:
         return None
-    return int(round(milliseconds))
+    return min(int(round(milliseconds)), MAX_OPERATIONAL_RETRY_AFTER_MS)
 
 
 def parse_openalex_retry_after_ms(
@@ -721,16 +726,13 @@ def parse_openalex_work_record(raw: Any) -> OpenAlexWorkRecord:
     ids_doi = _normalize_supplied_doi(linked_ids_map.get("doi"), "ids.doi")
     if ids_doi is not None:
         raw_dois.append(ids_doi)
-    if (
-        top_doi is not None
-        and ids_doi is not None
-        and top_doi != ids_doi
-        and not top_doi.startswith("10.48550/arxiv.")
-        and not ids_doi.startswith("10.48550/arxiv.")
-    ):
-        raise OpenAlexParseError(
-            "conflicting_doi", "doi and ids.doi disagree on non-arXiv DOI"
-        )
+    if top_doi is not None and ids_doi is not None and top_doi != ids_doi:
+        top_is_arxiv = top_doi.startswith("10.48550/arxiv.")
+        ids_is_arxiv = ids_doi.startswith("10.48550/arxiv.")
+        if top_is_arxiv == ids_is_arxiv:
+            raise OpenAlexParseError(
+                "conflicting_doi", "doi and ids.doi disagree"
+            )
     linked_dois = tuple(sorted(set(raw_dois)))
     doi = top_doi or ids_doi
 
@@ -862,7 +864,7 @@ def _validate_json_shape(value: Any, *, max_bytes: int) -> None:
         else:
             raise ValueError("JSON value has an unsupported type")
         if lower_bound > max_bytes:
-            raise ValueError("JSON body exceeds the byte limit")
+            raise _OversizedPayloadError("JSON body exceeds the byte limit")
 
 
 def _strict_compact_bytes(value: Any) -> bytes:
@@ -873,30 +875,40 @@ def _strict_compact_bytes(value: Any) -> bytes:
             allow_nan=False,
             separators=(",", ":"),
         ).encode("utf-8", errors="strict")
-    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
         raise ValueError("JSON body cannot be encoded as strict UTF-8") from exc
 
 
 def _response_wire_size(response: Any) -> int | None:
+    body = getattr(response, "body", None)
     text = getattr(response, "text", None)
-    if text is not None:
+    if isinstance(body, dict):
+        try:
+            return len(_strict_compact_bytes(body))
+        except (ValueError, TypeError, RecursionError):
+            return None
+    if text is not None and (
+        body is None
+        or (isinstance(body, (str, bytes, bytearray)) and len(body) == 0)
+    ):
         if not isinstance(text, str):
             return None
         try:
             return _strict_utf8_len(text)
         except ValueError:
             return None
-    body = getattr(response, "body", None)
-    if isinstance(body, (bytes, bytearray)):
-        return len(body)
     if isinstance(body, str):
         try:
             return _strict_utf8_len(body)
         except ValueError:
             return None
-    if isinstance(body, (dict, list)):
+    if isinstance(body, (bytes, bytearray)):
+        return len(body)
+    if text is not None:
+        if not isinstance(text, str):
+            return None
         try:
-            return len(_strict_compact_bytes(body))
+            return _strict_utf8_len(text)
         except ValueError:
             return None
     if body is None:
@@ -910,7 +922,7 @@ def _response_json_object(response: Any, *, max_bytes: int) -> dict[str, Any]:
     if isinstance(body, dict):
         _validate_json_shape(body, max_bytes=max_bytes)
         if len(_strict_compact_bytes(body)) > max_bytes:
-            raise ValueError("JSON body exceeds the byte limit")
+            raise _OversizedPayloadError("JSON body exceeds the byte limit")
         return body
     if text is not None and (
         body is None
@@ -919,21 +931,21 @@ def _response_json_object(response: Any, *, max_bytes: int) -> dict[str, Any]:
         if not isinstance(text, str):
             raise ValueError("Response text must be a string")
         if _strict_utf8_len(text) > max_bytes:
-            raise ValueError("JSON body exceeds the byte limit")
+            raise _OversizedPayloadError("JSON body exceeds the byte limit")
         raw = text
     elif isinstance(body, str):
         if _strict_utf8_len(body) > max_bytes:
-            raise ValueError("JSON body exceeds the byte limit")
+            raise _OversizedPayloadError("JSON body exceeds the byte limit")
         raw = body
     elif isinstance(body, (bytes, bytearray)):
         if len(body) > max_bytes:
-            raise ValueError("JSON body exceeds the byte limit")
+            raise _OversizedPayloadError("JSON body exceeds the byte limit")
         raw = bytes(body).decode("utf-8", errors="strict")
     elif text is not None:
         if not isinstance(text, str):
             raise ValueError("Response text must be a string")
         if _strict_utf8_len(text) > max_bytes:
-            raise ValueError("JSON body exceeds the byte limit")
+            raise _OversizedPayloadError("JSON body exceeds the byte limit")
         raw = text
     else:
         raise ValueError("Missing JSON body")
@@ -1298,6 +1310,16 @@ def classify_openalex_response(
             )
         try:
             payload = _response_json_object(response, max_bytes=max_bytes)
+        except _OversizedPayloadError:
+            return OpenAlexWorkOutcome(
+                status=OPENALEX_STATUS_OVERSIZED,
+                reason="response_too_large",
+                http_status=200,
+                requested_arxiv_id=base,
+                requested_version=requested_version,
+                requested_doi=requested_doi,
+                received_at_ms=now_ms,
+            )
         except (
             ValueError,
             TypeError,

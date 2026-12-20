@@ -61,7 +61,6 @@ from quality.identity_models import (
     WorkAuthor,
     WorkInstitution,
     WorkObservation,
-    _GITHUB_URL_RE,
     _MetadataView,
     _hash_canonical,
     _metadata_view,
@@ -75,6 +74,7 @@ from quality.identity_models import (
     work_observation_payload_hash,
 )
 from quality.models import ARXIV_SOURCE
+from quality.outcomes import parse_github_declarations
 from quality.registry import (
     ALIAS_STATUS_AMBIGUOUS,
     ALIAS_STATUS_RESOLVED,
@@ -145,20 +145,9 @@ def _work_dois(observation: WorkObservation) -> set[str]:
 
 
 def _github_repository_keys(text: str) -> set[str]:
-    repositories: set[str] = set()
-    if not text:
-        return repositories
-    for match in _GITHUB_URL_RE.finditer(text):
-        owner = match.group(1).rstrip(".,;:!?)]}")
-        repo = match.group(2).rstrip(".,;:!?)]}")
-        if repo.lower().endswith(".git"):
-            repo = repo[:-4]
-        if owner in {".", ".."} or repo in {".", ".."}:
-            continue
-        if not owner or not repo:
-            continue
-        repositories.add(f"{owner}/{repo}".lower())
-    return repositories
+    if not isinstance(text, str) or not text:
+        return set()
+    return {repository.key for repository in parse_github_declarations(text)}
 
 
 def _metadata_repositories(view: _MetadataView) -> tuple[str, ...]:
@@ -251,24 +240,34 @@ def _evaluate_work_alignment(
     elif not authors:
         reasons.add("work_authors_missing")
     else:
+        metadata_name_missing = any(
+            not normalize_identity_text(author) for author in view.authors
+        )
+        if metadata_name_missing:
+            reasons.add("metadata_author_name_missing")
         name_missing = any(
             not isinstance(author, WorkAuthor)
             or not isinstance(author.name, str)
             or not author.name.strip()
+            or not normalize_identity_text(author.name)
             for author in authors
         )
         if observation.authors_truncated:
+            if len(authors) > len(view.authors):
+                conflicts.add("author_count_mismatch")
             if name_missing:
                 reasons.add("work_author_name_missing")
             for position in range(min(len(view.authors), len(authors))):
                 author = authors[position]
-                if (
+                if not (
                     isinstance(author, WorkAuthor)
                     and isinstance(author.name, str)
                     and author.name.strip()
-                    and normalize_identity_text(author.name)
-                    != normalize_identity_text(view.authors[position])
                 ):
+                    continue
+                work_name = normalize_identity_text(author.name)
+                metadata_name = normalize_identity_text(view.authors[position])
+                if work_name and metadata_name and work_name != metadata_name:
                     conflicts.add("author_order_mismatch")
             reasons.add("work_authors_truncated")
         else:
@@ -284,9 +283,11 @@ def _evaluate_work_alignment(
                     and author.name.strip()
                 ):
                     continue
-                if normalize_identity_text(author.name) != normalize_identity_text(
-                    view.authors[position]
-                ):
+                work_name = normalize_identity_text(author.name)
+                metadata_name = normalize_identity_text(view.authors[position])
+                if not work_name or not metadata_name:
+                    continue
+                if work_name != metadata_name:
                     conflicts.add("author_order_mismatch")
     if conflicts:
         return "conflict", tuple(sorted(conflicts)), tuple(sorted(reasons))
@@ -1106,13 +1107,33 @@ def resolve_identity(
                     IDENTITY_STATUS_CONFLICT,
                     conflicts=("multiple_works_conflict",),
                 )
-            exact_entries.sort(
-                key=lambda entry: (
-                    entry[0].work_id,
-                    str(entry[0].observation_id),
+            def _exact_tiebreak(entry: tuple[Any, ...]) -> tuple[Any, ...]:
+                observation = entry[0]
+                return (
+                    observation.work_id,
+                    observation.title,
+                    observation.doi or "",
+                    tuple(observation.linked_dois),
+                    tuple(
+                        (
+                            author.name,
+                            author.author_id or "",
+                            author.collective,
+                            tuple(
+                                (inst.openalex_id or "", inst.name)
+                                for inst in author.institutions
+                            ),
+                            tuple(author.raw_affiliations),
+                        )
+                        for author in observation.authors
+                    ),
+                    observation.authors_truncated,
+                    observation.provider,
+                    observation.source_version,
                     entry[1],
                 )
-            )
+
+            exact_entries.sort(key=_exact_tiebreak)
             chosen, chosen_method = exact_entries[0][0], exact_entries[0][1]
             extra_reasons.add("multiple_consistent_works")
         elif exact_entries:
@@ -1669,6 +1690,28 @@ def analysis_authorized(
         == eligibility.metadata_observation_fingerprint
     )
 
+def _normalize_legacy_profiles(legacy_profiles: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(legacy_profiles, (str, bytes, bytearray)):
+        raise IdentityContractError(
+            "invalid_profile", "legacy_profiles must be a sequence"
+        )
+    try:
+        raw_profiles = list(legacy_profiles)
+    except TypeError as exc:
+        raise IdentityContractError(
+            "invalid_profile", "legacy_profiles must be a sequence"
+        ) from exc
+    normalized: list[str] = []
+    for profile in raw_profiles:
+        if not isinstance(profile, str) or not profile.strip():
+            raise IdentityContractError(
+                "invalid_profile", "legacy profile must be a non-empty string"
+            )
+        if profile not in normalized:
+            normalized.append(profile)
+    return tuple(normalized)
+
+
 def select_publication_winner(
     candidates: Sequence[AnalysisCandidate],
     *,
@@ -1679,7 +1722,7 @@ def select_publication_winner(
         raise IdentityContractError(
             "invalid_profile", "current_profile must be a non-empty string"
         )
-    legacy = tuple(str(profile) for profile in legacy_profiles)
+    legacy = _normalize_legacy_profiles(legacy_profiles)
     legacy_rank = {profile: index for index, profile in enumerate(legacy)}
     eligible_candidates = [
         candidate
@@ -1780,7 +1823,8 @@ def curated_publishable(
             "invalid_profile", "current_profile must be a non-empty string"
         )
     normalized_decisions = _normalize_decisions(decisions)
-    allowed_profiles = {current_profile, *tuple(str(p) for p in legacy_profiles)}
+    legacy = _normalize_legacy_profiles(legacy_profiles)
+    allowed_profiles = {current_profile, *legacy}
     reasons, _ = _curated_reasons(
         winner,
         metadata,
@@ -1806,10 +1850,11 @@ def evaluate_curated_publication(
     evidence_cutoff_ms: int | None = None,
 ) -> CuratedPublicationResult:
     normalized_decisions = _normalize_decisions(decisions)
+    legacy = _normalize_legacy_profiles(legacy_profiles)
     winner = select_publication_winner(
         candidates,
         current_profile=current_profile,
-        legacy_profiles=legacy_profiles,
+        legacy_profiles=legacy,
     )
     if winner is None:
         return CuratedPublicationResult(
@@ -1847,7 +1892,7 @@ def evaluate_curated_publication(
             observations = observations_by_version.get(
                 (winner.arxiv_id, winner.version), ()
             )
-    allowed_profiles = {current_profile, *tuple(str(p) for p in legacy_profiles)}
+    allowed_profiles = {current_profile, *legacy}
     reasons, eligibility = _curated_reasons(
         winner,
         metadata,

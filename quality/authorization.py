@@ -37,6 +37,7 @@ from quality.identity_worker_payload import (
     _deserialize_semantic_scholar_observations,
     _deserialize_work_observations,
 )
+from quality.models import MAX_MANIFEST_JSON_DEPTH
 from quality.registry import RegistryBundle, load_registry_bundle
 from storage.schema import dumps_json_strict
 
@@ -83,6 +84,19 @@ class AuthorizationManifest:
     entry_expiry_present: tuple[bool, ...] = ()
 
 
+def _json_depth_exceeds(value: Any, maximum: int) -> bool:
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > maximum:
+            return True
+        if isinstance(current, Mapping):
+            stack.extend((child, depth + 1) for child in current.values())
+        elif isinstance(current, list):
+            stack.extend((child, depth + 1) for child in current)
+    return False
+
+
 def _strict_json_loads(raw: str) -> Any:
     def reject_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -95,11 +109,17 @@ def _strict_json_loads(raw: str) -> Any:
     def reject_constant(token: str) -> Any:
         raise ValueError(f"invalid JSON constant {token!r}")
 
-    return json.loads(
-        raw,
-        object_pairs_hook=reject_pairs,
-        parse_constant=reject_constant,
-    )
+    try:
+        parsed = json.loads(
+            raw,
+            object_pairs_hook=reject_pairs,
+            parse_constant=reject_constant,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting exceeds limit") from exc
+    if _json_depth_exceeds(parsed, MAX_MANIFEST_JSON_DEPTH):
+        raise ValueError("JSON nesting exceeds limit")
+    return parsed
 
 
 def _hash_canonical(payload: Mapping[str, Any]) -> str:
@@ -111,7 +131,7 @@ def _hash_canonical(payload: Mapping[str, Any]) -> str:
             ensure_ascii=False,
             allow_nan=False,
         ).encode("utf-8")
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise AuthorizationManifestError(
             "invalid_manifest", "manifest must be strict JSON"
         ) from exc
@@ -210,7 +230,7 @@ def _coerce_manifest_payload(source: Any) -> Mapping[str, Any]:
             ) from exc
         try:
             payload = _strict_json_loads(raw_text)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
             raise AuthorizationManifestError(
                 "invalid_manifest", f"manifest JSON is invalid: {exc}"
             ) from exc
@@ -229,7 +249,7 @@ def _coerce_manifest_payload(source: Any) -> Mapping[str, Any]:
                 separators=(",", ":"),
                 sort_keys=True,
             ).encode("utf-8")
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
             raise AuthorizationManifestError(
                 "invalid_manifest", "manifest must be strict JSON"
             ) from exc
@@ -237,6 +257,10 @@ def _coerce_manifest_payload(source: Any) -> Mapping[str, Any]:
             raise AuthorizationManifestError(
                 "manifest_too_large", "manifest exceeds byte ceiling"
             )
+    if _json_depth_exceeds(payload, MAX_MANIFEST_JSON_DEPTH):
+        raise AuthorizationManifestError(
+            "invalid_manifest", "manifest exceeds nesting limit"
+        )
     return payload
 
 
@@ -357,7 +381,7 @@ def parse_authorization_manifest(source: Any) -> AuthorizationManifest:
     payload = _coerce_manifest_payload(source)
     try:
         json.dumps(payload, allow_nan=False)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise AuthorizationManifestError(
             "invalid_manifest", "manifest must be strict JSON"
         ) from exc
@@ -828,6 +852,8 @@ def validate_authorization_current(
     as_of_ms: int | None = None,
 ) -> tuple[bool, str | None]:
     """Validate one approval against current metadata, evidence, and latest resolution."""
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        return False, "invalid_timestamp"
     if not isinstance(authorization, AnalysisAuthorization):
         return False, "invalid_authorization"
     for field in (
@@ -952,8 +978,6 @@ def apply_authorization_manifest(
             "invalid_registry_snapshot",
             "active_registry_snapshot_id",
         )
-    if not parsed.entries:
-        return {"members_inserted": 0, "members_total": 0}
     bundle, registry_reason = resolve_active_registry(
         registry,
         registry_path=registry_path,
@@ -964,9 +988,43 @@ def apply_authorization_manifest(
             registry_reason or "active_registry_unavailable",
             "trusted active registry is required to apply authorizations",
         )
-    first = parsed.entries[0]
     from storage.db import write_tx
 
+    if not parsed.entries:
+        source_snapshot = parsed.source.get("registry_snapshot_id")
+        if source_snapshot is not None and source_snapshot != bundle.snapshot_id:
+            raise AuthorizationManifestError(
+                "active_registry_mismatch",
+                "manifest source registry snapshot differs from active registry",
+            )
+        with write_tx(conn):
+            existing_batch = conn.execute(
+                "SELECT * FROM quality_authorization_batches WHERE batch_id=?",
+                (parsed.batch_id,),
+            ).fetchone()
+            if existing_batch is not None:
+                if existing_batch["state"] != "active":
+                    raise IdentityStorageError(
+                        "batch_revoked", "batch is not active"
+                    )
+                if (
+                    existing_batch["report_id"] != parsed.report_id
+                    or existing_batch["registry_snapshot_id"] != bundle.snapshot_id
+                ):
+                    raise IdentityStorageError(
+                        "batch_conflict", "existing batch metadata does not match"
+                    )
+                members = conn.execute(
+                    "SELECT COUNT(*) FROM quality_authorization_members WHERE batch_id=?",
+                    (parsed.batch_id,),
+                ).fetchone()[0]
+                if int(members) != 0:
+                    raise IdentityStorageError(
+                        "batch_member_mismatch",
+                        "authorization batch replay must contain the exact existing member set",
+                    )
+        return {"members_inserted": 0, "members_total": 0}
+    first = parsed.entries[0]
     with write_tx(conn):
         for entry in parsed.entries:
             if (
@@ -1037,6 +1095,8 @@ def check_claim_authorization(
     registry_path: str | os.PathLike[str] | None = None,
 ) -> tuple[bool, str | None]:
     """Revalidate any active exact approval for one consumer job at claim time."""
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        return False, "invalid_timestamp"
     bundle, registry_reason = resolve_active_registry(
         registry,
         registry_path=registry_path,

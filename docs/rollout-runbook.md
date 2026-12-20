@@ -106,10 +106,15 @@ chmod 600 "$STAGE/var/store.sqlite3"
 Disabling `arxiv-publisher.timer` alone does **not** isolate publication:
 `consumer/consumer.py` calls `publisher.publisher.drain_dirty_from_db`
 automatically after successful jobs and during consumer exit. To isolate
-publication, stop/disable both `arxiv-publisher.timer` and
-`arxiv-consumer.timer`, or set `CONSUMER_PUBLISH_DIRTY_DATES=0` (leaving
-`publisher_dirty_dates` intact for an explicit publisher run) and use isolated
-`DATA_DIR`/`ASSETS_DIR` paths. Do not rely on a disabled publisher timer alone.
+publication, stop/disable `arxiv-publisher.timer` and `arxiv-consumer.timer`,
+and also stop/disable `arxiv-consumer-scheduler.timer` and
+`arxiv-consumer-boot.timer` (they arm `arxiv-consumer-resume.timer` and start
+`arxiv-consumer.service`), plus `arxiv-retention.timer` (retention calls
+`rebuild_all_from_db` directly, which `CONSUMER_PUBLISH_DIRTY_DATES=0` does not
+block). Alternatively set `CONSUMER_PUBLISH_DIRTY_DATES=0` while still
+disabling those timers, leaving `publisher_dirty_dates` intact for an explicit
+publisher run, and use isolated `DATA_DIR`/`ASSETS_DIR` paths. Do not rely on a
+disabled publisher timer alone.
 
 ## 2. Host Enablement & `systemd --user` Installation
 

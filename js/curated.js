@@ -673,7 +673,7 @@
     var cats = Array.isArray(record.categories) ? record.categories
       : (record.categories ? [record.categories] : []);
     var id = typeof record.id === 'string' ? record.id : record.arxiv_id;
-    if (!cats.length && !(typeof id === 'string' && (record.title || record.summary || ai))) {
+    if (!cats.length && !(typeof id === 'string' && (record.title || record.summary || ai.tldr))) {
       return null;
     }
     return mapPaper(record, date, resolved, 'legacy', index);

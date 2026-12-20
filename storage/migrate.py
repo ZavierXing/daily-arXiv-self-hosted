@@ -363,6 +363,42 @@ def _validate_target_schema(c: sqlite3.Connection, ref: sqlite3.Connection) -> l
     return errors
 
 
+def _validate_persisted_resolution_rows(c: sqlite3.Connection) -> None:
+    rows = c.execute(
+        "SELECT * FROM quality_identity_resolutions ORDER BY resolution_id"
+    ).fetchall()
+    if not rows:
+        return
+    spec = TARGET_TABLE_MAP["quality_identity_resolutions"]
+    checker = sqlite3.connect(":memory:")
+    checker.row_factory = sqlite3.Row
+    try:
+        checker.execute(spec.create_sql)
+        for trigger_sql in spec.triggers_sql:
+            checker.execute(trigger_sql)
+        columns = [row[1] for row in checker.execute(
+            "PRAGMA table_info(quality_identity_resolutions)"
+        ).fetchall()]
+        column_sql = ", ".join(_quote_ident(column) for column in columns)
+        placeholders = ", ".join("?" for _ in columns)
+        insert_sql = (
+            f"INSERT INTO quality_identity_resolutions ({column_sql}) "
+            f"VALUES ({placeholders})"
+        )
+        for row in rows:
+            try:
+                checker.execute(
+                    insert_sql, tuple(row[column] for column in columns)
+                )
+            except sqlite3.Error as exc:
+                raise MigrationError(
+                    "Invalid persisted identity resolution row "
+                    f"{row['resolution_id']}: {exc}"
+                ) from exc
+    finally:
+        checker.close()
+
+
 def _existing_tables(c: sqlite3.Connection) -> set[str]:
     rows = c.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
@@ -593,6 +629,7 @@ def _rebuild_generic(
     target_cols = [r[1] for r in ref.execute(f"PRAGMA table_info({_quote_ident(name)})").fetchall()]
     ref.close()
 
+    old_sequence = _read_sequence(c, name)
     tmp_name = _create_staging_table(c, spec)
 
     select_exprs: list[str] = []
@@ -619,6 +656,7 @@ def _rebuild_generic(
     c.execute(f'DROP TABLE "{name}"')
     c.execute(f'ALTER TABLE "{tmp_name}" RENAME TO "{name}"')
     _create_table_auxiliary_objects(c, spec)
+    _ensure_sequence_at_least(c, name, old_sequence)
 
 
 def _rebuild_papers(c: sqlite3.Connection, spec: TableSpec, report: MigrationReport) -> None:
@@ -1087,6 +1125,8 @@ def _drop_displaced_or_drifted_indexes(
         tbl_name = r["tbl_name"]
         idx_key = idx_name.lower()
         idx_sql_norm = _normalize_sql(r["sql"])
+        target_spec = TARGET_TABLE_MAP.get(_sqlite_name_key(tbl_name))
+        target_name = target_spec.name if target_spec is not None else None
         if idx_key in target_idx_owner_and_sql:
             exp_name, exp_tbl, exp_sql = target_idx_owner_and_sql[idx_key]
             if (
@@ -1096,7 +1136,7 @@ def _drop_displaced_or_drifted_indexes(
                 or planned.get(exp_tbl) == "REBUILD"
             ):
                 c.execute(f"DROP INDEX IF EXISTS {_quote_ident(idx_name)}")
-        elif tbl_name in TARGET_TABLE_MAP and planned.get(tbl_name) in ("ALTER", "REBUILD"):
+        elif target_name is not None and planned.get(target_name) in ("ALTER", "REBUILD"):
             c.execute(f"DROP INDEX IF EXISTS {_quote_ident(idx_name)}")
 
     target_trigger_owner_and_sql: dict[str, tuple[str, str, str]] = {}
@@ -1127,9 +1167,10 @@ def _drop_displaced_or_drifted_indexes(
             ):
                 c.execute(f"DROP TRIGGER IF EXISTS {_quote_ident(trigger_name)}")
         elif (
-            tbl_name in TARGET_TABLE_MAP
-            and planned.get(tbl_name) in ("ALTER", "REBUILD")
-            and TARGET_TABLE_MAP[tbl_name].triggers_sql
+            (target_trigger_spec := TARGET_TABLE_MAP.get(_sqlite_name_key(tbl_name)))
+            is not None
+            and planned.get(target_trigger_spec.name) in ("ALTER", "REBUILD")
+            and target_trigger_spec.triggers_sql
         ):
             c.execute(f"DROP TRIGGER IF EXISTS {_quote_ident(trigger_name)}")
 
@@ -1668,6 +1709,7 @@ def initialize_database(
                             quick = c.execute("PRAGMA quick_check").fetchall()
                             if [r[0] for r in quick] != ["ok"]:
                                 raise MigrationError(f"PRAGMA quick_check failed: {quick}")
+                            _validate_persisted_resolution_rows(c)
                             c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
                             c.execute("COMMIT")
                         except BaseException:
@@ -1770,6 +1812,7 @@ def initialize_database(
                     integrity = c.execute("PRAGMA integrity_check").fetchall()
                     if [r[0] for r in integrity] != ["ok"]:
                         raise MigrationError(f"PRAGMA integrity_check failed: {integrity}")
+                    _validate_persisted_resolution_rows(c)
 
                     # Verify primary-key identity, job_id pairs & sqlite_sequence high-water preservation
                     if jobs_stats_before is not None:

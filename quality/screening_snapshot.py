@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -46,6 +47,7 @@ from quality.identity_worker_payload import (
     _deserialize_work_observations,
 )
 from quality.registry import RegistryBundle, RegistryError, load_registry_bundle
+from quality.screening_snapshot_queries import chunked_in_rows
 from quality.scoring import (
     QUALITY_RULE_VERSION,
     REPOSITORY_ACCESSIBLE,
@@ -129,6 +131,7 @@ _REQUIRED_TABLES = frozenset(
 )
 _SNAPSHOT_TARGET_SCHEMA = "6"
 _MAX_SAMPLE_REQUEST = 1000
+_MAX_JSON_DEPTH = 32
 
 
 def _reject_constant(token: str) -> None:
@@ -148,13 +151,23 @@ def _strict_json(raw: Any, *, code: str, field: str) -> Any:
     if not isinstance(raw, str):
         raise ScreeningInputError(code, f"{field} must be JSON text")
     try:
-        return json.loads(
+        parsed = json.loads(
             raw,
             object_pairs_hook=_reject_pairs,
             parse_constant=_reject_constant,
         )
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise ScreeningInputError(code, f"{field} is malformed JSON: {exc}") from exc
+    stack: list[tuple[Any, int]] = [(parsed, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > _MAX_JSON_DEPTH:
+            raise ScreeningInputError(code, f"{field} exceeds nesting limit")
+        if isinstance(current, Mapping):
+            stack.extend((child, depth + 1) for child in current.values())
+        elif isinstance(current, list):
+            stack.extend((child, depth + 1) for child in current)
+    return parsed
 
 
 def _snapshot_digest(path: Path) -> str:
@@ -607,14 +620,15 @@ def _load_snapshot_papers(
 
     versions_by_paper: dict[str, list[sqlite3.Row]] = {aid: [] for aid in paper_ids}
     if paper_ids:
-        version_rows = conn.execute(
-            f"""SELECT arxiv_id, version, title, summary, authors_json, content_hash,
-                       content_source
-                FROM paper_versions
-                WHERE arxiv_id IN ({_placeholders(paper_ids)})
-                ORDER BY arxiv_id, version""",
-            tuple(paper_ids),
-        ).fetchall()
+        version_rows = chunked_in_rows(
+            conn,
+            """SELECT arxiv_id, version, title, summary, authors_json, content_hash,
+                      content_source
+               FROM paper_versions
+               WHERE arxiv_id IN ({placeholders})""",
+            paper_ids,
+            order_key=lambda row: (str(row["arxiv_id"]), int(row["version"])),
+        )
         for row in version_rows:
             versions_by_paper[str(row["arxiv_id"])].append(row)
     for arxiv_id in paper_ids:
@@ -657,14 +671,15 @@ def _load_snapshot_papers(
     job_profile_counts: dict[str, int] = {}
     job_identities: list[dict[str, Any]] = []
     if paper_ids:
-        job_rows = conn.execute(
-            f"""SELECT job_id, arxiv_id, version, analysis_profile, status,
-                       attempt_count, max_attempts, created_at, completed_at
-                FROM analysis_jobs
-                WHERE arxiv_id IN ({_placeholders(paper_ids)})
-                ORDER BY job_id""",
-            tuple(paper_ids),
-        ).fetchall()
+        job_rows = chunked_in_rows(
+            conn,
+            """SELECT job_id, arxiv_id, version, analysis_profile, status,
+                      attempt_count, max_attempts, created_at, completed_at
+               FROM analysis_jobs
+               WHERE arxiv_id IN ({placeholders})""",
+            paper_ids,
+            order_key=lambda row: int(row["job_id"]),
+        )
         seen_job_keys: set[tuple[str, int, str]] = set()
         for row in job_rows:
             arxiv_id = str(row["arxiv_id"])
@@ -718,15 +733,20 @@ def _load_snapshot_papers(
     results_by_version: dict[tuple[str, int], list[_SnapshotAnalysisResult]] = {}
     result_total = 0
     if paper_ids:
-        result_rows = conn.execute(
-            f"""SELECT arxiv_id, version, analysis_profile, input_hash,
-                       prompt_version, decision, relevance, payload_json,
-                       created_at, updated_at
-                FROM analysis_results
-                WHERE arxiv_id IN ({_placeholders(paper_ids)})
-                ORDER BY arxiv_id, version, analysis_profile""",
-            tuple(paper_ids),
-        ).fetchall()
+        result_rows = chunked_in_rows(
+            conn,
+            """SELECT arxiv_id, version, analysis_profile, input_hash,
+                      prompt_version, decision, relevance, payload_json,
+                      created_at, updated_at
+               FROM analysis_results
+               WHERE arxiv_id IN ({placeholders})""",
+            paper_ids,
+            order_key=lambda row: (
+                str(row["arxiv_id"]),
+                int(row["version"]),
+                str(row["analysis_profile"]),
+            ),
+        )
         for row in result_rows:
             arxiv_id = str(row["arxiv_id"])
             version = row["version"]
@@ -740,16 +760,28 @@ def _load_snapshot_papers(
                 raise ScreeningInputError("inconsistent_snapshot", "invalid analysis decision")
             if not isinstance(row["analysis_profile"], str) or not row["analysis_profile"].strip():
                 raise ScreeningInputError("inconsistent_snapshot", "invalid analysis profile")
-            relevance = row["relevance"]
-            if relevance is not None and (
-                isinstance(relevance, bool) or not isinstance(relevance, (int, float))
-            ):
-                raise ScreeningInputError("inconsistent_snapshot", "invalid relevance")
-            _strict_json(
+            payload = _strict_json(
                 row["payload_json"],
                 code="inconsistent_snapshot",
                 field=f"analysis_results[{row['arxiv_id']}]",
             )
+            if not isinstance(payload, Mapping):
+                raise ScreeningInputError(
+                    "inconsistent_snapshot", "analysis payload must be an object"
+                )
+            if "legacy_relevance_exact" in payload:
+                relevance = payload["legacy_relevance_exact"]
+            else:
+                relevance = row["relevance"]
+            if relevance is not None and (
+                isinstance(relevance, bool)
+                or not isinstance(relevance, (int, float))
+                or (
+                    isinstance(relevance, float)
+                    and not math.isfinite(relevance)
+                )
+            ):
+                raise ScreeningInputError("inconsistent_snapshot", "invalid relevance")
             result_total += 1
             results_by_version.setdefault((arxiv_id, int(version)), []).append(
                 _SnapshotAnalysisResult(
@@ -764,17 +796,24 @@ def _load_snapshot_papers(
     metadata_by_version: dict[tuple[str, int], sqlite3.Row] = {}
     metadata_total = 0
     if paper_ids:
-        metadata_rows = conn.execute(
-            f"""SELECT observation_id, arxiv_id, version, comments, journal_ref,
-                       doi, observed_at, source, source_version, fetch_token,
-                       revision, identity_provenance
-                FROM quality_arxiv_metadata_observations
-                WHERE arxiv_id IN ({_placeholders(paper_ids)})
-                  AND source='arxiv'
-                  AND observed_at <= ?
-                ORDER BY arxiv_id, version, fetch_token DESC, observation_id DESC""",
-            (*paper_ids, int(cutoff_ms)),
-        ).fetchall()
+        metadata_rows = chunked_in_rows(
+            conn,
+            """SELECT observation_id, arxiv_id, version, comments, journal_ref,
+                      doi, observed_at, source, source_version, fetch_token,
+                      revision, identity_provenance
+               FROM quality_arxiv_metadata_observations
+               WHERE arxiv_id IN ({placeholders})
+                 AND source='arxiv'
+                 AND observed_at <= ?""",
+            paper_ids,
+            suffix_params=(int(cutoff_ms),),
+            order_key=lambda row: (
+                str(row["arxiv_id"]),
+                int(row["version"]),
+                -int(row["fetch_token"]),
+                -int(row["observation_id"]),
+            ),
+        )
         metadata_total = len(metadata_rows)
         for row in metadata_rows:
             key = (str(row["arxiv_id"]), int(row["version"]))
@@ -784,21 +823,23 @@ def _load_snapshot_papers(
     declarations_by_version: dict[tuple[str, int], list[dict[str, Any]]] = {}
     declarations_total = 0
     if paper_ids:
-        declaration_rows = conn.execute(
-            f"""SELECT d.declaration_id, d.arxiv_id, d.version, d.observation_id,
-                       d.repo_key, d.declared_url, d.declared_at,
-                       d.declaration_provenance, mo.observed_at AS metadata_observed_at,
-                       mo.identity_provenance AS metadata_identity_provenance,
-                       mo.source AS metadata_source
-                FROM quality_repository_declarations d
-                JOIN quality_arxiv_metadata_observations mo
-                  ON mo.observation_id = d.observation_id
-                WHERE d.arxiv_id IN ({_placeholders(paper_ids)})
-                  AND mo.observed_at <= ?
-                  AND d.declared_at <= ?
-                ORDER BY d.declaration_id""",
-            (*paper_ids, int(cutoff_ms), int(cutoff_ms)),
-        ).fetchall()
+        declaration_rows = chunked_in_rows(
+            conn,
+            """SELECT d.declaration_id, d.arxiv_id, d.version, d.observation_id,
+                      d.repo_key, d.declared_url, d.declared_at,
+                      d.declaration_provenance, mo.observed_at AS metadata_observed_at,
+                      mo.identity_provenance AS metadata_identity_provenance,
+                      mo.source AS metadata_source
+               FROM quality_repository_declarations d
+               JOIN quality_arxiv_metadata_observations mo
+                 ON mo.observation_id = d.observation_id
+               WHERE d.arxiv_id IN ({placeholders})
+                 AND mo.observed_at <= ?
+                 AND d.declared_at <= ?""",
+            paper_ids,
+            suffix_params=(int(cutoff_ms), int(cutoff_ms)),
+            order_key=lambda row: int(row["declaration_id"]),
+        )
         declarations_total = len(declaration_rows)
         for row in declaration_rows:
             key = (str(row["arxiv_id"]), int(row["version"]))
@@ -821,31 +862,38 @@ def _load_snapshot_papers(
     observations_by_version: dict[tuple[str, int], list[dict[str, Any]]] = {}
     repository_observations_total = 0
     if paper_ids:
-        repo_rows = conn.execute(
-            f"""SELECT DISTINCT a.arxiv_id, a.version, a.association_id,
-                       o.observation_id, o.repo_key, o.canonical_url,
-                       o.archived, o.stars, o.forks, o.pushed_at,
-                       o.observed_at, o.source, o.source_version,
-                       o.fact_provenance,
-                       a.declaration_provenance AS association_provenance,
-                       mo.identity_provenance AS metadata_identity_provenance,
-                       mo.source AS metadata_source
-                FROM quality_repository_associations a
-                JOIN quality_arxiv_metadata_observations mo
-                  ON mo.observation_id = a.started_observation_id
-                 AND mo.arxiv_id = a.arxiv_id AND mo.version = a.version
-                JOIN quality_repository_association_observations ao
-                  ON ao.association_id = a.association_id
-                JOIN quality_repository_observations o
-                  ON o.observation_id = ao.observation_id
-                WHERE a.arxiv_id IN ({_placeholders(paper_ids)})
-                  AND o.observed_at <= ?
-                  AND a.started_at <= ?
-                  AND ao.linked_at <= ?
-                  AND (a.ended_at IS NULL OR a.ended_at > ?)
-                ORDER BY o.observation_id""",
-            (*paper_ids, int(cutoff_ms), int(cutoff_ms), int(cutoff_ms), int(cutoff_ms)),
-        ).fetchall()
+        repo_rows = chunked_in_rows(
+            conn,
+            """SELECT DISTINCT a.arxiv_id, a.version, a.association_id,
+                      o.observation_id, o.repo_key, o.canonical_url,
+                      o.archived, o.stars, o.forks, o.pushed_at,
+                      o.observed_at, o.source, o.source_version,
+                      o.fact_provenance,
+                      a.declaration_provenance AS association_provenance,
+                      mo.identity_provenance AS metadata_identity_provenance,
+                      mo.source AS metadata_source
+               FROM quality_repository_associations a
+               JOIN quality_arxiv_metadata_observations mo
+                 ON mo.observation_id = a.started_observation_id
+                AND mo.arxiv_id = a.arxiv_id AND mo.version = a.version
+               JOIN quality_repository_association_observations ao
+                 ON ao.association_id = a.association_id
+               JOIN quality_repository_observations o
+                 ON o.observation_id = ao.observation_id
+               WHERE a.arxiv_id IN ({placeholders})
+                 AND o.observed_at <= ?
+                 AND a.started_at <= ?
+                 AND ao.linked_at <= ?
+                 AND (a.ended_at IS NULL OR a.ended_at > ?)""",
+            paper_ids,
+            suffix_params=(
+                int(cutoff_ms),
+                int(cutoff_ms),
+                int(cutoff_ms),
+                int(cutoff_ms),
+            ),
+            order_key=lambda row: int(row["observation_id"]),
+        )
         seen_repo_observation_keys: set[tuple[str, int, int]] = set()
         for row in repo_rows:
             repo_key_tuple = (
@@ -883,18 +931,20 @@ def _load_snapshot_papers(
 
     association_states: dict[tuple[str, int, str], dict[str, bool]] = {}
     if paper_ids:
-        association_rows = conn.execute(
-            f"""SELECT arxiv_id, version, repo_key,
-                       MAX(CASE WHEN started_at <= ?
-                                  AND (ended_at IS NULL OR ended_at > ?)
-                                THEN 1 ELSE 0 END) AS active,
-                       MAX(CASE WHEN ended_at IS NOT NULL AND ended_at <= ?
-                                THEN 1 ELSE 0 END) AS ended
-                FROM quality_repository_associations
-                WHERE arxiv_id IN ({_placeholders(paper_ids)})
-                GROUP BY arxiv_id, version, repo_key""",
-            (int(cutoff_ms), int(cutoff_ms), int(cutoff_ms), *paper_ids),
-        ).fetchall()
+        association_rows = chunked_in_rows(
+            conn,
+            """SELECT arxiv_id, version, repo_key,
+                      MAX(CASE WHEN started_at <= ?
+                                 AND (ended_at IS NULL OR ended_at > ?)
+                               THEN 1 ELSE 0 END) AS active,
+                      MAX(CASE WHEN ended_at IS NOT NULL AND ended_at <= ?
+                               THEN 1 ELSE 0 END) AS ended
+               FROM quality_repository_associations
+               WHERE arxiv_id IN ({placeholders})
+               GROUP BY arxiv_id, version, repo_key""",
+            paper_ids,
+            prefix_params=(int(cutoff_ms), int(cutoff_ms), int(cutoff_ms)),
+        )
         for row in association_rows:
             association_states[
                 (str(row["arxiv_id"]), int(row["version"]), str(row["repo_key"]).strip().lower())
@@ -904,16 +954,23 @@ def _load_snapshot_papers(
     identity_obs_total = 0
     identity_rows: list[sqlite3.Row] = []
     if paper_ids:
-        identity_rows = conn.execute(
-            f"""SELECT observation_id, arxiv_id, version, provider, fetch_token,
-                       observed_at, source, source_version, identity_provenance,
-                       normalized_payload_json
-                FROM quality_identity_observations
-                WHERE arxiv_id IN ({_placeholders(paper_ids)})
-                  AND observed_at <= ?
-                ORDER BY arxiv_id, version, fetch_token DESC, observation_id DESC""",
-            (*paper_ids, int(cutoff_ms)),
-        ).fetchall()
+        identity_rows = chunked_in_rows(
+            conn,
+            """SELECT observation_id, arxiv_id, version, provider, fetch_token,
+                      observed_at, source, source_version, identity_provenance,
+                      normalized_payload_json
+               FROM quality_identity_observations
+               WHERE arxiv_id IN ({placeholders})
+                 AND observed_at <= ?""",
+            paper_ids,
+            suffix_params=(int(cutoff_ms),),
+            order_key=lambda row: (
+                str(row["arxiv_id"]),
+                int(row["version"]),
+                -int(row["fetch_token"]),
+                -int(row["observation_id"]),
+            ),
+        )
         identity_obs_total = len(identity_rows)
         for row in identity_rows:
             key = (str(row["arxiv_id"]), int(row["version"]))
@@ -923,13 +980,19 @@ def _load_snapshot_papers(
     resolutions_by_version: dict[tuple[str, int], sqlite3.Row] = {}
     resolutions_total = 0
     if paper_ids:
-        resolution_rows = conn.execute(
-            f"""SELECT * FROM quality_identity_resolutions
-                WHERE arxiv_id IN ({_placeholders(paper_ids)})
-                  AND observed_at <= ?
-                ORDER BY arxiv_id, version, resolution_id DESC""",
-            (*paper_ids, int(cutoff_ms)),
-        ).fetchall()
+        resolution_rows = chunked_in_rows(
+            conn,
+            """SELECT * FROM quality_identity_resolutions
+               WHERE arxiv_id IN ({placeholders})
+                 AND observed_at <= ?""",
+            paper_ids,
+            suffix_params=(int(cutoff_ms),),
+            order_key=lambda row: (
+                str(row["arxiv_id"]),
+                int(row["version"]),
+                -int(row["resolution_id"]),
+            ),
+        )
         resolutions_total = len(resolution_rows)
         for row in resolution_rows:
             key = (str(row["arxiv_id"]), int(row["version"]))
@@ -1531,10 +1594,17 @@ def screen_snapshot(
                         "observed_at": version.lookup_observed_at,
                         "works": version.lookup_works,
                         "attempted": bool(
-                            version.attempts
+                            any(
+                                item.get("provider") == LOOKUP_PROVIDER_OPENALEX
+                                for item in version.attempts
+                            )
                             or version.lookup_observation_id is not None
                         ),
-                        "attempt_records": len(version.attempts),
+                        "attempt_records": sum(
+                            1
+                            for item in version.attempts
+                            if item.get("provider") == LOOKUP_PROVIDER_OPENALEX
+                        ),
                     },
                     "recall": {
                         "is_candidate": version.recall.is_candidate,

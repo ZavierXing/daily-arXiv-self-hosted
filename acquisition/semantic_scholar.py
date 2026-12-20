@@ -352,6 +352,7 @@ class SemanticScholarIdentityAdapter:
             self.config.max_response_bytes, MAX_PROVIDER_RESPONSE_BYTES
         )
         current_path = initial_path
+        visited = {initial_path}
         redirects_followed = 0
         sent_count = 0
         last_token = fetch_token
@@ -611,12 +612,12 @@ class SemanticScholarIdentityAdapter:
             )
             if outcome.status == S2_STATUS_REDIRECT:
                 redirect_path = outcome.redirect_path
-                if redirect_path is None:
+                if redirect_path is None or redirect_path in visited:
                     return replace(
                         outcome,
                         status=S2_STATUS_REDIRECT_REJECTED,
                         supplemental_status=S2_SUPPLEMENTAL_ERROR,
-                        reason="unsafe_redirect",
+                        reason="redirect_loop" if redirect_path is not None else "unsafe_redirect",
                         redirect_path=None,
                         sent=True,
                         sent_count=sent_count,
@@ -635,6 +636,7 @@ class SemanticScholarIdentityAdapter:
                         fetch_token=last_token,
                         redirects_followed=redirects_followed,
                     )
+                visited.add(redirect_path)
                 current_path = redirect_path
                 redirects_followed += 1
                 continue
@@ -650,25 +652,19 @@ class SemanticScholarIdentityAdapter:
     def _normalize_transport_response(self, raw: Any) -> ProviderResponse | None:
         if isinstance(raw, ProviderResponse):
             source = raw
-        elif isinstance(raw, HttpResponse):
-            source = ProviderResponse(
-                status=raw.status,
-                body=raw.body if raw.text is None else None,
-                text=raw.text,
-                headers=bounded_response_headers(raw.headers),
-                error_class=raw.error_class,
-            )
-        elif all(
+        elif isinstance(raw, HttpResponse) or all(
             hasattr(raw, attribute)
             for attribute in ("status", "body", "text", "headers", "error_class")
         ):
-            raw_text = getattr(raw, "text")
+            raw_body = raw.body if isinstance(raw, HttpResponse) else getattr(raw, "body")
+            raw_text = raw.text if isinstance(raw, HttpResponse) else getattr(raw, "text")
+            use_text = raw_text is not None and (raw_text != "" or raw_body is None)
             source = ProviderResponse(
-                status=getattr(raw, "status"),
-                body=getattr(raw, "body") if raw_text is None else None,
-                text=raw_text,
-                headers=bounded_response_headers(getattr(raw, "headers")),
-                error_class=getattr(raw, "error_class"),
+                status=raw.status if isinstance(raw, HttpResponse) else getattr(raw, "status"),
+                body=None if use_text else raw_body,
+                text=raw_text if use_text else (None if raw_text == "" else raw_text),
+                headers=bounded_response_headers(raw.headers if isinstance(raw, HttpResponse) else getattr(raw, "headers")),
+                error_class=raw.error_class if isinstance(raw, HttpResponse) else getattr(raw, "error_class"),
             )
         else:
             return None

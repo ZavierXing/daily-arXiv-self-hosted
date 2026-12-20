@@ -1056,13 +1056,11 @@ def run_consumer_once(
                                     report.claimable = visibility.claimable
                                     report.held = visibility.held
                                     report.held_reasons = dict(visibility.held_reasons)
-                                    if (
-                                        report.batches_run == 0
-                                        and report.status == "completed"
-                                    ):
-                                        report.status = (
-                                            "held" if visibility.held > 0 else "idle"
-                                        )
+                                    if report.status == "completed":
+                                        if visibility.held > 0:
+                                            report.status = "held"
+                                        elif report.batches_run == 0:
+                                            report.status = "idle"
                                 elif report.batches_run == 0 and report.status == "completed":
                                     report.status = "idle"
                                 break

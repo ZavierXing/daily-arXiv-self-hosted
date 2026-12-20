@@ -18,9 +18,9 @@ LEGACY_REC: dict[str, str] = {
     "拒稿": "reject",
 }
 
-_VERSION_SUFFIX_RE = re.compile(r"\A(?P<base>.+?)v(?P<ver>\d+)\Z")
+_VERSION_SUFFIX_RE = re.compile(r"\A(?P<base>.+?)v(?P<ver>[1-9][0-9]{0,8})\Z")
 _BASE_ARXIV_ID_RE = re.compile(
-    r"\A(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})\Z"
+    r"\A(?:[0-9]{4}\.[0-9]{4,5}|[a-z-]+(?:\.[A-Z]{2})?/[0-9]{7})\Z"
 )
 _MANAGED_EN_RE = re.compile(r"\A(?P<date>\d{4}-\d{2}-\d{2})_AI_enhanced_English\.jsonl\Z")
 
@@ -576,6 +576,46 @@ BEGIN
           OR json_type(NEW.resolution_json, '$.relied_on_project_ids') IS NOT 'array'
         THEN RAISE(ABORT, 'quality_identity_resolutions invariant violation')
     END;
+    SELECT RAISE(ABORT, 'quality_identity_resolutions invalid shape')
+    WHERE EXISTS (
+        SELECT 1 FROM json_each(NEW.resolution_json, '$.endorsements') AS e
+        WHERE e.type IS NOT 'text'
+    ) OR EXISTS (
+        SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_authors') AS a
+        WHERE a.type IS NOT 'object'
+    ) OR EXISTS (
+        SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_organizations') AS o
+        WHERE o.type IS NOT 'object'
+    ) OR EXISTS (
+        SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_labs') AS l
+        WHERE l.type IS NOT 'object'
+    ) OR EXISTS (
+        SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_projects') AS p
+        WHERE p.type IS NOT 'object'
+    ) OR EXISTS (
+        SELECT 1 FROM json_each(NEW.resolution_json, '$.relied_on_author_ids') AS r
+        WHERE r.type IS NOT 'text' OR length(trim(r.value)) = 0
+    ) OR EXISTS (
+        SELECT 1 FROM json_each(NEW.resolution_json, '$.relied_on_organization_ids') AS r
+        WHERE r.type IS NOT 'text' OR length(trim(r.value)) = 0
+    ) OR EXISTS (
+        SELECT 1 FROM json_each(NEW.resolution_json, '$.relied_on_lab_ids') AS r
+        WHERE r.type IS NOT 'text' OR length(trim(r.value)) = 0
+    ) OR EXISTS (
+        SELECT 1 FROM json_each(NEW.resolution_json, '$.relied_on_project_ids') AS r
+        WHERE r.type IS NOT 'text' OR length(trim(r.value)) = 0
+    );
+    SELECT RAISE(ABORT, 'quality_identity_resolutions invalid shape')
+    WHERE EXISTS (
+        SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_authors') AS a
+        WHERE json_type(a.value, '$.project_ids') IS NOT 'array'
+    );
+    SELECT RAISE(ABORT, 'quality_identity_resolutions invalid shape')
+    WHERE EXISTS (
+        SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_authors') AS a,
+                      json_each(a.value, '$.project_ids') AS pid
+        WHERE pid.type IS NOT 'text' OR length(trim(pid.value)) = 0
+    );
     SELECT RAISE(ABORT, 'quality_identity_resolutions invalid endorsement')
     WHERE EXISTS (
         SELECT 1 FROM json_each(NEW.resolution_json, '$.endorsements') AS e
@@ -595,75 +635,96 @@ BEGIN
             e.value = 'verified_tier_a_author'
             AND NOT EXISTS (
                 SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_authors') AS a
-                WHERE json_extract(a.value, '$.tier') IS 'A'
-                  AND json_extract(a.value, '$.qualifying') IS 1
-                  AND json_extract(a.value, '$.author_id') IS NOT NULL
+                WHERE a.type IS 'object'
+                  AND json_type(a.value, '$.tier') IS 'text'
+                  AND json_extract(a.value, '$.tier') IS 'A'
+                  AND json_type(a.value, '$.qualifying') IS 'true'
+                  AND json_type(a.value, '$.author_id') IS 'text'
+                  AND length(trim(json_extract(a.value, '$.author_id'))) > 0
                   AND json_extract(a.value, '$.author_id') IN (
                       SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_author_ids')
-                      WHERE type = 'text'
+                      WHERE type = 'text' AND length(trim(value)) > 0
                   )
             )
         ) OR (
             e.value = 'verified_organization'
             AND NOT EXISTS (
                 SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_organizations') AS o
-                WHERE json_extract(o.value, '$.openalex_id') IS NOT NULL
+                WHERE o.type IS 'object'
+                  AND json_type(o.value, '$.openalex_id') IS 'text'
+                  AND length(trim(json_extract(o.value, '$.openalex_id'))) > 0
                   AND json_type(o.value, '$.organization_type') IS 'text'
                   AND length(trim(json_extract(o.value, '$.organization_type'))) > 0
                   AND json_extract(o.value, '$.organization_type') IS NOT 'university'
                   AND json_extract(o.value, '$.openalex_id') IN (
                       SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_organization_ids')
-                      WHERE type = 'text'
+                      WHERE type = 'text' AND length(trim(value)) > 0
                   )
             )
         ) OR (
             e.value = 'verified_university'
             AND NOT EXISTS (
                 SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_organizations') AS o
-                WHERE json_extract(o.value, '$.openalex_id') IS NOT NULL
+                WHERE o.type IS 'object'
+                  AND json_type(o.value, '$.openalex_id') IS 'text'
+                  AND length(trim(json_extract(o.value, '$.openalex_id'))) > 0
+                  AND json_type(o.value, '$.organization_type') IS 'text'
                   AND json_extract(o.value, '$.organization_type') IS 'university'
                   AND json_extract(o.value, '$.openalex_id') IN (
                       SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_organization_ids')
-                      WHERE type = 'text'
+                      WHERE type = 'text' AND length(trim(value)) > 0
                   )
             )
         ) OR (
             e.value = 'verified_lab'
             AND NOT EXISTS (
                 SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_labs') AS l
-                WHERE json_extract(l.value, '$.lab_id') IS NOT NULL
+                WHERE l.type IS 'object'
+                  AND json_type(l.value, '$.lab_id') IS 'text'
+                  AND length(trim(json_extract(l.value, '$.lab_id'))) > 0
+                  AND json_type(l.value, '$.organization_id') IS 'text'
+                  AND length(trim(json_extract(l.value, '$.organization_id'))) > 0
                   AND json_extract(l.value, '$.lab_id') IN (
                       SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_lab_ids')
-                      WHERE type = 'text'
+                      WHERE type = 'text' AND length(trim(value)) > 0
                   )
                   AND json_extract(l.value, '$.organization_id') IN (
                       SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_organization_ids')
-                      WHERE type = 'text'
+                      WHERE type = 'text' AND length(trim(value)) > 0
                   )
             )
         ) OR (
             e.value = 'verified_project_core_contributor'
             AND NOT EXISTS (
                 SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_projects') AS p
-                WHERE json_extract(p.value, '$.verified') IS 1
+                WHERE p.type IS 'object'
+                  AND json_type(p.value, '$.verified') IS 'true'
+                  AND json_type(p.value, '$.basis') IS 'text'
                   AND json_extract(p.value, '$.basis') IS 'core_contributor'
-                  AND json_extract(p.value, '$.project_id') IS NOT NULL
+                  AND json_type(p.value, '$.project_id') IS 'text'
+                  AND length(trim(json_extract(p.value, '$.project_id'))) > 0
                   AND json_extract(p.value, '$.project_id') IN (
                       SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_project_ids')
-                      WHERE type = 'text'
+                      WHERE type = 'text' AND length(trim(value)) > 0
                   )
-                  AND json_extract(p.value, '$.author_id') IS NOT NULL
+                  AND json_type(p.value, '$.author_id') IS 'text'
+                  AND length(trim(json_extract(p.value, '$.author_id'))) > 0
                   AND json_extract(p.value, '$.author_id') IN (
                       SELECT value FROM json_each(NEW.resolution_json, '$.relied_on_author_ids')
-                      WHERE type = 'text'
+                      WHERE type = 'text' AND length(trim(value)) > 0
                   )
                   AND EXISTS (
                       SELECT 1 FROM json_each(NEW.resolution_json, '$.matched_authors') AS a
-                      WHERE json_extract(a.value, '$.author_id') IS json_extract(p.value, '$.author_id')
-                        AND json_extract(a.value, '$.qualifying') IS 1
+                      WHERE a.type IS 'object'
+                        AND json_type(a.value, '$.author_id') IS 'text'
+                        AND json_extract(a.value, '$.author_id') IS json_extract(p.value, '$.author_id')
+                        AND json_type(a.value, '$.qualifying') IS 'true'
+                        AND json_type(a.value, '$.project_ids') IS 'array'
                         AND EXISTS (
                             SELECT 1 FROM json_each(a.value, '$.project_ids') AS pid
-                            WHERE pid.value IS json_extract(p.value, '$.project_id')
+                            WHERE pid.type IS 'text'
+                              AND length(trim(pid.value)) > 0
+                              AND pid.value IS json_extract(p.value, '$.project_id')
                         )
                   )
             )
@@ -993,8 +1054,6 @@ TARGET_TABLE_MAP: dict[str, TableSpec] = {spec.name: spec for spec in TARGET_TAB
 def parse_arxiv_id_version(raw_id: str) -> tuple[str, int, bool]:
     """Return (base_id, version, has_explicit_version) from a raw arXiv identifier."""
     s = str(raw_id or "").strip()
-    if s.startswith("http://") or s.startswith("https://"):
-        s = s.rstrip("/").rsplit("/", 1)[-1]
     m = _VERSION_SUFFIX_RE.match(s)
     if m:
         return m.group("base"), int(m.group("ver")), True

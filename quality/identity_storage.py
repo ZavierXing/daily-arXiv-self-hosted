@@ -28,6 +28,7 @@ from quality.identity_models import (
     canonical_arxiv_identity,
     IdentityContractError,
 )
+from quality.models import MAX_OPERATIONAL_RETRY_AFTER_MS
 
 IDENTITY_PROVIDERS = frozenset({"openalex", "semantic_scholar"})
 _IDENTITY_PROVENANCE_VALUES = frozenset({"legacy_unverified", "verified_exact"})
@@ -537,30 +538,33 @@ def persist_authorization_batch(
                 )
         resolved_members: list[tuple[AnalysisAuthorization, str, int, int]] = []
         for authorization, base, version, _ in prepared:
-            rows = c.execute(
-                """SELECT resolution_id FROM quality_identity_resolutions
-                   WHERE arxiv_id=? AND version=? AND identity_rule_version=?
-                     AND eligibility_rule_version=? AND registry_snapshot_id=?
-                     AND resolution_fingerprint=?
-                     AND metadata_observation_fingerprint=?
-                     AND pre_analysis_eligible=1
-                   ORDER BY resolution_id DESC""",
-                (
-                    base,
-                    version,
-                    identity_rule_version,
-                    eligibility_rule_version,
-                    registry_snapshot_id,
-                    authorization.resolution_fingerprint,
-                    authorization.metadata_observation_fingerprint,
-                ),
-            ).fetchall()
-            if not rows:
+            latest = c.execute(
+                """SELECT resolution_id, identity_rule_version,
+                          eligibility_rule_version, registry_snapshot_id,
+                          resolution_fingerprint,
+                          metadata_observation_fingerprint,
+                          pre_analysis_eligible
+                   FROM quality_identity_resolutions
+                   WHERE arxiv_id=? AND version=?
+                   ORDER BY resolution_id DESC LIMIT 1""",
+                (base, version),
+            ).fetchone()
+            if (
+                latest is None
+                or latest["identity_rule_version"] != identity_rule_version
+                or latest["eligibility_rule_version"] != eligibility_rule_version
+                or latest["registry_snapshot_id"] != registry_snapshot_id
+                or latest["resolution_fingerprint"]
+                != authorization.resolution_fingerprint
+                or latest["metadata_observation_fingerprint"]
+                != authorization.metadata_observation_fingerprint
+                or int(latest["pre_analysis_eligible"]) != 1
+            ):
                 raise IdentityStorageError(
                     "ineligible_resolution",
-                    "authorization requires a matching eligible stored resolution",
+                    "authorization requires the latest stored resolution to be eligible and matching",
                 )
-            resolution_id = int(rows[0]["resolution_id"])
+            resolution_id = int(latest["resolution_id"])
             member_row = c.execute(
                 """SELECT * FROM quality_authorization_members
                    WHERE batch_id=? AND arxiv_id=? AND version=?
@@ -570,7 +574,6 @@ def persist_authorization_batch(
             if member_row is not None:
                 matches = (
                     member_row["report_id"] == report_id
-                    and int(member_row["resolution_id"]) == resolution_id
                     and member_row["resolution_fingerprint"]
                     == authorization.resolution_fingerprint
                     and member_row["metadata_observation_fingerprint"]
@@ -586,6 +589,21 @@ def persist_authorization_batch(
                     raise IdentityStorageError(
                         "member_conflict",
                         "authorization member already exists with different content",
+                    )
+                if int(member_row["resolution_id"]) != resolution_id:
+                    c.execute(
+                        """UPDATE quality_authorization_members
+                           SET resolution_id=?, updated_at=?
+                           WHERE batch_id=? AND arxiv_id=? AND version=?
+                             AND analysis_profile=?""",
+                        (
+                            resolution_id,
+                            now,
+                            batch_id,
+                            base,
+                            version,
+                            authorization.analysis_profile,
+                        ),
                     )
             resolved_members.append((authorization, base, version, resolution_id))
         if batch_row is None:
@@ -697,6 +715,10 @@ class IdentityProviderState:
 class IdentityProviderAdmission:
     fetch_token: int | None
     wait_until_ms: int | None = None
+    created_state: bool = False
+    previous_last_attempt_at: int | None = None
+    previous_revision: int | None = None
+    previous_updated_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -843,10 +865,17 @@ def admit_identity_provider_request(
     now = _require_int(now_ms, "now_ms")
     interval = _require_int(min_interval_ms, "min_interval_ms", minimum=0)
     with _atomic_write(conn) as c:
+        existed = c.execute(
+            "SELECT 1 FROM quality_identity_provider_state WHERE provider=?",
+            (provider,),
+        ).fetchone() is not None
         row = _ensure_identity_provider_row(c, provider, now)
         wait_until = _provider_wait_until_from_row(row, now, interval)
         if wait_until is not None:
             return IdentityProviderAdmission(fetch_token=None, wait_until_ms=wait_until)
+        previous_last_attempt_at = row["last_attempt_at"]
+        previous_revision = int(row["revision"])
+        previous_updated_at = int(row["updated_at"])
         from quality.storage_core import allocate_fetch_token
 
         token = allocate_fetch_token(c, now)
@@ -856,7 +885,61 @@ def admit_identity_provider_request(
                WHERE provider=?""",
             (now, int(token), now, provider),
         )
-        return IdentityProviderAdmission(fetch_token=int(token), wait_until_ms=None)
+        return IdentityProviderAdmission(
+            fetch_token=int(token),
+            wait_until_ms=None,
+            created_state=not existed,
+            previous_last_attempt_at=previous_last_attempt_at,
+            previous_revision=previous_revision,
+            previous_updated_at=previous_updated_at,
+        )
+
+
+def rollback_identity_provider_admission(
+    conn: sqlite3.Connection,
+    *,
+    provider: str,
+    admission: IdentityProviderAdmission,
+) -> bool:
+    """Undo an admission when no provider request was sent."""
+    provider = _require_identity_provider(provider)
+    token = admission.fetch_token
+    if isinstance(token, bool) or not isinstance(token, int) or token < 1:
+        return False
+    with _atomic_write(conn) as c:
+        state_row = c.execute(
+            "SELECT * FROM quality_identity_provider_state WHERE provider=?",
+            (provider,),
+        ).fetchone()
+        if state_row is None or int(state_row["revision"]) != token:
+            return False
+        attempt = c.execute(
+            """SELECT 1 FROM quality_identity_provider_attempts
+               WHERE provider=? AND fetch_token=?""",
+            (provider, token),
+        ).fetchone()
+        if attempt is not None:
+            return False
+        if admission.created_state:
+            c.execute(
+                """DELETE FROM quality_identity_provider_state
+                   WHERE provider=? AND revision=?""",
+                (provider, token),
+            )
+        else:
+            c.execute(
+                """UPDATE quality_identity_provider_state
+                   SET last_attempt_at=?, revision=?, updated_at=?
+                   WHERE provider=? AND revision=?""",
+                (
+                    admission.previous_last_attempt_at,
+                    admission.previous_revision or 0,
+                    admission.previous_updated_at or int(state_row["updated_at"]),
+                    provider,
+                    token,
+                ),
+            )
+        return True
 
 
 def commit_identity_provider_result(
@@ -889,7 +972,7 @@ def commit_identity_provider_result(
     if retry_after_ms is not None:
         candidate_wait = _require_int(retry_after_ms, "retry_after_ms", minimum=0)
         if 0 < candidate_wait <= 365 * 24 * 60 * 60 * 1000:
-            explicit_wait = candidate_wait
+            explicit_wait = min(candidate_wait, MAX_OPERATIONAL_RETRY_AFTER_MS)
     safe_error = None if success else _safe_provider_error_class(
         error_class if error_class is not None else outcome_text
     )
@@ -1238,4 +1321,5 @@ __all__ = [
     "record_identity_observation",
     "record_identity_resolution",
     "revoke_authorization_batch",
+    "rollback_identity_provider_admission",
 ]

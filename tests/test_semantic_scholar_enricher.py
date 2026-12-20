@@ -709,29 +709,22 @@ def test_adapter_request_auth_bounds_redirects_ceiling_and_config() -> None:
     assert network_outcome.sent_count == 1
 
     requested_path = semantic_scholar_identity_lookup_path(ARXIV_ID, VERSION)
-    redirect_responses = [
-        _s2_response(
+    redirected = fetch_semantic_scholar_identity(
+        ARXIV_ID,
+        VERSION,
+        transport=lambda req, timeout: _s2_response(
             status=302,
             headers={"Location": f"https://{SEMANTIC_SCHOLAR_API_HOST}{requested_path}"},
             body=b"",
         ),
-        _s2_response(_s2_payload()),
-    ]
-
-    def redirect_transport(req: HttpRequest, timeout_ms: int) -> HttpResponse:
-        return redirect_responses.pop(0)
-
-    redirected = fetch_semantic_scholar_identity(
-        ARXIV_ID,
-        VERSION,
-        transport=redirect_transport,
         config=SemanticScholarConfig(max_redirects=2),
         clock=lambda: NOW,
         monotonic=lambda: 0.0,
     )
-    assert redirected.status == S2_STATUS_VERIFIED
-    assert redirected.sent_count == 2
-    assert redirected.redirects_followed == 1
+    assert redirected.status == S2_STATUS_REDIRECT_REJECTED
+    assert redirected.reason == "redirect_loop"
+    assert redirected.sent_count == 1
+    assert redirected.redirects_followed == 0
 
     unsafe = fetch_semantic_scholar_identity(
         ARXIV_ID,

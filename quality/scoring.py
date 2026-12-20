@@ -1197,6 +1197,7 @@ def filter_for_display(
             "invalid_projections", "projections must be a sequence"
         )
     items = tuple(projections)
+    _validate_thresholds(thresholds)
     if any(not isinstance(item, QualityProjection) for item in items):
         raise ScoringInputError(
             "invalid_projections", "entries must be QualityProjection records"

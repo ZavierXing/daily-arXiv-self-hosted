@@ -26,6 +26,7 @@ from quality.identity_models import (
     normalize_doi,
 )
 from quality.models import (
+    MAX_OPERATIONAL_RETRY_AFTER_MS,
     MAX_PROVIDER_JSON_ABS_NUMBER,
     MAX_PROVIDER_JSON_COLLECTION_SIZE,
     MAX_PROVIDER_JSON_DEPTH,
@@ -200,7 +201,7 @@ def _bounded_wait_ms(seconds: float | None) -> int | None:
     milliseconds = seconds * 1000.0
     if not math.isfinite(milliseconds) or milliseconds > _MAX_WAIT_MS:
         return None
-    return int(round(milliseconds))
+    return min(int(round(milliseconds)), MAX_OPERATIONAL_RETRY_AFTER_MS)
 
 
 def parse_semantic_scholar_retry_after_ms(
@@ -239,13 +240,34 @@ def parse_semantic_scholar_retry_after_ms(
     return max(waits) if waits else None
 
 
-def _has_rate_limit_headers(headers: Any) -> bool:
+def _has_rate_limit_headers(headers: Any, response: Any = None) -> bool:
     if not isinstance(headers, Mapping):
         return False
-    for key in headers:
-        if isinstance(key, str):
-            normalized = _HEADER_SAFE_RE.sub("", key).lower()
-            if normalized in _RATE_LIMIT_HEADER_NAMES:
+    remaining = _header_value(headers, "X-RateLimit-Remaining")
+    if remaining is not None and remaining.strip() == "0":
+        return True
+    if _header_value(headers, "Retry-After") is not None:
+        return True
+    if response is not None:
+        text = getattr(response, "text", None)
+        if not isinstance(text, str):
+            body = getattr(response, "body", None)
+            if isinstance(body, (bytes, bytearray)):
+                text = bytes(body[:4096]).decode("utf-8", "ignore")
+            elif isinstance(body, str):
+                text = body[:4096]
+        if isinstance(text, str):
+            lowered = text.lower()
+            if any(
+                marker in lowered
+                for marker in (
+                    "rate limit",
+                    "rate_limit",
+                    "too many requests",
+                    "quota exceeded",
+                    "resource_exhausted",
+                )
+            ):
                 return True
     return False
 
@@ -423,7 +445,7 @@ def _strict_compact_bytes(value: Any) -> bytes:
             allow_nan=False,
             separators=(",", ":"),
         ).encode("utf-8", errors="strict")
-    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+    except (TypeError, ValueError, UnicodeEncodeError, RecursionError) as exc:
         raise ValueError("JSON body cannot be encoded as strict UTF-8") from exc
 
 
@@ -433,7 +455,7 @@ def _response_wire_size(response: Any) -> int | None:
     if isinstance(body, dict):
         try:
             return len(_strict_compact_bytes(body))
-        except ValueError:
+        except (ValueError, TypeError, RecursionError):
             return None
     if text is not None and (
         body is None
@@ -1105,7 +1127,7 @@ def classify_semantic_scholar_identity_response(
             received_at_ms=now_ms,
         )
     if status == 403 and _has_rate_limit_headers(
-        getattr(response, "headers", None)
+        getattr(response, "headers", None), response
     ) and not _has_auth_error_header(getattr(response, "headers", None)):
         retry_after_ms = parse_semantic_scholar_retry_after_ms(
             getattr(response, "headers", None), now_ms=now_ms

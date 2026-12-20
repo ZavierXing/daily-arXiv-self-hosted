@@ -305,7 +305,7 @@ OpenAlex 主证据始终权威：S2 失败、缺失或未验证观测不会降�
 
 ## 发布隔离与精选输出
 
-单独停用 `arxiv-publisher.timer` **不能**隔离发布，因为 `consumer/consumer.py` 在成功任务后和退出时都会自动调用 `drain_dirty_from_db`。实现隔离必须同时停止/停用 `arxiv-publisher.timer` 与 `arxiv-consumer.timer`，或设置 `CONSUMER_PUBLISH_DIRTY_DATES=0`（保留 `publisher_dirty_dates` 供显式发布），并使用隔离的 `DATA_DIR`/`ASSETS_DIR`。
+单独停用 `arxiv-publisher.timer` **不能**隔离发布，因为 `consumer/consumer.py` 在成功任务后和退出时都会自动调用 `drain_dirty_from_db`。实现隔离必须同时停止/停用 `arxiv-publisher.timer`、`arxiv-consumer.timer`、`arxiv-consumer-scheduler.timer` 与 `arxiv-consumer-boot.timer`（它们会 arm `arxiv-consumer-resume.timer` 并启动 `arxiv-consumer.service`），以及 `arxiv-retention.timer`（retention 会直接调用 `rebuild_all_from_db`，`CONSUMER_PUBLISH_DIRTY_DATES=0` 无法阻止）；也可在仍停用这些 timer 的前提下设置 `CONSUMER_PUBLISH_DIRTY_DATES=0`（保留 `publisher_dirty_dates` 供显式发布），并使用隔离的 `DATA_DIR`/`ASSETS_DIR`。
 
 可选精选模式默认关闭；设置 `QUALITY_CURATED_ONLY=1` 且提供有效 `QUALITY_RANKING_REGISTRY_DIR` 后，会先按冻结单胜者规则选择，再与 `INCLUDE` 及精确胜者版本精选门禁取交集。精选 JSONL 带附加质量/身份/排名字段，关闭旧版相关性加成/信任数组，清理空的受管日期，并保持历史保留快照以及早于 `QUALITY_CURATED_START_DATE` 的日期不变。增量脏日期发布与全量重建使用同一精选路径，输出的 JSONL、Evidence JSON 和 `assets/file-list.txt` 完全一致。
 
