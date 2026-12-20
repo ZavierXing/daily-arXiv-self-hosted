@@ -428,6 +428,13 @@ function negativeParseChecks(scenario, harness) {
     },
     forged_confidence(record) {
       record.identity_resolution.confidence = 'unverified';
+    },
+    unsupported_author_component(record) {
+      record.identity_resolution.matched_authors = [];
+      record.identity_resolution.matched_projects = [];
+      record.identity_resolution.endorsements = ['verified_university'];
+      record.registry_matches.authors = [];
+      record.registry_matches.projects = [];
     }
   };
   Object.keys(cases).forEach((name) => {

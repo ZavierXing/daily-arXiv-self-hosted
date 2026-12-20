@@ -1041,7 +1041,8 @@ def refresh_legacy_fingerprints_for_drain(
     changed = {
         date_str
         for date_str in candidate_dates
-        if date_str in stored and stored[date_str] != current.get(date_str)
+        if (date_str in published_dates and date_str not in stored)
+        or (date_str in stored and stored[date_str] != current.get(date_str))
     }
     changed.update(date_str for date_str in stored if date_str not in current)
     captured.selection_changed_dates.update(changed)
@@ -1049,6 +1050,24 @@ def refresh_legacy_fingerprints_for_drain(
         with pub.write_tx(conn):
             pub.mark_dates_dirty(conn, sorted(changed), int(as_of_ms))
     return changed
+
+
+def refresh_legacy_fingerprints_for_commit(
+    conn: sqlite3.Connection,
+    selection_context: Any,
+    captured: Any,
+    manifest_entries: Iterable[str],
+) -> dict[str, str]:
+    """Persist selection fingerprints for legacy English files being published."""
+    from publisher import publisher as pub
+
+    dates = sorted(_manifest_english_dates(manifest_entries))
+    with pub.read_tx(conn):
+        current = pub._compute_selection_fingerprints(
+            conn, selection_context, dates
+        )
+    captured.selection_fingerprints = dict(current)
+    return current
 
 
 def refresh_selection_fingerprints_for_drain(
@@ -1064,6 +1083,29 @@ def refresh_selection_fingerprints_for_drain(
         )
     return refresh_legacy_fingerprints_for_drain(
         conn, selection_context, captured, as_of_ms
+    )
+
+
+def refresh_selection_fingerprints_for_commit(
+    conn: sqlite3.Connection,
+    selection_context: Any,
+    captured: Any,
+    context: CuratedPublicationContext | None,
+    as_of_ms: int,
+    *,
+    manifest_entries: Iterable[str],
+) -> Mapping[str, str]:
+    if context is not None:
+        return refresh_curated_fingerprints_for_commit(
+            conn,
+            selection_context,
+            captured,
+            context,
+            as_of_ms,
+            manifest_entries=manifest_entries,
+        )
+    return refresh_legacy_fingerprints_for_commit(
+        conn, selection_context, captured, manifest_entries
     )
 
 
@@ -1164,6 +1206,39 @@ def refresh_curated_fingerprints_for_commit(
     return current
 
 
+def refresh_curated_cutoffs_for_commit(
+    conn: sqlite3.Connection,
+    captured: Any,
+    as_of_ms: int,
+    *,
+    manifest_entries: Iterable[str],
+) -> None:
+    """Persist cutoffs for active curated dates without re-running scoring."""
+    from publisher import publisher as pub
+
+    historical = set(getattr(captured, "curated_historical_dates", set()))
+    with pub.read_tx(conn):
+        active_dates = sorted(
+            (
+                _analysis_db_dates(conn)
+                | _manifest_english_dates(manifest_entries)
+            )
+            - historical
+        )
+        stored_cutoffs = _load_curated_evidence_cutoffs(conn)
+        current_cutoffs = {
+            date_str: curated_effective_cutoff_ms(
+                conn, date_str, int(as_of_ms), cutoffs=stored_cutoffs
+            )
+            for date_str in active_dates
+        }
+    if _normalized_curated_cutoffs(current_cutoffs, active_dates) != stored_cutoffs:
+        with pub.write_tx(conn):
+            _save_curated_evidence_cutoffs_if_changed(
+                conn, current_cutoffs, active_dates
+            )
+
+
 def curated_historical_dates(
     provenance: Mapping[str, Mapping[str, str]],
     config: CuratedPublicationConfig | None,
@@ -1200,8 +1275,11 @@ __all__ = [
     "curated_fingerprint_for_rows",
     "curated_historical_dates",
     "curated_historical_en_names",
+    "refresh_curated_cutoffs_for_commit",
     "refresh_curated_fingerprints_for_drain",
+    "refresh_legacy_fingerprints_for_commit",
     "refresh_legacy_fingerprints_for_drain",
+    "refresh_selection_fingerprints_for_commit",
     "refresh_selection_fingerprints_for_drain",
     "load_curated_context",
     "load_curated_repository_evidence",

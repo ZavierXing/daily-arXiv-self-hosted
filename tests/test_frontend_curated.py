@@ -227,7 +227,7 @@ def test_curated_frontend_real_dom_scenarios(tmp_path: Path) -> None:
         "2605.90003",
         "2605.90002",
     ]
-    assert results["publisher"]["forgedCases"] == 27
+    assert results["publisher"]["forgedCases"] == 28
     assert results["publisher"]["mixedAccepted"] == 1
     assert results["focus"] == {
         "keywordMatched": ["2605.90002"],

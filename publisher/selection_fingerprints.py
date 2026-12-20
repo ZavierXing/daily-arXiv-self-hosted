@@ -79,6 +79,33 @@ def _save_selection_fingerprints_if_changed(
     )
 
 
+def selection_fingerprint_state(
+    c: sqlite3.Connection,
+    selection_context: SelectionContext,
+    dates: Iterable[str],
+    *,
+    curated_context: CuratedPublicationContext | None = None,
+    as_of_ms: int | None = None,
+    compute: bool = True,
+) -> tuple[dict[str, str], set[str]]:
+    if not compute:
+        return {}, set()
+    stored = _load_selection_fingerprints(c)
+    fingerprints = _compute_selection_fingerprints(
+        c,
+        selection_context,
+        dates,
+        curated_context=curated_context,
+        as_of_ms=as_of_ms,
+    )
+    changed = {
+        date_str
+        for date_str, fingerprint in fingerprints.items()
+        if date_str in stored and stored[date_str] != fingerprint
+    }
+    return fingerprints, changed
+
+
 def _compute_selection_fingerprints(
     c: sqlite3.Connection,
     selection_context: SelectionContext,

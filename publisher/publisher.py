@@ -115,6 +115,7 @@ from publisher.selection_fingerprints import (
     _compute_selection_fingerprints,
     _load_selection_fingerprints,
     _save_selection_fingerprints_if_changed,
+    selection_fingerprint_state,
 )
 from publisher.selection import (
     SelectionContext,
@@ -134,8 +135,10 @@ from publisher.curated import (
     curated_historical_dates,
     curated_historical_en_names,
     load_curated_context,
+    refresh_curated_cutoffs_for_commit,
     refresh_curated_fingerprints_for_commit,
     refresh_curated_fingerprints_for_drain,
+    refresh_selection_fingerprints_for_commit,
     refresh_selection_fingerprints_for_drain,
     resolve_curated_config,
     select_curated_records,
@@ -726,6 +729,7 @@ def _capture_manifest_state(
     *,
     curated_context: CuratedPublicationContext | None = None,
     as_of_ms: int | None = None,
+    compute_fingerprints: bool = True,
 ) -> CapturedManifestState:
     """Capture manifest entries, provenance, and preserved bytes under publish lock."""
     if active.format == "digest":
@@ -762,20 +766,14 @@ def _capture_manifest_state(
         for paths in preserved_paths.values():
             paths.sort(key=lambda p: p.name)
         manifest_dates = sorted(manifest["dates"].keys())
-        stored_fingerprints = _load_selection_fingerprints(c)
-        fingerprints = _compute_selection_fingerprints(
+        fingerprints, changed_dates = selection_fingerprint_state(
             c,
             selection_context,
             manifest_dates,
             curated_context=curated_context,
             as_of_ms=as_of_ms,
+            compute=compute_fingerprints,
         )
-        changed_dates = {
-            date_str
-            for date_str, fingerprint in fingerprints.items()
-            if date_str in stored_fingerprints
-            and stored_fingerprints[date_str] != fingerprint
-        }
         historical = curated_historical_dates(
             provenance,
             curated_context.config if curated_context is not None else None,
@@ -868,20 +866,14 @@ def _capture_manifest_state(
         if updated.get(name[:10], {}).get("English") == "preserved_snapshot"
     ]
     manifest_dates = sorted({date for date, _locale, _name in entries})
-    stored_fingerprints = _load_selection_fingerprints(c)
-    fingerprints = _compute_selection_fingerprints(
+    fingerprints, changed_dates = selection_fingerprint_state(
         c,
         selection_context,
         manifest_dates,
         curated_context=curated_context,
         as_of_ms=as_of_ms,
+        compute=compute_fingerprints,
     )
-    changed_dates = {
-        date_str
-        for date_str, fingerprint in fingerprints.items()
-        if date_str in stored_fingerprints
-        and stored_fingerprints[date_str] != fingerprint
-    }
     historical = curated_historical_dates(
         updated,
         curated_context.config if curated_context is not None else None,
@@ -1633,15 +1625,18 @@ def rebuild_all_from_db(
                         )
                     )
                 ]
-            if curated_context is not None:
-                refresh_curated_fingerprints_for_commit(
-                    c,
-                    selection_context,
-                    captured,
-                    curated_context,
-                    as_of_ms,
-                    manifest_entries=manifest_entries,
-                )
+            refresh_selection_fingerprints_for_commit(
+                c,
+                selection_context,
+                captured,
+                curated_context,
+                as_of_ms,
+                manifest_entries=(
+                    manifest_entries
+                    if curated_context is not None
+                    else sorted(written_names)
+                ),
+            )
             _commit_staged_publish(
                 c,
                 resolved_data_dir=resolved_data_dir,
@@ -1782,6 +1777,7 @@ def drain_dirty_from_db(
                 active_manifest,
                 curated_context=curated_context,
                 as_of_ms=as_of_ms,
+                compute_fingerprints=False,
             )
             pinned_zh = captured.preserved_zh
             pinned_en = captured.preserved_en
@@ -1804,11 +1800,9 @@ def drain_dirty_from_db(
                 planned_dirty = _read_dirty_tokens(c)
             if not planned_dirty:
                 if curated_context is not None:
-                    refresh_curated_fingerprints_for_commit(
+                    refresh_curated_cutoffs_for_commit(
                         c,
-                        selection_context,
                         captured,
-                        curated_context,
                         as_of_ms,
                         manifest_entries=captured.preserved_en,
                     )
