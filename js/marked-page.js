@@ -29,9 +29,13 @@
   function isCuratedMark(m) {
     if (!m || typeof m !== 'object') return false;
     if (global.Curated && Curated.isCuratedMark) return Curated.isCuratedMark(m);
-    if (m.curated !== true || m.recordKind === 'legacy') return false;
-    return typeof m.quality_rank === 'number' && isFinite(m.quality_rank) && m.quality_rank >= 1 &&
-      typeof m.quality_score === 'number' && isFinite(m.quality_score) &&
+    if (m.curated !== true) return false;
+    if (m.recordKind !== undefined && m.recordKind !== 'curated') return false;
+    if (typeof m.quality_rank !== 'number' || !isFinite(m.quality_rank) ||
+        m.quality_rank < 1 || Math.floor(m.quality_rank) !== m.quality_rank) {
+      return false;
+    }
+    return typeof m.quality_score === 'number' && isFinite(m.quality_score) &&
       m.quality_score >= 0 && m.quality_score <= 100 &&
       typeof m.quality_coverage === 'number' && isFinite(m.quality_coverage) &&
       m.quality_coverage >= 0 && m.quality_coverage <= 1;

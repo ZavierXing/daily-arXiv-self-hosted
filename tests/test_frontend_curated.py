@@ -227,18 +227,26 @@ def test_curated_frontend_real_dom_scenarios(tmp_path: Path) -> None:
         "2605.90003",
         "2605.90002",
     ]
-    assert results["publisher"]["forgedCases"] >= 11
+    assert results["publisher"]["forgedCases"] == 25
     assert results["publisher"]["mixedAccepted"] == 1
+    assert results["focus"] == {
+        "keywordMatched": ["2605.90002"],
+        "keywordOrderRestored": ["2605.90001", "2605.90003", "2605.90002"],
+        "authorScopeMatched": ["2605.81002"],
+        "authorScopeOrderRestored": ["2605.81001", "2605.81002"],
+    }
     assert results["legacy"]["legacyOrder"] == ["2605.70002", "2605.70001"]
     assert results["legacy"]["legacyTagged"] == 2
+    assert results["legacy"]["sortLabels"] == ["Relevance", "Date", "Relevance"]
     assert results["empty"] == {"emptyState": "curated", "rejectedHidden": 1}
-    assert results["marked"] == {"qualityBadges": 1, "legacyTags": 2}
+    assert results["marked"] == {"qualityBadges": 1, "legacyTags": 4}
     assert results["stats"] == {
         "curated": 3,
         "legacy": 1,
         "rejected": 1,
         "total": 4,
         "hit": 3,
+        "fallbackRejected": 2,
     }
 
 
@@ -302,6 +310,8 @@ def test_curated_frontend_static_assets_and_i18n() -> None:
     assert "Curated.parseJsonl" in app
     assert "Curated.compareDefaultOrder" in app
     assert "Curated.verifiedBasis" in app
+    assert "Curated.isVerifiedProjectMatch" in app
+    assert "Curated.verifiedAuthorNames" in app
     assert "data-personalize-promote" in app
     assert "data-empty-state" in app
     marked = (REPO_ROOT / "js" / "marked-page.js").read_text(encoding="utf-8")

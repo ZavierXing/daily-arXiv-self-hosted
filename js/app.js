@@ -515,7 +515,11 @@
         }).filter(Boolean));
       }
       if (Array.isArray(res.matched_projects)) {
+        var matchedAuthors = Array.isArray(res.matched_authors) ? res.matched_authors : [];
         matchGroups += matchedListHtml('curated.matched.projects', res.matched_projects.filter(function (item) {
+          if (global.Curated && Curated.isVerifiedProjectMatch) {
+            return Curated.isVerifiedProjectMatch(item, matchedAuthors);
+          }
           return item && item.verified === true;
         }).map(function (item) {
           return item.name + (item.project_id ? ' (' + item.project_id + ')' : '');
@@ -616,15 +620,15 @@
           toggleIn(state.activeAuthors, a); renderFilterChips(); render();
         }, 'chip-author'));
       });
-    }
 
-    var promote = chip(t('papers.promoteFocus'), !!state.promoteFocus, function () {
-      state.promoteFocus = !state.promoteFocus;
-      renderFilterChips();
-      render();
-    }, 'promote-focus');
-    promote.setAttribute('data-personalize-promote', 'true');
-    box.appendChild(promote);
+      var promote = chip(t('papers.promoteFocus'), !!state.promoteFocus, function () {
+        state.promoteFocus = !state.promoteFocus;
+        renderFilterChips();
+        render();
+      }, 'promote-focus');
+      promote.setAttribute('data-personalize-promote', 'true');
+      box.appendChild(promote);
+    }
 
     var vLabel = document.createElement('span');
     vLabel.className = 'subbar-label verified-filter-label';
@@ -741,7 +745,7 @@
     } else if (state.sort === 'relevance') {
       papers.sort(function (a, b) {
         return global.Curated && Curated.compareRelevanceOrder
-          ? Curated.compareRelevanceOrder(a, b)
+          ? Curated.compareRelevanceOrder(a, b, state.hasMultipleDates)
           : score(b) - score(a);
       });
     } else {
@@ -754,14 +758,19 @@
 
     var q = state.search.trim().toLowerCase();
     if (q) {
-      papers.forEach(function (p) { p.isMatched = haystack(p).indexOf(q) >= 0; });
+      papers = papers.filter(function (p) {
+        return haystack(p).indexOf(q) >= 0;
+      });
+      papers.forEach(function (p) { p.isMatched = true; });
     } else if (state.activeKeywords.length || state.activeAuthors.length) {
       papers.forEach(function (p) {
-        var text = (p.title + ' ' + p.summary).toLowerCase();
-        var full = haystack(p);
+        var text = ((p.title || '') + ' ' + (p.summary || '')).toLowerCase();
+        var authorNames = global.Curated && Curated.verifiedAuthorNames
+          ? Curated.verifiedAuthorNames(p).join(' ') : '';
+        var authorText = ((p.authors || '') + ' ' + authorNames).toLowerCase();
         p.isMatched =
           state.activeKeywords.some(function (k) { return text.indexOf(k.toLowerCase()) >= 0; }) ||
-          state.activeAuthors.some(function (a) { return full.indexOf(a.toLowerCase()) >= 0; });
+          state.activeAuthors.some(function (a) { return authorText.indexOf(a.toLowerCase()) >= 0; });
       });
     }
     // 匹配优先只在显式开启时重排；默认保留基准序并只标记命中项。
@@ -1241,6 +1250,7 @@
     paintLangNotice([], snapshot && snapshot.want);
     if (el.categoryFilter) renderCategoryChips();
     if (el.filterTags) renderFilterChips();
+    paintSortToggle();
     updateCount();
   }
 
@@ -1320,6 +1330,7 @@
     renderFilterChips();
     renderCategoryChips();
     render();
+    paintSortToggle();
   }
 
   /**
@@ -1352,12 +1363,18 @@
 
   /* ================================================================ 视图 */
 
-  var SORT_ORDER = ['quality', 'relevance', 'date'];
+  function hasCuratedPapers() {
+    return state.hasCuratedFile || state.allPapers.some(isCuratedPaper);
+  }
+
+  function sortModes() {
+    return hasCuratedPapers() ? ['quality', 'relevance', 'date'] : ['quality', 'date'];
+  }
 
   function sortLabelKey() {
     if (state.sort === 'relevance') return 'papers.sortRelevance';
     if (state.sort === 'date') return 'papers.sortDate';
-    return 'papers.sortQuality';
+    return hasCuratedPapers() ? 'papers.sortQuality' : 'papers.sortRelevance';
   }
 
   function paintSortToggle() {
@@ -1387,13 +1404,16 @@
       searchTimer = setTimeout(render, 140);   // 打字时不要每个键都全量重排
     });
     el.searchClear.addEventListener('click', function () {
+      clearTimeout(searchTimer);
+      searchTimer = null;
       el.search.value = ''; state.search = '';
       el.searchClear.hidden = true; render(); el.search.focus();
     });
 
     el.sortToggle.addEventListener('click', function () {
-      var idx = SORT_ORDER.indexOf(state.sort);
-      state.sort = SORT_ORDER[(idx + 1) % SORT_ORDER.length];
+      var modes = sortModes();
+      var idx = modes.indexOf(state.sort);
+      state.sort = modes[(idx + 1) % modes.length];
       paintSortToggle();
       render();
     });

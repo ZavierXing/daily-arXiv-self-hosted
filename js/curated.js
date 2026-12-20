@@ -146,7 +146,7 @@
   }
 
   function expectedTags(components) {
-    var tags = {};
+    var tags = Object.create(null);
     if (components.author_track_record.state === 'known') {
       tags.verified_author = true;
       if (components.author_track_record.value === 1) tags.trusted_author = true;
@@ -176,6 +176,7 @@
 
   function validateComponent(name, comp) {
     if (!isObj(comp)) return false;
+    if (!hasOwn(COMPONENT_WEIGHTS, name)) return false;
     var weight = COMPONENT_WEIGHTS[name];
     if (comp.weight !== weight) return false;
     if (comp.state !== 'known' && comp.state !== 'inferred' && comp.state !== 'unknown') {
@@ -228,9 +229,9 @@
 
   function validateQualityTags(tags, components) {
     if (!Array.isArray(tags) || !tags.length) return false;
-    var seen = {};
+    var seen = Object.create(null);
     for (var i = 0; i < tags.length; i++) {
-      if (!isNonEmptyString(tags[i]) || seen[tags[i]]) return false;
+      if (!isNonEmptyString(tags[i]) || hasOwn(seen, tags[i])) return false;
       seen[tags[i]] = true;
     }
     var expected = expectedTags(components);
@@ -238,7 +239,7 @@
     var expectedKeys = Object.keys(expected);
     if (actualKeys.length !== expectedKeys.length) return false;
     for (var j = 0; j < expectedKeys.length; j++) {
-      if (!seen[expectedKeys[j]]) return false;
+      if (!hasOwn(seen, expectedKeys[j])) return false;
     }
     return true;
   }
@@ -253,20 +254,25 @@
   }
 
   function validAuthorObject(item) {
-    return isObj(item) &&
-      isNonEmptyString(item.author_id) &&
-      isNonEmptyString(item.registry_name) &&
-      isNonEmptyString(item.tier) &&
-      typeof item.qualifying === 'boolean' &&
-      isStringArray(item.project_ids) &&
-      isNonNegInt(item.position);
+    if (!isObj(item) ||
+        !isNonEmptyString(item.author_id) ||
+        !isNonEmptyString(item.registry_name) ||
+        (item.tier !== 'A' && item.tier !== 'B') ||
+        typeof item.qualifying !== 'boolean' ||
+        !isNonEmptyStringArray(item.project_ids) ||
+        !isNonNegInt(item.position)) {
+      return false;
+    }
+    return item.qualifying === (item.tier === 'A' || item.project_ids.length > 0);
   }
 
   function validOrganizationObject(item) {
     return isObj(item) &&
       isNonEmptyString(item.openalex_id) &&
       isNonEmptyString(item.name) &&
-      isNonEmptyString(item.organization_type) &&
+      (item.organization_type === 'company' ||
+       item.organization_type === 'university' ||
+       item.organization_type === 'research_institute') &&
       isNonEmptyString(item.basis) &&
       isNonNegInt(item.position);
   }
@@ -289,40 +295,57 @@
       (item.author_id === null || typeof item.author_id === 'string');
   }
 
+  function isVerifiedProjectMatch(project, authors) {
+    if (!isObj(project) ||
+        project.verified !== true ||
+        project.basis !== 'core_contributor' ||
+        !isNonEmptyString(project.project_id) ||
+        !isNonEmptyString(project.author_id) ||
+        !Array.isArray(authors)) {
+      return false;
+    }
+    return authors.some(function (author) {
+      return isObj(author) &&
+        author.author_id === project.author_id &&
+        author.qualifying === true &&
+        Array.isArray(author.project_ids) &&
+        author.project_ids.indexOf(project.project_id) >= 0;
+    });
+  }
+
   function endorsementBacked(token, resolution) {
-    var authors = resolution.matched_authors;
-    var orgs = resolution.matched_organizations;
-    var labs = resolution.matched_labs;
-    var projects = resolution.matched_projects;
+    var authors = Array.isArray(resolution.matched_authors) ? resolution.matched_authors : [];
+    var orgs = Array.isArray(resolution.matched_organizations) ? resolution.matched_organizations : [];
+    var labs = Array.isArray(resolution.matched_labs) ? resolution.matched_labs : [];
+    var projects = Array.isArray(resolution.matched_projects) ? resolution.matched_projects : [];
     if (token === 'verified_tier_a_author') {
       return authors.some(function (item) {
-        return item.tier === 'A' && item.qualifying === true;
+        return isObj(item) && isNonEmptyString(item.author_id) &&
+          item.tier === 'A' && item.qualifying === true;
       });
     }
     if (token === 'verified_organization') {
       return orgs.some(function (item) {
-        return item.organization_type !== 'university';
+        return isObj(item) && isNonEmptyString(item.openalex_id) &&
+          isNonEmptyString(item.organization_type) &&
+          item.organization_type !== 'university';
       });
     }
     if (token === 'verified_university') {
       return orgs.some(function (item) {
-        return item.organization_type === 'university';
+        return isObj(item) && isNonEmptyString(item.openalex_id) &&
+          item.organization_type === 'university';
       });
     }
     if (token === 'verified_lab') {
-      return labs.length > 0;
+      return labs.some(function (item) {
+        return isObj(item) && isNonEmptyString(item.lab_id) &&
+          isNonEmptyString(item.organization_id);
+      });
     }
     if (token === 'verified_project_core_contributor') {
       return projects.some(function (project) {
-        if (project.verified !== true || project.basis !== 'core_contributor' ||
-            !isNonEmptyString(project.author_id)) {
-          return false;
-        }
-        return authors.some(function (author) {
-          return author.author_id === project.author_id &&
-            author.qualifying === true &&
-            author.project_ids.indexOf(project.project_id) >= 0;
-        });
+        return isVerifiedProjectMatch(project, authors);
       });
     }
     return false;
@@ -357,10 +380,12 @@
       if (!Array.isArray(res[field]) || !res[field].every(validator)) return false;
     }
     if (!Array.isArray(res.endorsements) || !res.endorsements.length) return false;
-    var seen = {};
+    var seen = Object.create(null);
     for (var k = 0; k < res.endorsements.length; k++) {
       var token = res.endorsements[k];
-      if (typeof token !== 'string' || !QUALIFYING_ENDORSEMENT_SET[token] || seen[token]) {
+      if (typeof token !== 'string' ||
+          !hasOwn(QUALIFYING_ENDORSEMENT_SET, token) ||
+          hasOwn(seen, token)) {
         return false;
       }
       seen[token] = true;
@@ -377,26 +402,40 @@
     var cutoffOk = res.evidence_cutoff_ms === null || isNonNegInt(res.evidence_cutoff_ms);
     if (!cutoffOk || res.evidence_cutoff_ms !== record.evidence_cutoff_ms) return false;
     if (!validateRegistryMatches(record.registry_matches)) return false;
-    var verifiedProjectNames = {};
-    res.matched_projects.forEach(function (item) {
-      if (item.verified === true) verifiedProjectNames[item.name] = true;
-    });
+    var verifiedProjectNames = Object.create(null);
+    var hasVerifiedProject = false;
+    for (var pi = 0; pi < res.matched_projects.length; pi++) {
+      var project = res.matched_projects[pi];
+      if (project.verified !== true) continue;
+      if (!isVerifiedProjectMatch(project, res.matched_authors)) return false;
+      hasVerifiedProject = true;
+      verifiedProjectNames[project.name] = true;
+    }
+    if (hasVerifiedProject && !hasOwn(seen, 'verified_project_core_contributor')) {
+      return false;
+    }
     if (record.registry_matches.projects.some(function (name) {
-      return !verifiedProjectNames[name];
+      return !hasOwn(verifiedProjectNames, name);
     })) {
       return false;
     }
     var names = {
-      authors: {},
-      organizations: {},
-      labs: {}
+      authors: Object.create(null),
+      organizations: Object.create(null),
+      labs: Object.create(null)
     };
     res.matched_authors.forEach(function (item) { names.authors[item.registry_name] = true; });
     res.matched_organizations.forEach(function (item) { names.organizations[item.name] = true; });
     res.matched_labs.forEach(function (item) { names.labs[item.name] = true; });
-    if (record.registry_matches.authors.some(function (n) { return !names.authors[n]; }) ||
-        record.registry_matches.organizations.some(function (n) { return !names.organizations[n]; }) ||
-        record.registry_matches.labs.some(function (n) { return !names.labs[n]; })) {
+    if (record.registry_matches.authors.some(function (n) {
+      return !hasOwn(names.authors, n);
+    }) ||
+        record.registry_matches.organizations.some(function (n) {
+          return !hasOwn(names.organizations, n);
+        }) ||
+        record.registry_matches.labs.some(function (n) {
+          return !hasOwn(names.labs, n);
+        })) {
       return false;
     }
     return true;
@@ -424,12 +463,62 @@
         !identity.matched_entity_ids.every(isNonEmptyString)) {
       return false;
     }
-    if (hasOwn(identity, 'endorsements') &&
-        (!Array.isArray(identity.endorsements) || !identity.endorsements.length ||
-         identity.endorsements.some(function (token) {
-           return typeof token !== 'string' || !QUALIFYING_ENDORSEMENT_SET[token];
-         }))) {
-      return false;
+    var entityIds = Object.create(null);
+    identity.matched_entity_ids.forEach(function (id) { entityIds[id] = true; });
+    var seenEndorsements = Object.create(null);
+    if (hasOwn(identity, 'endorsements')) {
+      if (!Array.isArray(identity.endorsements) || !identity.endorsements.length) {
+        return false;
+      }
+      for (var i = 0; i < identity.endorsements.length; i++) {
+        var token = identity.endorsements[i];
+        if (typeof token !== 'string' ||
+            !hasOwn(QUALIFYING_ENDORSEMENT_SET, token) ||
+            hasOwn(seenEndorsements, token)) {
+          return false;
+        }
+        seenEndorsements[token] = true;
+      }
+    }
+    var components = record.quality_components;
+    var tags = record.quality_tags;
+    function componentMatchesEntities(comp) {
+      return isObj(comp) &&
+        Array.isArray(comp.matched) &&
+        comp.matched.length > 0 &&
+        comp.matched.every(function (id) {
+          return isNonEmptyString(id) && hasOwn(entityIds, id);
+        });
+    }
+    var authorComp = components.author_track_record;
+    var orgComp = components.organization_lab;
+    var hasTrustedAuthor = isObj(authorComp) &&
+      authorComp.state === 'known' &&
+      authorComp.value === 1 &&
+      componentMatchesEntities(authorComp) &&
+      tags.indexOf('trusted_author') >= 0;
+    var hasVerifiedOrg = isObj(orgComp) &&
+      orgComp.state === 'known' &&
+      (orgComp.value === 0.8 || orgComp.value === 1) &&
+      componentMatchesEntities(orgComp) &&
+      tags.indexOf('verified_organization') >= 0;
+    if (!hasTrustedAuthor && !hasVerifiedOrg) return false;
+    if (hasOwn(identity, 'endorsements')) {
+      for (var ei = 0; ei < identity.endorsements.length; ei++) {
+        var endorsement = identity.endorsements[ei];
+        var backed = false;
+        if (endorsement === 'verified_tier_a_author' ||
+            endorsement === 'verified_project_core_contributor') {
+          backed = hasTrustedAuthor;
+        } else if (endorsement === 'verified_organization' ||
+                   endorsement === 'verified_university') {
+          backed = hasVerifiedOrg;
+        } else if (endorsement === 'verified_lab') {
+          backed = hasVerifiedOrg && orgComp.value === 1 &&
+            tags.indexOf('verified_lab') >= 0;
+        }
+        if (!backed) return false;
+      }
     }
     if (hasOwn(identity, 'registry_snapshot_id') &&
         identity.registry_snapshot_id !== record.registry_snapshot_id) {
@@ -445,6 +534,11 @@
   function validateCuratedRecord(record) {
     if (!isObj(record)) return false;
     if (record.curated !== true) return false;
+    if (hasOwn(record, 'decision') &&
+        (typeof record.decision !== 'string' ||
+         record.decision.toUpperCase() !== 'INCLUDE')) {
+      return false;
+    }
     if (hasOwn(record, 'identity_provenance') &&
         record.identity_provenance !== 'verified_exact') {
       return false;
@@ -658,8 +752,16 @@
     return [];
   }
 
+  function qualityComponentsOf(paper) {
+    if (!paper) return null;
+    if (isObj(paper.qualityComponents)) return paper.qualityComponents;
+    if (isObj(paper.quality_components)) return paper.quality_components;
+    return null;
+  }
+
   function identityVerified(paper, resolution) {
     if (resolution) {
+      if (!isObj(resolution)) return false;
       if (resolution.identity_status !== 'identity_verified') return false;
       if (resolution.identity_provenance !== 'verified_exact') return false;
       if (!Array.isArray(resolution.conflicts) || resolution.conflicts.length !== 0) {
@@ -668,22 +770,28 @@
       if (!Array.isArray(resolution.endorsements) || !resolution.endorsements.length) {
         return false;
       }
-      if (resolution.endorsements.some(function (token) {
-        return typeof token !== 'string' || !QUALIFYING_ENDORSEMENT_SET[token];
-      })) {
-        return false;
+      for (var i = 0; i < resolution.endorsements.length; i++) {
+        var token = resolution.endorsements[i];
+        if (typeof token !== 'string' ||
+            !hasOwn(QUALIFYING_ENDORSEMENT_SET, token) ||
+            !endorsementBacked(token, resolution)) {
+          return false;
+        }
       }
       return true;
     }
-    var identity = isObj(paper.identity) ? paper.identity
-      : (isObj(paper.identity_resolution) ? paper.identity_resolution : null);
-    if (identity) {
-      if (identity.status !== undefined && identity.status !== 'identity_verified') return false;
-      if (identity.identity_status !== undefined &&
-          identity.identity_status !== 'identity_verified') return false;
-      if (identity.identity_provenance !== undefined &&
-          identity.identity_provenance !== 'verified_exact') return false;
-      if (Array.isArray(identity.conflicts) && identity.conflicts.length !== 0) return false;
+    var identity = paper && isObj(paper.identity) ? paper.identity
+      : (paper && isObj(paper.identity_resolution) ? paper.identity_resolution : null);
+    if (!identity) return false;
+    var status = identity.status !== undefined ? identity.status : identity.identity_status;
+    if (status !== 'identity_verified') return false;
+    if (hasOwn(identity, 'identity_status') &&
+        identity.identity_status !== 'identity_verified') return false;
+    if (hasOwn(identity, 'identity_provenance') &&
+        identity.identity_provenance !== 'verified_exact') return false;
+    if (hasOwn(identity, 'conflicts') &&
+        (!Array.isArray(identity.conflicts) || identity.conflicts.length !== 0)) {
+      return false;
     }
     return true;
   }
@@ -699,7 +807,8 @@
       var labs = Array.isArray(resolution.matched_labs) ? resolution.matched_labs : [];
       var projects = Array.isArray(resolution.matched_projects) ? resolution.matched_projects : [];
       basis.author = authors.some(function (item) {
-        return isObj(item) && isNonEmptyString(item.author_id);
+        return isObj(item) && isNonEmptyString(item.author_id) &&
+          item.tier === 'A' && item.qualifying === true;
       });
       basis.organization = orgs.some(function (item) {
         return isObj(item) && isNonEmptyString(item.openalex_id);
@@ -708,52 +817,89 @@
         return isObj(item) && isNonEmptyString(item.lab_id);
       });
       basis.project = projects.some(function (item) {
-        return isObj(item) && item.verified === true && isNonEmptyString(item.project_id);
+        return isVerifiedProjectMatch(item, authors);
       });
       return basis;
     }
     if (!identityVerified(paper, null)) return basis;
     var tags = qualityTagsOf(paper);
-    basis.author = tags.indexOf('verified_author') >= 0;
-    basis.organization = tags.indexOf('verified_organization') >= 0;
-    basis.lab = tags.indexOf('verified_lab') >= 0;
+    var comps = qualityComponentsOf(paper);
+    if (!comps) return basis;
+    var authorComp = comps.author_track_record;
+    var orgComp = comps.organization_lab;
+    var codeComp = comps.code_reproducibility;
+    basis.author = tags.indexOf('trusted_author') >= 0 &&
+      isObj(authorComp) &&
+      authorComp.state === 'known' &&
+      authorComp.value === 1;
+    basis.organization = tags.indexOf('verified_organization') >= 0 &&
+      isObj(orgComp) &&
+      orgComp.state === 'known';
+    basis.lab = tags.indexOf('verified_lab') >= 0 &&
+      isObj(orgComp) &&
+      orgComp.state === 'known' &&
+      orgComp.value === 1;
     basis.project = tags.indexOf('verified_repo') >= 0 &&
-      tags.indexOf('declared_repo') < 0;
+      isObj(codeComp) &&
+      codeComp.state === 'known' &&
+      isNum(codeComp.value) &&
+      codeComp.value > 0;
     return basis;
+  }
+
+  function verifiedAuthorNames(paper) {
+    var out = [];
+    if (!paper || recordKindOf(paper) !== 'curated') return out;
+    var resolution = identityResolutionOf(paper);
+    if (!resolution || !identityVerified(paper, resolution)) return out;
+    if (Array.isArray(resolution.matched_authors)) {
+      resolution.matched_authors.forEach(function (item) {
+        if (isObj(item) && isNonEmptyString(item.author_id) &&
+            isNonEmptyString(item.registry_name)) {
+          out.push(item.registry_name);
+        }
+      });
+    }
+    return out;
   }
 
   function verifiedNames(paper) {
     var out = [];
     if (!paper || recordKindOf(paper) !== 'curated') return out;
     var resolution = identityResolutionOf(paper);
-    if (resolution && identityVerified(paper, resolution)) {
+    if (resolution) {
+      if (!identityVerified(paper, resolution)) return out;
+      var authors = Array.isArray(resolution.matched_authors) ? resolution.matched_authors : [];
       if (Array.isArray(resolution.matched_authors)) {
         resolution.matched_authors.forEach(function (item) {
-          if (item && isNonEmptyString(item.registry_name)) out.push(item.registry_name);
+          if (isObj(item) && isNonEmptyString(item.registry_name)) out.push(item.registry_name);
         });
       }
       if (Array.isArray(resolution.matched_organizations)) {
         resolution.matched_organizations.forEach(function (item) {
-          if (item && isNonEmptyString(item.name)) out.push(item.name);
+          if (isObj(item) && isNonEmptyString(item.name)) out.push(item.name);
         });
       }
       if (Array.isArray(resolution.matched_labs)) {
         resolution.matched_labs.forEach(function (item) {
-          if (item && isNonEmptyString(item.name)) out.push(item.name);
+          if (isObj(item) && isNonEmptyString(item.name)) out.push(item.name);
         });
       }
       if (Array.isArray(resolution.matched_projects)) {
         resolution.matched_projects.forEach(function (item) {
-          if (item && item.verified === true && isNonEmptyString(item.name)) out.push(item.name);
+          if (isVerifiedProjectMatch(item, authors) && isNonEmptyString(item.name)) {
+            out.push(item.name);
+          }
         });
       }
-    } else {
-      var identity = isObj(paper.identity) ? paper.identity : null;
-      if (identity && Array.isArray(identity.matched_entity_ids)) {
-        identity.matched_entity_ids.forEach(function (item) {
-          if (isNonEmptyString(item)) out.push(item);
-        });
-      }
+      return out;
+    }
+    if (!identityVerified(paper, null)) return out;
+    var identity = isObj(paper.identity) ? paper.identity : null;
+    if (identity && Array.isArray(identity.matched_entity_ids)) {
+      identity.matched_entity_ids.forEach(function (item) {
+        if (isNonEmptyString(item)) out.push(item);
+      });
     }
     return out;
   }
@@ -856,13 +1002,13 @@
     return compareDefaultOrder(a, b, false);
   }
 
-  function compareRelevanceOrder(a, b) {
+  function compareRelevanceOrder(a, b, multiDate) {
     var ca = recordKindOf(a) === 'curated';
     var cb = recordKindOf(b) === 'curated';
     if (ca !== cb) return ca ? -1 : 1;
     var rel = relevanceCmp(a, b);
     if (rel !== 0) return rel;
-    if (ca) return compareDefaultOrder(a, b, false);
+    if (ca) return compareDefaultOrder(a, b, multiDate);
     return idxCmp(a, b);
   }
 
@@ -880,9 +1026,11 @@
     IDENTITY_RESOLUTION_REQUIRED_FIELDS: IDENTITY_RESOLUTION_REQUIRED_FIELDS,
     CURATED_INDICATOR_KEYS: CURATED_INDICATOR_KEYS,
     validateCuratedRecord: validateCuratedRecord,
+    isVerifiedProjectMatch: isVerifiedProjectMatch,
     parseJsonl: parseJsonl,
     verifiedBasis: verifiedBasis,
     verifiedNames: verifiedNames,
+    verifiedAuthorNames: verifiedAuthorNames,
     isCuratedMark: isCuratedMark,
     compareDefaultOrder: compareDefaultOrder,
     compareDateOrder: compareDateOrder,

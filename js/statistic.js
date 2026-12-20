@@ -101,33 +101,62 @@
     registry_matches: true, identity_resolution: true, registry_snapshot_id: true,
     evidence_cutoff_ms: true, input_fingerprint: true, identity: true
   };
+  var FALLBACK_CURATED_LINE_RE = /"(?:curated|quality_rank|quality_score|quality_coverage|quality_rule_version|quality_components|quality_tags|registry_matches|identity_resolution|registry_snapshot_id|evidence_cutoff_ms|input_fingerprint|identity)"\s*:/;
 
   function fallbackLegacyParse(text, date) {
-    var out = [];
-    String(text == null ? '' : text).split(/\r?\n/).forEach(function (line) {
-      if (!line.trim()) return;
+    var lines = String(text == null ? '' : text).split(/\r?\n/).filter(function (line) {
+      return line.trim().length > 0;
+    });
+    var sawCurated = false;
+    var parsedLines = [];
+    lines.forEach(function (line) {
+      var parsed;
       try {
-        var p = JSON.parse(line);
-        if (!p || typeof p !== 'object' || Array.isArray(p)) return;
-        for (var k in FALLBACK_MARKERS) {
-          if (Object.prototype.hasOwnProperty.call(p, k)) return;
+        parsed = JSON.parse(line);
+      } catch (e) {
+        if (FALLBACK_CURATED_LINE_RE.test(line)) sawCurated = true;
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        if (FALLBACK_CURATED_LINE_RE.test(line)) sawCurated = true;
+        return;
+      }
+      for (var k in FALLBACK_MARKERS) {
+        if (Object.prototype.hasOwnProperty.call(parsed, k)) {
+          sawCurated = true;
+          break;
         }
-        var cats = Array.isArray(p.categories) ? p.categories : (p.categories ? [p.categories] : []);
-        if (!cats.length && !(typeof p.id === 'string' && (p.title || p.summary || p.AI))) return;
-        out.push({
-          date: date,
-          primary: cats[0] || 'unknown',
-          tags: Array.isArray(p.trend_tags) ? p.trend_tags : [],
-          score: typeof p.relevance_score === 'number' ? p.relevance_score : null,
-          deep: p.deep === true,
-          title: p.title || '',
-          summary: (p.AI && p.AI.tldr) ? p.AI.tldr : (p.summary || ''),
-          authors: Array.isArray(p.authors) ? p.authors.join(', ') : (p.authors || ''),
-          url: p.abs || ('https://arxiv.org/abs/' + p.id),
-          recordKind: 'legacy',
-          curated: false
-        });
-      } catch (e) { /* skip malformed line */ }
+      }
+      parsedLines.push(parsed);
+    });
+    if (sawCurated) {
+      var rejected = [];
+      rejected.recordKind = 'curated';
+      rejected.hasCurated = true;
+      rejected.hasCuratedFile = true;
+      rejected.rejected = lines.length;
+      rejected.dropped = lines.length;
+      rejected.curatedCount = 0;
+      rejected.legacyCount = 0;
+      return rejected;
+    }
+    var out = [];
+    parsedLines.forEach(function (p) {
+      var cats = Array.isArray(p.categories) ? p.categories : (p.categories ? [p.categories] : []);
+      if (!cats.length && !(typeof p.id === 'string' && (p.title || p.summary || p.AI))) return;
+      out.push({
+        date: date,
+        primary: cats[0] || 'unknown',
+        tags: Array.isArray(p.trend_tags) ? p.trend_tags : [],
+        score: typeof p.relevance_score === 'number' ? p.relevance_score : null,
+        deep: p.deep === true,
+        title: p.title || '',
+        summary: (p.AI && p.AI.tldr) ? p.AI.tldr : (p.summary || ''),
+        authors: Array.isArray(p.authors) ? p.authors.join(', ') : (p.authors || ''),
+        url: p.abs || ('https://arxiv.org/abs/' + p.id),
+        recordKind: 'legacy',
+        curated: false
+      });
     });
     return out;
   }

@@ -30,7 +30,7 @@ function makeHarness(options) {
   const savedPayloads = [];
 
   const harness = createHarness({
-    localStorage: { arxiv_lang: options.language || 'en' },
+    localStorage: Object.assign({ arxiv_lang: options.language || 'en' }, options.localStorage || {}),
     files
   });
   const originalFetch = harness.sandbox.fetch;
@@ -202,7 +202,7 @@ async function task5Scenario(scenario) {
   assert.deepEqual(basisOfCard(cardFor(harness, '2605.10005')),
     { organization: false, lab: false, author: true, project: false });
   assert.deepEqual(basisOfCard(cardFor(harness, '2605.10003')),
-    { organization: true, lab: false, author: true, project: false });
+    { organization: true, lab: false, author: false, project: false });
   assert.match(cardFor(harness, '2605.10004').querySelector('.relevance-badge').textContent, /9/);
 
   const verifiedFilters = harness.doc.querySelectorAll('.verified-filter');
@@ -210,9 +210,7 @@ async function task5Scenario(scenario) {
   assert.deepEqual(verifiedFilters.map((node) => node.getAttribute('data-verified-filter')),
     ['organization', 'lab', 'author', 'project']);
   assert.ok(verifiedFilters.some((node) => node.textContent === 'Organization / university'));
-  const promote = harness.doc.querySelectorAll('[data-personalize-promote]')[0];
-  assert.ok(promote);
-  assert.equal(promote.getAttribute('aria-pressed'), 'false');
+  assert.equal(harness.doc.querySelectorAll('[data-personalize-promote]').length, 0);
 
   let modal = openCardDetail(harness, '2605.10004');
   assert.equal(modal.querySelector('[data-work-id]').getAttribute('data-work-id'), '—');
@@ -269,10 +267,99 @@ function parsedRecord(harness, record) {
   return parsed;
 }
 
+function unknownComponent(weight, source, reason) {
+  return {
+    weight: weight,
+    state: 'unknown',
+    value: null,
+    effective_value: 0,
+    contribution: 0,
+    known: false,
+    source: source,
+    matched: [],
+    reason: reason
+  };
+}
+
+function knownComponent(weight, value, source, matched) {
+  return {
+    weight: weight,
+    state: 'known',
+    value: value,
+    effective_value: value,
+    contribution: Number((weight * value).toFixed(10)),
+    known: true,
+    source: source,
+    matched: matched || [],
+    reason: null
+  };
+}
+
+function inferredComponent(weight, value, source, matched) {
+  const effective = Math.min(value, 0.5) * 0.5;
+  return {
+    weight: weight,
+    state: 'inferred',
+    value: value,
+    effective_value: effective,
+    contribution: Number((weight * effective).toFixed(10)),
+    known: false,
+    source: source,
+    matched: matched || [],
+    reason: null
+  };
+}
+
+function recomputeTaskRecord(record) {
+  const order = ['relevance', 'engineering_innovation', 'experiment_credibility',
+    'author_track_record', 'organization_lab', 'code_reproducibility', 'venue'];
+  let knownWeight = 0;
+  let contributionSum = 0;
+  order.forEach((name) => {
+    const comp = record.quality_components[name];
+    contributionSum += comp.contribution;
+    if (comp.state === 'known') knownWeight += comp.weight;
+  });
+  record.quality_coverage = knownWeight / 100;
+  record.quality_score = Math.floor(contributionSum * 100 + 0.5 + 1e-9) / 100;
+  const comps = record.quality_components;
+  const tags = {};
+  if (comps.author_track_record.state === 'known') {
+    tags.verified_author = true;
+    if (comps.author_track_record.value === 1) tags.trusted_author = true;
+  }
+  if (comps.organization_lab.state === 'known') {
+    tags.verified_organization = true;
+    if (comps.organization_lab.value === 1) tags.verified_lab = true;
+  }
+  if (comps.code_reproducibility.state === 'known') tags.verified_repo = true;
+  if (comps.code_reproducibility.state === 'inferred') tags.declared_repo = true;
+  if (comps.venue.state === 'known') tags.verified_venue = true;
+  if (comps.engineering_innovation.state === 'unknown' &&
+      comps.experiment_credibility.state === 'unknown') tags.abstract_only = true;
+  if (order.some((name) => comps[name].state === 'inferred')) tags.inferred_evidence = true;
+  record.quality_tags = Object.keys(tags).sort();
+  return record;
+}
+
+function recordFromDate(scenario, date, id) {
+  const lines = scenario.publisher_dates[date].trim().split('\n').filter(Boolean);
+  return JSON.parse(lines.find((line) => JSON.parse(line).id === id));
+}
+
+function task5RecordById(scenario, id) {
+  const lines = scenario.task5_curated.trim().split('\n').filter(Boolean);
+  return JSON.parse(lines.find((line) => JSON.parse(line).id === id));
+}
+
 function negativeParseChecks(scenario, harness) {
   const C = harness.sandbox.Curated;
   const baseLines = scenario.publisher_dates['2026-12-11'].trim().split('\n').filter(Boolean);
   const base = JSON.parse(baseLines.find((line) => JSON.parse(line).id === '2605.90001'));
+  const publisherDayOne = recordFromDate(scenario, '2026-12-10', '2605.90002');
+  const publisherDayTwoP3 = recordFromDate(scenario, '2026-12-11', '2605.90003');
+  const taskValid = task5RecordById(scenario, '2605.10004');
+  const taskTierBBase = task5RecordById(scenario, '2605.10003');
   const validInjected = injectLegacyTrust(JSON.stringify(base) + '\n', '2605.90001');
   const injectedParsed = C.parseJsonl(validInjected, '2026-12-11', {});
   assert.equal(injectedParsed.recordKind, 'curated');
@@ -346,6 +433,106 @@ function negativeParseChecks(scenario, harness) {
     assert.equal(parsed.rejected, 1, `forged record ${name} was not counted`);
   });
 
+  const p3Declared = clone(publisherDayTwoP3);
+  p3Declared.identity_resolution.matched_projects = [{
+    project_id: 'flash-attention',
+    name: 'FlashAttention',
+    basis: 'declared_repository_url',
+    author_id: null,
+    verified: true
+  }];
+  p3Declared.registry_matches.projects = ['FlashAttention'];
+  const p2TierBQualifying = clone(publisherDayOne);
+  p2TierBQualifying.identity_resolution.matched_authors[0].qualifying = true;
+  const p1PrototypeProject = clone(base);
+  p1PrototypeProject.registry_matches.projects = ['toString'];
+  const p1PrototypeAuthor = clone(base);
+  p1PrototypeAuthor.registry_matches.authors = ['toString'];
+  const extraPublisherCases = [
+    ['forged_verified_declared_project', p3Declared],
+    ['forged_tier_b_qualifying', p2TierBQualifying],
+    ['prototype_project_name', p1PrototypeProject],
+    ['prototype_author_name', p1PrototypeAuthor]
+  ];
+  extraPublisherCases.forEach(([name, record]) => {
+    const parsed = parsedRecord(harness, record);
+    assert.equal(parsed.recordKind, 'curated', name);
+    assert.equal(parsed.length, 0, `forged record ${name} was accepted`);
+    assert.equal(parsed.rejected, 1, `forged record ${name} was not counted`);
+  });
+
+  function rejectTask5(name, record) {
+    const parsed = parsedRecord(harness, record);
+    assert.equal(parsed.recordKind, 'curated', name);
+    assert.equal(parsed.length, 0, `forged task5 record ${name} was accepted`);
+    assert.equal(parsed.rejected, 1, `forged task5 record ${name} was not counted`);
+  }
+
+  const taskTierBOnly = clone(taskTierBBase);
+  taskTierBOnly.quality_components.organization_lab =
+    unknownComponent(10, 'registry_identity', 'no_verified_affiliation');
+  rejectTask5('tier_b_only', recomputeTaskRecord(taskTierBOnly));
+
+  const taskZeroEndorsement = clone(taskTierBBase);
+  taskZeroEndorsement.quality_components.author_track_record =
+    unknownComponent(15, 'registry_identity', 'no_verified_author');
+  taskZeroEndorsement.quality_components.organization_lab =
+    unknownComponent(10, 'registry_identity', 'no_verified_affiliation');
+  rejectTask5('zero_endorsement', recomputeTaskRecord(taskZeroEndorsement));
+
+  const taskDeclaredOnly = clone(taskTierBBase);
+  taskDeclaredOnly.quality_components.author_track_record =
+    unknownComponent(15, 'registry_identity', 'no_verified_author');
+  taskDeclaredOnly.quality_components.organization_lab =
+    unknownComponent(10, 'registry_identity', 'no_verified_affiliation');
+  taskDeclaredOnly.quality_components.code_reproducibility =
+    inferredComponent(10, 0.5, 'repository_evidence', ['flash-attention']);
+  rejectTask5('declared_url_only', recomputeTaskRecord(taskDeclaredOnly));
+
+  const taskRepoOnly = clone(taskTierBBase);
+  taskRepoOnly.quality_components.author_track_record =
+    unknownComponent(15, 'registry_identity', 'no_verified_author');
+  taskRepoOnly.quality_components.organization_lab =
+    unknownComponent(10, 'registry_identity', 'no_verified_affiliation');
+  taskRepoOnly.quality_components.code_reproducibility =
+    knownComponent(10, 1, 'repository_evidence', ['flash-attention']);
+  rejectTask5('repo_accessibility_only', recomputeTaskRecord(taskRepoOnly));
+
+  const taskExclude = clone(taskValid);
+  taskExclude.decision = 'EXCLUDE';
+  rejectTask5('decision_exclude', taskExclude);
+
+  const taskPrototypeEndorsement = clone(taskValid);
+  taskPrototypeEndorsement.identity.endorsements = ['toString'];
+  rejectTask5('task5_prototype_endorsement', taskPrototypeEndorsement);
+
+  const taskUnbackedLab = clone(taskValid);
+  taskUnbackedLab.identity.endorsements = ['verified_lab'];
+  rejectTask5('task5_unbacked_lab_endorsement', taskUnbackedLab);
+
+  const taskValidEndorsed = clone(taskValid);
+  taskValidEndorsed.identity.endorsements = ['verified_organization'];
+  const taskValidEndorsedParsed = parsedRecord(harness, taskValidEndorsed);
+  assert.equal(taskValidEndorsedParsed.recordKind, 'curated');
+  assert.equal(taskValidEndorsedParsed.length, 1);
+  assert.equal(taskValidEndorsedParsed.rejected, 0);
+
+  const taskInaccessible = clone(taskValid);
+  taskInaccessible.quality_components.code_reproducibility =
+    knownComponent(10, 0, 'repository_evidence', ['flash-attention']);
+  const taskInaccessibleParsed = parsedRecord(harness, recomputeTaskRecord(taskInaccessible));
+  assert.equal(taskInaccessibleParsed.recordKind, 'curated');
+  assert.equal(taskInaccessibleParsed.length, 1);
+  assert.deepEqual(
+    Object.assign({}, C.verifiedBasis(taskInaccessibleParsed[0])),
+    { organization: true, lab: false, author: false, project: false }
+  );
+
+  assert.deepEqual(
+    Object.assign({}, C.verifiedBasis({ curated: true, qualityTags: ['trusted_author'] })),
+    { organization: false, lab: false, author: false, project: false }
+  );
+
   const legacyRow = {
     id: 'legacy-row-in-curated', title: 'Legacy in curated', summary: 'old',
     authors: ['Old Author'], categories: ['cs.LG'], primary_category: 'cs.LG',
@@ -383,10 +570,19 @@ function negativeParseChecks(scenario, harness) {
   assert.ok(C.compareDefaultOrder(curatedA, curatedB, false) > 0);
   assert.ok(C.compareDefaultOrder(curatedA, curatedB, true) < 0);
   assert.ok(C.compareDateOrder(curatedB, curatedA) < 0);
+  const relTieLow = { recordKind: 'curated', qualityRank: 1, qualityScore: 40, qualityCoverage: 0.5,
+    relevance_score: 9, id: 'a', serverIndex: 0, date: '2026-12-10' };
+  const relTieHigh = { recordKind: 'curated', qualityRank: 2, qualityScore: 45, qualityCoverage: 0.5,
+    relevance_score: 9, id: 'b', serverIndex: 1, date: '2026-12-11' };
+  assert.ok(C.compareRelevanceOrder(relTieLow, relTieHigh, false) < 0);
+  assert.ok(C.compareRelevanceOrder(relTieLow, relTieHigh, true) > 0);
   const legacy = { recordKind: 'legacy', relevance_score: 8, serverIndex: 0, date: '2026-12-11' };
   assert.ok(C.compareDefaultOrder(legacy, curatedA, false) > 0);
 
-  return { forgedCases: Object.keys(cases).length + 1, mixedAccepted: 1 };
+  return {
+    forgedCases: Object.keys(cases).length + extraPublisherCases.length + 1 + 7,
+    mixedAccepted: 1
+  };
 }
 
 async function publisherScenario(scenario) {
@@ -409,34 +605,28 @@ async function publisherScenario(scenario) {
   await waitForIds(harness, ['2605.90001', '2605.90003', '2605.90002']);
   assert.equal(harness.doc.querySelectorAll('.legacy-tag').length, 0);
   const p2 = cardFor(harness, '2605.90002');
-  assert.deepEqual(basisOfCard(p2), { organization: true, lab: false, author: true, project: false });
+  assert.deepEqual(basisOfCard(p2), { organization: true, lab: false, author: false, project: false });
   assert.equal(badgesIn(p2, '.verified-badge[data-verified-basis="project"]').length, 0);
   assert.deepEqual(basisOfCard(cardFor(harness, '2605.90001')),
     { organization: true, lab: false, author: true, project: true });
 
-  setSearch(harness, 'Legacy Booster');
-  await harness.waitFor(() => cards(harness).length === 3, 2000);
-  await new Promise((resolve) => setTimeout(resolve, 180));
-  assert.deepEqual(matchedIds(harness), []);
-  clearSearch(harness);
-  clearSearch(harness);
+  async function expectFilteredSearch(query) {
+    setSearch(harness, query);
+    await harness.waitFor(() => cards(harness).length === 0 &&
+      harness.doc.querySelectorAll('.empty-state').some((node) =>
+        node.getAttribute('data-empty-state') === 'filtered'), 3000);
+    clearSearch(harness);
+    await waitForIds(harness, ['2605.90001', '2605.90003', '2605.90002']);
+  }
 
-  setSearch(harness, 'Jane Researcher');
-  await harness.waitFor(() => matchedIds(harness).join(',') === '2605.90002', 3000);
-  await waitForIds(harness, ['2605.90001', '2605.90003', '2605.90002']);
-  const promote = harness.doc.querySelectorAll('[data-personalize-promote]')[0];
-  promote.click();
-  await waitForIds(harness, ['2605.90002', '2605.90001', '2605.90003']);
-  assert.equal(harness.doc.querySelectorAll('[data-personalize-promote]')[0].getAttribute('aria-pressed'), 'true');
-  harness.doc.querySelectorAll('[data-personalize-promote]')[0].click();
-  await waitForIds(harness, ['2605.90001', '2605.90003', '2605.90002']);
-  clearSearch(harness);
-  clearSearch(harness);
+  await expectFilteredSearch('Legacy Booster');
+  await expectFilteredSearch('NoSuchPaperXYZ');
 
   setSearch(harness, 'FlashAttention');
-  await harness.waitFor(() => matchedIds(harness).join(',') === '2605.90001', 3000);
+  await waitForIds(harness, ['2605.90001']);
+  assert.deepEqual(matchedIds(harness), ['2605.90001']);
   clearSearch(harness);
-  clearSearch(harness);
+  await waitForIds(harness, ['2605.90001', '2605.90003', '2605.90002']);
 
   const sortToggle = harness.doc.getElementById('sortToggle');
   sortToggle.click();
@@ -518,6 +708,13 @@ async function legacyScenario() {
   assert.equal(harness.doc.querySelectorAll('.verified-badge').length, 0);
   assert.equal(harness.doc.querySelectorAll('.trusted-tag').length, 1);
 
+  const sortToggle = harness.doc.getElementById('sortToggle');
+  assert.equal(sortToggle.textContent, 'Relevance');
+  sortToggle.click();
+  assert.equal(sortToggle.textContent, 'Date');
+  sortToggle.click();
+  assert.equal(sortToggle.textContent, 'Relevance');
+
   const modal = openCardDetail(harness, '2605.70001');
   assert.equal(modal.querySelectorAll('.legacy-notice').length, 1);
   assert.equal(modal.querySelectorAll('.trusted-section').length, 1);
@@ -528,7 +725,65 @@ async function legacyScenario() {
   const parsed = harness.sandbox.Curated.parseJsonl(text, '2026-12-09', {});
   assert.equal(parsed.recordKind, 'legacy');
   assert.equal(parsed.length, 2);
-  return { legacyOrder: cardIds(harness), legacyTagged: 2 };
+  return { legacyOrder: cardIds(harness), legacyTagged: 2, sortLabels: ['Relevance', 'Date', 'Relevance'] };
+}
+
+async function focusScenario(scenario) {
+  const keywordHarness = await bootPapers({
+    dates: ['2026-12-10', '2026-12-11'],
+    fileTexts: scenario.publisher_dates,
+    language: 'en',
+    localStorage: { preferredKeywords: JSON.stringify(['Beta']) }
+  });
+  keywordHarness.sandbox.Store.setRange('2026-12-10', '2026-12-11');
+  await waitForIds(keywordHarness, ['2605.90001', '2605.90003', '2605.90002']);
+  await keywordHarness.waitFor(() => matchedIds(keywordHarness).join(',') === '2605.90002', 3000);
+  assert.deepEqual(cardIds(keywordHarness), ['2605.90001', '2605.90003', '2605.90002']);
+  const promote = () => keywordHarness.doc.querySelectorAll('[data-personalize-promote]')[0];
+  assert.equal(promote().getAttribute('aria-pressed'), 'false');
+  promote().click();
+  await waitForIds(keywordHarness, ['2605.90002', '2605.90001', '2605.90003']);
+  assert.equal(promote().getAttribute('aria-pressed'), 'true');
+  promote().click();
+  await waitForIds(keywordHarness, ['2605.90001', '2605.90003', '2605.90002']);
+  assert.equal(promote().getAttribute('aria-pressed'), 'false');
+
+  const scopeRows = [
+    {
+      id: '2605.81001', version: 1, title: 'Linear Kernels', summary: 'A systems paper.',
+      authors: ['Alice Smith'], categories: ['cs.LG'], primary_category: 'cs.LG',
+      abs: 'https://arxiv.org/abs/2605.81001', relevance_score: 9,
+      AI: { tldr: 'Linear kernels', motivation: '', method: '', result: '', conclusion: '' },
+      content_tags: [], trend_tags: [], deep: false
+    },
+    {
+      id: '2605.81002', version: 1, title: 'Other Work', summary: 'Another paper.',
+      authors: ['Lin Wei'], categories: ['cs.LG'], primary_category: 'cs.LG',
+      abs: 'https://arxiv.org/abs/2605.81002', relevance_score: 5,
+      AI: { tldr: 'Other work', motivation: '', method: '', result: '', conclusion: '' },
+      content_tags: [], trend_tags: [], deep: false
+    }
+  ];
+  const authorHarness = await bootPapers({
+    dates: ['2026-12-09'],
+    fileTexts: { '2026-12-09': jsonl(scopeRows) },
+    language: 'en',
+    localStorage: { preferredAuthors: JSON.stringify(['Lin']) }
+  });
+  await waitForIds(authorHarness, ['2605.81001', '2605.81002']);
+  assert.deepEqual(matchedIds(authorHarness), ['2605.81002']);
+  const authorPromote = () => authorHarness.doc.querySelectorAll('[data-personalize-promote]')[0];
+  authorPromote().click();
+  await waitForIds(authorHarness, ['2605.81002', '2605.81001']);
+  authorPromote().click();
+  await waitForIds(authorHarness, ['2605.81001', '2605.81002']);
+
+  return {
+    keywordMatched: ['2605.90002'],
+    keywordOrderRestored: cardIds(keywordHarness),
+    authorScopeMatched: ['2605.81002'],
+    authorScopeOrderRestored: cardIds(authorHarness)
+  };
 }
 
 async function emptyScenario(scenario) {
@@ -575,6 +830,16 @@ async function markedScenario(scenario) {
         id: '2605.forged1', marked_at: 20, title: 'Forged Saved', summary: 'Missing rank',
         url: 'https://arxiv.org/abs/2605.forged1', date: '2026-12-01', curated: true,
         recordKind: 'curated', quality_score: 99, quality_coverage: 0.5
+      },
+      {
+        id: '2605.forged2', marked_at: 30, title: 'Fractional Rank Saved', summary: 'Bad rank',
+        url: 'https://arxiv.org/abs/2605.forged2', date: '2026-12-01', curated: true,
+        recordKind: 'curated', quality_rank: 1.5, quality_score: 99, quality_coverage: 0.5
+      },
+      {
+        id: '2605.forged3', marked_at: 40, title: 'Wrong Kind Saved', summary: 'Bad kind',
+        url: 'https://arxiv.org/abs/2605.forged3', date: '2026-12-01', curated: true,
+        recordKind: 'legacy', quality_rank: 1, quality_score: 99, quality_coverage: 0.5
       }
     ]
   });
@@ -593,16 +858,19 @@ async function markedScenario(scenario) {
   assert.equal(saved.body.quality_coverage, 0.5);
   assert.ok(Array.isArray(saved.body.quality_tags));
 
+  harness.sandbox.Curated = undefined;
   await harness.navigate('marked');
-  await harness.waitFor(() => harness.doc.querySelectorAll('#markedList .paper-ref').length === 3, 4000);
+  await harness.waitFor(() => harness.doc.querySelectorAll('#markedList .paper-ref').length === 5, 4000);
   const qualityBadges = harness.doc.querySelectorAll('#markedList .quality-badge');
   const legacyTags = harness.doc.querySelectorAll('#markedList .legacy-tag');
   assert.equal(qualityBadges.length, 1);
-  assert.equal(legacyTags.length, 2);
+  assert.equal(legacyTags.length, 4);
   assert.match(qualityBadges[0].textContent, /#1/);
   const markedHtml = harness.doc.getElementById('markedList').textContent;
   assert.ok(markedHtml.includes('Legacy Saved'));
   assert.ok(markedHtml.includes('Forged Saved'));
+  assert.ok(markedHtml.includes('Fractional Rank Saved'));
+  assert.ok(markedHtml.includes('Wrong Kind Saved'));
   return { qualityBadges: qualityBadges.length, legacyTags: legacyTags.length };
 }
 
@@ -654,13 +922,32 @@ async function statsScenario(scenario) {
   emptyHarness.fireDOMContentLoaded();
   await emptyHarness.waitFor(() => emptyHarness.sandbox.Router && emptyHarness.sandbox.Router.current === 'papers', 4000);
   await emptyHarness.navigate('stats');
-  await emptyHarness.waitFor(() => emptyHarness.doc.querySelector('.empty-state') != null, 6000);
-  const empty = emptyHarness.doc.querySelector('.empty-state');
+  await emptyHarness.waitFor(() => emptyHarness.doc.querySelector('#papersList .empty-state') != null, 6000);
+  const empty = emptyHarness.doc.querySelector('#papersList .empty-state');
   assert.equal(empty.getAttribute('data-empty-state'), 'curated');
   assert.equal(emptyHarness.doc.getElementById('papersList').textContent.includes('Forged Stats Row'), false);
   assert.match(emptyHarness.doc.getElementById('papersList').textContent, /Hidden invalid 1/);
 
-  return { curated: 3, legacy: 1, rejected: 1, total: 4, hit: 3 };
+  const mixedText = taskLines[0] + '\n' + JSON.stringify(legacy) + '\n';
+  const mixedHarness = makeHarness({
+    dates: ['2026-12-10'],
+    fileTexts: { '2026-12-10': mixedText },
+    language: 'en'
+  });
+  mixedHarness.fireDOMContentLoaded();
+  await mixedHarness.waitFor(() => mixedHarness.sandbox.Router &&
+    mixedHarness.sandbox.Router.current === 'papers', 4000);
+  mixedHarness.sandbox.Curated = undefined;
+  await mixedHarness.navigate('stats');
+  await mixedHarness.waitFor(() => mixedHarness.doc.querySelector('#papersList .empty-state') != null, 6000);
+  const mixedEmpty = mixedHarness.doc.querySelector('#papersList .empty-state');
+  assert.equal(mixedEmpty.getAttribute('data-empty-state'), 'curated');
+  assert.equal(mixedHarness.doc.getElementById('papersList').textContent.includes('Legacy Stats Row'), false);
+  assert.match(mixedHarness.doc.getElementById('papersList').textContent, /Hidden invalid 2/);
+  const mixedRejected = mixedHarness.doc.querySelector('#papersList [data-rejected-count]');
+  assert.equal(mixedRejected.getAttribute('data-rejected-count'), '2');
+
+  return { curated: 3, legacy: 1, rejected: 1, total: 4, hit: 3, fallbackRejected: 2 };
 }
 
 (async () => {
@@ -668,6 +955,7 @@ async function statsScenario(scenario) {
   const results = {};
   results.task5 = await task5Scenario(scenario);
   results.publisher = await publisherScenario(scenario);
+  results.focus = await focusScenario(scenario);
   results.legacy = await legacyScenario(scenario);
   results.empty = await emptyScenario(scenario);
   results.marked = await markedScenario(scenario);
