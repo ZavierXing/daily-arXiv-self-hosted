@@ -8,10 +8,11 @@ import os
 import re
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from quality.identity import pre_analysis_eligible
 from quality.identity_models import (
     AUTHORIZATION_STATE_ACTIVE,
     IDENTITY_PROVENANCE_VERIFIED_EXACT,
@@ -30,7 +31,13 @@ from quality.identity_storage import (
     persist_authorization_batch,
     revoke_authorization_batch,
 )
+from quality.identity_worker_payload import (
+    IdentityWorkerError,
+    _deserialize_work_observations,
+)
+from quality.registry import RegistryBundle, load_registry_bundle
 from storage.db import write_tx
+from storage.schema import dumps_json_strict
 
 AUTHORIZATION_MANIFEST_SCHEMA_VERSION = 1
 MANIFEST_ID_PREFIX = "manifest-v1-"
@@ -109,6 +116,41 @@ def _hash_canonical(payload: Mapping[str, Any]) -> str:
     return f"sha256:{hashlib.sha256(data).hexdigest()}"
 
 
+def resolve_active_registry(
+    registry: RegistryBundle | str | os.PathLike[str] | None = None,
+    *,
+    registry_path: str | os.PathLike[str] | None = None,
+    active_registry_snapshot_id: str | None = None,
+) -> tuple[RegistryBundle | None, str | None]:
+    """Resolve the independently trusted active registry and optional snapshot pin."""
+    bundle: RegistryBundle | None = None
+    effective_path = registry_path
+    if isinstance(registry, RegistryBundle):
+        if effective_path is not None:
+            return None, "active_registry_unavailable"
+        bundle = registry
+    elif registry is not None:
+        if effective_path is not None:
+            return None, "active_registry_unavailable"
+        effective_path = registry  # type: ignore[assignment]
+    if bundle is None:
+        if effective_path is None:
+            return None, "active_registry_unavailable"
+        try:
+            bundle = load_registry_bundle(Path(effective_path))
+        except Exception:
+            return None, "active_registry_unavailable"
+    if active_registry_snapshot_id is not None:
+        if (
+            not isinstance(active_registry_snapshot_id, str)
+            or not _FINGERPRINT_RE.fullmatch(active_registry_snapshot_id)
+        ):
+            return None, "active_registry_unavailable"
+        if bundle.snapshot_id != active_registry_snapshot_id:
+            return None, "active_registry_mismatch"
+    return bundle, None
+
+
 def _require_text(value: Any, code: str, field: str) -> str:
     if (
         not isinstance(value, str)
@@ -176,6 +218,23 @@ def _coerce_manifest_payload(source: Any) -> Mapping[str, Any]:
         )
     if not isinstance(payload, Mapping):
         raise AuthorizationManifestError("invalid_manifest", "manifest must be a JSON object")
+    if isinstance(source, Mapping):
+        try:
+            encoded = json.dumps(
+                payload,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise AuthorizationManifestError(
+                "invalid_manifest", "manifest must be strict JSON"
+            ) from exc
+        if len(encoded) > MAX_AUTHORIZATION_MANIFEST_BYTES:
+            raise AuthorizationManifestError(
+                "manifest_too_large", "manifest exceeds byte ceiling"
+            )
     return payload
 
 
@@ -264,7 +323,16 @@ def _parse_entry(
 def parse_authorization_manifest(source: Any) -> AuthorizationManifest:
     """Validate and normalize an immutable manifest v1 document."""
     if isinstance(source, AuthorizationManifest):
-        return source
+        source = {
+            "schema_version": source.schema_version,
+            "batch_id": source.batch_id,
+            "report_id": source.report_id,
+            "source": source.source,
+            "entries": [
+                _authorization_to_dict(entry) for entry in source.entries
+            ],
+            "manifest_id": source.manifest_id,
+        }
     payload = _coerce_manifest_payload(source)
     try:
         json.dumps(payload, allow_nan=False)
@@ -480,6 +548,55 @@ def load_current_verified_metadata(
         return None
 
 
+def _load_latest_verified_observations(
+    conn: sqlite3.Connection,
+    metadata: PaperMetadata,
+    expected_metadata_fingerprint: str,
+) -> tuple[Any, ...] | None:
+    row = conn.execute(
+        """SELECT observation_id, fetch_token, observed_at, source_version,
+                  identity_provenance, normalized_payload_json
+           FROM quality_identity_observations
+           WHERE arxiv_id=? AND version=? AND provider='openalex'
+           ORDER BY fetch_token DESC, observation_id DESC
+           LIMIT 1""",
+        (metadata.arxiv_id, metadata.version),
+    ).fetchone()
+    if row is None:
+        return None
+    if row["identity_provenance"] != IDENTITY_PROVENANCE_VERIFIED_EXACT:
+        return None
+    try:
+        payload = _strict_json_loads(str(row["normalized_payload_json"]))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("metadata_observation_fingerprint") != expected_metadata_fingerprint:
+        return None
+    if payload.get("metadata_observation_id") != metadata.observation_id:
+        return None
+    if payload.get("metadata_doi") != metadata.doi:
+        return None
+    if payload.get("requested_arxiv_id") != metadata.arxiv_id:
+        return None
+    if payload.get("requested_version") != metadata.version:
+        return None
+    try:
+        return _deserialize_work_observations(
+            payload,
+            row_id=int(row["observation_id"]),
+            row_observed_at=int(row["observed_at"]),
+            row_fetch_token=int(row["fetch_token"]),
+            row_source_version=str(row["source_version"]),
+            row_provenance=str(row["identity_provenance"]),
+            expected_arxiv_id=metadata.arxiv_id,
+            expected_version=metadata.version,
+        )
+    except (IdentityWorkerError, TypeError, ValueError):
+        return None
+
+
 def _load_latest_resolution(
     conn: sqlite3.Connection, arxiv_id: str, version: int
 ) -> sqlite3.Row | None:
@@ -591,8 +708,10 @@ def validate_authorization_current(
     now_ms: int,
     active_registry_snapshot_id: str | None = None,
     expected_resolution_id: int | None = None,
+    registry: RegistryBundle | str | os.PathLike[str] | None = None,
+    registry_path: str | os.PathLike[str] | None = None,
 ) -> tuple[bool, str | None]:
-    """Validate one approval against current metadata and latest resolution state."""
+    """Validate one approval against current metadata, evidence, and latest resolution."""
     if not isinstance(authorization, AnalysisAuthorization):
         return False, "invalid_authorization"
     for field in (
@@ -611,10 +730,14 @@ def validate_authorization_current(
         != PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION
     ):
         return False, "rule_version_changed"
-    if (
-        active_registry_snapshot_id is not None
-        and authorization.registry_snapshot_id != active_registry_snapshot_id
-    ):
+    bundle, registry_reason = resolve_active_registry(
+        registry,
+        registry_path=registry_path,
+        active_registry_snapshot_id=active_registry_snapshot_id,
+    )
+    if bundle is None:
+        return False, registry_reason or "active_registry_unavailable"
+    if authorization.registry_snapshot_id != bundle.snapshot_id:
         return False, "active_registry_mismatch"
     if authorization.expires_at_ms is not None:
         if (
@@ -644,18 +767,50 @@ def validate_authorization_current(
     latest = _load_latest_resolution(conn, base, version)
     if latest is None:
         return False, "resolution_missing"
-    return _validate_resolution_row(
+    ok, reason = _validate_resolution_row(
         latest,
         arxiv_id=base,
         version=version,
         resolution_fingerprint=authorization.resolution_fingerprint,
         metadata_fingerprint=authorization.metadata_observation_fingerprint,
-        registry_snapshot_id=authorization.registry_snapshot_id,
+        registry_snapshot_id=bundle.snapshot_id,
         identity_rule_version=authorization.identity_rule_version,
         eligibility_rule_version=authorization.eligibility_rule_version,
         expected_resolution_id=expected_resolution_id,
-        active_registry_snapshot_id=active_registry_snapshot_id,
+        active_registry_snapshot_id=bundle.snapshot_id,
     )
+    if not ok:
+        return False, reason
+    observations = _load_latest_verified_observations(
+        conn, metadata, authorization.metadata_observation_fingerprint
+    )
+    if observations is None:
+        return False, "resolution_evidence_unavailable"
+    try:
+        derived = pre_analysis_eligible(
+            metadata,
+            bundle,
+            observations,
+            evidence_cutoff_ms=latest["evidence_cutoff_ms"],
+        )
+    except (IdentityContractError, TypeError, ValueError):
+        return False, "resolution_evidence_invalid"
+    if (
+        not derived.eligible
+        or derived.resolution_fingerprint != latest["resolution_fingerprint"]
+        or derived.metadata_observation_fingerprint
+        != authorization.metadata_observation_fingerprint
+        or derived.registry_snapshot_id != bundle.snapshot_id
+    ):
+        return False, "resolution_evidence_mismatch"
+    try:
+        stored_payload = _strict_json_loads(str(latest["resolution_json"]))
+        derived_payload = json.loads(dumps_json_strict(asdict(derived.identity)))
+    except (IdentityContractError, TypeError, ValueError):
+        return False, "resolution_evidence_invalid"
+    if not isinstance(stored_payload, dict) or stored_payload != derived_payload:
+        return False, "resolution_evidence_mismatch"
+    return True, None
 
 
 def apply_authorization_manifest(
@@ -664,6 +819,8 @@ def apply_authorization_manifest(
     *,
     now_ms: int | None = None,
     active_registry_snapshot_id: str | None = None,
+    registry: RegistryBundle | str | os.PathLike[str] | None = None,
+    registry_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, int]:
     """Validate manifest v1 against current evidence and apply it transactionally."""
     parsed = parse_authorization_manifest(manifest)
@@ -676,6 +833,16 @@ def apply_authorization_manifest(
         )
     if not parsed.entries:
         return {"members_inserted": 0, "members_total": 0}
+    bundle, registry_reason = resolve_active_registry(
+        registry,
+        registry_path=registry_path,
+        active_registry_snapshot_id=active_registry_snapshot_id,
+    )
+    if bundle is None:
+        raise AuthorizationManifestError(
+            registry_reason or "active_registry_unavailable",
+            "trusted active registry is required to apply authorizations",
+        )
     first = parsed.entries[0]
     with write_tx(conn):
         for entry in parsed.entries:
@@ -693,7 +860,8 @@ def apply_authorization_manifest(
                 conn,
                 entry,
                 now_ms=now,
-                active_registry_snapshot_id=active_registry_snapshot_id,
+                active_registry_snapshot_id=bundle.snapshot_id,
+                registry=bundle,
             )
             if not ok:
                 raise AuthorizationManifestError(
@@ -720,29 +888,19 @@ def revoke_authorization_manifest(
 ) -> int:
     """Revoke an authorization batch transactionally by manifest or batch id."""
     now = _resolve_now(now_ms)
-    if isinstance(target, AuthorizationManifest):
-        batch_id = target.batch_id
-    elif isinstance(target, Mapping):
-        batch_id = parse_authorization_manifest(target).batch_id
-    elif isinstance(target, (bytes, bytearray, os.PathLike)):
-        batch_id = parse_authorization_manifest(target).batch_id
-    elif isinstance(target, str):
-        if target.lstrip().startswith("{"):
-            batch_id = parse_authorization_manifest(target).batch_id
-        else:
-            try:
-                target_path = Path(target)
-                is_file = target_path.is_file()
-            except OSError:
-                is_file = False
-            if is_file:
-                batch_id = parse_authorization_manifest(target_path).batch_id
-            else:
-                batch_id = _require_text(target, "invalid_batch", "batch_id")
-    else:
-        raise AuthorizationManifestError(
-            "invalid_batch", "revoke target must be a batch id or manifest"
-        )
+    if isinstance(target, str) and not target.lstrip().startswith("{"):
+        try:
+            target_path = Path(target)
+            is_file = target_path.is_file()
+        except OSError:
+            is_file = False
+        if not is_file:
+            batch_id = _require_text(target, "invalid_batch", "batch_id")
+            return revoke_authorization_batch(conn, batch_id, now_ms=now)
+        target = target_path
+    if isinstance(target, str):
+        target = parse_authorization_manifest(target)
+    batch_id = parse_authorization_manifest(target).batch_id
     return revoke_authorization_batch(conn, batch_id, now_ms=now)
 
 
@@ -754,8 +912,17 @@ def check_claim_authorization(
     analysis_profile: str,
     now_ms: int,
     active_registry_snapshot_id: str | None = None,
+    registry: RegistryBundle | str | os.PathLike[str] | None = None,
+    registry_path: str | os.PathLike[str] | None = None,
 ) -> tuple[bool, str | None]:
     """Revalidate any active exact approval for one consumer job at claim time."""
+    bundle, registry_reason = resolve_active_registry(
+        registry,
+        registry_path=registry_path,
+        active_registry_snapshot_id=active_registry_snapshot_id,
+    )
+    if bundle is None:
+        return False, registry_reason or "active_registry_unavailable"
     rows = conn.execute(
         """SELECT m.*, b.state AS batch_state
            FROM quality_authorization_members m
@@ -798,8 +965,9 @@ def check_claim_authorization(
             conn,
             auth,
             now_ms=now_ms,
-            active_registry_snapshot_id=active_registry_snapshot_id,
+            active_registry_snapshot_id=bundle.snapshot_id,
             expected_resolution_id=int(member["resolution_id"]),
+            registry=bundle,
         )
         if ok:
             return True, None
@@ -817,6 +985,7 @@ __all__ = [
     "check_claim_authorization",
     "load_current_verified_metadata",
     "parse_authorization_manifest",
+    "resolve_active_registry",
     "revoke_authorization_manifest",
     "validate_authorization_current",
 ]

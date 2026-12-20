@@ -115,6 +115,7 @@ class ConsumerConfig:
     retry_base_seconds: int = DEFAULT_RETRY_BASE_SECONDS
     retry_max_seconds: int = DEFAULT_RETRY_MAX_SECONDS
     authorization_enforcement: bool = False
+    authorization_registry_path: str | None = None
     authorization_registry_snapshot_id: str | None = None
 
 
@@ -130,6 +131,7 @@ def load_consumer_config(
     max_papers_per_trigger: int | None = None,
     max_runtime_seconds: int | None = None,
     authorization_enforcement: bool | None = None,
+    authorization_registry_path: str | os.PathLike[str] | None = None,
     authorization_registry_snapshot_id: str | None = None,
 ) -> ConsumerConfig:
     """Load and strictly validate consumer configuration via storage.config helpers."""
@@ -213,6 +215,19 @@ def load_consumer_config(
     else:
         raise ConsumerConfigError("authorization_enforcement must be boolean")
 
+    if authorization_registry_path is None:
+        raw_registry_path = (
+            os.environ.get("QUALITY_AUTHORIZATION_REGISTRY_DIR", "").strip()
+            or os.environ.get("QUALITY_RANKING_REGISTRY_DIR", "").strip()
+        )
+        auth_registry_path = raw_registry_path or None
+    else:
+        auth_registry_path = str(authorization_registry_path).strip() or None
+    if auth_enabled and auth_registry_path is None:
+        raise ConsumerConfigError(
+            "authorization enforcement requires QUALITY_AUTHORIZATION_REGISTRY_DIR or QUALITY_RANKING_REGISTRY_DIR"
+        )
+
     if authorization_registry_snapshot_id is None:
         raw_snapshot = os.environ.get(
             "QUALITY_AUTHORIZATION_REGISTRY_SNAPSHOT_ID", ""
@@ -243,5 +258,6 @@ def load_consumer_config(
         retry_base_seconds=retry_base,
         retry_max_seconds=retry_max,
         authorization_enforcement=auth_enabled,
+        authorization_registry_path=auth_registry_path,
         authorization_registry_snapshot_id=auth_snapshot,
     )

@@ -205,6 +205,61 @@ def seed_paper(
         observed_at=observed_at,
         identity_provenance=provenance,
     )
+    work_payload = {
+        "provider": "openalex",
+        "work_id": "W1",
+        "arxiv_id": arxiv_id,
+        "version": version,
+        "title": title,
+        "authors": [
+            {
+                "name": author,
+                "author_id": author_id,
+                "collective": False,
+                "institutions": [
+                    {"openalex_id": "I1003", "name": "Princeton University"}
+                ],
+                "raw_affiliations": ["Princeton University"],
+            }
+        ],
+        "linked_dois": [canonical_arxiv_doi(arxiv_id)],
+        "doi": None,
+        "authors_truncated": False,
+    }
+    from storage.schema import dumps_json_strict
+
+    payload = {
+        "payload_version": 1,
+        "provider": "openalex",
+        "metadata_observation_fingerprint": qi.metadata_observation_fingerprint(
+            metadata
+        ),
+        "metadata_observation_id": metadata.observation_id,
+        "metadata_doi": metadata.doi,
+        "requested_arxiv_id": arxiv_id,
+        "requested_version": version,
+        "requested_doi": canonical_arxiv_doi(arxiv_id),
+        "outcome_status": "found" if eligible else "not_found",
+        "outcome_reason": "found" if eligible else "not_found",
+        "observations": [work_payload] if eligible else [],
+    }
+    with write_tx(c):
+        cur_obs = c.execute(
+            """INSERT INTO quality_identity_observations (
+                   arxiv_id, version, provider, fetch_token, observed_at,
+                   source, source_version, identity_provenance,
+                   normalized_payload_json
+               ) VALUES (?, ?, 'openalex', ?, ?, 'openalex',
+                         'openalex_work_v1', 'verified_exact', ?)""",
+            (
+                arxiv_id,
+                version,
+                fetch_token,
+                observed_at,
+                dumps_json_strict(payload),
+            ),
+        )
+        identity_observation_id = int(cur_obs.lastrowid)
     work = qi._work(
         arxiv_id=arxiv_id,
         version=version,
@@ -217,9 +272,11 @@ def seed_paper(
         ),
         linked_dois=(canonical_arxiv_doi(arxiv_id),),
         observed_at=observed_at,
-        observation_id=1000 + observation_id,
+        observation_id=f"{identity_observation_id}:0",
         fetch_token=fetch_token,
-        revision=revision,
+        revision=fetch_token,
+        source_version="openalex_work_v1",
+        identity_provenance="verified_exact",
     )
     eligibility = pre_analysis_eligible(
         metadata,
@@ -439,7 +496,7 @@ def test_manifest_v1_parse_rejects_tamper_duplicate_fields_and_versions(
         forged_resealed = reseal_manifest(tampered)
         parsed_forged = parse_authorization_manifest(forged_resealed)
         with pytest.raises(AuthorizationManifestError) as exc_info:
-            apply_authorization_manifest(c, parsed_forged, now_ms=NOW)
+            apply_authorization_manifest(c, parsed_forged, now_ms=NOW, registry=REGISTRY)
         assert exc_info.value.code == "authorization_not_current"
         assert c.execute(
             "SELECT COUNT(*) FROM quality_authorization_batches"
@@ -490,9 +547,9 @@ def test_apply_exact_replay_partial_replay_and_revoke(
             batch_id="batch-2",
             report_id="report-2",
         )
-        applied = apply_authorization_manifest(c, manifest, now_ms=NOW)
+        applied = apply_authorization_manifest(c, manifest, now_ms=NOW, registry=REGISTRY)
         assert applied == {"members_inserted": 1, "members_total": 1}
-        replay = apply_authorization_manifest(c, manifest, now_ms=NOW + 1)
+        replay = apply_authorization_manifest(c, manifest, now_ms=NOW + 1, registry=REGISTRY)
         assert replay == {"members_inserted": 0, "members_total": 1}
 
         two_manifest = manifest_for(
@@ -500,7 +557,7 @@ def test_apply_exact_replay_partial_replay_and_revoke(
         )
         # Original single-member batch cannot be replayed with a different member set.
         with pytest.raises(IdentityStorageError) as exc_info:
-            apply_authorization_manifest(c, two_manifest, now_ms=NOW + 2)
+            apply_authorization_manifest(c, two_manifest, now_ms=NOW + 2, registry=REGISTRY)
         assert exc_info.value.code == "batch_member_mismatch"
         assert c.execute(
             "SELECT COUNT(*) FROM quality_authorization_members WHERE batch_id='batch-2'"
@@ -519,7 +576,7 @@ def test_apply_exact_replay_partial_replay_and_revoke(
         batch3_manifest = manifest_for(
             batch3_auths, batch_id="batch-3", report_id="report-3"
         )
-        assert apply_authorization_manifest(c, batch3_manifest, now_ms=NOW) == {
+        assert apply_authorization_manifest(c, batch3_manifest, now_ms=NOW, registry=REGISTRY) == {
             "members_inserted": 2,
             "members_total": 2,
         }
@@ -527,7 +584,7 @@ def test_apply_exact_replay_partial_replay_and_revoke(
             batch3_auths[:1], batch_id="batch-3", report_id="report-3"
         )
         with pytest.raises(IdentityStorageError) as exc_info:
-            apply_authorization_manifest(c, partial, now_ms=NOW + 1)
+            apply_authorization_manifest(c, partial, now_ms=NOW + 1, registry=REGISTRY)
         assert exc_info.value.code == "batch_member_mismatch"
         assert c.execute(
             "SELECT COUNT(*) FROM quality_authorization_members WHERE batch_id='batch-3'"
@@ -539,13 +596,13 @@ def test_apply_exact_replay_partial_replay_and_revoke(
             "SELECT state, revoked_at FROM quality_authorization_batches WHERE batch_id='batch-3'"
         ).fetchone()[:] == ("revoked", NOW + 5)
         with pytest.raises(IdentityStorageError) as exc_info:
-            apply_authorization_manifest(c, partial, now_ms=NOW + 7)
+            apply_authorization_manifest(c, partial, now_ms=NOW + 7, registry=REGISTRY)
         assert exc_info.value.code in ("batch_revoked", "batch_member_mismatch")
 
         empty_manifest = manifest_for(
             [], batch_id="batch-empty", report_id="report-empty", source={}
         )
-        assert apply_authorization_manifest(c, empty_manifest, now_ms=NOW) == {
+        assert apply_authorization_manifest(c, empty_manifest, now_ms=NOW, registry=REGISTRY) == {
             "members_inserted": 0,
             "members_total": 0,
         }
@@ -589,7 +646,7 @@ def test_apply_requires_current_eligible_and_rolls_back_on_failure(
             report_id="report-rollback",
         )
         with pytest.raises(AuthorizationManifestError) as exc_info:
-            apply_authorization_manifest(c, mixed, now_ms=NOW)
+            apply_authorization_manifest(c, mixed, now_ms=NOW, registry=REGISTRY)
         assert exc_info.value.code == "authorization_not_current"
         assert c.execute(
             "SELECT COUNT(*) FROM quality_authorization_batches WHERE batch_id='batch-rollback'"
@@ -609,7 +666,7 @@ def test_apply_requires_current_eligible_and_rolls_back_on_failure(
             [expired], batch_id="batch-expired", report_id="report-expired"
         )
         with pytest.raises(AuthorizationManifestError) as exc_info:
-            apply_authorization_manifest(c, expired_manifest, now_ms=NOW)
+            apply_authorization_manifest(c, expired_manifest, now_ms=NOW, registry=REGISTRY)
         assert exc_info.value.code == "authorization_not_current"
         assert c.execute(
             "SELECT COUNT(*) FROM quality_authorization_batches WHERE batch_id='batch-expired'"
@@ -629,7 +686,7 @@ def test_apply_requires_current_eligible_and_rolls_back_on_failure(
             source={},
         )
         with pytest.raises(AuthorizationManifestError) as exc_info:
-            apply_authorization_manifest(c, old_rule_manifest, now_ms=NOW)
+            apply_authorization_manifest(c, old_rule_manifest, now_ms=NOW, registry=REGISTRY)
         assert exc_info.value.code == "authorization_not_current"
         assert c.execute(
             "SELECT COUNT(*) FROM quality_authorization_batches WHERE batch_id='batch-old-rule'"
@@ -675,12 +732,12 @@ def test_apply_and_current_check_reject_metadata_changes(
             )
             expected_reason = "metadata_unverified_or_missing"
         assert load_current_verified_metadata(c, seeded.arxiv_id, 1) is None if change == "non_verified" else True
-        ok, reason = validate_authorization_current(c, auth, now_ms=NOW)
+        ok, reason = validate_authorization_current(c, auth, now_ms=NOW, registry=REGISTRY)
         assert ok is False
         assert reason == expected_reason
         manifest = manifest_for([auth])
         with pytest.raises(AuthorizationManifestError) as exc_info:
-            apply_authorization_manifest(c, manifest, now_ms=NOW)
+            apply_authorization_manifest(c, manifest, now_ms=NOW, registry=REGISTRY)
         assert exc_info.value.code == "authorization_not_current"
     finally:
         c.close()
@@ -694,9 +751,8 @@ def test_latest_resolution_registry_conflict_and_duplicate_json_rejections(
         seeded = seed_paper(c, "2605.10001")
         auth = authorization_for(seeded)
         assert apply_authorization_manifest(
-            c, manifest_for([auth]), now_ms=NOW
-        ) == {"members_inserted": 1, "members_total": 1}
-        assert validate_authorization_current(c, auth, now_ms=NOW) == (True, None)
+            c, manifest_for([auth]), now_ms=NOW, registry=REGISTRY) == {"members_inserted": 1, "members_total": 1}
+        assert validate_authorization_current(c, auth, now_ms=NOW, registry=REGISTRY) == (True, None)
 
         # Newer unverified resolution supersedes the older eligible row.
         unverified = pre_analysis_eligible(seeded.metadata, REGISTRY, [])
@@ -708,8 +764,7 @@ def test_latest_resolution_registry_conflict_and_duplicate_json_rejections(
             eligibility=unverified,
         )
         ok, reason = validate_authorization_current(
-            c, auth, now_ms=NOW, expected_resolution_id=seeded.resolution_id
-        )
+            c, auth, now_ms=NOW, expected_resolution_id=seeded.resolution_id, registry=REGISTRY)
         assert ok is False
         assert reason == "stale_resolution"
 
@@ -723,8 +778,7 @@ def test_latest_resolution_registry_conflict_and_duplicate_json_rejections(
             manifest_for(
                 [auth2], batch_id="batch-2", report_id="report-2"
             ),
-            now_ms=NOW,
-        ) == {"members_inserted": 1, "members_total": 1}
+            now_ms=NOW, registry=REGISTRY) == {"members_inserted": 1, "members_total": 1}
         conflict_work = qi._work(
             arxiv_id=seeded2.arxiv_id,
             version=1,
@@ -745,8 +799,7 @@ def test_latest_resolution_registry_conflict_and_duplicate_json_rejections(
             eligibility=conflict_elig,
         )
         ok, reason = validate_authorization_current(
-            c, auth2, now_ms=NOW, expected_resolution_id=seeded2.resolution_id
-        )
+            c, auth2, now_ms=NOW, expected_resolution_id=seeded2.resolution_id, registry=REGISTRY)
         assert ok is False
         assert reason == "stale_resolution"
 
@@ -760,8 +813,7 @@ def test_latest_resolution_registry_conflict_and_duplicate_json_rejections(
             manifest_for(
                 [auth3], batch_id="batch-3", report_id="report-3"
             ),
-            now_ms=NOW,
-        ) == {"members_inserted": 1, "members_total": 1}
+            now_ms=NOW, registry=REGISTRY) == {"members_inserted": 1, "members_total": 1}
         add_newer_resolution(
             c,
             seeded3,
@@ -770,8 +822,7 @@ def test_latest_resolution_registry_conflict_and_duplicate_json_rejections(
             registry_snapshot_id="sha256:" + "9" * 64,
         )
         ok, reason = validate_authorization_current(
-            c, auth3, now_ms=NOW, expected_resolution_id=seeded3.resolution_id
-        )
+            c, auth3, now_ms=NOW, expected_resolution_id=seeded3.resolution_id, registry=REGISTRY)
         assert ok is False
         assert reason == "stale_resolution"
 
@@ -785,8 +836,7 @@ def test_latest_resolution_registry_conflict_and_duplicate_json_rejections(
             manifest_for(
                 [auth4], batch_id="batch-4", report_id="report-4"
             ),
-            now_ms=NOW,
-        ) == {"members_inserted": 1, "members_total": 1}
+            now_ms=NOW, registry=REGISTRY) == {"members_inserted": 1, "members_total": 1}
         add_newer_resolution(
             c,
             seeded4,
@@ -795,8 +845,7 @@ def test_latest_resolution_registry_conflict_and_duplicate_json_rejections(
             rule_version="v0",
         )
         ok, reason = validate_authorization_current(
-            c, auth4, now_ms=NOW, expected_resolution_id=seeded4.resolution_id
-        )
+            c, auth4, now_ms=NOW, expected_resolution_id=seeded4.resolution_id, registry=REGISTRY)
         assert ok is False
         assert reason == "stale_resolution"
 
@@ -808,8 +857,7 @@ def test_latest_resolution_registry_conflict_and_duplicate_json_rejections(
                 c,
                 manifest_for([auth5], batch_id="batch-active-reg", report_id="report-active-reg"),
                 now_ms=NOW,
-                active_registry_snapshot_id="sha256:" + "8" * 64,
-            )
+                active_registry_snapshot_id="sha256:" + "8" * 64, registry=REGISTRY)
     finally:
         c.close()
 
@@ -899,8 +947,7 @@ def test_stored_resolution_duplicate_json_keys_rejected(tmp_path: Path) -> None:
             c,
             replace(auth, batch_id="batch-dup", report_id="report-dup"),
             now_ms=NOW,
-            expected_resolution_id=new_res_id,
-        )
+            expected_resolution_id=new_res_id, registry=REGISTRY)
         assert ok is False
         assert reason == "invalid_resolution_payload"
     finally:
@@ -925,7 +972,7 @@ def test_manifest_path_and_source_mismatch_validation(tmp_path: Path) -> None:
         path.write_text(json.dumps(manifest), encoding="utf-8")
         parsed = parse_authorization_manifest(path)
         assert parsed.batch_id == "batch-1"
-        assert apply_authorization_manifest(c, path, now_ms=NOW) == {
+        assert apply_authorization_manifest(c, path, now_ms=NOW, registry=REGISTRY) == {
             "members_inserted": 1,
             "members_total": 1,
         }
@@ -939,5 +986,306 @@ def test_manifest_path_and_source_mismatch_validation(tmp_path: Path) -> None:
             parse_authorization_manifest(b"not json")
         with pytest.raises(AuthorizationManifestError):
             parse_authorization_manifest("x" * 1024)
+    finally:
+        c.close()
+
+def test_forged_cross_paper_resolution_and_arbitrary_fingerprint_fail_evidence(
+    tmp_path: Path,
+) -> None:
+    c, _, _ = open_store(tmp_path, "forged_cross_paper")
+    try:
+        eligible = seed_paper(c, "2605.10001", fetch_token=1)
+        other = seed_paper(
+            c,
+            "2605.10002",
+            fetch_token=2,
+            author="Other Author",
+            author_id="A9999",
+            eligible=False,
+        )
+        assert eligible.eligibility.eligible is True
+        assert other.eligibility.eligible is False
+        forged_identity = replace(
+            eligible.eligibility.identity,
+            arxiv_id=other.arxiv_id,
+            version=other.version,
+        )
+        forged = replace(
+            eligible.eligibility,
+            metadata_observation_fingerprint=(
+                other.eligibility.metadata_observation_fingerprint
+            ),
+            identity=forged_identity,
+        )
+        record_identity_resolution(
+            c,
+            forged,
+            observed_at=2000,
+            evidence_fingerprint="sha256:" + "5" * 64,
+        )
+        base_auth = authorization_for(eligible)
+        forged_auth = replace(
+            base_auth,
+            batch_id="batch-forged-cross",
+            report_id="report-forged-cross",
+            arxiv_id=other.arxiv_id,
+            version=other.version,
+            metadata_observation_fingerprint=(
+                other.eligibility.metadata_observation_fingerprint
+            ),
+        )
+        manifest = manifest_for(
+            [forged_auth],
+            batch_id="batch-forged-cross",
+            report_id="report-forged-cross",
+        )
+        with pytest.raises(AuthorizationManifestError) as exc_info:
+            apply_authorization_manifest(c, manifest, now_ms=NOW, registry=REGISTRY)
+        assert exc_info.value.code == "authorization_not_current"
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_authorization_batches "
+            "WHERE batch_id='batch-forged-cross'"
+        ).fetchone()[0] == 0
+
+        # Arbitrary matching resolution fingerprint still fails pure evidence derivation.
+        arbitrary_fp = "sha256:" + "7" * 64
+        forged_identity2 = replace(
+            forged_identity, resolution_fingerprint=arbitrary_fp
+        )
+        forged2 = replace(
+            forged,
+            resolution_fingerprint=arbitrary_fp,
+            identity=forged_identity2,
+        )
+        record_identity_resolution(
+            c,
+            forged2,
+            observed_at=2001,
+            evidence_fingerprint="sha256:" + "6" * 64,
+        )
+        forged_auth2 = replace(
+            forged_auth,
+            batch_id="batch-arbitrary",
+            report_id="report-arbitrary",
+            resolution_fingerprint=arbitrary_fp,
+        )
+        manifest2 = manifest_for(
+            [forged_auth2],
+            batch_id="batch-arbitrary",
+            report_id="report-arbitrary",
+        )
+        with pytest.raises(AuthorizationManifestError) as exc_info:
+            apply_authorization_manifest(c, manifest2, now_ms=NOW, registry=REGISTRY)
+        assert exc_info.value.code == "authorization_not_current"
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_authorization_batches "
+            "WHERE batch_id='batch-arbitrary'"
+        ).fetchone()[0] == 0
+    finally:
+        c.close()
+
+
+def test_missing_and_superseded_observation_evidence_fails_closed(
+    tmp_path: Path,
+) -> None:
+    c, _, _ = open_store(tmp_path, "missing_evidence")
+    try:
+        missing = seed_paper(c, "2605.10001", fetch_token=1)
+        auth_missing = authorization_for(
+            missing, batch_id="batch-missing", report_id="report-missing"
+        )
+        with write_tx(c):
+            c.execute(
+                "DELETE FROM quality_identity_observations WHERE arxiv_id=?",
+                (missing.arxiv_id,),
+            )
+        with pytest.raises(AuthorizationManifestError) as exc_info:
+            apply_authorization_manifest(
+                c,
+                manifest_for(
+                    [auth_missing],
+                    batch_id="batch-missing",
+                    report_id="report-missing",
+                ),
+                now_ms=NOW,
+                registry=REGISTRY,
+            )
+        assert exc_info.value.code == "authorization_not_current"
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_authorization_batches "
+            "WHERE batch_id='batch-missing'"
+        ).fetchone()[0] == 0
+
+        superseded = seed_paper(c, "2605.10002", fetch_token=2)
+        auth_superseded = authorization_for(
+            superseded, batch_id="batch-superseded", report_id="report-superseded"
+        )
+        payload = {
+            "payload_version": 1,
+            "provider": "openalex",
+            "metadata_observation_fingerprint": (
+                superseded.eligibility.metadata_observation_fingerprint
+            ),
+            "metadata_observation_id": superseded.metadata.observation_id,
+            "metadata_doi": superseded.metadata.doi,
+            "requested_arxiv_id": superseded.arxiv_id,
+            "requested_version": superseded.version,
+            "requested_doi": canonical_arxiv_doi(superseded.arxiv_id),
+            "outcome_status": "not_found",
+            "outcome_reason": "not_found",
+            "observations": [],
+        }
+        from storage.schema import dumps_json_strict
+
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO quality_identity_observations (
+                       arxiv_id, version, provider, fetch_token, observed_at,
+                       source, source_version, identity_provenance,
+                       normalized_payload_json
+                   ) VALUES (?, 1, 'openalex', 99, 2000, 'openalex',
+                             'openalex_work_v1', 'verified_exact', ?)""",
+                (superseded.arxiv_id, dumps_json_strict(payload)),
+            )
+        with pytest.raises(AuthorizationManifestError) as exc_info:
+            apply_authorization_manifest(
+                c,
+                manifest_for(
+                    [auth_superseded],
+                    batch_id="batch-superseded",
+                    report_id="report-superseded",
+                ),
+                now_ms=NOW,
+                registry=REGISTRY,
+            )
+        assert exc_info.value.code == "authorization_not_current"
+    finally:
+        c.close()
+
+
+def test_genuine_worker_produced_resolution_passes_evidence_verification(
+    tmp_path: Path,
+) -> None:
+    import test_identity_worker as wb
+    from quality.authorization import load_current_verified_metadata
+
+    c, _, _ = wb._new_store(tmp_path, "genuine_worker")
+    try:
+        result = wb._run_worker(
+            c, wb._QueueTransport(wb._ok_response(wb.ARXIV_ID))
+        )
+        assert result.outcomes[0].outcome == "found"
+        resolution = c.execute(
+            """SELECT * FROM quality_identity_resolutions
+               WHERE arxiv_id=? AND version=? ORDER BY resolution_id DESC LIMIT 1""",
+            (wb.ARXIV_ID, 1),
+        ).fetchone()
+        metadata = load_current_verified_metadata(c, wb.ARXIV_ID, 1)
+        assert metadata is not None
+        auth = AnalysisAuthorization(
+            batch_id="batch-worker",
+            report_id="report-worker",
+            arxiv_id=wb.ARXIV_ID,
+            version=1,
+            analysis_profile=PROFILE,
+            resolution_fingerprint=resolution["resolution_fingerprint"],
+            metadata_observation_fingerprint=resolution[
+                "metadata_observation_fingerprint"
+            ],
+            registry_snapshot_id=resolution["registry_snapshot_id"],
+            identity_rule_version=resolution["identity_rule_version"],
+            eligibility_rule_version=resolution["eligibility_rule_version"],
+            state="active",
+            expires_at_ms=None,
+        )
+        ok, reason = validate_authorization_current(
+            c, auth, now_ms=NOW, registry=REGISTRY
+        )
+        assert (ok, reason) == (True, None)
+        assert apply_authorization_manifest(
+            c,
+            manifest_for(
+                [auth], batch_id="batch-worker", report_id="report-worker"
+            ),
+            now_ms=NOW,
+            registry=REGISTRY,
+        ) == {"members_inserted": 1, "members_total": 1}
+    finally:
+        c.close()
+
+def test_parsed_manifest_objects_and_mapping_size_revalidated_before_mutation(
+    tmp_path: Path,
+) -> None:
+    c, _, _ = open_store(tmp_path, "manifest_object_validation")
+    try:
+        seeded = seed_paper(c, "2605.10001")
+        auth = authorization_for(
+            seeded, batch_id="batch-obj", report_id="report-obj"
+        )
+        valid = manifest_for(
+            [auth], batch_id="batch-obj", report_id="report-obj"
+        )
+        parsed = parse_authorization_manifest(valid)
+        round_trip = parse_authorization_manifest(parsed)
+        assert round_trip == parsed
+        assert apply_authorization_manifest(
+            c, round_trip, now_ms=NOW, registry=REGISTRY
+        ) == {"members_inserted": 1, "members_total": 1}
+
+        # Altered parsed object retaining the old digest is rejected by apply.
+        altered_schema = replace(parsed, schema_version=99)
+        with pytest.raises(AuthorizationManifestError):
+            apply_authorization_manifest(
+                c, altered_schema, now_ms=NOW + 1, registry=REGISTRY
+            )
+        altered_profile = replace(
+            parsed,
+            entries=(replace(parsed.entries[0], analysis_profile="other"),),
+        )
+        with pytest.raises(AuthorizationManifestError):
+            apply_authorization_manifest(
+                c, altered_profile, now_ms=NOW + 1, registry=REGISTRY
+            )
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_authorization_members WHERE batch_id='batch-obj'"
+        ).fetchone()[0] == 1
+
+        # Mutated source mapping also fails digest/source validation.
+        mutated_source = parse_authorization_manifest(valid)
+        mutated_source.source["profile"] = "other"
+        with pytest.raises(AuthorizationManifestError):
+            parse_authorization_manifest(mutated_source)
+        with pytest.raises(AuthorizationManifestError):
+            apply_authorization_manifest(
+                c, mutated_source, now_ms=NOW + 2, registry=REGISTRY
+            )
+
+        # Failed revocation of an altered parsed object leaves batch/member active.
+        with pytest.raises(AuthorizationManifestError):
+            revoke_authorization_manifest(c, altered_schema, now_ms=NOW + 3)
+        assert c.execute(
+            "SELECT state FROM quality_authorization_batches WHERE batch_id='batch-obj'"
+        ).fetchone()[0] == "active"
+        assert c.execute(
+            "SELECT state FROM quality_authorization_members WHERE batch_id='batch-obj'"
+        ).fetchone()[0] == "active"
+
+        # Unchanged round-trip revocation still works.
+        assert revoke_authorization_manifest(c, parsed, now_ms=NOW + 4) == 1
+
+        # Mapping inputs are also bounded by the manifest byte ceiling.
+        valid2 = manifest_for(
+            [authorization_for(
+                seeded, batch_id="batch-big", report_id="report-big"
+            ),],
+            batch_id="batch-big",
+            report_id="report-big",
+        )
+        huge = copy.deepcopy(valid2)
+        huge["source"] = {"blob": "x" * (1024 * 1024 + 10)}
+        huge = reseal_manifest(huge)
+        with pytest.raises(AuthorizationManifestError) as exc_info:
+            parse_authorization_manifest(huge)
+        assert exc_info.value.code == "manifest_too_large"
     finally:
         c.close()

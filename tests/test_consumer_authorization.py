@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,15 +22,24 @@ from consumer.queue import (
     report_queue_claimability,
 )
 from quality.authorization import (
+    AuthorizationManifestError,
     apply_authorization_manifest,
     build_authorization_manifest,
     revoke_authorization_manifest,
 )
-from quality.identity_storage import record_identity_resolution
+from quality.identity_models import (
+    IDENTITY_RESOLUTION_RULE_VERSION,
+    PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+)
+from quality.identity_storage import (
+    persist_authorization_batch,
+    record_identity_resolution,
+)
 from storage.db import write_tx
 
 PROFILE = base.PROFILE
 NOW = base.NOW
+REGISTRY_PATH = Path(__file__).resolve().parent / "fixtures" / "registry_v1"
 JOB_FIELDS = (
     "status",
     "attempt_count",
@@ -95,11 +105,15 @@ def test_policy_disabled_default_and_config_environment(monkeypatch) -> None:
     assert default.authorization_enforcement is False
     assert default.authorization_registry_snapshot_id is None
     monkeypatch.setenv("QUALITY_AUTHORIZATION_ENFORCEMENT", "1")
+    with pytest.raises(ConsumerConfigError):
+        load_consumer_config()
+    monkeypatch.setenv("QUALITY_RANKING_REGISTRY_DIR", str(REGISTRY_PATH))
     monkeypatch.setenv(
         "QUALITY_AUTHORIZATION_REGISTRY_SNAPSHOT_ID", "sha256:" + "a" * 64
     )
     enabled = load_consumer_config()
     assert enabled.authorization_enforcement is True
+    assert enabled.authorization_registry_path == str(REGISTRY_PATH)
     assert enabled.authorization_registry_snapshot_id == "sha256:" + "a" * 64
     monkeypatch.setenv("QUALITY_AUTHORIZATION_ENFORCEMENT", "maybe")
     with pytest.raises(ConsumerConfigError):
@@ -119,8 +133,7 @@ def test_enforcement_disabled_claims_without_approval_and_enabled_fails_closed(
         add_job(c, seeded.arxiv_id, created_at=10)
         # Default/disabled behavior is unchanged.
         disabled_report = report_queue_claimability(
-            c, current_profile=PROFILE, now_ms=NOW
-        )
+            c, current_profile=PROFILE, now_ms=NOW, registry=base.REGISTRY)
         assert disabled_report.held == 1
         claimed = claim_jobs(
             c,
@@ -130,8 +143,7 @@ def test_enforcement_disabled_claims_without_approval_and_enabled_fails_closed(
             run_max_job_id=100,
             lease_seconds=30,
             now_ms=NOW,
-            limit=5,
-        )
+            limit=5)
         assert [job.arxiv_id for job in claimed] == [seeded.arxiv_id]
 
         # Reset job and verify enforcement with no approval yields no claim.
@@ -157,6 +169,7 @@ def test_enforcement_disabled_claims_without_approval_and_enabled_fails_closed(
             now_ms=NOW,
             limit=5,
             authorization_enforcement=True,
+            registry=base.REGISTRY,
         ) == []
         assert job_snapshot(c, seeded.arxiv_id) == (
             "PENDING",
@@ -168,7 +181,7 @@ def test_enforcement_disabled_claims_without_approval_and_enabled_fails_closed(
             None,
             None,
         )
-        held = report_queue_claimability(c, current_profile=PROFILE, now_ms=NOW)
+        held = report_queue_claimability(c, current_profile=PROFILE, now_ms=NOW, registry=base.REGISTRY)
         assert held == QueueClaimabilityReport(
             claimable=0,
             held=1,
@@ -187,7 +200,7 @@ def test_enforcement_disabled_claims_without_approval_and_enabled_fails_closed(
             source={},
             entries=[],
         )
-        assert apply_authorization_manifest(c, empty, now_ms=NOW) == {
+        assert apply_authorization_manifest(c, empty, now_ms=NOW, registry=base.REGISTRY) == {
             "members_inserted": 0,
             "members_total": 0,
         }
@@ -201,6 +214,7 @@ def test_enforcement_disabled_claims_without_approval_and_enabled_fails_closed(
             now_ms=NOW,
             limit=5,
             authorization_enforcement=True,
+            registry=base.REGISTRY,
         ) == []
     finally:
         c.close()
@@ -223,13 +237,11 @@ def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
         apply_authorization_manifest(
             c,
             base.manifest_for([a1], batch_id="batch-one", report_id="report-one"),
-            now_ms=NOW,
-        )
+            now_ms=NOW, registry=base.REGISTRY)
         apply_authorization_manifest(
             c,
             base.manifest_for([a2], batch_id="batch-two", report_id="report-two"),
-            now_ms=NOW,
-        )
+            now_ms=NOW, registry=base.REGISTRY)
         add_job(c, auth_one.arxiv_id, created_at=10)
         add_job(c, auth_two.arxiv_id, created_at=20)
 
@@ -241,8 +253,7 @@ def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
         apply_authorization_manifest(
             c,
             base.manifest_for([a_diff], batch_id="batch-diff", report_id="report-diff"),
-            now_ms=NOW,
-        )
+            now_ms=NOW, registry=base.REGISTRY)
         add_job(c, diff.arxiv_id, profile="other", created_at=30)
 
         # No approval.
@@ -259,8 +270,7 @@ def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
             base.manifest_for(
                 [a_stale], batch_id="batch-stale", report_id="report-stale"
             ),
-            now_ms=NOW,
-        )
+            now_ms=NOW, registry=base.REGISTRY)
         base.add_metadata_observation(
             c, stale_meta, fetch_token=50, comments="changed"
         )
@@ -279,8 +289,7 @@ def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
             base.manifest_for(
                 [a_expired], batch_id="batch-expired", report_id="report-expired"
             ),
-            now_ms=NOW,
-        )
+            now_ms=NOW, registry=base.REGISTRY)
         add_job(c, expired.arxiv_id, created_at=60)
 
         # Approved then batch revoked.
@@ -291,7 +300,7 @@ def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
         revoked_manifest = base.manifest_for(
             [a_revoked], batch_id="batch-revoked", report_id="report-revoked"
         )
-        apply_authorization_manifest(c, revoked_manifest, now_ms=NOW)
+        apply_authorization_manifest(c, revoked_manifest, now_ms=NOW, registry=base.REGISTRY)
         revoke_authorization_manifest(c, revoked_manifest, now_ms=NOW)
         add_job(c, revoked.arxiv_id, created_at=70)
 
@@ -305,8 +314,7 @@ def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
             base.manifest_for(
                 [a_retry], batch_id="batch-retry", report_id="report-retry"
             ),
-            now_ms=NOW,
-        )
+            now_ms=NOW, registry=base.REGISTRY)
         add_job(
             c,
             retry_wait.arxiv_id,
@@ -326,8 +334,7 @@ def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
             base.manifest_for(
                 [a_deferred], batch_id="batch-deferred", report_id="report-deferred"
             ),
-            now_ms=NOW,
-        )
+            now_ms=NOW, registry=base.REGISTRY)
         add_job(
             c,
             deferred.arxiv_id,
@@ -345,8 +352,7 @@ def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
             base.manifest_for(
                 [a_exhausted], batch_id="batch-exhausted", report_id="report-exhausted"
             ),
-            now_ms=NOW,
-        )
+            now_ms=NOW, registry=base.REGISTRY)
         add_job(
             c,
             exhausted.arxiv_id,
@@ -369,8 +375,7 @@ def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
             base.manifest_for(
                 [a_obsolete], batch_id="batch-obsolete", report_id="report-obsolete"
             ),
-            now_ms=NOW,
-        )
+            now_ms=NOW, registry=base.REGISTRY)
         add_job(c, obsolete.arxiv_id, version=1, created_at=110)
 
         # Approved metadata becomes non-verified_exact.
@@ -383,8 +388,7 @@ def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
             base.manifest_for(
                 [a_legacy], batch_id="batch-legacy", report_id="report-legacy"
             ),
-            now_ms=NOW,
-        )
+            now_ms=NOW, registry=base.REGISTRY)
         base.add_metadata_observation(
             c, legacy, fetch_token=120, provenance="legacy_unverified"
         )
@@ -404,8 +408,7 @@ def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
         ]
         before = {aid: job_snapshot(c, aid) for aid in held_ids}
         visibility = report_queue_claimability(
-            c, current_profile=PROFILE, now_ms=NOW + 100
-        )
+            c, current_profile=PROFILE, now_ms=NOW + 100, registry=base.REGISTRY)
         assert visibility.claimable == 2
         assert visibility.held == 5
         assert visibility.held_reasons == {
@@ -425,8 +428,7 @@ def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
             now_ms=NOW + 100,
             limit=10,
             supersede_obsolete_first=False,
-            authorization_enforcement=True,
-        )
+            authorization_enforcement=True, registry=base.REGISTRY)
         assert [job.arxiv_id for job in claimed] == [
             auth_one.arxiv_id,
             auth_two.arxiv_id,
@@ -456,8 +458,7 @@ def test_mixed_authorized_and_held_job_matrix_leaves_held_rows_unchanged(
             now_ms=NOW + 100,
             limit=10,
             supersede_obsolete_first=False,
-            authorization_enforcement=True,
-        )
+            authorization_enforcement=True, registry=base.REGISTRY)
         assert again == []
         for aid in held_ids:
             assert job_snapshot(c, aid) == before[aid]
@@ -472,7 +473,7 @@ def test_newer_resolution_supersedes_claimable_approval(
     try:
         seeded = base.seed_paper(c, "2605.10001")
         auth = base.authorization_for(seeded)
-        apply_authorization_manifest(c, base.manifest_for([auth]), now_ms=NOW)
+        apply_authorization_manifest(c, base.manifest_for([auth]), now_ms=NOW, registry=base.REGISTRY)
         add_job(c, seeded.arxiv_id, created_at=10)
         before = job_snapshot(c, seeded.arxiv_id)
         newer = base.pre_analysis_eligible(seeded.metadata, base.REGISTRY, [])
@@ -492,9 +493,10 @@ def test_newer_resolution_supersedes_claimable_approval(
             now_ms=NOW,
             limit=5,
             authorization_enforcement=True,
+            registry=base.REGISTRY,
         ) == []
         assert job_snapshot(c, seeded.arxiv_id) == before
-        held = report_queue_claimability(c, current_profile=PROFILE, now_ms=NOW)
+        held = report_queue_claimability(c, current_profile=PROFILE, now_ms=NOW, registry=base.REGISTRY)
         assert held.held == 1
         assert held.held_reasons == {"stale_resolution": 1}
     finally:
@@ -519,9 +521,10 @@ def test_held_only_exit_sets_scheduler_backoff_without_mutating_attempts(
             now_ms=NOW,
             limit=5,
             authorization_enforcement=True,
+            registry=base.REGISTRY,
         ) == []
         assert job_snapshot(c, seeded.arxiv_id) == before
-        report = report_queue_claimability(c, current_profile=PROFILE, now_ms=NOW)
+        report = report_queue_claimability(c, current_profile=PROFILE, now_ms=NOW, registry=base.REGISTRY)
         assert report.held == 1 and report.claimable == 0
         monkeypatch.setenv("QUOTA_COOLDOWN", "1")
         monkeypatch.setenv("AUTHORIZATION_HELD_BACKOFF_SECONDS", "1800")
@@ -575,6 +578,7 @@ def test_run_consumer_once_reports_held_only_and_persists_backoff(
         focus_hash="f" * 32,
         prompt_version="p1",
         authorization_enforcement=True,
+        authorization_registry_path=str(REGISTRY_PATH),
     )
     report = run_consumer_once(
         db_path=db_path,
@@ -598,5 +602,345 @@ def test_run_consumer_once_reports_held_only_and_persists_backoff(
             "SELECT next_run_at FROM consumer_state WHERE id=1"
         ).fetchone()[0]
         assert int(next_run) >= NOW + 600_000
+    finally:
+        c.close()
+
+def test_claim_rejects_pre_existing_forged_cross_paper_member(
+    tmp_path: Path,
+) -> None:
+    c, _, _ = base.open_store(tmp_path, "forged_member_claim")
+    try:
+        eligible = base.seed_paper(c, "2605.10001", fetch_token=1)
+        other = base.seed_paper(
+            c,
+            "2605.10002",
+            fetch_token=2,
+            author="Other Author",
+            author_id="A9999",
+            eligible=False,
+        )
+        forged_identity = replace(
+            eligible.eligibility.identity,
+            arxiv_id=other.arxiv_id,
+            version=other.version,
+        )
+        forged = replace(
+            eligible.eligibility,
+            metadata_observation_fingerprint=(
+                other.eligibility.metadata_observation_fingerprint
+            ),
+            identity=forged_identity,
+        )
+        record_identity_resolution(
+            c,
+            forged,
+            observed_at=2000,
+            evidence_fingerprint="sha256:" + "5" * 64,
+        )
+        forged_auth = replace(
+            base.authorization_for(eligible),
+            batch_id="batch-pre-forged",
+            report_id="report-pre-forged",
+            arxiv_id=other.arxiv_id,
+            version=other.version,
+            metadata_observation_fingerprint=(
+                other.eligibility.metadata_observation_fingerprint
+            ),
+        )
+        persist_authorization_batch(
+            c,
+            batch_id="batch-pre-forged",
+            report_id="report-pre-forged",
+            registry_snapshot_id=base.REGISTRY.snapshot_id,
+            identity_rule_version=IDENTITY_RESOLUTION_RULE_VERSION,
+            eligibility_rule_version=PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
+            authorizations=[forged_auth],
+            now_ms=NOW,
+        )
+        add_job(c, other.arxiv_id, created_at=10)
+        before = job_snapshot(c, other.arxiv_id)
+        assert claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+            registry=base.REGISTRY,
+        ) == []
+        assert job_snapshot(c, other.arxiv_id) == before
+        held = report_queue_claimability(
+            c,
+            current_profile=PROFILE,
+            now_ms=NOW,
+            registry=base.REGISTRY,
+        )
+        assert held.held == 1
+        assert held.held_reasons == {"resolution_evidence_mismatch": 1}
+    finally:
+        c.close()
+
+
+def test_unknown_or_rotated_active_registry_fails_closed(
+    tmp_path: Path,
+) -> None:
+    c, _, _ = base.open_store(tmp_path, "active_registry")
+    try:
+        seeded = base.seed_paper(c, "2605.10001")
+        auth = base.authorization_for(
+            seeded, batch_id="batch-reg", report_id="report-reg"
+        )
+        manifest = base.manifest_for(
+            [auth], batch_id="batch-reg", report_id="report-reg"
+        )
+        apply_authorization_manifest(
+            c, manifest, now_ms=NOW, registry=base.REGISTRY
+        )
+        add_job(c, seeded.arxiv_id, created_at=10)
+        before = job_snapshot(c, seeded.arxiv_id)
+
+        # Missing active registry fails closed with explicit reason.
+        assert claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+        ) == []
+        assert job_snapshot(c, seeded.arxiv_id) == before
+        assert report_queue_claimability(
+            c, current_profile=PROFILE, now_ms=NOW
+        ).held_reasons == {"active_registry_unavailable": 1}
+
+        # Invalid path is likewise unavailable.
+        missing_path = tmp_path / "missing-registry"
+        assert claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+            registry_path=missing_path,
+        ) == []
+        assert report_queue_claimability(
+            c,
+            current_profile=PROFILE,
+            now_ms=NOW,
+            registry_path=missing_path,
+        ).held_reasons == {"active_registry_unavailable": 1}
+
+        # Registry rotation without inserting a new resolution still invalidates.
+        rotated = replace(
+            base.REGISTRY, snapshot_id="sha256:" + "f" * 64
+        )
+        assert claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+            registry=rotated,
+        ) == []
+        assert job_snapshot(c, seeded.arxiv_id) == before
+        assert report_queue_claimability(
+            c,
+            current_profile=PROFILE,
+            now_ms=NOW,
+            registry=rotated,
+        ).held_reasons == {"active_registry_mismatch": 1}
+
+        # Nonempty apply without active registry is rejected, as is pin mismatch.
+        new_auth = base.authorization_for(
+            seeded, batch_id="batch-noreg", report_id="report-noreg"
+        )
+        new_manifest = base.manifest_for(
+            [new_auth], batch_id="batch-noreg", report_id="report-noreg"
+        )
+        with pytest.raises(AuthorizationManifestError) as exc_info:
+            apply_authorization_manifest(c, new_manifest, now_ms=NOW)
+        assert exc_info.value.code == "active_registry_unavailable"
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_authorization_batches "
+            "WHERE batch_id='batch-noreg'"
+        ).fetchone()[0] == 0
+        with pytest.raises(AuthorizationManifestError) as exc_info:
+            apply_authorization_manifest(
+                c,
+                new_manifest,
+                now_ms=NOW,
+                registry=base.REGISTRY,
+                active_registry_snapshot_id=rotated.snapshot_id,
+            )
+        assert exc_info.value.code == "active_registry_mismatch"
+        assert c.execute(
+            "SELECT COUNT(*) FROM quality_authorization_batches "
+            "WHERE batch_id='batch-noreg'"
+        ).fetchone()[0] == 0
+
+        # The genuine current registry claims normally.
+        claimed = claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r-ok",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+            registry=base.REGISTRY,
+        )
+        assert [job.arxiv_id for job in claimed] == [seeded.arxiv_id]
+    finally:
+        c.close()
+
+
+def test_held_backoff_preserves_approved_retry_and_cooldown_constraints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AUTHORIZATION_HELD_BACKOFF_SECONDS", "3600")
+
+    # Mixed held due job + approved RETRY_WAIT due in 60 seconds.
+    c, _, _ = base.open_store(tmp_path, "held_future_retry")
+    try:
+        unapproved = base.seed_paper(c, "2605.10001", fetch_token=1)
+        add_job(c, unapproved.arxiv_id, created_at=10)
+        authorized = base.seed_paper(c, "2605.10002", fetch_token=2)
+        auth = base.authorization_for(
+            authorized, batch_id="batch-retry2", report_id="report-retry2"
+        )
+        apply_authorization_manifest(
+            c,
+            base.manifest_for(
+                [auth], batch_id="batch-retry2", report_id="report-retry2"
+            ),
+            now_ms=NOW,
+            registry=base.REGISTRY,
+        )
+        add_job(
+            c,
+            authorized.arxiv_id,
+            status="RETRY_WAIT",
+            next_retry_at=NOW + 60_000,
+            attempt_count=1,
+            created_at=20,
+        )
+        before_a = job_snapshot(c, unapproved.arxiv_id)
+        before_b = job_snapshot(c, authorized.arxiv_id)
+        report = report_queue_claimability(
+            c,
+            current_profile=PROFILE,
+            now_ms=NOW,
+            registry=base.REGISTRY,
+        )
+        assert report.claimable == 0
+        assert report.held == 1
+        assert claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+            registry=base.REGISTRY,
+        ) == []
+        assert job_snapshot(c, unapproved.arxiv_id) == before_a
+        assert job_snapshot(c, authorized.arxiv_id) == before_b
+        monkeypatch.setenv("QUOTA_COOLDOWN", "3600")
+        next_run = finalize_consumer_run_exit(
+            c,
+            current_profile=PROFILE,
+            baseline_ext_seq=0,
+            finish_ms=NOW,
+            queue_status="held",
+            capped=False,
+        )
+        assert next_run == NOW + 60_000
+    finally:
+        c.close()
+
+    # Held-only due retry would otherwise wake immediately; held backoff applies.
+    c, _, _ = base.open_store(tmp_path, "held_due_retry")
+    try:
+        due = base.seed_paper(c, "2610.10001", fetch_token=1)
+        add_job(
+            c,
+            due.arxiv_id,
+            status="RETRY_WAIT",
+            next_retry_at=NOW - 1,
+            attempt_count=1,
+            created_at=10,
+        )
+        before = job_snapshot(c, due.arxiv_id)
+        assert claim_jobs(
+            c,
+            current_profile=PROFILE,
+            worker_id="w",
+            run_id="r",
+            run_max_job_id=100,
+            lease_seconds=30,
+            now_ms=NOW,
+            limit=5,
+            authorization_enforcement=True,
+            registry=base.REGISTRY,
+        ) == []
+        assert job_snapshot(c, due.arxiv_id) == before
+        monkeypatch.setenv("QUOTA_COOLDOWN", "3600")
+        monkeypatch.setenv("AUTHORIZATION_HELD_BACKOFF_SECONDS", "1800")
+        next_run = finalize_consumer_run_exit(
+            c,
+            current_profile=PROFILE,
+            baseline_ext_seq=0,
+            finish_ms=NOW,
+            queue_status="held",
+            capped=False,
+        )
+        assert next_run == NOW + 1_800_000
+        assert job_snapshot(c, due.arxiv_id) == before
+    finally:
+        c.close()
+
+    # Active account cooldown is preserved instead of being overridden by held backoff.
+    c, _, _ = base.open_store(tmp_path, "held_active_cooldown")
+    try:
+        unapproved = base.seed_paper(c, "2610.10002", fetch_token=1)
+        add_job(c, unapproved.arxiv_id, created_at=10)
+        before = job_snapshot(c, unapproved.arxiv_id)
+        with write_tx(c):
+            c.execute("INSERT OR IGNORE INTO consumer_state (id) VALUES (1)")
+            c.execute(
+                "UPDATE consumer_state SET rate_limit_until=? WHERE id=1",
+                (NOW + 300_000,),
+            )
+        monkeypatch.setenv("QUOTA_COOLDOWN", "3600")
+        monkeypatch.setenv("AUTHORIZATION_HELD_BACKOFF_SECONDS", "1800")
+        next_run = finalize_consumer_run_exit(
+            c,
+            current_profile=PROFILE,
+            baseline_ext_seq=0,
+            finish_ms=NOW,
+            queue_status="held",
+            capped=False,
+        )
+        assert next_run == NOW + 300_000
+        assert job_snapshot(c, unapproved.arxiv_id) == before
     finally:
         c.close()

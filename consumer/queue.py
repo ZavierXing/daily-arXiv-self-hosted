@@ -18,7 +18,10 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from quality.authorization import check_claim_authorization
+from quality.authorization import (
+    check_claim_authorization,
+    resolve_active_registry,
+)
 from quality.identity_models import (
     IDENTITY_RESOLUTION_RULE_VERSION,
     PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
@@ -3626,7 +3629,21 @@ def finalize_consumer_run_exit(
             else:
                 eff_next = baseline_next
 
-        if queue_status == "held":
+        held_future_retry = (
+            earliest_retry is not None and int(earliest_retry) > int(finish_ms)
+        )
+        has_account_constraint = (
+            confirmed_quota_active is not None
+            or r_active is not None
+            or (is_suspected_probe and q_active is not None)
+        )
+        external_override = cur_ext_seq != int(baseline_ext_seq) and cur_next is not None
+        if (
+            queue_status == "held"
+            and not held_future_retry
+            and not has_account_constraint
+            and not external_override
+        ):
             held_backoff_s = _parse_duration_seconds(
                 os.environ.get("AUTHORIZATION_HELD_BACKOFF_SECONDS"),
                 DEFAULT_AUTHORIZATION_HELD_BACKOFF_SECONDS,
@@ -3725,10 +3742,24 @@ def claim_jobs(
     supersede_obsolete_first: bool = True,
     authorization_enforcement: bool = False,
     active_registry_snapshot_id: str | None = None,
+    registry: Any = None,
+    registry_path: str | os.PathLike[str] | None = None,
 ) -> list[ClaimedJob]:
     """Atomically claim up to limit eligible current-profile latest-version jobs."""
     if limit <= 0:
         return []
+    enforcement_bundle = None
+    if authorization_enforcement:
+        enforcement_bundle, registry_reason = resolve_active_registry(
+            registry,
+            registry_path=registry_path,
+            active_registry_snapshot_id=active_registry_snapshot_id,
+        )
+        if enforcement_bundle is None:
+            return []
+        effective_registry_snapshot_id = enforcement_bundle.snapshot_id
+    else:
+        effective_registry_snapshot_id = active_registry_snapshot_id
     lease_until_ms = int(now_ms) + int(lease_seconds) * 1000
     with write_tx(c):
         if supersede_obsolete_first:
@@ -3824,7 +3855,7 @@ def claim_jobs(
                            AND (m.expires_at_ms IS NULL OR m.expires_at_ms > ?)
                            AND m.identity_rule_version = ?
                            AND m.eligibility_rule_version = ?
-                           AND (? IS NULL OR m.registry_snapshot_id = ?)
+                           AND m.registry_snapshot_id = ?
                      )
                    ORDER BY aj.created_at, aj.job_id""",
                 (
@@ -3835,8 +3866,7 @@ def claim_jobs(
                     now_ms,
                     IDENTITY_RESOLUTION_RULE_VERSION,
                     PRE_ANALYSIS_ELIGIBILITY_RULE_VERSION,
-                    active_registry_snapshot_id,
-                    active_registry_snapshot_id,
+                    effective_registry_snapshot_id,
                 ),
             ).fetchall()
             selected_ids: list[int] = []
@@ -3847,7 +3877,8 @@ def claim_jobs(
                     version=int(candidate["version"]),
                     analysis_profile=str(candidate["analysis_profile"]),
                     now_ms=int(now_ms),
-                    active_registry_snapshot_id=active_registry_snapshot_id,
+                    active_registry_snapshot_id=effective_registry_snapshot_id,
+                    registry=enforcement_bundle,
                 )
                 if ok:
                     selected_ids.append(int(candidate["job_id"]))
@@ -3907,10 +3938,17 @@ def report_queue_claimability(
     current_profile: str,
     now_ms: int,
     active_registry_snapshot_id: str | None = None,
+    registry: Any = None,
+    registry_path: str | os.PathLike[str] | None = None,
     run_max_job_id: int | None = None,
     run_id: str | None = None,
 ) -> QueueClaimabilityReport:
     """Report due current-profile jobs split into authorization-claimable vs held."""
+    bundle, registry_reason = resolve_active_registry(
+        registry,
+        registry_path=registry_path,
+        active_registry_snapshot_id=active_registry_snapshot_id,
+    )
     sql = """SELECT aj.*
              FROM analysis_jobs aj
              WHERE aj.status IN ('PENDING', 'RETRY_WAIT', 'DEFERRED_QUOTA')
@@ -3929,17 +3967,26 @@ def report_queue_claimability(
         sql += " AND (aj.last_attempt_run_id IS NULL OR aj.last_attempt_run_id <> ?)"
         params.append(run_id)
     sql += " ORDER BY aj.created_at, aj.job_id"
+    rows = c.execute(sql, tuple(params)).fetchall()
     claimable = 0
     held = 0
     held_reasons: dict[str, int] = {}
-    for row in c.execute(sql, tuple(params)).fetchall():
+    if bundle is None:
+        reason_key = registry_reason or "active_registry_unavailable"
+        return QueueClaimabilityReport(
+            claimable=0,
+            held=len(rows),
+            held_reasons={reason_key: len(rows)} if rows else {},
+        )
+    for row in rows:
         ok, reason = check_claim_authorization(
             c,
             arxiv_id=str(row["arxiv_id"]),
             version=int(row["version"]),
             analysis_profile=str(row["analysis_profile"]),
             now_ms=int(now_ms),
-            active_registry_snapshot_id=active_registry_snapshot_id,
+            active_registry_snapshot_id=bundle.snapshot_id,
+            registry=bundle,
         )
         if ok:
             claimable += 1
