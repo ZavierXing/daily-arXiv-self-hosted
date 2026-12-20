@@ -869,3 +869,298 @@ def test_collector_selection_modules_static_decoupling() -> None:
         assert "publisher.curated" not in text, path
         assert "QUALITY_CURATED_ONLY" not in text, path
         assert "curated_publishable" not in text, path
+
+
+def test_collector_resumes_unfinished_explicit_under_pre_gate_then_falls_back(
+    tmp_path: Path,
+) -> None:
+    env = _new_env(tmp_path, "resume_explicit_pre_gate")
+    repo_url = "https://github.com/Dao-AILab/flash-attention"
+    papers = {
+        "2605.83001": {
+            "title": "Resume Explicit",
+            "summary": "Systems paper.",
+            "authors": ["Tri Dao"],
+            "comment": f"Code: {repo_url}",
+        }
+    }
+    c = _open(env)
+    try:
+        _seed_paper(
+            c,
+            "2605.83001",
+            title="Resume Explicit",
+            summary="Systems paper.",
+            authors=["Tri Dao"],
+        )
+        _add_analysis(c, "2605.83001", decision="INCLUDE")
+        context = resolve_selection_context(
+            current_profile=PROFILE,
+            legacy_profiles=[],
+            decisions=("INCLUDE",),
+            excluded_categories=(),
+        )
+        cfg = _config(
+            "fam-explicit",
+            target_policy=TARGET_POLICY_PRE_GATE,
+            repo_budget=10,
+        )
+        cfg.max_claims = 1
+        client1, _adapter1 = _make_atom_client(_atom_responder(papers), page_size=5)
+        rep1 = run_quality_collection(
+            c,
+            config=cfg,
+            store_dir=env["store"],
+            context=context,
+            targets=["2605.83001"],
+            arxiv_client=client1,
+            transports={"github": _github_transport},
+            now_ms=NOW,
+        )
+        assert rep1["selector"]["mode"] == "explicit"
+        assert rep1["resumed_target_set"] is False
+        assert rep1["backlog"]["remaining_items"] == 1
+        state = load_family_state(c, "fam-explicit")
+        assert state is not None
+        assert state["selector"]["mode"] == "explicit"
+
+        client2, _adapter2 = _make_atom_client(_atom_responder(papers), page_size=5)
+        rep2 = run_quality_collection(
+            c,
+            config=cfg,
+            store_dir=env["store"],
+            context=context,
+            arxiv_client=client2,
+            transports={"github": _github_transport},
+            now_ms=NOW + 10,
+        )
+        assert rep2["selector"]["mode"] == "explicit"
+        assert rep2["resumed_target_set"] is True
+        assert rep2["backlog"]["remaining_items"] == 0
+
+        client3, _adapter3 = _make_atom_client(_atom_responder(papers), page_size=5)
+        rep3 = run_quality_collection(
+            c,
+            config=cfg,
+            store_dir=env["store"],
+            context=context,
+            arxiv_client=client3,
+            transports={"github": _github_transport},
+            now_ms=NOW + 20,
+        )
+        assert rep3["selector"]["mode"] == "pre_gate"
+        assert rep3["target_mode"] == "pre_gate"
+        state3 = load_family_state(c, "fam-explicit")
+        assert state3 is not None and state3["selector"]["mode"] == "pre_gate"
+    finally:
+        c.close()
+
+
+def test_collector_policy_switches_both_directions_and_one_off_pre_gate(
+    tmp_path: Path,
+) -> None:
+    env = _new_env(tmp_path, "policy_switches")
+    papers = {
+        "2605.83101": {
+            "title": "Policy Switch Paper",
+            "summary": "Summary.",
+            "authors": ["Alice Researcher"],
+            "comment": None,
+        }
+    }
+    c = _open(env)
+    try:
+        _seed_paper(
+            c,
+            "2605.83101",
+            title="Policy Switch Paper",
+            summary="Summary.",
+            authors=["Alice Researcher"],
+        )
+        _add_analysis(c, "2605.83101", decision="INCLUDE")
+        context = resolve_selection_context(
+            current_profile=PROFILE,
+            legacy_profiles=[],
+            decisions=("INCLUDE",),
+            excluded_categories=(),
+        )
+
+        def run_pass(
+            run_id: str,
+            policy: str,
+            *,
+            target_policy: str | None = None,
+            now: int,
+        ) -> dict[str, Any]:
+            client, _adapter = _make_atom_client(
+                _atom_responder(papers), page_size=5
+            )
+            return run_quality_collection(
+                c,
+                config=_config(
+                    run_id,
+                    target_policy=policy,
+                    repo_budget=0,
+                ),
+                store_dir=env["store"],
+                context=context,
+                target_policy=target_policy,
+                arxiv_client=client,
+                now_ms=now,
+            )
+
+        # displayed -> pre_gate -> displayed on the same run_id.
+        rep_a = run_pass("fam-switch", TARGET_POLICY_DISPLAYED, now=NOW)
+        assert rep_a["selector"]["mode"] == "displayed"
+        rep_b = run_pass("fam-switch", TARGET_POLICY_PRE_GATE, now=NOW + 10)
+        assert rep_b["selector"]["mode"] == "pre_gate"
+        rep_c = run_pass("fam-switch", TARGET_POLICY_DISPLAYED, now=NOW + 20)
+        assert rep_c["selector"]["mode"] == "displayed"
+        assert rep_c["target_mode"] == "displayed"
+
+        # One-off target_policy=pre_gate under default displayed config switches back.
+        rep_d = run_pass(
+            "fam-oneoff",
+            TARGET_POLICY_DISPLAYED,
+            target_policy=TARGET_POLICY_PRE_GATE,
+            now=NOW + 30,
+        )
+        assert rep_d["selector"]["mode"] == "pre_gate"
+        rep_e = run_pass("fam-oneoff", TARGET_POLICY_DISPLAYED, now=NOW + 40)
+        assert rep_e["selector"]["mode"] == "displayed"
+        assert rep_e["target_mode"] == "displayed"
+    finally:
+        c.close()
+
+
+def test_collector_pre_gate_multipage_cursor_advances_across_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import quality.collector as collector_module
+    import quality.collector_schedule as schedule_module
+
+    monkeypatch.setattr(collector_module, "MAX_TARGET_SET_SIZE", 2)
+    monkeypatch.setattr(schedule_module, "MAX_TARGET_SET_SIZE", 2)
+    env = _new_env(tmp_path, "pre_gate_paging")
+    papers = {
+        f"2605.8320{i}": {
+            "title": f"Paged Paper {i}",
+            "summary": "Summary.",
+            "authors": ["Alice Researcher"],
+            "comment": None,
+        }
+        for i in range(1, 6)
+    }
+    c = _open(env)
+    try:
+        for arxiv_id, info in papers.items():
+            _seed_paper(
+                c,
+                arxiv_id,
+                title=info["title"],
+                summary=info["summary"],
+                authors=info["authors"],
+            )
+        context = resolve_selection_context(
+            current_profile=PROFILE,
+            legacy_profiles=[],
+            decisions=("INCLUDE",),
+            excluded_categories=(),
+        )
+        cfg = _config(
+            "fam-paging",
+            target_policy=TARGET_POLICY_PRE_GATE,
+            repo_budget=0,
+        )
+        visited: list[str] = []
+        for index, expected_count in enumerate((2, 2, 1)):
+            client, _adapter = _make_atom_client(
+                _atom_responder(papers), page_size=5
+            )
+            report = run_quality_collection(
+                c,
+                config=cfg,
+                store_dir=env["store"],
+                context=context,
+                arxiv_client=client,
+                now_ms=NOW + index * 10,
+            )
+            assert report["selector"]["mode"] == "pre_gate"
+            assert report["target_set_count"] == expected_count
+            page_ids = [item["arxiv_id"] for item in report["targets"]]
+            visited.extend(page_ids)
+            assert len(page_ids) == len(set(page_ids))
+        assert visited == sorted(papers)
+    finally:
+        c.close()
+
+
+def test_collector_policy_polish_validation_and_disabled_cli_fail_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env = _new_env(tmp_path, "polish")
+    c = _open(env)
+    try:
+        context = resolve_selection_context(
+            current_profile=PROFILE,
+            legacy_profiles=[],
+            decisions=("INCLUDE",),
+            excluded_categories=(),
+        )
+        with pytest.raises(TargetSetError):
+            build_pre_gate_target_set(
+                [
+                    {
+                        "arxiv_id": "2605.82001",
+                        "version": True,
+                        "paper_date": DATE,
+                    }
+                ]
+            )
+        with pytest.raises(TargetSetError):
+            build_pre_gate_target_set(
+                [
+                    {
+                        "arxiv_id": "2605.82001",
+                        "version": False,
+                        "paper_date": DATE,
+                    }
+                ]
+            )
+        with pytest.raises(TargetSetError):
+            build_family_selection(c, "fam-empty", now_ms=NOW, policy="")
+    finally:
+        c.close()
+
+    from quality.collector import main as collector_main
+
+    capsys.readouterr()
+    rc1 = collector_main(
+        [
+            "--once",
+            "--policy",
+            "curated",
+            "--store-dir",
+            str(env["store"]),
+        ]
+    )
+    assert rc1 == 2
+    out1 = capsys.readouterr().out
+    assert '"ok": false' in out1
+    assert "target_policy" in out1
+
+    rc2 = collector_main(
+        [
+            "--once",
+            "--policy",
+            "pre_gate",
+            "--targets",
+            "2605.83201",
+            "--store-dir",
+            str(env["store"]),
+        ]
+    )
+    assert rc2 == 2
+    out2 = capsys.readouterr().out
+    assert '"ok": false' in out2
+    assert "target_policy" in out2

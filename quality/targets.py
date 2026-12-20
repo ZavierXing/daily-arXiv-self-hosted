@@ -312,7 +312,7 @@ def _displayed_target(position: int, record: Mapping[str, Any]) -> TargetRecord:
 
 def _pre_gate_target(position: int, record: Mapping[str, Any]) -> TargetRecord:
     version = _validate_version_value(
-        int(record["version"]), field_name="version", minimum=0
+        record["version"], field_name="version", minimum=0
     )
     arxiv_version = version if version > 0 else None
     arxiv_outcome = "resolved" if arxiv_version is not None else "no_arxiv_version"

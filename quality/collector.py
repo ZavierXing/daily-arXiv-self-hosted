@@ -1124,15 +1124,13 @@ def _select_for_collection_locked(
             "target_policy is only valid when explicit targets are not supplied"
         )
     existing_state = load_family_state(conn, family)
-    if target_policy is not None or paper_date is not None or targets is not None:
-        build_policy: str | None = effective_policy
-    elif existing_state is None:
-        build_policy = effective_policy
-    elif (
-        config.target_policy != TARGET_POLICY_DISPLAYED
-        and existing_state["selector"]["mode"] != config.target_policy
+    if (
+        target_policy is not None
+        or paper_date is not None
+        or targets is not None
+        or existing_state is None
     ):
-        build_policy = effective_policy
+        build_policy: str | None = effective_policy
     else:
         build_policy = None
     selection = build_family_selection(
@@ -1152,9 +1150,10 @@ def _select_for_collection_locked(
     if (
         targets is None
         and paper_date is None
+        and target_policy is None
         and state is not None
         and (
-            selector.get("mode") == "explicit"
+            selector.get("mode") != effective_policy
             or selector.get("paper_date") is not None
         )
         and not unfinished
@@ -1524,6 +1523,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.max_claims < 1 or args.max_claims > MAX_WORK_ITEMS:
                 raise CollectorError("max_claims out of range")
             config.max_claims = args.max_claims
+        if args.policy is not None:
+            if args.policy not in TARGET_POLICIES:
+                raise CollectorError(
+                    "target_policy must be 'displayed' or 'pre_gate'"
+                )
+            if (
+                args.targets is not None
+                and args.policy != TARGET_POLICY_DISPLAYED
+            ):
+                raise CollectorError(
+                    "target_policy is only valid when explicit targets are not supplied"
+                )
         if not config.enabled:
             print(json.dumps(disabled_report(config), sort_keys=True))
             return 0

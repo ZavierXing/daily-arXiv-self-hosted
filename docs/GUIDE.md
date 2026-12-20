@@ -213,7 +213,7 @@ Everything lives in `.env.local` (copy from `.env.local.example`).
 | `QUALITY_RANKING_RULE_VERSION` | `v1` | must match frozen quality rule `v1` when curated mode is enabled |
 | `QUALITY_CURATED_START_DATE` | unset | optional `YYYY-MM-DD` historical boundary; earlier dates remain untouched |
 | `CONSUMER_PUBLISH_DIRTY_DATES` | `1` | set `0` to stop the consumer's automatic dirty-date publication drain while keeping rows dirty for an explicit publisher run |
-| `QUALITY_COLLECTOR_TARGET_POLICY` | `displayed` | collector evidence target policy: `displayed` analyzed winners or `pre_gate` all retained latest versions (`python -m quality.collector --policy displayed|pre_gate`)|
+| `QUALITY_COLLECTOR_TARGET_POLICY` | `displayed` | collector evidence target policy: `displayed` analyzed winners or `pre_gate` all retained latest versions (`python -m quality.collector --policy displayed\|pre_gate`)|
 | `MAX_PAPERS_PER_TRIGGER` | unset | optional cap on papers claimed per Consumer trigger |
 | `LLM_BATCH_SIZE` | `5` | papers per LLM request |
 | `MAX_JOB_ATTEMPTS` | `3` | attempts before a job is marked failed |

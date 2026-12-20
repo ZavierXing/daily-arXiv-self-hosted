@@ -279,7 +279,7 @@ def build_family_selection(
         selector = _selector_from(
             targets=targets,
             paper_date=paper_date,
-            policy=policy or TARGET_POLICY_DISPLAYED,
+            policy=policy if policy is not None else TARGET_POLICY_DISPLAYED,
         )
     elif state is not None:
         selector = dict(state["selector"])
