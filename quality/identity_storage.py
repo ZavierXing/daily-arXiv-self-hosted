@@ -161,6 +161,35 @@ def get_latest_identity_resolution_id(
     return int(row["resolution_id"]) if row is not None else None
 
 
+def touch_identity_provider_request_time(
+    conn: sqlite3.Connection,
+    provider: str,
+    fetch_token: int,
+    now_ms: int,
+) -> bool:
+    """Advance persisted provider last_attempt_at for an allowed redirect hop."""
+    provider = _require_identity_provider(provider)
+    token = _require_int(fetch_token, "fetch_token", minimum=1)
+    now = _require_int(now_ms, "now_ms")
+    with _atomic_write(conn) as c:
+        row = c.execute(
+            "SELECT * FROM quality_identity_provider_state WHERE provider=?",
+            (provider,),
+        ).fetchone()
+        if row is None or int(row["revision"]) != token:
+            return False
+        previous = row["last_attempt_at"]
+        if previous is not None and int(previous) > now:
+            return True
+        c.execute(
+            """UPDATE quality_identity_provider_state
+               SET last_attempt_at=?
+               WHERE provider=? AND revision=?""",
+            (now, provider, token),
+        )
+        return True
+
+
 def record_identity_observation(
     conn: sqlite3.Connection,
     *,

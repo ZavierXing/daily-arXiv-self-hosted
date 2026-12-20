@@ -439,7 +439,7 @@ def commit_digest_manifest(
                 pub._save_selection_fingerprints_if_changed(
                     conn,
                     selection_fingerprints,
-                    new_manifest["dates"].keys(),
+                    selection_fingerprints.keys(),
                 )
             if post_swap is not None:
                 post_swap(conn)

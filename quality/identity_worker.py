@@ -17,6 +17,7 @@ from acquisition.openalex import (
     DEFAULT_TIMEOUT_MS,
     DEFAULT_TOTAL_TIMEOUT_MS,
     OpenAlexCeilingCallbacks,
+    OpenAlexCeilingExceeded,
     OpenAlexConfig,
     OpenAlexWorkAdapter,
 )
@@ -45,8 +46,10 @@ from quality.identity_storage import (
     record_identity_observation,
     record_identity_resolution,
     rollback_identity_provider_admission,
+    touch_identity_provider_request_time,
 )
 from quality.models import MAX_PROVIDER_RESPONSE_BYTES
+from quality.provider_spacing import advance_request_spacing
 from quality.openalex import (
     OPENALEX_SOURCE_VERSION,
     OpenAlexWorkOutcome,
@@ -70,6 +73,7 @@ from quality.openalex import (
 from quality.identity_worker_payload import (
     IdentityWorkerError,
     _deserialize_work_observations,
+    _resolution_evidence_fingerprint,
     _serialize_work_observation,
 )
 from quality.registry import RegistryBundle, load_registry_bundle
@@ -592,28 +596,6 @@ def _load_cached_observation(
         if isinstance(payload.get("outcome_status"), str)
         else None,
     )
-
-
-def _resolution_evidence_fingerprint(
-    eligibility: Any,
-    metadata_fingerprint: str,
-    observed_at: int,
-    *,
-    latest_resolution_id: int | None = None,
-) -> str:
-    import hashlib
-
-    payload = {
-        "resolution_fingerprint": eligibility.resolution_fingerprint,
-        "metadata_observation_fingerprint": metadata_fingerprint,
-        "observed_at": observed_at,
-    }
-    if latest_resolution_id is not None:
-        payload["latest_resolution_id"] = int(latest_resolution_id)
-    raw = json.dumps(
-        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
-    return "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
 def _record_resolution_for_observations(
@@ -1331,13 +1313,32 @@ def _candidate_adapter(
     monotonic: Callable[[], float],
     deadline: float,
     requests_remaining: int,
+    min_interval_ms: int = 0,
+    start_ms: int | None = None,
+    conn: sqlite3.Connection | None = None,
+    fetch_token: int | None = None,
 ) -> tuple[OpenAlexWorkAdapter, dict[str, int]]:
     hop_counter = {"count": 0}
+    spacing = {"last_ms": int(start_ms) if start_ms is not None else None}
 
     def before_request(hop: int) -> bool:
-        del hop
         if hop_counter["count"] >= requests_remaining:
             return False
+        if hop > 0 and min_interval_ms > 0:
+            allowed, current = advance_request_spacing(
+                hop=hop,
+                clock=clock,
+                min_interval_ms=min_interval_ms,
+                last_ms=spacing["last_ms"],
+            )
+            if not allowed or current is None:
+                raise OpenAlexCeilingExceeded("provider_interval", retryable=True)
+            if conn is not None and fetch_token is not None:
+                if not touch_identity_provider_request_time(
+                    conn, PROVIDER_OPENALEX, fetch_token, current
+                ):
+                    raise OpenAlexCeilingExceeded("provider_state_fenced")
+            spacing["last_ms"] = current
         hop_counter["count"] += 1
         return True
 
@@ -1492,6 +1493,13 @@ def run_identity_worker(
                     )
                 )
                 continue
+            cached_observation = _load_cached_observation(
+                conn,
+                candidate,
+                now_ms=now_ms,
+                ttl_ms=cfg.ttl_ms,
+                evidence_cutoff_ms=cfg.evidence_cutoff_ms,
+            )
             resolution = _current_resolution(
                 conn,
                 candidate,
@@ -1500,6 +1508,7 @@ def run_identity_worker(
             )
             if (
                 resolution is not None
+                and cached_observation is not None
                 and now_ms - int(resolution["observed_at"]) <= cfg.ttl_ms
             ):
                 add_skip(
@@ -1519,13 +1528,6 @@ def run_identity_worker(
                     )
                 )
                 continue
-            cached_observation = _load_cached_observation(
-                conn,
-                candidate,
-                now_ms=now_ms,
-                ttl_ms=cfg.ttl_ms,
-                evidence_cutoff_ms=cfg.evidence_cutoff_ms,
-            )
             selected.append((arxiv_id, candidate, cached_observation))
             claims += 1
     except sqlite3.Error as exc:
@@ -1684,6 +1686,10 @@ def run_identity_worker(
             monotonic=current_monotonic,
             deadline=deadline,
             requests_remaining=max(0, cfg.max_requests - requests_sent),
+            min_interval_ms=cfg.min_interval_ms,
+            start_ms=now_ms,
+            conn=conn,
+            fetch_token=token,
         )
         try:
             fetch_outcome = adapter.fetch(

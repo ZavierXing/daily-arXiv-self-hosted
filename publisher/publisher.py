@@ -1109,6 +1109,7 @@ def _commit_digest_publish(
     as_of_ms: int | None,
     operation_start_mono: float | None = None,
     selection_fingerprints: Mapping[str, str] | None = None,
+    preserved_digest_dates: Iterable[str] = (),
 ) -> None:
     """Install immutable objects, then replace and sync the digest manifest."""
     all_temp_paths = [tmp_path for _, tmp_path, _ in temp_files] + [
@@ -1133,6 +1134,7 @@ def _commit_digest_publish(
                 rendered_summaries=rendered_summaries,
                 rendered_evidence=rendered_evidence,
                 replace_all=replace_digest_all,
+                preserved_dates=preserved_digest_dates,
             )
         except BaseException:
             try:
@@ -1197,6 +1199,7 @@ def _commit_staged_publish(
     as_of_ms: int | None = None,
     operation_start_mono: float | None = None,
     selection_fingerprints: Mapping[str, str] | None = None,
+    preserved_digest_dates: Iterable[str] = (),
 ) -> None:
     """Stage manifest, atomically swap files -> manifest -> prune -> guarded cleanup."""
     evidence_files = list(evidence_temp_files or [])
@@ -1218,6 +1221,7 @@ def _commit_staged_publish(
             as_of_ms=as_of_ms,
             operation_start_mono=operation_start_mono,
             selection_fingerprints=selection_fingerprints,
+            preserved_digest_dates=preserved_digest_dates,
         )
         return
     tmp_manifest: Path | None = None
@@ -1657,6 +1661,7 @@ def rebuild_all_from_db(
                 as_of_ms=as_of_ms,
                 operation_start_mono=start_mono,
                 selection_fingerprints=captured.selection_fingerprints,
+                preserved_digest_dates=captured.curated_historical_dates,
             )
             return report
         except BaseException:
@@ -1860,11 +1865,11 @@ def drain_dirty_from_db(
                 )
                 for pdate, _ in observed_dirty
             }
-            unregistered_non_historical = {
+            unregistered_non_historical = ({
                 f"{date_str}_AI_enhanced_English.jsonl"
                 for date_str in captured.unregistered_preserved_en_dates
                 if date_str not in captured.curated_historical_dates
-            }
+            } if curated_context is not None else set())
             preserved_kept_names = (
                 set(pinned_zh)
                 | set(pinned_en_snapshots)
@@ -1922,6 +1927,7 @@ def drain_dirty_from_db(
                 as_of_ms=as_of_ms,
                 operation_start_mono=operation_start_mono,
                 selection_fingerprints=captured.selection_fingerprints,
+                preserved_digest_dates=captured.curated_historical_dates,
             )
             return report
         except BaseException:

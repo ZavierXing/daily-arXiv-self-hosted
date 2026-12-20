@@ -175,6 +175,7 @@ def build_digest_manifest(
     rendered_summaries: Mapping[str, str],
     rendered_evidence: Mapping[str, str],
     replace_all: bool,
+    preserved_dates: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Construct the next digest manifest for rendered and carried dates."""
     active_dates = (
@@ -185,6 +186,7 @@ def build_digest_manifest(
     if not isinstance(active_dates, Mapping):
         active_dates = {}
     affected = set(str(d) for d in affected_dates)
+    preserved = set(str(d) for d in preserved_dates)
     if replace_all:
         next_dates: dict[str, Any] = {}
         dates_to_process = sorted(affected)
@@ -231,11 +233,14 @@ def build_digest_manifest(
                 }
             elif (
                 isinstance(current, Mapping)
-                and current.get("provenance") == "preserved_snapshot"
+                and (
+                    current.get("provenance") == "preserved_snapshot"
+                    or date_str in preserved
+                )
             ):
                 summaries[locale] = {
                     "digest": current["digest"],
-                    "provenance": "preserved_snapshot",
+                    "provenance": current.get("provenance", "preserved_snapshot"),
                 }
         if not summaries:
             next_dates.pop(date_str, None)
@@ -244,7 +249,7 @@ def build_digest_manifest(
         rendered_ev = rendered_evidence.get(date_str)
         if rendered_ev is not None:
             entry_out["evidence_digest"] = rendered_ev
-        elif not replace_all and "evidence_digest" in active_entry:
+        elif (not replace_all or date_str in preserved) and "evidence_digest" in active_entry:
             entry_out["evidence_digest"] = active_entry["evidence_digest"]
         next_dates[date_str] = entry_out
     try:

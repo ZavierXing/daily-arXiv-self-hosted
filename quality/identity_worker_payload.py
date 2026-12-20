@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any, Mapping
 
 from quality.identity_models import (
@@ -632,10 +634,31 @@ def _deserialize_semantic_scholar_observations(
     return tuple(result)
 
 
+def _resolution_evidence_fingerprint(
+    eligibility: Any,
+    metadata_fingerprint: str,
+    observed_at: int,
+    *,
+    latest_resolution_id: int | None = None,
+) -> str:
+    payload = {
+        "resolution_fingerprint": eligibility.resolution_fingerprint,
+        "metadata_observation_fingerprint": metadata_fingerprint,
+        "observed_at": observed_at,
+    }
+    if latest_resolution_id is not None:
+        payload["latest_resolution_id"] = int(latest_resolution_id)
+    raw = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
 __all__ = [
     "IdentityWorkerError",
     "_deserialize_work_observations",
     "_serialize_work_observation",
     "_deserialize_semantic_scholar_observations",
     "_serialize_semantic_scholar_observation",
+    "_resolution_evidence_fingerprint",
 ]

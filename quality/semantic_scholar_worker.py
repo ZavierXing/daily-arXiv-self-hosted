@@ -51,6 +51,7 @@ from quality.identity_storage import (
     record_identity_observation,
     record_identity_resolution,
     rollback_identity_provider_admission,
+    touch_identity_provider_request_time,
 )
 from quality.identity_worker_payload import (
     IdentityWorkerError,
@@ -58,6 +59,7 @@ from quality.identity_worker_payload import (
     _serialize_semantic_scholar_observation,
 )
 from quality.models import MAX_PROVIDER_RESPONSE_BYTES
+from quality.provider_spacing import advance_request_spacing
 from quality.registry import RegistryBundle, load_registry_bundle
 from quality.semantic_scholar import (
     S2_STATUS_AMBIGUOUS,
@@ -1279,6 +1281,8 @@ def _candidate_adapter(
     requests_remaining: int,
     min_interval_ms: int = 0,
     start_ms: int | None = None,
+    conn: sqlite3.Connection | None = None,
+    fetch_token: int | None = None,
 ) -> tuple[SemanticScholarIdentityAdapter, dict[str, int]]:
     hop_counter = {"count": 0}
     spacing = {"last_ms": int(start_ms) if start_ms is not None else None}
@@ -1287,20 +1291,20 @@ def _candidate_adapter(
         if hop_counter["count"] >= requests_remaining:
             return False
         if hop > 0 and min_interval_ms > 0:
-            try:
-                current = clock()
-            except Exception:
-                current = spacing["last_ms"]
-            if (
-                isinstance(current, bool)
-                or not isinstance(current, int)
-                or spacing["last_ms"] is None
-                or current - int(spacing["last_ms"]) < min_interval_ms
-            ):
-                raise SemanticScholarCeilingExceeded(
-                    "provider_interval", retryable=True
-                )
-            spacing["last_ms"] = int(current)
+            allowed, current = advance_request_spacing(
+                hop=hop,
+                clock=clock,
+                min_interval_ms=min_interval_ms,
+                last_ms=spacing["last_ms"],
+            )
+            if not allowed or current is None:
+                raise SemanticScholarCeilingExceeded("provider_interval")
+            if conn is not None and fetch_token is not None:
+                if not touch_identity_provider_request_time(
+                    conn, PROVIDER_SEMANTIC_SCHOLAR, fetch_token, current
+                ):
+                    raise SemanticScholarCeilingExceeded("provider_state_fenced")
+            spacing["last_ms"] = current
         hop_counter["count"] += 1
         return True
 
@@ -1608,6 +1612,8 @@ def run_semantic_scholar_worker(
             requests_remaining=max(0, cfg.max_requests - requests_sent),
             min_interval_ms=cfg.min_interval_ms,
             start_ms=now_ms,
+            conn=conn,
+            fetch_token=token,
         )
         try:
             fetch_outcome = adapter.fetch(

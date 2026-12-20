@@ -21,10 +21,19 @@ _NEGATIVE_VENUE_RE = re.compile(
     r"decision\s+pending|major\s+revision|minor\s+revision|revise[dn]?)\b",
     re.IGNORECASE,
 )
-_POSITIVE_VENUE_RE = re.compile(
-    r"\b(?:accepted|acceptance|to\s+appear|appears?\s+in|appearing|"
-    r"published|publication|proceedings|presented\s+at|oral|spotlight|"
-    r"poster|camera[-\s]?ready|in\s+press)\b",
+_ACCEPTANCE_BEFORE_VENUE_RE = re.compile(
+    r"\b(?:accepted(?:\s+(?:at|to|in|for|by))?|"
+    r"to\s+appear(?:\s+(?:in|at))?|appears?\s+in|appearing|"
+    r"published(?:\s+(?:in|at|by))?|publication(?:\s+(?:in|at|of))?|"
+    r"proceedings\s+of|presented(?:\s+at)?|oral|spotlight|poster|"
+    r"camera[-\s]?ready|in\s+press)\b"
+    r"(?:\s+(?:the|a|an|at|to|in|for|by|of|on|and|proc\.?|proceedings|"
+    r"publication|presentation|conference|track|paper|main|full|technical|"
+    r"research|(?:19|20)\d{2})){0,8}\s*$",
+    re.IGNORECASE,
+)
+_WORKSHOP_RE = re.compile(
+    r"\b(?:workshop|tutorial|doctoral|competition|challenge)s?\b",
     re.IGNORECASE,
 )
 
@@ -138,9 +147,11 @@ def _field_venue_evidence(
         return []
     found: list[VenueEvidence] = []
     for segment in re.split(r"[.;\n]+", text):
-        if not segment.strip() or _NEGATIVE_VENUE_RE.search(segment):
-            continue
-        if basis == "comments" and not _POSITIVE_VENUE_RE.search(segment):
+        if (
+            not segment.strip()
+            or _NEGATIVE_VENUE_RE.search(segment)
+            or _WORKSHOP_RE.search(segment)
+        ):
             continue
         years = [
             (int(match.group(1)), match.start(), match.end())
@@ -152,6 +163,10 @@ def _field_venue_evidence(
             pattern = _venue_token_pattern(venue_id)
             for match in pattern.finditer(segment):
                 start, end = match.start(), match.end()
+                if basis == "comments" and not _ACCEPTANCE_BEFORE_VENUE_RE.search(
+                    segment[:start]
+                ):
+                    continue
                 best: tuple[int, int, int] | None = None
                 for year, y_start, y_end in years:
                     distance = (
