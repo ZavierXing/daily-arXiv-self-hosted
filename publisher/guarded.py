@@ -175,6 +175,7 @@ def prepare_guarded_publication(
                 dirty_token=None if mode == "full" else dirty_token,
                 evidence_token=None if mode == "full" else evidence_tokens.get(pdate),
                 historical=historical,
+                curated_only=curated_context is not None,
             )
             staged[pdate] = pub.merge_membership_sources(
                 final_rows, final_paths
@@ -223,6 +224,7 @@ def prepare_guarded_publication(
                         dirty_token=None,
                         evidence_token=None,
                         historical=pdate in getattr(captured, "curated_historical_dates", set()),
+                        curated_only=curated_context is not None,
                     )
                 coverage_dates = snapshot_dates
             elif mode == "dirty":
@@ -247,6 +249,7 @@ def prepare_guarded_publication(
                         dirty_token=dirty_map.get(pdate),
                         evidence_token=live_evidence.get(pdate),
                         historical=pdate in getattr(captured, "curated_historical_dates", set()),
+                        curated_only=curated_context is not None,
                     )
                 coverage_dates = dirty_dates
             else:
@@ -272,6 +275,7 @@ def prepare_guarded_publication(
                         dirty_token=dirty_map.get(pdate),
                         evidence_token=live_evidence.get(pdate),
                         historical=pdate in getattr(captured, "curated_historical_dates", set()),
+                        curated_only=curated_context is not None,
                     )
                 coverage_dates = dirty_dates
 

@@ -134,7 +134,7 @@ from publisher.curated import (
     curated_historical_dates,
     curated_historical_en_names,
     load_curated_context,
-    prepare_curated_rebuild_fingerprints,
+    refresh_curated_fingerprints_for_commit,
     refresh_curated_fingerprints_for_drain,
     resolve_curated_config,
     select_curated_records,
@@ -884,6 +884,7 @@ def _capture_manifest_state(
         updated,
         curated_context.config if curated_context is not None else None,
         conn=c,
+        unregistered_preserved_en_dates=unregistered_preserved_en_dates,
     )
     preserved_map = _preserved_paths_by_date(
         preserved_zh, preserved_en_snapshots, data_dir
@@ -924,6 +925,7 @@ def _plan_date_inputs(
     dirty_token: int | None,
     evidence_token: int | None,
     historical: bool = False,
+    curated_only: bool = False,
 ) -> tuple[list[dict[str, Any]], list[Path]]:
     """Choose the final summary locale inputs for one date under the publish lock."""
     provenance_en = captured.provenance.get(paper_date, {}).get("English")
@@ -940,7 +942,9 @@ def _plan_date_inputs(
             and evidence_token == dirty_token
             and not selection_changed
         )
-        if replace_all:
+        if curated_only and paper_date in captured.unregistered_preserved_en_dates:
+            replace_with_db = True
+        elif replace_all:
             replace_with_db = bool(selected_rows) or (
                 paper_date in captured.unregistered_preserved_en_dates
             )
@@ -1624,18 +1628,13 @@ def rebuild_all_from_db(
                     )
                 ]
             if curated_context is not None:
-                prepare_curated_rebuild_fingerprints(
+                refresh_curated_fingerprints_for_commit(
                     c,
                     selection_context,
                     captured,
-                    [
-                        info[0]
-                        for name in manifest_entries
-                        for info in (_managed_summary_info(name),)
-                        if info is not None
-                    ],
                     curated_context,
                     as_of_ms,
+                    manifest_entries=manifest_entries,
                 )
             _commit_staged_publish(
                 c,
@@ -1798,6 +1797,15 @@ def drain_dirty_from_db(
             with read_tx(c):
                 planned_dirty = _read_dirty_tokens(c)
             if not planned_dirty:
+                if curated_context is not None:
+                    refresh_curated_fingerprints_for_commit(
+                        c,
+                        selection_context,
+                        captured,
+                        curated_context,
+                        as_of_ms,
+                        manifest_entries=captured.preserved_en,
+                    )
                 with write_tx(c):
                     _save_selection_fingerprints_if_changed(
                         c,
@@ -1851,11 +1859,16 @@ def drain_dirty_from_db(
                 )
                 for pdate, _ in observed_dirty
             }
+            unregistered_non_historical = {
+                f"{date_str}_AI_enhanced_English.jsonl"
+                for date_str in captured.unregistered_preserved_en_dates
+                if date_str not in captured.curated_historical_dates
+            }
             preserved_kept_names = (
                 set(pinned_zh)
                 | set(pinned_en_snapshots)
                 | curated_historical_en_names(captured)
-            )
+            ) - unregistered_non_historical
             if captured.active.format == "digest":
                 prune_paths: list[Path] = []
             else:
@@ -1879,7 +1892,15 @@ def drain_dirty_from_db(
             manifest_entries = sorted(
                 preserved_kept_names | unaffected_en | written_names
             )
-
+            if curated_context is not None:
+                refresh_curated_fingerprints_for_commit(
+                    c,
+                    selection_context,
+                    captured,
+                    curated_context,
+                    as_of_ms,
+                    manifest_entries=manifest_entries,
+                )
             _commit_staged_publish(
                 c,
                 resolved_data_dir=resolved_data_dir,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from contextlib import nullcontext
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from publisher.curated import (
     CuratedPublicationContext,

@@ -10,7 +10,7 @@ import re
 import sqlite3
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from quality.authorization import (
     load_current_verified_metadata,
@@ -23,6 +23,7 @@ from quality.identity import (
     metadata_observation_fingerprint,
     pre_analysis_eligible,
 )
+from quality.identity_models import QUALIFYING_ENDORSEMENTS
 from quality.registry import RegistryBundle, RegistryError, load_registry_bundle
 from quality.scoring import (
     QUALITY_RULE_VERSION,
@@ -42,6 +43,7 @@ from storage.schema import (
     dumps_json_strict,
     is_valid_date_str,
     parse_json_strict,
+    parse_managed_english_filename,
 )
 
 
@@ -148,6 +150,43 @@ def validate_curated_record_fields(record: Mapping[str, Any]) -> None:
         raise _publisher_error("identity_resolution must be verified_exact")
     if resolution.get("conflicts") != []:
         raise _publisher_error("identity_resolution conflicts must be empty")
+    endorsements = resolution.get("endorsements")
+    if (
+        not isinstance(endorsements, list)
+        or not endorsements
+        or any(
+            not isinstance(item, str) or item not in QUALIFYING_ENDORSEMENTS
+            for item in endorsements
+        )
+    ):
+        raise _publisher_error(
+            "identity_resolution endorsements must be non-empty qualifying endorsements"
+        )
+    for key in (
+        "matched_authors",
+        "matched_organizations",
+        "matched_labs",
+        "matched_projects",
+    ):
+        values = resolution.get(key)
+        if not isinstance(values, list) or any(
+            not isinstance(item, Mapping) for item in values
+        ):
+            raise _publisher_error(f"identity_resolution {key} must be a list of objects")
+    ambiguous_authors = resolution.get("ambiguous_authors")
+    if not isinstance(ambiguous_authors, list) or any(
+        not isinstance(item, str) for item in ambiguous_authors
+    ):
+        raise _publisher_error("identity_resolution ambiguous_authors must be list of strings")
+    verified_project_names = {
+        str(item["name"])
+        for item in resolution["matched_projects"]
+        if item.get("verified") is True and isinstance(item.get("name"), str)
+    }
+    if any(name not in verified_project_names for name in matches["projects"]):
+        raise _publisher_error(
+            "registry_matches.projects must contain only verified project matches"
+        )
     for key in ("resolution_fingerprint", "metadata_observation_fingerprint"):
         value = resolution.get(key)
         if not isinstance(value, str) or not _SHA256_RE.match(value):
@@ -428,10 +467,11 @@ def load_curated_repository_evidence(
            JOIN quality_repository_observations o
              ON o.observation_id = ao.observation_id
            WHERE a.arxiv_id = ? AND a.version = ?
+             AND mo.observed_at <= ?
              AND o.observed_at <= ? AND a.started_at <= ? AND ao.linked_at <= ?
              AND (a.ended_at IS NULL OR a.ended_at > ?)
            ORDER BY o.observation_id""",
-        (arxiv_id, int(version), cutoff, cutoff, cutoff, cutoff),
+        (arxiv_id, int(version), cutoff, cutoff, cutoff, cutoff, cutoff),
     ).fetchall()
     projects = list(registry.projects)
     evidence: list[RepositoryEvidence] = []
@@ -463,12 +503,8 @@ def load_curated_repository_evidence(
                     observed_at=int(row["declared_at"]),
                 )
             )
-    seen_observations: set[tuple[str, int]] = set()
+    seen_observations: set[int] = set()
     for row in observation_rows:
-        observation_id = int(row["observation_id"])
-        if observation_id in seen_observations:
-            continue
-        seen_observations.add(observation_id)
         if (
             row["fact_provenance"] != "verified_exact"
             or row["association_provenance"] != "verified_exact"
@@ -476,6 +512,10 @@ def load_curated_repository_evidence(
             or row["metadata_source"] != "arxiv"
         ):
             continue
+        observation_id = int(row["observation_id"])
+        if observation_id in seen_observations:
+            continue
+        seen_observations.add(observation_id)
         repo_key = str(row["repo_key"]).strip().lower()
         url = str(row["canonical_url"]).strip().lower()
         repo_state = (
@@ -508,7 +548,9 @@ def _registry_matches(identity: Any) -> dict[str, list[str]]:
             {str(item.name) for item in identity.matched_organizations}
         ),
         "labs": sorted({str(item.name) for item in identity.matched_labs}),
-        "projects": sorted({str(item.name) for item in identity.matched_projects}),
+        "projects": sorted(
+            {str(item.name) for item in identity.matched_projects if item.verified}
+        ),
     }
 
 
@@ -765,6 +807,31 @@ def curated_historical_en_names(captured: Any) -> set[str]:
     }
 
 
+def _analysis_db_dates(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute(
+        """SELECT DISTINCT p.paper_date
+           FROM papers p
+           WHERE EXISTS (
+               SELECT 1 FROM analysis_results r
+               WHERE r.arxiv_id = p.arxiv_id
+           )"""
+    ).fetchall()
+    return {
+        str(row["paper_date"])
+        for row in rows
+        if is_valid_date_str(str(row["paper_date"]))
+    }
+
+
+def _manifest_english_dates(manifest_entries: Iterable[str]) -> set[str]:
+    dates: set[str] = set()
+    for entry in manifest_entries:
+        date_str = parse_managed_english_filename(str(entry))
+        if date_str is not None:
+            dates.add(date_str)
+    return dates
+
+
 def refresh_curated_fingerprints_for_drain(
     conn: sqlite3.Connection,
     selection_context: Any,
@@ -775,26 +842,23 @@ def refresh_curated_fingerprints_for_drain(
     """Mark curated dates dirty when their selection/content fingerprint changed."""
     from publisher import publisher as pub
 
+    historical = set(getattr(captured, "curated_historical_dates", set()))
     with pub.read_tx(conn):
-        db_dates = {
-            str(row["paper_date"])
-            for row in conn.execute(
-                """SELECT DISTINCT p.paper_date
-                   FROM papers p
-                   WHERE EXISTS (
-                       SELECT 1 FROM analysis_results r
-                       WHERE r.arxiv_id = p.arxiv_id
-                   )"""
-            ).fetchall()
-            if is_valid_date_str(str(row["paper_date"]))
-        }
+        db_dates = _analysis_db_dates(conn)
         published_dates = {
             str(date_str)
             for date_str, locales in captured.provenance.items()
             if isinstance(locales, Mapping)
             and locales.get("English") == "db_published"
         }
-        candidate_dates = sorted(db_dates | published_dates)
+        unregistered_non_historical = {
+            str(date_str)
+            for date_str in getattr(captured, "unregistered_preserved_en_dates", set())
+        } - historical
+        candidate_dates = sorted(
+            (db_dates | published_dates | unregistered_non_historical)
+            - historical
+        )
         current = pub._compute_selection_fingerprints(
             conn,
             selection_context,
@@ -812,7 +876,8 @@ def refresh_curated_fingerprints_for_drain(
     changed.update(
         date_str for date_str in stored if date_str not in current
     )
-    changed -= getattr(captured, "curated_historical_dates", set())
+    changed.update(unregistered_non_historical)
+    changed -= historical
     captured.selection_changed_dates.update(changed)
     if changed:
         with pub.write_tx(conn):
@@ -820,34 +885,31 @@ def refresh_curated_fingerprints_for_drain(
     return changed
 
 
-def prepare_curated_rebuild_fingerprints(
+def refresh_curated_fingerprints_for_commit(
     conn: sqlite3.Connection,
     selection_context: Any,
     captured: Any,
-    manifest_dates: Sequence[str],
     context: CuratedPublicationContext,
     as_of_ms: int,
+    *,
+    manifest_entries: Iterable[str],
 ) -> dict[str, str]:
-    """Compute fresh per-date curated fingerprints for rebuild commit state."""
+    """Compute fingerprints for exact post-commit active curated-managed dates."""
     from publisher import publisher as pub
 
+    historical = set(getattr(captured, "curated_historical_dates", set()))
     with pub.read_tx(conn):
-        db_dates = {
-            str(row["paper_date"])
-            for row in conn.execute(
-                """SELECT DISTINCT p.paper_date
-                   FROM papers p
-                   WHERE EXISTS (
-                       SELECT 1 FROM analysis_results r
-                       WHERE r.arxiv_id = p.arxiv_id
-                   )"""
-            ).fetchall()
-            if is_valid_date_str(str(row["paper_date"]))
-        }
+        active_dates = sorted(
+            (
+                _analysis_db_dates(conn)
+                | _manifest_english_dates(manifest_entries)
+            )
+            - historical
+        )
         current = pub._compute_selection_fingerprints(
             conn,
             selection_context,
-            sorted(db_dates | {str(d) for d in manifest_dates}),
+            active_dates,
             curated_context=context,
             as_of_ms=as_of_ms,
         )
@@ -860,17 +922,23 @@ def curated_historical_dates(
     config: CuratedPublicationConfig | None,
     *,
     conn: sqlite3.Connection | None = None,
+    unregistered_preserved_en_dates: Iterable[str] = (),
 ) -> set[str]:
     if config is None or not config.curated_only:
         return set()
     historical: set[str] = set()
     start = config.curated_start_date
+    unregistered = {str(date_str) for date_str in unregistered_preserved_en_dates}
     for date_str, locales in provenance.items():
         if not is_valid_date_str(str(date_str)):
             continue
         if start is not None and str(date_str) < start:
             historical.add(str(date_str))
-        elif isinstance(locales, Mapping) and locales.get("English") == "preserved_snapshot":
+        elif (
+            isinstance(locales, Mapping)
+            and locales.get("English") == "preserved_snapshot"
+            and str(date_str) not in unregistered
+        ):
             historical.add(str(date_str))
     if start is not None and conn is not None:
         for row in conn.execute("SELECT DISTINCT paper_date FROM papers").fetchall():
@@ -878,7 +946,6 @@ def curated_historical_dates(
             if is_valid_date_str(date_str) and date_str < start:
                 historical.add(date_str)
     return historical
-
 
 __all__ = [
     "CuratedPublicationConfig",
@@ -890,7 +957,7 @@ __all__ = [
     "load_curated_context",
     "load_curated_repository_evidence",
     "parse_jsonl_payload",
-    "prepare_curated_rebuild_fingerprints",
+    "refresh_curated_fingerprints_for_commit",
     "resolve_curated_config",
     "select_curated_records",
     "unboosted_relevance",

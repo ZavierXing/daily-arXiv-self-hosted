@@ -137,6 +137,8 @@ def _seed_paper(
     author: str = "Tri Dao",
     author_id: str = "A1001",
     title: str | None = None,
+    summary: str | None = None,
+    comments: str | None = None,
     observed_at: int = 1000,
     fetch_token: int = 1,
     add_analysis: bool = True,
@@ -152,7 +154,8 @@ def _seed_paper(
         version=version,
         latest_version=latest_version or version,
         title=title or f"Title {arxiv_id} v{version}",
-        summary=f"Summary {arxiv_id} v{version}.",
+        summary=summary or f"Summary {arxiv_id} v{version}.",
+        comments=comments,
         author=author,
         author_id=author_id,
         eligible=eligible,
@@ -1072,3 +1075,441 @@ def test_consumer_dirty_drain_guard_and_curated_default(
         assert c.execute("SELECT COUNT(*) FROM publisher_dirty_dates").fetchone()[0] == 0
     finally:
         c.close()
+
+def test_curated_registry_matches_filters_unverified_declared_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PUBLISH_DECISIONS", raising=False)
+    env = _new_env(tmp_path, "project_matches")
+    c = _open(env)
+    try:
+        _seed_paper(
+            c,
+            "2605.74001",
+            paper_date="2026-12-10",
+            author="Unknown Author",
+            author_id="A9999",
+            eligible=True,
+            summary=(
+                "Org-endorsed paper mentioning "
+                "https://github.com/Dao-AILab/flash-attention"
+            ),
+            fetch_token=1,
+        )
+        _seed_paper(
+            c,
+            "2605.74002",
+            paper_date="2026-12-10",
+            fetch_token=2,
+        )
+    finally:
+        c.close()
+    rebuild_all_from_db(**_run_kwargs(env, curated_start_date="2026-12-01"))
+    records = {record["id"]: record for record in _curated_records(env)}
+    org_record = records["2605.74001"]
+    assert org_record["registry_matches"]["projects"] == []
+    assert org_record["registry_matches"]["organizations"] == ["Princeton University"]
+    assert org_record["identity_resolution"]["matched_projects"] == [
+        {
+            "project_id": "flash-attention",
+            "name": "FlashAttention",
+            "basis": "declared_repository_url",
+            "author_id": None,
+            "verified": False,
+        }
+    ]
+    contrib_record = records["2605.74002"]
+    assert contrib_record["registry_matches"]["projects"] == ["FlashAttention"]
+    assert any(
+        item["verified"] is True and item["basis"] == "core_contributor"
+        for item in contrib_record["identity_resolution"]["matched_projects"]
+    )
+
+
+def test_curated_record_validation_rejects_unqualified_or_unverified_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PUBLISH_DECISIONS", raising=False)
+    env = _new_env(tmp_path, "validation")
+    c = _open(env)
+    try:
+        _seed_paper(c, "2605.74101")
+    finally:
+        c.close()
+    rebuild_all_from_db(**_run_kwargs(env, curated_start_date="2026-12-01"))
+    original = _curated_records(env)[0]
+
+    def mutated(mutator: Any) -> dict[str, Any]:
+        record = json.loads(json.dumps(original))
+        mutator(record)
+        return record
+
+    def set_empty_endorsements(record: dict[str, Any]) -> None:
+        record["identity_resolution"]["endorsements"] = []
+
+    def set_bogus_endorsement(record: dict[str, Any]) -> None:
+        record["identity_resolution"]["endorsements"] = ["bogus"]
+
+    def set_bad_matched_authors(record: dict[str, Any]) -> None:
+        record["identity_resolution"]["matched_authors"] = "not-a-list"
+
+    def set_bad_matched_projects(record: dict[str, Any]) -> None:
+        record["identity_resolution"]["matched_projects"] = ["bad"]
+
+    def set_bad_ambiguous_authors(record: dict[str, Any]) -> None:
+        record["identity_resolution"]["ambiguous_authors"] = [123]
+
+    def inject_unverified_project(record: dict[str, Any]) -> None:
+        record["identity_resolution"]["matched_projects"] = [
+            {
+                "project_id": "flash-attention",
+                "name": "FlashAttention",
+                "basis": "declared_repository_url",
+                "author_id": None,
+                "verified": False,
+            }
+        ]
+        record["registry_matches"]["projects"] = ["FlashAttention"]
+
+    for mutator in (
+        set_empty_endorsements,
+        set_bogus_endorsement,
+        set_bad_matched_authors,
+        set_bad_matched_projects,
+        set_bad_ambiguous_authors,
+        inject_unverified_project,
+    ):
+        with pytest.raises(PublisherError):
+            validate_jsonl_record(mutated(mutator))
+
+
+def test_curated_unregistered_legacy_english_replaced_or_pruned_consistently(
+    tmp_path: Path,
+) -> None:
+    from publisher.provenance import (
+        SummaryProvenance,
+        payload_digest,
+        save_summary_provenance_records,
+    )
+
+    def prepare_env(root: Path, name: str) -> dict[str, Path]:
+        env = _new_env(root, name)
+        data = env["data"]
+        assets = env["assets"]
+        # Pre-start unregistered legacy English file.
+        pre = data / "2026-11-30_AI_enhanced_English.jsonl"
+        pre.write_text(json.dumps(_legacy_record("2611.90001")) + "\n", encoding="utf-8")
+        # Registered preserved_snapshot English file on a managed date.
+        registered = data / "2026-12-05_AI_enhanced_English.jsonl"
+        registered_bytes = (json.dumps(_legacy_record("2612.90005")) + "\n").encode()
+        registered.write_bytes(registered_bytes)
+        # Unregistered legacy English files on curated-managed dates.
+        unregistered_curated = data / "2026-12-10_AI_enhanced_English.jsonl"
+        unregistered_curated.write_text(
+            json.dumps(_legacy_record("2612.99991")) + "\n", encoding="utf-8"
+        )
+        unregistered_empty = data / "2026-12-11_AI_enhanced_English.jsonl"
+        unregistered_empty.write_text(
+            json.dumps(_legacy_record("2612.99992")) + "\n", encoding="utf-8"
+        )
+        assets.joinpath("file-list.txt").write_text(
+            "2026-11-30_AI_enhanced_English.jsonl\n"
+            "2026-12-05_AI_enhanced_English.jsonl\n"
+            "2026-12-10_AI_enhanced_English.jsonl\n"
+            "2026-12-11_AI_enhanced_English.jsonl\n",
+            encoding="utf-8",
+        )
+        c = _open(env)
+        try:
+            with write_tx(c):
+                save_summary_provenance_records(
+                    c,
+                    {
+                        "2026-12-05": {
+                            "English": SummaryProvenance(
+                                "preserved_snapshot",
+                                payload_digest(registered_bytes),
+                                True,
+                            )
+                        }
+                    },
+                )
+            _seed_paper(c, "2605.74201", paper_date="2026-12-10")
+            with write_tx(c):
+                c.execute(
+                    "INSERT INTO publisher_dirty_dates (paper_date, updated_at) VALUES (?, ?)",
+                    ("2026-12-10", NOW),
+                )
+                c.execute(
+                    "INSERT INTO publisher_dirty_dates (paper_date, updated_at) VALUES (?, ?)",
+                    ("2026-12-11", NOW),
+                )
+        finally:
+            c.close()
+        env["registered_bytes"] = registered_bytes  # type: ignore[assignment]
+        env["pre_bytes"] = pre.read_bytes()  # type: ignore[assignment]
+        return env
+
+    base = tmp_path / "legacy"
+    base.mkdir()
+    rebuild_env = prepare_env(base, "rebuild_env")
+    drain_env = prepare_env(base, "drain_env")
+    kwargs = _run_kwargs(rebuild_env, curated_start_date="2026-12-01")
+    rebuild_all_from_db(**kwargs)
+    drain_dirty_from_db(
+        **_run_kwargs(drain_env, curated_start_date="2026-12-01")
+    )
+    rebuild_outputs = _outputs(rebuild_env)
+    drain_outputs = _outputs(drain_env)
+    assert rebuild_outputs == drain_outputs
+    for env in (rebuild_env, drain_env):
+        records = _curated_records(env)
+        assert [record["id"] for record in records] == ["2605.74201"]
+        assert all(record["curated"] is True for record in records)
+        assert "2612.99991" not in (
+            env["data"] / "2026-12-10_AI_enhanced_English.jsonl"
+        ).read_text(encoding="utf-8")
+        assert not (env["data"] / "2026-12-11_AI_enhanced_English.jsonl").exists()
+        assert not (env["data"] / "2026-12-11_AI_enhanced_Evidence.json").exists()
+        assert (
+            env["data"] / "2026-11-30_AI_enhanced_English.jsonl"
+        ).read_bytes() == env["pre_bytes"]
+        assert (
+            env["data"] / "2026-12-05_AI_enhanced_English.jsonl"
+        ).read_bytes() == env["registered_bytes"]
+        assert sorted(_manifest_lines(env)) == [
+            "2026-11-30_AI_enhanced_English.jsonl",
+            "2026-12-05_AI_enhanced_English.jsonl",
+            "2026-12-10_AI_enhanced_English.jsonl",
+        ]
+
+
+def test_curated_repository_evidence_ignores_unverified_association_and_late_metadata(
+    tmp_path: Path,
+) -> None:
+    from publisher.curated import load_curated_repository_evidence
+    from quality.registry import load_registry_bundle
+
+    registry = load_registry_bundle(REGISTRY_PATH)
+    env = _new_env(tmp_path, "repo_provenance")
+    c = _open(env)
+    try:
+        seeded = _seed_paper(c, "2605.74301")
+        with write_tx(c):
+            c.execute(
+                """INSERT INTO quality_repository_declarations (
+                       observation_id, arxiv_id, version, repo_key,
+                       declared_url, declared_at, declaration_provenance
+                   ) VALUES (?, ?, ?, 'Dao-AILab/flash-attention',
+                             'https://github.com/Dao-AILab/flash-attention',
+                             1000, 'verified_exact')""",
+                (seeded.observation_id, seeded.arxiv_id, 1),
+            )
+            cur_obs = c.execute(
+                """INSERT INTO quality_repository_observations (
+                       repo_key, canonical_url, archived, stars, forks, pushed_at,
+                       observed_at, source, source_version, fetch_token, revision,
+                       fact_provenance
+                   ) VALUES ('Dao-AILab/flash-attention',
+                             'https://github.com/Dao-AILab/flash-attention',
+                             0, 10, 2, NULL, 1000, 'github', 'v1', 201, 1,
+                             'verified_exact')"""
+            )
+            observation_id = int(cur_obs.lastrowid)
+            # Active legacy association inserted first, linked to same observation.
+            cur_legacy = c.execute(
+                """INSERT INTO quality_repository_associations (
+                       arxiv_id, version, repo_key, declared_url, started_at,
+                       started_observation_id, started_revision,
+                       declaration_provenance
+                   ) VALUES (?, ?, 'legacy/repo',
+                             'https://github.com/legacy/repo', 1000, ?, 1,
+                             'legacy_unverified')""",
+                (seeded.arxiv_id, 1, seeded.observation_id),
+            )
+            c.execute(
+                """INSERT INTO quality_repository_association_observations (
+                       association_id, observation_id, linked_at
+                   ) VALUES (?, ?, 1000)""",
+                (int(cur_legacy.lastrowid), observation_id),
+            )
+            cur_verified = c.execute(
+                """INSERT INTO quality_repository_associations (
+                       arxiv_id, version, repo_key, declared_url, started_at,
+                       started_observation_id, started_revision,
+                       declaration_provenance
+                   ) VALUES (?, ?, 'Dao-AILab/flash-attention',
+                             'https://github.com/Dao-AILab/flash-attention',
+                             1000, ?, 1, 'verified_exact')""",
+                (seeded.arxiv_id, 1, seeded.observation_id),
+            )
+            c.execute(
+                """INSERT INTO quality_repository_association_observations (
+                       association_id, observation_id, linked_at
+                   ) VALUES (?, ?, 1000)""",
+                (int(cur_verified.lastrowid), observation_id),
+            )
+        evidence = load_curated_repository_evidence(
+            c,
+            arxiv_id="2605.74301",
+            version=1,
+            registry=registry,
+            as_of_ms=NOW,
+        )
+        accessible = [
+            item for item in evidence if item.state == "accessible" and item.verified
+        ]
+        assert len(accessible) == 1
+        assert accessible[0].project_id == "flash-attention"
+
+        # Late backing metadata observation must not admit repository evidence.
+        c2 = _open(_new_env(tmp_path, "repo_late_metadata"))
+        try:
+            late_paper = _seed_paper(c2, "2605.74302")
+            with write_tx(c2):
+                cur_meta = c2.execute(
+                    """INSERT INTO quality_arxiv_metadata_observations (
+                           arxiv_id, version, comments, journal_ref, doi,
+                           observed_at, source, source_version, fetch_token,
+                           revision, identity_provenance
+                       ) SELECT arxiv_id, version, comments, journal_ref, doi,
+                                3000, source, source_version, 99, revision,
+                                identity_provenance
+                          FROM quality_arxiv_metadata_observations
+                         WHERE observation_id=?""",
+                    (late_paper.observation_id,),
+                )
+                late_meta_id = int(cur_meta.lastrowid)
+                cur_late_obs = c2.execute(
+                    """INSERT INTO quality_repository_observations (
+                           repo_key, canonical_url, archived, stars, forks,
+                           pushed_at, observed_at, source, source_version,
+                           fetch_token, revision, fact_provenance
+                       ) VALUES ('Dao-AILab/flash-attention',
+                                 'https://github.com/Dao-AILab/flash-attention',
+                                 0, 10, 2, NULL, 1000, 'github', 'v1', 202, 1,
+                                 'verified_exact')"""
+                )
+                late_obs_id = int(cur_late_obs.lastrowid)
+                cur_assoc = c2.execute(
+                    """INSERT INTO quality_repository_associations (
+                           arxiv_id, version, repo_key, declared_url, started_at,
+                           started_observation_id, started_revision,
+                           declaration_provenance
+                       ) VALUES (?, ?, 'Dao-AILab/flash-attention',
+                                 'https://github.com/Dao-AILab/flash-attention',
+                                 1000, ?, 1, 'verified_exact')""",
+                    (late_paper.arxiv_id, 1, late_meta_id),
+                )
+                c2.execute(
+                    """INSERT INTO quality_repository_association_observations (
+                           association_id, observation_id, linked_at
+                       ) VALUES (?, ?, 1000)""",
+                    (int(cur_assoc.lastrowid), late_obs_id),
+                )
+            assert (
+                load_curated_repository_evidence(
+                    c2,
+                    arxiv_id="2605.74302",
+                    version=1,
+                    registry=registry,
+                    as_of_ms=2000,
+                )
+                == ()
+            )
+        finally:
+            c2.close()
+    finally:
+        c.close()
+
+
+def test_curated_fingerprints_track_start_date_changes_and_avoid_spurious_drain(
+    tmp_path: Path,
+) -> None:
+    # (a) Lowering curated_start_date after rebuild triggers drain publication == full.
+    env = _new_env(tmp_path, "start_lowering")
+    c = _open(env)
+    try:
+        _seed_paper(c, "2605.74401", paper_date="2026-12-05")
+    finally:
+        c.close()
+    rebuild_all_from_db(
+        **_run_kwargs(env, curated_start_date="2026-12-10")
+    )
+    assert not (env["data"] / "2026-12-05_AI_enhanced_English.jsonl").exists()
+    c = _open(env)
+    try:
+        stored = c.execute(
+            "SELECT value FROM schema_meta WHERE key='quality_manifest_selection_fingerprint_v1'"
+        ).fetchone()
+        if stored is not None:
+            assert "2026-12-05" not in json.loads(stored[0])["dates"]
+    finally:
+        c.close()
+    inc = _copy_env(env, tmp_path / "start_lowering" / "inc")
+    full = _copy_env(env, tmp_path / "start_lowering" / "full")
+    drain_dirty_from_db(**_run_kwargs(inc, curated_start_date="2026-12-01"))
+    rebuild_all_from_db(**_run_kwargs(full, curated_start_date="2026-12-01"))
+    assert _outputs(inc) == _outputs(full)
+    assert [r["id"] for r in _curated_records(inc, "2026-12-05")] == ["2605.74401"]
+    assert [r["id"] for r in _curated_records(full, "2026-12-05")] == ["2605.74401"]
+
+    # (b) Clean rebuild with a Chinese-only managed date -> drain performs zero writes.
+    env_b = _new_env(tmp_path, "clean_drain")
+    (env_b["data"] / "2026-12-11_AI_enhanced_Chinese.jsonl").write_text(
+        '{"id":"2612.11002"}\n', encoding="utf-8"
+    )
+    (env_b["assets"] / "file-list.txt").write_text(
+        "2026-12-11_AI_enhanced_Chinese.jsonl\n", encoding="utf-8"
+    )
+    c = _open(env_b)
+    try:
+        _seed_paper(c, "2605.74402", paper_date="2026-12-10")
+    finally:
+        c.close()
+    rebuild_all_from_db(**_run_kwargs(env_b, curated_start_date="2026-12-01"))
+    before_tree = _outputs(env_b)
+    before_inodes = {
+        path.name: path.stat().st_ino
+        for path in sorted(env_b["data"].iterdir())
+        if path.is_file()
+    }
+    rep = drain_dirty_from_db(**_run_kwargs(env_b, curated_start_date="2026-12-01"))
+    assert rep.dates_written == []
+    assert rep.evidence_written == []
+    assert rep.files_deleted == []
+    assert _outputs(env_b) == before_tree
+    after_inodes = {
+        path.name: path.stat().st_ino
+        for path in sorted(env_b["data"].iterdir())
+        if path.is_file()
+    }
+    assert after_inodes == before_inodes
+
+    # (c) Deleting last analysis_results row -> first drain prunes; second drain no-op.
+    env_c = _new_env(tmp_path, "emptied_second_drain")
+    c = _open(env_c)
+    try:
+        _seed_paper(c, "2605.74403", paper_date="2026-12-10")
+    finally:
+        c.close()
+    rebuild_all_from_db(**_run_kwargs(env_c, curated_start_date="2026-12-01"))
+    assert (env_c["data"] / "2026-12-10_AI_enhanced_English.jsonl").exists()
+    c = _open(env_c)
+    try:
+        with write_tx(c):
+            c.execute("DELETE FROM analysis_results WHERE arxiv_id='2605.74403'")
+    finally:
+        c.close()
+    drain_dirty_from_db(**_run_kwargs(env_c, curated_start_date="2026-12-01"))
+    assert not (env_c["data"] / "2026-12-10_AI_enhanced_English.jsonl").exists()
+    assert not (env_c["data"] / "2026-12-10_AI_enhanced_Evidence.json").exists()
+    assert _manifest_lines(env_c) == []
+    after_first = _outputs(env_c)
+    rep_second = drain_dirty_from_db(
+        **_run_kwargs(env_c, curated_start_date="2026-12-01")
+    )
+    assert rep_second.dates_written == []
+    assert rep_second.evidence_written == []
+    assert rep_second.files_deleted == []
+    assert _outputs(env_c) == after_first
